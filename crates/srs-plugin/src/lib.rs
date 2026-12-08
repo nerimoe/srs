@@ -37,8 +37,10 @@ pub mod builtin;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt::Display;
+use std::path::Path;
+use std::sync::Mutex;
 
-use abi::{Api, CCommand, CRawDevice, HResult, Handle};
+use abi::{Api, CCommand, CFile, CFound, CRawDevice, HResult, Handle};
 
 /// Why a plugin cannot start. Anything that is an error converts into it.
 #[derive(Debug)]
@@ -153,6 +155,100 @@ impl Host {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().get_device)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("device '{name}'")).map(Device)
+    }
+
+    /// Teaches srs to load another kind of plugin, such as scripts. `f` is asked about every file
+    /// in the plugins folder that is not a plugin itself, and returns a plugin for those it knows.
+    /// Each becomes a plugin like any other. Call this in `init`.
+    pub fn add_loader<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&File) -> Option<Plugin> + Send + Sync + 'static,
+    {
+        unsafe extern "C" fn call<F: Fn(&File) -> Option<Plugin>>(
+            ctx: *mut c_void,
+            file: *const CFile,
+            found: *mut CFound,
+        ) -> HResult {
+            match (*(ctx as *const F))(&File(&*file)) {
+                Some(plugin) => {
+                    plugin.write_to(&mut *found);
+                    abi::S_OK
+                }
+                None => abi::S_FALSE,
+            }
+        }
+        match unsafe { (self.0.api().add_loader)(self.0 .0, Some(call::<F>), leak(f)) } {
+            hr if hr < 0 => err("cannot add a loader"),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A file in the plugins folder.
+pub struct File<'a>(&'a CFile);
+
+impl File<'_> {
+    pub fn path(&self) -> &Path {
+        Path::new(unsafe { CStr::from_ptr(self.0.path) }.to_str().unwrap_or_default())
+    }
+
+    /// File name without extension, the usual name for a plugin.
+    pub fn stem(&self) -> String {
+        self.path().file_stem().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    /// Whether it is a DLL that exports this function. The DLL is not loaded for that.
+    pub fn has_export(&self, name: &str) -> bool {
+        (0..self.0.export_count).any(|i| unsafe {
+            CStr::from_ptr(*self.0.exports.add(i)).to_bytes() == name.as_bytes()
+        })
+    }
+}
+
+type Init = Box<dyn FnOnce(Host) -> Result<()> + Send>;
+
+/// A plugin made by a loader. The fields mean the same as in [`plugin!`].
+pub struct Plugin {
+    pub name: String,
+    pub version: String,
+    pub games: Vec<String>,
+    pub requires: Vec<String>,
+    pub min_srs: String,
+    init: Init,
+}
+
+impl Plugin {
+    /// `init` runs when it is this plugin's turn, and never if it is disabled or not for this
+    /// game. So load the file in there.
+    pub fn new(
+        name: impl Into<String>,
+        init: impl FnOnce(Host) -> Result<()> + Send + 'static,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            version: String::new(),
+            games: Vec::new(),
+            requires: Vec::new(),
+            min_srs: String::new(),
+            init: Box::new(init),
+        }
+    }
+
+    fn write_to(self, found: &mut CFound) {
+        unsafe extern "C" fn start(ctx: *mut c_void, host: *mut Handle) -> HResult {
+            match (*(ctx as *const Mutex<Option<Init>>)).lock().unwrap().take() {
+                Some(init) => run_init(host, init),
+                None => abi::E_FAIL,
+            }
+        }
+        let text = |s: &str| c_str(s).into_raw() as *const c_char;
+        found.name = text(&self.name);
+        found.version = text(&self.version);
+        found.games = text(&self.games.join(" "));
+        found.requires = text(&self.requires.join(" "));
+        found.min_srs = text(&self.min_srs);
+        found.init = Some(start);
+        found.ctx = leak(Mutex::new(Some(self.init)));
     }
 }
 

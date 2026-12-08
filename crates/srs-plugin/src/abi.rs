@@ -96,7 +96,40 @@ pub struct Api {
     pub on_request:
         unsafe extern "C" fn(device: H, command: Str, cb: Option<CommandFn>, ctx: *mut c_void) -> HResult,
     pub claim_device: unsafe extern "C" fn(device: H, raw: *const CRawDevice) -> HResult,
+
+    pub add_loader:
+        unsafe extern "C" fn(host: H, cb: Option<LoaderFn>, ctx: *mut c_void) -> HResult,
 }
+
+/// A file in the plugins folder. Only valid during the call.
+#[repr(C)]
+pub struct CFile {
+    pub struct_size: u32,
+    /// Absolute, UTF-8.
+    pub path: Str,
+    /// Functions it exports, if it is a DLL.
+    pub exports: *const Str,
+    pub export_count: usize,
+}
+
+/// A plugin made out of a file. Strings are copied after the call, and mean the same as in
+/// [`Info`].
+#[repr(C)]
+pub struct CFound {
+    pub struct_size: u32,
+    pub name: Str,
+    pub version: Str,
+    pub games: Str,
+    pub requires: Str,
+    pub min_srs: Str,
+    /// Called at most once, when it is this plugin's turn to start.
+    pub init: Option<unsafe extern "C" fn(ctx: *mut c_void, host: H) -> HResult>,
+    pub ctx: *mut c_void,
+}
+
+/// `S_OK` if it filled in `found`, `S_FALSE` if it does not know this kind of file.
+pub type LoaderFn =
+    unsafe extern "C" fn(ctx: *mut c_void, file: *const CFile, found: *mut CFound) -> HResult;
 
 pub type InitFn = unsafe extern "C" fn(host: H) -> HResult;
 

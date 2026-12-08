@@ -134,8 +134,17 @@ Payloads are those of the device protocol. A command without a name is called by
 - `vfd`: `open` is not a real command; the game opened the port.
 - `nusec` and `hwmon`: opcodes are IOCTL codes.
 
-## Legacy DLLs
+## Other kinds of plugins
 
-`aimeio.dll` and `mai2io.dll` can be put into the plugins folder as they are. They are asked once per poll
-of the game, on a separate thread, so their input arrives one poll later. Touch (`mai2_io_touch_*`)
-is not supported yet.
+A plugin can teach srs to load files it does not know, such as scripts: `host.add_loader` in Rust,
+`srs_add_loader` in C. It is asked about every file in the plugins folder that is not a plugin itself.
+What it makes out of them are plugins like any other, with their own settings, priority and thread.
+
+That is how old `aimeio.dll` / `mai2io.dll` files work: a second plugin that comes with srs, `legacy`,
+loads them. `[plugin.legacy] enable = false` turns them all off.
+
+- A DLL with `srs_plugin_info` is never treated as an old one, so one file can support srs and
+  segatools.
+- Old DLLs are asked once per poll of the game, on a separate thread, so their input arrives one poll
+  later.
+- Touch (`mai2_io_touch_*`) is not supported yet.

@@ -1,10 +1,10 @@
-//! Plugins: how they are loaded, the ones that come with srs (`builtin`), and legacy IO DLLs.
-//! `builtin` uses the same interface as everyone else's plugins.
+//! Plugins: how they are loaded, and the two that come with srs. `builtin` handles all commands,
+//! `legacy` loads old IO DLLs. They use the same interface as everyone else's plugins.
 
 mod builtin;
-mod compat;
 mod exports;
 mod host;
+mod legacy;
 mod loader;
 
 pub use loader::load_plugins;

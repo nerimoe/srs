@@ -1,4 +1,5 @@
-//! Turns legacy `aimeio` / `mai2io` DLLs into plugins. Every symbol is optional.
+//! Turns old `aimeio` / `mai2io` DLLs into plugins. A DLL that also is a real plugin never gets
+//! here, so it can support both srs and segatools. Every symbol is optional.
 
 mod aime;
 mod mai2;
@@ -6,12 +7,24 @@ mod mai2;
 use std::sync::{mpsc, Arc, Mutex};
 
 use srs_plugin::abi::HResult;
-use srs_plugin::{Error, Host, Result};
+use srs_plugin::{Error, Host, Plugin, Result};
 
 use crate::loader::Library;
 
-/// False if `lib` exports nothing we recognize.
-pub fn attach(lib: Library, host: Host) -> Result<bool> {
+pub fn init(host: Host) -> Result<()> {
+    host.add_loader(|file| {
+        if !file.has_export("aime_io_nfc_poll") && !file.has_export("mai2_io_poll") {
+            return None;
+        }
+        let path = file.path().to_path_buf();
+        Some(Plugin::new(file.stem(), move |host| {
+            let lib = Library::load(&path).map_err(Error)?;
+            attach(lib, host).map(|_| ())
+        }))
+    })
+}
+
+fn attach(lib: Library, host: Host) -> Result<bool> {
     // A DLL may implement both, and only one of them may work here.
     match (aime::attach(&lib, host), mai2::attach(&lib, host)) {
         (Err(Error(why)), Ok(true)) | (Ok(true), Err(Error(why))) => {

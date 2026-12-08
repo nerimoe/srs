@@ -1,13 +1,13 @@
 //! Host side of the plugin interface: turns C calls into bus calls.
 
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{Bus, Command, DeviceRef, Event, Interface, Member, Plugin, RawDevice, State};
-use srs_plugin::abi::{Api, CCommand, CRawDevice, CommandFn, DataFn, Handle, ABI_VERSION};
+use srs_plugin::abi::{Api, CCommand, CRawDevice, CommandFn, DataFn, Handle, LoaderFn, ABI_VERSION};
 use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
@@ -38,6 +38,15 @@ pub struct Context {
     pub bus: &'static Bus,
     pub doc: &'static TomlDoc,
     pub game_id: CString,
+    pub loaders: Mutex<Vec<Loader>>,
+}
+
+/// Turns files into plugins, see `add_loader`.
+#[derive(Clone)]
+pub struct Loader {
+    pub plugin: Arc<Plugin>,
+    pub callback: LoaderFn,
+    pub ctx: Ctx,
 }
 
 static API: Api = Api {
@@ -64,6 +73,7 @@ static API: Api = Api {
     get_device,
     on_request,
     claim_device,
+    add_loader,
 };
 
 /// A handle together with what it stands for and whose it is.
@@ -114,12 +124,12 @@ unsafe fn bytes<'a>(data: *const u8, len: usize) -> &'a [u8] {
 
 /// Plugin context pointer. Plugins promise that callbacks may run on any thread.
 #[derive(Clone, Copy)]
-struct Ctx(*mut c_void);
+pub struct Ctx(pub *mut c_void);
 unsafe impl Send for Ctx {}
 unsafe impl Sync for Ctx {}
 
 impl Ctx {
-    fn get(self) -> *mut c_void {
+    pub fn get(self) -> *mut c_void {
         self.0
     }
 }
@@ -367,6 +377,20 @@ unsafe extern "C" fn claim_device(device: *mut Handle, raw: *const CRawDevice) -
     result(device.inner.claim(&device.plugin, Arc::new(Raw(*raw))))
 }
 
+unsafe extern "C" fn add_loader(
+    host: *mut Handle,
+    cb: Option<LoaderFn>,
+    ctx: *mut c_void,
+) -> HRESULT {
+    let host = get::<HostObject>(host);
+    let Some(callback) = cb else {
+        return E_INVALIDARG;
+    };
+    let (plugin, ctx) = (host.plugin.clone(), Ctx(ctx));
+    host.inner.loaders.lock().unwrap().push(Loader { plugin, callback, ctx });
+    S_OK
+}
+
 struct Raw(CRawDevice);
 
 // The plugin promises that `ctx` and the callbacks may be used from any thread.
@@ -431,6 +455,7 @@ pub mod test {
                 bus,
                 doc: Box::leak(Box::new(TomlDoc::parse(config))),
                 game_id: CString::new(game_id).unwrap(),
+                loaders: Mutex::default(),
             }));
             Self { bus, context }
         }
@@ -445,8 +470,6 @@ pub mod test {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use srs_plugin::{Failed, Handled, Pass};
 
     use super::test::TestBus;

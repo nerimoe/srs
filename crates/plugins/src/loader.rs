@@ -1,35 +1,37 @@
 use std::collections::BTreeSet;
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{c_void, CStr, CString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{GetLastError, HMODULE, S_FALSE};
+use windows_sys::Win32::Foundation::{GetLastError, HMODULE, S_FALSE, S_OK};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
 
 use bus::Bus;
-use srs_plugin::abi::{Handle, Info, InfoFn, InitFn, Str, ABI_VERSION};
-use srs_plugin::{run_init, Error};
+use srs_plugin::abi::{CFile, CFound, Handle, Info, InfoFn, InitFn, Str, ABI_VERSION};
+use srs_plugin::run_init;
 use winhook::toml::TomlDoc;
-use winhook::{dprintf, hr_from_win32};
+use winhook::dprintf;
 
 use crate::exports::{inspect, Dll};
-use crate::host::{make_host, Context, Version, SRS_VERSION};
-use crate::{builtin, compat};
+use crate::host::{make_host, Context, Ctx, Loader, Version, SRS_VERSION};
+use crate::{builtin, legacy};
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
 pub struct Library(HMODULE);
 
 impl Library {
     /// `path` must be absolute. DLLs next to it are found, too.
-    fn load(path: &Path) -> Result<Self, HRESULT> {
+    pub fn load(path: &Path) -> Result<Self, String> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let flags = LOAD_WITH_ALTERED_SEARCH_PATH;
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
         if module.is_null() {
-            return Err(hr_from_win32(unsafe { GetLastError() }));
+            let code = unsafe { GetLastError() };
+            return Err(format!("cannot load it: {}", std::io::Error::from_raw_os_error(code as i32)));
         }
         Ok(Self(module))
     }
@@ -46,12 +48,20 @@ impl Library {
 
 enum Entry {
     Native(InitFn),
-    /// An `aimeio` / `mai2io` DLL.
-    Legacy(Library),
+    /// Made by a loader.
+    Hosted(unsafe extern "C" fn(*mut c_void, *mut Handle) -> HRESULT, Ctx),
+}
+
+/// A file that is not a plugin itself, but maybe some loader knows it.
+struct Unknown {
+    path: PathBuf,
+    exports: Vec<String>,
 }
 
 /// A plugin that is ready to start, and what it said about itself.
 struct Candidate<E> {
+    /// Start order: priority, then position in the folder.
+    order: (i64, usize),
     file: String,
     name: String,
     version: String,
@@ -72,45 +82,20 @@ fn words(text: &str) -> Vec<String> {
     text.split_whitespace().map(String::from).collect()
 }
 
-/// Loads a DLL if it is a plugin. `Err` says why it is not used.
-fn load(path: &Path) -> Result<Candidate<Entry>, String> {
-    let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let exports = match inspect(&bytes) {
-        Dll::Exports(names) => names,
-        Dll::WrongArchitecture => return Err("it is not a 64-bit DLL".into()),
-        Dll::Invalid => return Err("it is not a DLL".into()),
-    };
-    let has = |name: &str| exports.iter().any(|e| e == name);
-    if !has("srs_plugin_info") && !has("aime_io_nfc_poll") && !has("mai2_io_poll") {
-        return Err("it is not a plugin".into());
-    }
-
-    let lib = Library::load(path).map_err(|hr| format!("cannot load it: 0x{:08x}", hr as u32))?;
-    let Some(info) = (unsafe { lib.symbol::<InfoFn>("srs_plugin_info") }) else {
-        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        return Ok(Candidate {
-            file,
-            name,
-            version: String::new(),
-            games: Vec::new(),
-            requires: Vec::new(),
-            min_srs: String::new(),
-            entry: Entry::Legacy(lib),
-        });
-    };
+/// Loads a DLL that has `srs_plugin_info`. `Err` says why it is not used.
+fn load_native(path: &Path) -> Result<Candidate<Entry>, String> {
+    let lib = Library::load(path)?;
+    let info = unsafe { lib.symbol::<InfoFn>("srs_plugin_info") }.ok_or("it has no info")?;
     let info: &Info = unsafe { info().as_ref() }.ok_or("it says nothing about itself")?;
     if info.abi_version > ABI_VERSION {
         return Err("it was made for a newer srs, please update srs".into());
     }
-    let (name, init) = (unsafe { text(info.name) }, info.init);
-    let Some(init) = init.filter(|_| !name.is_empty() && !name.contains(['.', ' '])) else {
-        return Err("it lacks a valid name or init".into());
-    };
+    let init = info.init.ok_or("it has no init")?;
     unsafe {
         Ok(Candidate {
-            file,
-            name,
+            order: (0, 0),
+            file: file_name(path),
+            name: text(info.name),
             version: text(info.version),
             games: words(&text(info.games)),
             requires: words(&text(info.requires)),
@@ -118,6 +103,41 @@ fn load(path: &Path) -> Result<Candidate<Entry>, String> {
             entry: Entry::Native(init),
         })
     }
+}
+
+/// Asks a loader whether it can make a plugin out of a file.
+fn load_hosted(loader: &Loader, file: &Unknown) -> Option<Candidate<Entry>> {
+    let path = CString::new(file.path.to_str()?).ok()?;
+    let exports: Vec<CString> =
+        file.exports.iter().filter_map(|e| CString::new(e.as_str()).ok()).collect();
+    let exports: Vec<Str> = exports.iter().map(|e| e.as_ptr()).collect();
+    let c_file = CFile {
+        struct_size: std::mem::size_of::<CFile>() as u32,
+        path: path.as_ptr(),
+        exports: exports.as_ptr(),
+        export_count: exports.len(),
+    };
+    let mut found: CFound = unsafe { std::mem::zeroed() };
+    found.struct_size = std::mem::size_of::<CFound>() as u32;
+    if unsafe { (loader.callback)(loader.ctx.get(), &c_file, &mut found) } != S_OK {
+        return None;
+    }
+    unsafe {
+        Some(Candidate {
+            order: (0, 0),
+            file: file_name(&file.path),
+            name: text(found.name),
+            version: text(found.version),
+            games: words(&text(found.games)),
+            requires: words(&text(found.requires)),
+            min_srs: text(found.min_srs),
+            entry: Entry::Hosted(found.init?, Ctx(found.ctx)),
+        })
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 fn parse_version(text: &str) -> Version {
@@ -129,6 +149,9 @@ fn parse_version(text: &str) -> Version {
 /// Says why a plugin should not run here, if so.
 fn objection<E>(plugin: &Candidate<E>, doc: &TomlDoc, game_id: &str) -> Option<String> {
     let key = |key: &str| format!("plugin.{}.{key}", plugin.name);
+    if plugin.name.is_empty() || plugin.name.contains(['.', ' ']) {
+        return Some(format!("'{}' is not a valid name", plugin.name));
+    }
     let own_games = doc.get_string_list(&key("games"));
     let games = if own_games.is_empty() { &plugin.games } else { &own_games };
     if !doc.get_bool(&key("enable"), true) {
@@ -143,20 +166,25 @@ fn objection<E>(plugin: &Candidate<E>, doc: &TomlDoc, game_id: &str) -> Option<S
     None
 }
 
-/// Starts plugins in order, except that each one waits for those it requires. Returns the ones
+/// Starts plugins in order, except that each one waits for those it requires. `start` returns
+/// `None` if that failed, otherwise the plugins that turned up because of it. Returns the ones
 /// that could not start, and why.
 fn start_in_order<E>(
     mut waiting: Vec<Candidate<E>>,
-    mut start: impl FnMut(Candidate<E>) -> bool,
+    mut start: impl FnMut(Candidate<E>) -> Option<Vec<Candidate<E>>>,
 ) -> Vec<(Candidate<E>, String)> {
-    let mut running = BTreeSet::from(["builtin".to_string()]);
-    while let Some(next) =
-        waiting.iter().position(|p| p.requires.iter().all(|r| running.contains(r)))
-    {
+    let mut running = BTreeSet::from(["builtin".to_string(), "legacy".to_string()]);
+    loop {
+        waiting.sort_by_key(|p| p.order);
+        let ready = |p: &Candidate<E>| p.requires.iter().all(|r| running.contains(r));
+        let Some(next) = waiting.iter().position(ready) else {
+            break;
+        };
         let plugin = waiting.remove(next);
         let name = plugin.name.clone();
-        if start(plugin) {
+        if let Some(more) = start(plugin) {
             running.insert(name);
+            waiting.extend(more);
         }
     }
     let names: Vec<String> = waiting.iter().map(|p| p.name.clone()).collect();
@@ -195,76 +223,135 @@ fn start(
     ok
 }
 
-/// DLLs in the plugins folder, by name.
-fn find_dlls() -> Vec<PathBuf> {
+/// Everything in the plugins folder, by name.
+fn find_files() -> Vec<PathBuf> {
     let dir = std::env::var_os("SRS_PLUGINS").map_or_else(|| "plugins".into(), PathBuf::from);
     let Ok(dir) = std::path::absolute(dir) else {
         return Vec::new();
     };
     let entries = std::fs::read_dir(&dir).into_iter().flatten().flatten();
-    let is_dll = |p: &PathBuf| p.extension().and_then(OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("dll"));
-    let mut paths: Vec<PathBuf> = entries.map(|e| e.path()).filter(is_dll).collect();
+    let mut paths: Vec<PathBuf> = entries.map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort_by_key(|p| p.to_string_lossy().to_lowercase());
-    dprintf!("Plugins: {} DLLs in {}\n", paths.len(), dir.display());
+    dprintf!("Plugins: looking in {}\n", dir.display());
     paths
 }
 
-/// Starts `builtin`, then what is in the plugins folder. Returns the names of plugins that are
-/// there but not running.
+struct Startup {
+    context: &'static Context,
+    /// Files nobody knows so far, with their position in the folder.
+    unknown: Vec<(usize, Unknown)>,
+    loaders_asked: usize,
+    /// Plugins that are there but not running.
+    idle: Vec<String>,
+}
+
+impl Startup {
+    fn reject(&mut self, plugin: Candidate<Entry>, why: &str) {
+        dprintf!("Plugins: {} is not used: {why}\n", plugin.file);
+        self.idle.push(plugin.name);
+    }
+
+    /// Looks up the user's settings for a plugin. `None` if it should not run.
+    fn admit(&mut self, mut plugin: Candidate<Entry>, position: usize) -> Option<Candidate<Entry>> {
+        let doc = self.context.doc;
+        let priority = doc.get_int(&format!("plugin.{}.priority", plugin.name), 0);
+        plugin.order = (priority, position);
+        if let Some(why) = objection(&plugin, doc, &self.context.game_id.to_string_lossy()) {
+            self.reject(plugin, &why);
+            return None;
+        }
+        Some(plugin)
+    }
+
+    /// Sorts the files into plugins and unknown ones. Each file ends up in one place only: a DLL
+    /// that is a plugin is never offered to loaders, whatever else it exports.
+    fn scan(&mut self) -> Vec<Candidate<Entry>> {
+        let mut plugins = Vec::new();
+        for (position, path) in find_files().into_iter().enumerate() {
+            let is_dll = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+            let dll = match is_dll {
+                true => std::fs::read(&path).map_or(Dll::Invalid, |bytes| inspect(&bytes)),
+                false => Dll::Exports(Vec::new()),
+            };
+            let result = match dll {
+                Dll::Exports(exports) if exports.iter().any(|e| e == "srs_plugin_info") => {
+                    load_native(&path)
+                }
+                Dll::Exports(exports) => {
+                    self.unknown.push((position, Unknown { path, exports }));
+                    continue;
+                }
+                Dll::WrongArchitecture => Err("it is not a 64-bit DLL".to_string()),
+                Dll::Invalid => Err("it is not a DLL".to_string()),
+            };
+            match result {
+                Ok(plugin) => plugins.extend(self.admit(plugin, position)),
+                Err(why) => dprintf!("Plugins: {} is not used: {why}\n", file_name(&path)),
+            }
+        }
+        plugins
+    }
+
+    /// Offers the unknown files to loaders that were added since the last time.
+    fn ask_loaders(&mut self) -> Vec<Candidate<Entry>> {
+        let mut plugins = Vec::new();
+        let loaders = self.context.loaders.lock().unwrap().clone();
+        let new = loaders[self.loaders_asked..].iter().filter(|l| l.plugin.alive());
+        for loader in new {
+            for (position, file) in std::mem::take(&mut self.unknown) {
+                match load_hosted(loader, &file) {
+                    Some(plugin) => plugins.extend(self.admit(plugin, position)),
+                    None => self.unknown.push((position, file)),
+                }
+            }
+        }
+        self.loaders_asked = loaders.len();
+        plugins
+    }
+
+    fn start(&mut self, plugin: Candidate<Entry>) -> Option<Vec<Candidate<Entry>>> {
+        let Candidate { file, name, version, entry, .. } = plugin;
+        let ok = start(self.context, &name, &file, |host| match entry {
+            Entry::Native(init) => unsafe { init(host) },
+            Entry::Hosted(init, ctx) => unsafe { init(ctx.get(), host) },
+        });
+        if !ok {
+            self.idle.push(name);
+            return None;
+        }
+        dprintf!("Plugins: {file} runs as '{name}' {version}\n");
+        Some(self.ask_loaders())
+    }
+}
+
+/// Starts `builtin` and `legacy`, then what is in the plugins folder. Returns the names of
+/// plugins that are there but not running.
 pub fn load_plugins(doc: &'static TomlDoc, game_id: &str, bus: &'static Bus) -> Vec<String> {
     let context: &'static Context = Box::leak(Box::new(Context {
         bus,
         doc,
         game_id: CString::new(game_id).unwrap_or_default(),
+        loaders: Mutex::default(),
     }));
     start(context, "builtin", "builtin", |host| unsafe { run_init(host, builtin::init) });
-
-    let (mut plugins, mut idle) = (Vec::new(), Vec::new());
-    for path in find_dlls() {
-        let plugin = match load(&path) {
-            Ok(plugin) => plugin,
-            Err(why) => {
-                let file = path.file_name().unwrap_or_default().to_string_lossy();
-                dprintf!("Plugins: {file} is not used: {why}\n");
-                continue;
-            }
-        };
-        let priority = doc.get_int(&format!("plugin.{}.priority", plugin.name), 0);
-        match objection(&plugin, doc, game_id) {
-            Some(why) => {
-                dprintf!("Plugins: {} is not used: {why}\n", plugin.file);
-                idle.push(plugin.name);
-            }
-            None => plugins.push((priority, plugin)),
-        }
+    if doc.get_bool("plugin.legacy.enable", true) {
+        start(context, "legacy", "legacy", |host| unsafe { run_init(host, legacy::init) });
     }
-    // Stable, so file names decide among equals.
-    plugins.sort_by_key(|(priority, _)| *priority);
-    let plugins = plugins.into_iter().map(|(_, plugin)| plugin).collect();
 
-    let failed = start_in_order(plugins, |plugin| {
-        let Candidate { file, name, version, entry, .. } = plugin;
-        let ok = start(context, &name, &file, |host| match entry {
-            Entry::Native(init) => unsafe { init(host) },
-            Entry::Legacy(lib) => unsafe {
-                run_init(host, |host| match compat::attach(lib, host)? {
-                    true => Ok(()),
-                    false => Err(Error("it is neither a plugin nor a legacy IO DLL".into())),
-                })
-            },
-        });
-        match ok {
-            true => dprintf!("Plugins: {file} runs as '{name}' {version}\n"),
-            false => idle.push(name),
+    let mut startup = Startup { context, unknown: Vec::new(), loaders_asked: 0, idle: Vec::new() };
+    let mut plugins = startup.scan();
+    plugins.extend(startup.ask_loaders());
+    for (plugin, why) in start_in_order(plugins, |plugin| startup.start(plugin)) {
+        startup.reject(plugin, &why);
+    }
+    for (_, file) in &startup.unknown {
+        // Anything else is probably some plugin's data.
+        if !file.exports.is_empty() {
+            dprintf!("Plugins: {} is not used: it is not a plugin\n", file_name(&file.path));
         }
-        ok
-    });
-    for (plugin, why) in failed {
-        dprintf!("Plugins: {} is not used: {why}\n", plugin.file);
-        idle.push(plugin.name);
     }
     bus.log_handlers();
-    idle
+    startup.idle
 }
 
 #[cfg(test)]
@@ -273,6 +360,7 @@ mod tests {
 
     fn plugin(name: &str, requires: &str) -> Candidate<()> {
         Candidate {
+            order: (0, 0),
             file: format!("{name}.dll"),
             name: name.to_string(),
             version: String::new(),
@@ -298,9 +386,14 @@ mod tests {
         let mut started = Vec::new();
         let failed = start_in_order(plugins, |p| {
             started.push(p.name.clone());
-            p.name != "broken"
+            match p.name.as_str() {
+                "broken" => None,
+                // Like a script host that brings a script
+                "c" => Some(vec![plugin("script", "")]),
+                _ => Some(Vec::new()),
+            }
         });
-        assert_eq!(started, ["b", "c", "a", "broken"]);
+        assert_eq!(started, ["b", "c", "a", "broken", "script"]);
         let failed: Vec<_> = failed.iter().map(|(p, why)| format!("{}: {why}", p.name)).collect();
         assert_eq!(
             failed,

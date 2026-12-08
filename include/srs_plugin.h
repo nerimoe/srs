@@ -85,6 +85,31 @@ typedef struct srs_raw_device {
 typedef void (*srs_data_fn)(void *ctx, const uint8_t *data, size_t len);
 typedef HRESULT (*srs_command_fn)(void *ctx, srs_command *cmd);
 
+/* A file in the plugins folder. Only valid during the call. */
+typedef struct srs_file {
+    uint32_t struct_size;
+    const char *path;           /* Absolute, UTF-8 */
+    const char *const *exports; /* Functions it exports, if it is a DLL */
+    size_t export_count;
+} srs_file;
+
+/* A plugin made out of a file. The strings are copied right after the call, and mean the same as
+   in srs_plugin_info_t. */
+typedef struct srs_found {
+    uint32_t struct_size;
+    const char *name;
+    const char *version;
+    const char *games;
+    const char *requires_plugins;
+    const char *min_srs;
+    /* Called at most once, when it is this plugin's turn to start */
+    HRESULT (*init)(void *ctx, srs_host *host);
+    void *ctx;
+} srs_found;
+
+/* Return S_OK after filling in `found`, or S_FALSE if you don't know this kind of file. */
+typedef HRESULT (*srs_loader_fn)(void *ctx, const srs_file *file, srs_found *found);
+
 /* Use the functions below instead of this table. It only ever grows at the end. */
 struct srs_api {
     uint32_t struct_size;
@@ -115,6 +140,8 @@ struct srs_api {
     srs_device *(*get_device)(srs_host *, const char *name);
     HRESULT (*on_request)(srs_device *, const char *command, srs_command_fn, void *ctx);
     HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
+
+    HRESULT (*add_loader)(srs_host *, srs_loader_fn, void *ctx);
 };
 
 /* ---- Basics ---- */
@@ -232,6 +259,13 @@ static inline srs_event *srs_add_event(srs_exported *exported, const char *name)
 static inline void srs_publish(srs_event *event, const void *data, size_t len)
 {
     event->api->publish(event, (const uint8_t *) data, len);
+}
+
+/* Teaches srs to load another kind of plugin, such as scripts. The callback is asked about every
+   file in the plugins folder that is not a plugin itself. Call this in init. */
+static inline HRESULT srs_add_loader(srs_host *host, srs_loader_fn callback, void *ctx)
+{
+    return host->api->add_loader(host, callback, ctx);
 }
 
 /* ---- Be the hardware ---- */

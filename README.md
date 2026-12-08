@@ -36,7 +36,7 @@ crates/
 ├── platform/     # The cabinet's system: registry, file system, network, clock, ...
 ├── bus/          # Connects devices and plugins
 ├── devices/      # The cabinet's hardware: decodes commands, encodes replies
-├── plugins/      # Plugin loader, `builtin`, legacy DLLs
+├── plugins/      # Plugin loader, and the plugins that come with srs: `builtin`, `legacy`
 └── srs-plugin/   # For writing plugins in Rust
 examples/              # Example plugins
 include/srs_plugin.h   # For writing plugins in C and everything else
