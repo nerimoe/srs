@@ -1,0 +1,182 @@
+//! Plays with an Xbox controller. Shows how to feed buttons and levers to `builtin`.
+//!
+//! Every button can be changed in srs.toml, by the name the game's wiring gives it:
+//!
+//! ```toml
+//! [plugin.xbox_controller]
+//! pad = 0                 # 0 to 3
+//! p1_button1 = "RB"       # Up Down Left Right Start Back LS RS LB RB LT RT A B X Y, "" for none
+//! ```
+
+use std::time::Duration;
+
+use srs_plugin::builtin::{Axis, Button, Io4};
+use srs_plugin::{plugin, Error, Host, Result};
+use windows_sys::Win32::UI::Input::XboxController::{
+    XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
+};
+
+plugin! {
+    name: "xbox_controller",
+    games: ["SDEZ", "SDGA", "SDGB", "SDDT"],
+    init: init,
+}
+
+/// Bits of `wButtons`, then two of our own for the triggers.
+const PAD: [(&str, u32); 16] = [
+    ("Up", 0x0001),
+    ("Down", 0x0002),
+    ("Left", 0x0004),
+    ("Right", 0x0008),
+    ("Start", 0x0010),
+    ("Back", 0x0020),
+    ("LS", 0x0040),
+    ("RS", 0x0080),
+    ("LB", 0x0100),
+    ("RB", 0x0200),
+    ("A", 0x1000),
+    ("B", 0x2000),
+    ("X", 0x4000),
+    ("Y", 0x8000),
+    ("LT", 0x1_0000),
+    ("RT", 0x2_0000),
+];
+
+/// The ring from top to bottom: right hand on 1 to 4, left hand on 8 to 5.
+const MAIMAI: &[(&str, &str)] = &[
+    ("p1_button1", "RB"),
+    ("p1_button2", "Y"),
+    ("p1_button3", "B"),
+    ("p1_button4", "A"),
+    ("p1_button5", "Down"),
+    ("p1_button6", "Left"),
+    ("p1_button7", "Up"),
+    ("p1_button8", "LB"),
+    ("p1_select", "Start"),
+    ("coin", "Back"),
+];
+
+const ONGEKI: &[(&str, &str)] = &[
+    ("left1", "Left"),
+    ("left2", "Up"),
+    ("left3", "Right"),
+    ("right1", "X"),
+    ("right2", "Y"),
+    ("right3", "B"),
+    ("left_side", "LB"),
+    ("right_side", "RB"),
+    ("left_menu", "Back"),
+    ("right_menu", "Start"),
+    ("coin", "RS"),
+];
+
+/// Bit of a pad button. 0 for none.
+fn pad_bit(name: &str) -> Option<u32> {
+    if name.is_empty() {
+        return Some(0);
+    }
+    PAD.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, bit)| *bit)
+}
+
+fn pressed(pad: &XINPUT_GAMEPAD) -> u32 {
+    let trigger = |value: u8, bit: u32| if value > 64 { bit } else { 0 };
+    pad.wButtons as u32 | trigger(pad.bLeftTrigger, 0x1_0000) | trigger(pad.bRightTrigger, 0x2_0000)
+}
+
+/// Left stick, without the part around the center where it never rests quite still.
+fn lever(pad: &XINPUT_GAMEPAD) -> i16 {
+    let deadzone = XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE as i32;
+    let x = pad.sThumbLX as i32;
+    let beyond = (x.abs() - deadzone).max(0) * x.signum();
+    (beyond * 32767 / (32767 - deadzone)).clamp(-32768, 32767) as i16
+}
+
+struct Controller {
+    io4: Io4,
+    buttons: Vec<(u32, Button)>,
+    lever: Option<Axis>,
+    coin: u32,
+    last: u32,
+}
+
+impl Controller {
+    fn update(&mut self, pad: &XINPUT_GAMEPAD) {
+        let now = pressed(pad);
+        if now != self.last {
+            for (bit, button) in &self.buttons {
+                button.set(now & bit != 0);
+            }
+            if now & !self.last & self.coin != 0 {
+                let _ = self.io4.insert_coin(0, 1);
+            }
+            self.last = now;
+        }
+        if let Some(axis) = &self.lever {
+            axis.set(lever(pad));
+        }
+    }
+}
+
+fn init(host: Host) -> Result<()> {
+    let config = host.config();
+    let pad_index = config.int("pad", 0) as u32;
+    let io4: Io4 = host.plugin("builtin").import()?;
+
+    let ongeki = host.game_id() == "SDDT";
+    let (mut buttons, mut coin) = (Vec::new(), 0);
+    for (name, default) in if ongeki { ONGEKI } else { MAIMAI } {
+        let setting = config.string(name, default);
+        let bit = pad_bit(&setting)
+            .ok_or_else(|| Error(format!("{name}: there is no pad button '{setting}'")))?;
+        match *name {
+            "coin" => coin = bit,
+            _ => buttons.push((bit, io4.button(name)?)),
+        }
+    }
+    let lever = if ongeki { Some(io4.axis("lever")?) } else { None };
+    let mut controller = Controller { io4, buttons, lever, coin, last: 0 };
+
+    // init has to return quickly, so watch the controller on a thread.
+    std::thread::spawn(move || {
+        let mut connected = false;
+        loop {
+            let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+            let found = unsafe { XInputGetState(pad_index, &mut state) } == 0;
+            if found != connected {
+                connected = found;
+                host.log(if found { "controller connected" } else { "controller disconnected" });
+            }
+            // If it is gone, `state` is all zeros and lets go of everything.
+            controller.update(&state.Gamepad);
+            // Looking for a missing controller is slow, so don't do it all the time.
+            std::thread::sleep(Duration::from_millis(if found { 2 } else { 1000 }));
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mappings_use_existing_pad_buttons_once() {
+        for mapping in [MAIMAI, ONGEKI] {
+            let mut seen = 0;
+            for (name, pad) in mapping {
+                let bit = pad_bit(pad).unwrap();
+                assert_eq!(seen & bit, 0, "{name}");
+                seen |= bit;
+            }
+        }
+        assert_eq!(pad_bit("rb"), Some(0x0200));
+        assert_eq!(pad_bit("Z"), None);
+    }
+
+    #[test]
+    fn lever_covers_the_whole_range() {
+        let at = |x| lever(&XINPUT_GAMEPAD { sThumbLX: x, ..unsafe { std::mem::zeroed() } });
+        assert_eq!([at(0), at(5000), at(-5000), at(32767)], [0, 0, 0, 32767]);
+        assert!(at(-32768) <= -32767 && at(20000) > 0 && at(-20000) < 0);
+    }
+}

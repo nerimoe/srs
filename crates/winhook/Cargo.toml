@@ -1,0 +1,7 @@
+[package]
+name = "winhook"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+windows-sys.workspace = true

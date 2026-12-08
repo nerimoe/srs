@@ -1,0 +1,7 @@
+LIBRARY srs_hook
+
+EXPORTS
+    amDllVideoOpen @1
+    amDllVideoClose @2
+    amDllVideoSetResolution @3
+    amDllVideoGetVBiosVersion @4

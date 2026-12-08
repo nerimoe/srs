@@ -1,0 +1,97 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use winhook::dprintf;
+
+/// Messages waiting for one plugin. Beyond that the oldest are dropped.
+const QUEUE_LIMIT: usize = 1024;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<Job>,
+    started: bool,
+    overflowing: bool,
+}
+
+/// A loaded plugin. Messages for it are delivered on a thread of its own, so a plugin that
+/// blocks only holds up itself.
+pub struct Plugin {
+    /// Position in load order. `builtin` is 0.
+    pub id: usize,
+    /// Name it chose: `[plugin.<name>]` in the config, and how others import its interfaces.
+    pub name: String,
+    /// What the user knows it as: the DLL.
+    pub file: String,
+    alive: AtomicBool,
+    queue: Mutex<Queue>,
+    ready: Condvar,
+}
+
+impl Plugin {
+    pub(crate) fn new(id: usize, name: &str, file: &str) -> Self {
+        Self {
+            id,
+            name: name.to_string(),
+            file: file.to_string(),
+            alive: AtomicBool::new(true),
+            queue: Mutex::default(),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub fn alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Makes everything the plugin registered ineffective.
+    pub(crate) fn kill(&self) {
+        self.alive.store(false, Ordering::Release);
+    }
+
+    /// Runs `job` on the plugin's thread. Never blocks.
+    pub(crate) fn post(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.jobs.len() >= QUEUE_LIMIT {
+            queue.jobs.pop_front();
+            if !queue.overflowing {
+                queue.overflowing = true;
+                dprintf!("Plugins: {} does not keep up, dropping messages for it\n", self.file);
+            }
+        }
+        queue.jobs.push_back(Box::new(job));
+        if !queue.started {
+            queue.started = true;
+            let plugin = self.clone();
+            std::thread::spawn(move || plugin.work());
+        }
+        self.ready.notify_one();
+    }
+
+    fn work(&self) {
+        loop {
+            let job = {
+                let mut queue = self.queue.lock().unwrap();
+                loop {
+                    if let Some(job) = queue.jobs.pop_front() {
+                        break job;
+                    }
+                    queue.overflowing = false;
+                    queue = self.ready.wait(queue).unwrap();
+                }
+            };
+            if self.alive() {
+                job();
+            }
+        }
+    }
+
+    /// Waits until everything posted so far was delivered.
+    pub fn flush(self: &Arc<Self>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.post(move || _ = tx.send(()));
+        let _ = rx.recv();
+    }
+}

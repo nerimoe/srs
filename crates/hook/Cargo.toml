@@ -1,0 +1,17 @@
+[package]
+name = "hook"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[lib]
+name = "srs_hook"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys.workspace = true
+winhook.workspace = true
+platform.workspace = true
+bus.workspace = true
+plugins.workspace = true
+devices.workspace = true

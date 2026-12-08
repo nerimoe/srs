@@ -1,0 +1,12 @@
+[package]
+name = "srs"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "srs"
+path = "src/main.rs"
+
+[dependencies]
+windows-sys.workspace = true

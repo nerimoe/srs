@@ -1,0 +1,133 @@
+# srs settings for maimai DX (SDEZ / ACA1)
+# Put this file next to amdaemon.exe as srs.toml, or set SRS_CONFIG=<path>.
+
+[platform]
+game_id = "SDEZ"
+platform_id = "ACA1"
+
+# ---- Devices: what the cabinet has, and where it is connected ----
+# enable = false leaves a device to the real hardware.
+
+[device.io4]
+enable = true
+
+[device.nfc]
+enable = true
+port = 1
+high_baudrate = true
+
+[device.led15070]
+enable = true
+ports = [21, 23]
+
+[device.vfd]
+enable = true
+port = 2
+
+[device.nusec]
+enable = true
+
+[device.hwmon]
+enable = true
+
+# ---- Plugins: what the devices do ----
+# "builtin" comes with srs and does whatever no other plugin takes over. Put others, or a legacy
+# aimeio.dll / mai2io.dll, into the plugins folder next to srs.exe. Each has its own section:
+#
+# [plugin.hinata]
+# enable = true
+# priority = 0    # If two plugins do the same thing, the higher one wins
+
+[plugin.builtin.io4.keyboard]
+enable = true
+# Keys: letters, digits, F1-F24, Numpad0-Numpad9, Enter, Space, ... or a code like "0x42".
+# "" for none. Buttons that are not listed have a default key, too.
+test = "F1"
+service = "F2"
+coin = "F3"
+p1_button1 = "W"
+p1_button2 = "E"
+p1_button3 = "D"
+p1_button4 = "C"
+p1_button5 = "X"
+p1_button6 = "Z"
+p1_button7 = "A"
+p1_button8 = "Q"
+p1_select = "3"
+p2_button1 = "Numpad8"
+p2_button2 = "Numpad9"
+p2_button3 = "Numpad6"
+p2_button4 = "Numpad3"
+p2_button5 = "Numpad2"
+p2_button6 = "Numpad1"
+p2_button7 = "Numpad4"
+p2_button8 = "Numpad7"
+p2_select = "NumpadMultiply"
+
+[plugin.builtin.nfc]
+gen = 3
+mobile_felica = false
+# E-money: 2 or 3 depending on the game (useProxy in env.json)
+proxy_flag = 2
+authdata_path = 'DEVICE\authdata.bin'
+
+[plugin.builtin.nfc.card_file]
+enable = true
+scan_key = "Enter"
+aime_path = 'DEVICE\aime.txt'
+# Create aime_path with a random ID if neither file exists
+aime_gen = true
+felica_path = 'DEVICE\felica.txt'
+
+[plugin.builtin.led15070]
+board_number = "15070-04"
+fw_ver = 0x90
+fw_sum = 0xADF7
+
+[plugin.builtin.nusec]
+billing_ca = 'DEVICE\ca.crt'
+billing_pub = 'DEVICE\billing.pub'
+billing_type = 1
+
+# ---- System: not up to plugins ----
+
+[keychip]
+enable = true
+id = "A69E-01A88888888"
+subnet = "192.168.172.0"
+region = 1
+system_flag = 0x64
+
+[vfs]
+enable = true
+amfs = "amfs"
+option = "option"
+appdata = "appdata"
+
+[dns]
+default = "127.0.0.1"
+# router, startup, billing and aimedb can be set separately
+# aimedb = "127.0.0.1"
+
+[netenv]
+enable = true
+addr_suffix = 11
+router_suffix = 254
+# mac_addr = "01:02:03:04:05:06"
+# Where broadcasts to the virtual subnet really go
+# redirect_broadcast = true
+# broadcast = "255.255.255.255"
+
+[pcbid]
+enable = true
+serial_no = "ACAE01A99999999"
+
+[system]
+enable = true
+freeplay = false
+dipsw1 = true
+
+[clock]
+timezone = true
+timewarp = false
+writeable = false

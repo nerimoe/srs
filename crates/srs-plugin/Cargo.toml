@@ -1,0 +1,5 @@
+[package]
+name = "srs-plugin"
+description = "Write srs plugins in Rust"
+version.workspace = true
+edition.workspace = true
