@@ -279,7 +279,7 @@ pub fn init(host: Host, device: Device) -> Result<()> {
         coin_key_down: AtomicBool::new(false),
     };
 
-    device.on_command_default(move |cmd| {
+    device.on_command(move |cmd| {
         match cmd.opcode {
             OP_POLL => panel.poll(cmd),
             0x01 | 0x02 | 0x03 => {}

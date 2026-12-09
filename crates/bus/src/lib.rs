@@ -222,11 +222,7 @@ impl Bus {
             for (hook_name, hook) in svc.hooks() {
                 let handlers = hook.handlers_info();
                 if !handlers.is_empty() {
-                    let chain: Vec<_> = handlers
-                        .iter()
-                        .map(|(f, def)| if *def { format!("{f}(default)") } else { f.clone() })
-                        .collect();
-                    dprintf!("Plugins: hook.{name}.{hook_name} -> {}\n", chain.join(" -> "));
+                    dprintf!("Plugins: hook.{name}.{hook_name} -> {}\n", handlers.join(" -> "));
                 }
             }
         }
@@ -239,31 +235,25 @@ impl Bus {
             for other in &claimants[1..] {
                 dprintf!("Plugins: WARNING: {} also wants dev.{}, but {} has priority\n", other.file, device.id, winner.file);
             }
-            for (other, def) in device.kind.hooks_chain(DeviceHook::Command) {
-                if !def && other.name != "builtin" {
+            for other in device.kind.hooks_chain(DeviceHook::Command) {
+                if other.name != "builtin" {
                     dprintf!("Plugins: WARNING: {} gets no commands of dev.{}, because {} replaced the device\n", other.file, device.id, winner.file);
                 }
             }
         }
         for kind in self.kinds.read().unwrap().values() {
             let chain = kind.hooks_chain(DeviceHook::Command);
-            let external = chain.iter().filter(|(p, def)| !def && p.name != "builtin").count();
+            let external = chain.iter().filter(|p| p.name != "builtin").count();
             if external > 0 {
-                let files: Vec<_> = chain
-                    .iter()
-                    .map(|(p, def)| if *def { format!("{}(default)", p.file) } else { p.file.clone() })
-                    .collect();
+                let files: Vec<_> = chain.iter().map(|p| p.file.clone()).collect();
                 dprintf!("Plugins: dev.{}.command -> {}\n", kind.name, files.join(" -> "));
             }
             if external > 1 {
-                dprintf!("Plugins: WARNING: several plugins hook commands of '{}'. {} runs first and takes over if it returns Stop. To change order, set priority in [plugin.<name>]\n", kind.name, chain[0].0.file);
+                dprintf!("Plugins: WARNING: several plugins hook commands of '{}'. {} runs first and takes over if it returns Stop. To change order, set priority in [plugin.<name>]\n", kind.name, chain[0].file);
             }
             let replies = kind.hooks_chain(DeviceHook::Reply);
             if !replies.is_empty() {
-                let files: Vec<_> = replies
-                    .iter()
-                    .map(|(p, def)| if *def { format!("{}(default)", p.file) } else { p.file.clone() })
-                    .collect();
+                let files: Vec<_> = replies.iter().map(|p| p.file.clone()).collect();
                 dprintf!("Plugins: dev.{}.reply -> {}\n", kind.name, files.join(" -> "));
             }
         }
@@ -272,14 +262,8 @@ impl Bus {
 
 impl DeviceRef {
     /// Attaches a handler to a device hook (`DeviceHook::Command` or `DeviceHook::Reply`).
-    /// Non-default handlers run before default handlers; within each group, last-loaded runs first.
-    pub fn attach_hook(
-        &self,
-        which: DeviceHook,
-        plugin: &Arc<Plugin>,
-        is_default: bool,
-        handler: CommandFn,
-    ) {
+    /// Handlers run in descending plugin ID order (last-loaded / highest priority first).
+    pub fn attach_hook(&self, which: DeviceHook, plugin: &Arc<Plugin>, handler: CommandFn) {
         let handler = match &self.device {
             // All units share the hook chain, so filter when bound to a single unit.
             Some(device) if device.id != self.kind.name => {
@@ -294,22 +278,17 @@ impl DeviceRef {
             }
             _ => handler,
         };
-        self.kind.attach_hook(which, plugin, is_default, handler);
+        self.kind.attach_hook(which, plugin, handler);
     }
 
-    /// Convenience: attaches a non-default handler to the `command` hook.
+    /// Convenience: attaches a handler to the `command` hook.
     pub fn on_command(&self, plugin: &Arc<Plugin>, handler: CommandFn) {
-        self.attach_hook(DeviceHook::Command, plugin, false, handler);
-    }
-
-    /// Convenience: attaches a default (tail) handler to the `command` hook.
-    pub fn on_command_default(&self, plugin: &Arc<Plugin>, handler: CommandFn) {
-        self.attach_hook(DeviceHook::Command, plugin, true, handler);
+        self.attach_hook(DeviceHook::Command, plugin, handler);
     }
 
     /// Convenience: attaches a post-execution handler to the `reply` hook.
     pub fn on_reply(&self, plugin: &Arc<Plugin>, handler: CommandFn) {
-        self.attach_hook(DeviceHook::Reply, plugin, false, handler);
+        self.attach_hook(DeviceHook::Reply, plugin, handler);
     }
 
     /// Broadcast channel (`device.<kind>.command`) emitting command/reply snapshots when subscribed.
@@ -352,7 +331,7 @@ mod tests {
         let [base, a, b] = ["builtin", "a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
         let dev = bus.device(&b, "x").unwrap();
 
-        dev.on_command_default(
+        dev.on_command(
             &base,
             Arc::new(|cmd| match cmd.opcode {
                 1 => {
@@ -509,7 +488,6 @@ mod tests {
 
         hook.attach(
             &sw,
-            true,
             Arc::new(|buf| {
                 let v = buf.as_slice()[0];
                 if v == 99 {
@@ -522,7 +500,6 @@ mod tests {
         );
         hook.attach(
             &hw,
-            false,
             Arc::new(|buf| {
                 let v = buf.as_slice()[0];
                 if v == 1 || v == 99 {
@@ -535,7 +512,6 @@ mod tests {
         );
         hook.attach(
             &xform,
-            false,
             Arc::new(|buf| {
                 let v = buf.as_slice()[0];
                 buf.set(&[v + 1]);
@@ -578,7 +554,7 @@ mod tests {
 
         let ran_base = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = ran_base.clone();
-        dev.on_command_default(
+        dev.on_command(
             &base,
             Arc::new(move |cmd| {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);

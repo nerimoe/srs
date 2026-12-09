@@ -7,7 +7,7 @@ pub type CommandFn = Arc<dyn Fn(&mut Command) -> HookFlow + Send + Sync>;
 
 /// Ordered device hook chain: non-default handlers first (last-loaded first), then default
 /// handlers (last-loaded first). Matches `bus::Hook` ordering exactly.
-pub(crate) type Chain = Arc<[(Arc<Plugin>, bool, CommandFn)]>;
+pub(crate) type Chain = Arc<[(Arc<Plugin>, CommandFn)]>;
 
 /// One command, decoded from the wire or taken straight from an IOCTL.
 pub struct Command<'a> {

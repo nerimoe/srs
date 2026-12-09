@@ -396,7 +396,7 @@ pub fn init(host: Host, device: Device) -> Result<()> {
     }));
 
     let soft_detect = soft.clone();
-    detect.attach_default(move |h| match soft_detect.lock().unwrap().detect() {
+    detect.attach(move |h| match soft_detect.lock().unwrap().detect() {
         Some(res) => {
             h.set(&res.to_bytes());
             Flow::Stop
@@ -405,7 +405,7 @@ pub fn init(host: Host, device: Device) -> Result<()> {
     })?;
 
     let soft_transact = soft;
-    transact.attach_default(move |h| {
+    transact.attach(move |h| {
         let Some(req) = TransactReq::decode(h.data()) else {
             return Flow::Continue;
         };

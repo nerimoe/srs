@@ -237,7 +237,7 @@ mod tests {
         let board = Board::new(bus.add_device("led15070", Some(0), COMMANDS));
         let plugin = bus.add_plugin("test", "test").unwrap();
         let device = bus.device(&plugin, "led15070").unwrap();
-        device.on_command_default(
+        device.on_command(
             &plugin,
             Arc::new(|cmd| match cmd.opcode {
                 0x10 | 0x31 | 0xF1 => bus::HookFlow::Stop,

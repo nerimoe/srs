@@ -12,13 +12,13 @@ Everything in `srs` is built from **3 orthogonal primitives** shared across both
 | Primitive | Semantics |
 |---|---|
 | **`State`** | Multi-source slot (each plugin sets/releases its own value; merged by OR for buttons, or highest-priority / last-loaded wins for exclusive values like cards or analog axes). |
-| **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). External plugins run in load/priority order ahead of `builtin`'s `attach_default` tail handler. |
+| **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending load/priority order (built-in modules load first, so they naturally sit at the tail). |
 | **`Event`** | Read-only broadcast with lock-free `has_subscribers()` fast path and three-segment names (`<domain>.<object>.<past_verb>`). |
 
 ### Two Layers, One Model
 
 - **`Service` layer (semantic)**: Global capabilities (`io4`, `nfc`, `net`, `led15070`, `vfd`, `nusec`, `hwmon`, plus custom plugin services). Provided by `builtin` by default, or completely replaced by any plugin declaring `provides: ["<name>"]`.
-- **`Device` layer (wire protocol)**: Every device exposes two hooks (`on_command` / `on_command_default` and `on_reply`, using the same `Flow::{Continue, Stop}`) and one broadcast (`command_event()` -> `device.<kind>.command`), plus `claim(raw)` for full Win32 handle/port takeover.
+- **`Device` layer (wire protocol)**: Every device exposes two hooks (`on_command` and `on_reply`, using the same `Flow::{Continue, Stop}`) and one broadcast (`command_event()` -> `device.<kind>.command`), plus `claim(raw)` for full Win32 handle/port takeover.
 
 ## Startup, Dependencies & Overrides
 
@@ -84,5 +84,5 @@ Include `include/srs_plugin.h` and export `srs_plugin_info`:
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
-| `launch` | `Hook`: `pre_launch` (empty payload, before config load; `auto` attaches default) | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
+| `launch` | `Hook`: `pre_launch` (empty payload, before config load; `auto` attaches here) | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
 | *(all devices)* | `Device`: `on_command`, `on_reply`, `claim` | `device.<kind>.command` |

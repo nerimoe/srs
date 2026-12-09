@@ -662,7 +662,8 @@ unsafe extern "C" fn write_to_fixed(ctx: *mut c_void, data: *const u8, len: usiz
 pub struct Hook(H);
 
 impl Hook {
-    fn attach_inner<F>(&self, is_default: bool, f: F) -> Result<()>
+    /// Attaches a handler to this hook chain (ordered by `srs.toml` priority & load order).
+    pub fn attach<F>(&self, f: F) -> Result<()>
     where
         F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
     {
@@ -681,26 +682,10 @@ impl Hook {
             (*(ctx as *const F))(&mut hctx) as i32
         }
         let attach = self.0.api().hook_attach;
-        match unsafe { attach(self.0 .0, is_default as u8, Some(call::<F>), leak(f)) } {
+        match unsafe { attach(self.0 .0, Some(call::<F>), leak(f)) } {
             hr if hr < 0 => err("failed to attach hook handler"),
             _ => Ok(()),
         }
-    }
-
-    /// Attaches a plugin handler to this hook chain (ordered by `srs.toml` priority & load order).
-    pub fn attach<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
-    {
-        self.attach_inner(false, f)
-    }
-
-    /// Attaches the service's built-in fallback handler at the tail of this hook chain.
-    pub fn attach_default<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
-    {
-        self.attach_inner(true, f)
     }
 
     /// Lock-free check: returns `true` when no handlers are attached.
@@ -864,7 +849,7 @@ pub trait RawDevice: Send + Sync + 'static {
 pub struct Device(H);
 
 impl Device {
-    fn attach_hook<F>(&self, which: u8, is_default: bool, f: F) -> Result<()>
+    fn attach_hook<F>(&self, which: u8, f: F) -> Result<()>
     where
         F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
     {
@@ -885,29 +870,19 @@ impl Device {
             }
         }
         let device_hook = self.0.api().device_hook;
-        match unsafe { device_hook(self.0 .0, which, is_default as u8, Some(call::<F>), leak(f)) } {
+        match unsafe { device_hook(self.0 .0, which, Some(call::<F>), leak(f)) } {
             hr if hr < 0 => err("failed to attach device hook"),
             _ => Ok(()),
         }
     }
 
     /// Attaches a handler to this device's `command` hook. Return `Flow::Stop` to handle the
-    /// command (bypassing lower-priority handlers and `builtin`), or `Flow::Continue` to fall
-    /// through. The game waits for `f`.
+    /// command (bypassing lower-priority handlers), or `Flow::Continue` to fall through.
     pub fn on_command<F>(&self, f: F) -> Result<()>
     where
         F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
     {
-        self.attach_hook(abi::DEV_HOOK_COMMAND, false, f)
-    }
-
-    /// Attaches a default (tail) handler to this device's `command` hook, running only if no
-    /// higher-priority plugin returned `Flow::Stop`. Used by `builtin` modules.
-    pub fn on_command_default<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
-    {
-        self.attach_hook(abi::DEV_HOOK_COMMAND, true, f)
+        self.attach_hook(abi::DEV_HOOK_COMMAND, f)
     }
 
     /// Attaches a post-execution handler to this device's `reply` hook, allowing single-opcode
@@ -916,7 +891,7 @@ impl Device {
     where
         F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
     {
-        self.attach_hook(abi::DEV_HOOK_REPLY, false, f)
+        self.attach_hook(abi::DEV_HOOK_REPLY, f)
     }
 
     /// Event channel (`device.<kind>.command`) broadcasting command/reply snapshots when subscribed.

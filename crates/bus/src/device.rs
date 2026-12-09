@@ -56,7 +56,7 @@ pub trait RawDevice: Send + Sync {
 pub(crate) struct Kind {
     pub name: String,
     names: CommandNames,
-    /// `command` hook chain: plugin handlers first (last-loaded first), then default handlers.
+    /// `command` hook chain: ordered by plugin ID descending (last-loaded / highest priority first).
     command_hooks: RwLock<Chain>,
     /// `reply` hook chain: post-execution reply modifiers.
     reply_hooks: RwLock<Chain>,
@@ -82,22 +82,15 @@ impl Kind {
         }
     }
 
-    pub fn attach_hook(
-        &self,
-        which: DeviceHook,
-        plugin: &Arc<Plugin>,
-        is_default: bool,
-        handler: CommandFn,
-    ) {
+    pub fn attach_hook(&self, which: DeviceHook, plugin: &Arc<Plugin>, handler: CommandFn) {
         let slot = match which {
             DeviceHook::Command => &self.command_hooks,
             DeviceHook::Reply => &self.reply_hooks,
         };
         let mut handlers = slot.write().unwrap();
         let mut list = handlers.to_vec();
-        list.push((plugin.clone(), is_default, handler));
-        // Non-default handlers first, then default; within each group last-loaded (highest id) first.
-        list.sort_by_key(|(p, def, _)| (*def, std::cmp::Reverse(p.id)));
+        list.push((plugin.clone(), handler));
+        list.sort_by_key(|(p, _)| std::cmp::Reverse(p.id));
         *handlers = list.into();
     }
 
@@ -105,7 +98,7 @@ impl Kind {
         self.command_event.clone()
     }
 
-    pub fn hooks_chain(&self, which: DeviceHook) -> Vec<(Arc<Plugin>, bool)> {
+    pub fn hooks_chain(&self, which: DeviceHook) -> Vec<Arc<Plugin>> {
         let slot = match which {
             DeviceHook::Command => &self.command_hooks,
             DeviceHook::Reply => &self.reply_hooks,
@@ -113,10 +106,10 @@ impl Kind {
         let handlers = slot.read().unwrap();
         let mut plugins: Vec<_> = handlers
             .iter()
-            .filter(|(p, _, _)| p.alive())
-            .map(|(p, def, _)| (p.clone(), *def))
+            .filter(|(p, _)| p.alive())
+            .map(|(p, _)| p.clone())
             .collect();
-        plugins.dedup_by_key(|(p, def)| (p.id, *def));
+        plugins.dedup_by_key(|p| p.id);
         plugins
     }
 }
@@ -169,7 +162,7 @@ impl Device {
         cmd.unit = self.unit;
         cmd.handled = false;
 
-        for (plugin, _, handler) in chain.iter() {
+        for (plugin, handler) in chain.iter() {
             if !plugin.alive() {
                 continue;
             }
@@ -186,7 +179,7 @@ impl Device {
             cmd.out.truncate(cmd.out_cap);
             let replies = self.kind.reply_hooks.read().unwrap().clone();
             if !replies.is_empty() {
-                for (plugin, _, handler) in replies.iter() {
+                for (plugin, handler) in replies.iter() {
                     if !plugin.alive() {
                         continue;
                     }

@@ -41,7 +41,7 @@ fn handle_state<S: Send + 'static>(
     f: fn(&mut S, &mut Request) -> Flow,
 ) -> Result<()> {
     let state = Mutex::new(state);
-    device.on_command_default(move |cmd| f(&mut state.lock().unwrap(), cmd))
+    device.on_command(move |cmd| f(&mut state.lock().unwrap(), cmd))
 }
 
 /// Runs `builtin` behind the real command parsers.

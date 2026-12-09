@@ -157,7 +157,7 @@ struct srs_api {
     void (*publish)(srs_event *, const uint8_t *data, size_t len);
 
     srs_device *(*get_device)(srs_host *, const char *name);
-    HRESULT (*device_hook)(srs_device *, uint8_t which, uint8_t is_default, srs_command_fn, void *ctx);
+    HRESULT (*device_hook)(srs_device *, uint8_t which, srs_command_fn, void *ctx);
     HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
 
     HRESULT (*add_loader)(srs_host *, srs_loader_fn, void *ctx);
@@ -175,7 +175,7 @@ struct srs_api {
 
     srs_hook *(*add_hook)(srs_exported *, const char *name);
     srs_hook *(*get_hook)(srs_interface *, const char *name);
-    HRESULT (*hook_attach)(srs_hook *, uint8_t is_default, srs_hook_fn, void *ctx);
+    HRESULT (*hook_attach)(srs_hook *, srs_hook_fn, void *ctx);
     int32_t (*hook_is_empty)(srs_hook *);
     int32_t (*hook_run)(
             srs_hook *, const uint8_t *input, size_t input_len, uint32_t *out_provider,
@@ -354,26 +354,21 @@ static inline srs_device *srs_get_device(srs_host *host, const char *name)
 /* Attaches a handler to a device hook (SRS_DEV_HOOK_COMMAND or SRS_DEV_HOOK_REPLY).
  * Return SRS_HOOK_STOP to handle/stop, or SRS_HOOK_CONTINUE to fall through. */
 static inline HRESULT srs_device_hook(
-        srs_device *device, uint8_t which, uint8_t is_default, srs_command_fn callback, void *ctx)
+        srs_device *device, uint8_t which, srs_command_fn callback, void *ctx)
 {
-    return device->api->device_hook(device, which, is_default, callback, ctx);
+    return device->api->device_hook(device, which, callback, ctx);
 }
 
 static inline HRESULT srs_on_command(
         srs_device *device, srs_command_fn callback, void *ctx)
 {
-    return device->api->device_hook(device, SRS_DEV_HOOK_COMMAND, 0, callback, ctx);
+    return device->api->device_hook(device, SRS_DEV_HOOK_COMMAND, callback, ctx);
 }
 
 static inline HRESULT srs_on_reply(
         srs_device *device, srs_command_fn callback, void *ctx)
 {
-    return device->api->device_hook(device, SRS_DEV_HOOK_REPLY, 0, callback, ctx);
-}
-
-else {
-        cmd->handled = 0;
-    }
+    return device->api->device_hook(device, SRS_DEV_HOOK_REPLY, callback, ctx);
 }
 
 /* Sets the protocol status byte (serial) or Win32 error code (IOCTL). */
@@ -430,12 +425,7 @@ static inline srs_hook *srs_get_hook(srs_interface *from, const char *name)
 
 static inline HRESULT srs_hook_attach(srs_hook *hook, srs_hook_fn callback, void *ctx)
 {
-    return hook->api->hook_attach(hook, 0, callback, ctx);
-}
-
-static inline HRESULT srs_hook_attach_default(srs_hook *hook, srs_hook_fn callback, void *ctx)
-{
-    return hook->api->hook_attach(hook, 1, callback, ctx);
+    return hook->api->hook_attach(hook, callback, ctx);
 }
 
 static inline int srs_event_has_subscribers(srs_event *event)

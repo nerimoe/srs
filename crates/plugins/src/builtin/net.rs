@@ -65,7 +65,7 @@ pub fn init(host: Host, device: Device) -> Result<()> {
 
     // Default DNS resolver (tail of `dns_resolve` hook): checks multi-source `State("dns_rules")`
     // in priority order (last-loaded plugin first).
-    dns_resolve_hook.attach_default(move |h| {
+    dns_resolve_hook.attach(move |h| {
         let Ok(host_str) = std::str::from_utf8(h.data()) else {
             return Flow::Continue;
         };
@@ -94,7 +94,7 @@ pub fn init(host: Host, device: Device) -> Result<()> {
 
     // Default netenv provider (tail of `get_netenv` hook): returns the highest-priority valid
     // 23-byte entry from `State("netenv")`.
-    get_netenv_hook.attach_default(move |h| {
+    get_netenv_hook.attach(move |h| {
         let mut found: Option<[u8; NETENV_LEN]> = None;
         netenv_state.for_each(|raw| {
             if found.is_none() {
@@ -111,7 +111,7 @@ pub fn init(host: Host, device: Device) -> Result<()> {
         }
     })?;
 
-    device.on_command_default(move |cmd| match cmd.opcode {
+    device.on_command(move |cmd| match cmd.opcode {
         OP_DNS_RESOLVE => {
             let (outcome, data) = dns_resolve_hook.run(cmd.data);
             if outcome.stopped_by.is_some() && !data.is_empty() {

@@ -274,10 +274,9 @@ pub struct HookOutcome {
     pub modified: bool,
 }
 
-type HookEntry = (Arc<Plugin>, bool, HookFn);
+type HookEntry = (Arc<Plugin>, HookFn);
 
-/// Single ordered hook chain: normal handlers run first (last-loaded / highest priority first),
-/// followed by `default` handlers at the tail.
+/// Single ordered hook chain: last-loaded / highest priority runs first.
 pub struct Hook {
     entries: Mutex<Arc<[HookEntry]>>,
     count: AtomicUsize,
@@ -293,11 +292,11 @@ impl Default for Hook {
 }
 
 impl Hook {
-    pub fn attach(&self, plugin: &Arc<Plugin>, is_default: bool, handler: HookFn) {
+    pub fn attach(&self, plugin: &Arc<Plugin>, handler: HookFn) {
         let mut guard = self.entries.lock().unwrap();
         let mut entries: Vec<HookEntry> = guard.iter().cloned().collect();
-        entries.push((plugin.clone(), is_default, handler));
-        entries.sort_by_key(|(p, def, _)| (*def, std::cmp::Reverse(p.id)));
+        entries.push((plugin.clone(), handler));
+        entries.sort_by_key(|(p, _)| std::cmp::Reverse(p.id));
         self.count.store(entries.len(), Ordering::Relaxed);
         *guard = entries.into();
     }
@@ -314,7 +313,7 @@ impl Hook {
         }
         let entries = self.entries.lock().unwrap().clone();
         let mut stopped_by = None;
-        for (plugin, _is_default, handler) in entries.iter() {
+        for (plugin, handler) in entries.iter() {
             if !plugin.alive() {
                 continue;
             }
@@ -342,7 +341,7 @@ impl Hook {
         }
         let entries = self.entries.lock().unwrap().clone();
         let mut stopped_by = None;
-        for (plugin, _is_default, handler) in entries.iter() {
+        for (plugin, handler) in entries.iter() {
             if !plugin.alive() || plugin.id as u32 != provider_id {
                 continue;
             }
@@ -361,12 +360,12 @@ impl Hook {
         (outcome, data)
     }
 
-    pub fn handlers_info(&self) -> Vec<(String, bool)> {
+    pub fn handlers_info(&self) -> Vec<String> {
         let entries = self.entries.lock().unwrap().clone();
         entries
             .iter()
-            .filter(|(p, _, _)| p.alive())
-            .map(|(p, is_default, _)| (p.file.clone(), *is_default))
+            .filter(|(p, _)| p.alive())
+            .map(|(p, _)| p.file.clone())
             .collect()
     }
 }

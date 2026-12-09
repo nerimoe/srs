@@ -102,7 +102,7 @@ mod tests {
         let dev = bus.add_device("net", None, COMMANDS);
         let p = bus.add_plugin("test", "test").unwrap();
         let dref = bus.device(&p, "net").unwrap();
-        dref.on_command_default(
+        dref.on_command(
             &p,
             Arc::new(|cmd| match cmd.opcode {
                 OP_DNS_RESOLVE => {

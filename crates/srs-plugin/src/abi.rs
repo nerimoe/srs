@@ -136,7 +136,6 @@ pub struct Api {
     pub device_hook: unsafe extern "C" fn(
         device: H,
         which: u8,
-        is_default: u8,
         cb: Option<CommandFn>,
         ctx: *mut c_void,
     ) -> HResult,
@@ -167,7 +166,6 @@ pub struct Api {
     pub get_hook: unsafe extern "C" fn(interface: H, name: Str) -> H,
     pub hook_attach: unsafe extern "C" fn(
         hook: H,
-        is_default: u8,
         cb: Option<HookFn>,
         ctx: *mut c_void,
     ) -> HResult,

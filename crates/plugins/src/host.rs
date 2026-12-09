@@ -426,7 +426,6 @@ fn encode_outcome(outcome: HookOutcome, out_provider: *mut u32) -> i32 {
 
 unsafe extern "C" fn hook_attach(
     hook: *mut Handle,
-    is_default: u8,
     cb: Option<HookFn>,
     ctx: *mut c_void,
 ) -> HRESULT {
@@ -449,7 +448,7 @@ unsafe extern "C" fn hook_attach(
         };
         if code == HOOK_STOP { HookFlow::Stop } else { HookFlow::Continue }
     });
-    hook.inner.attach(&hook.plugin, is_default != 0, handler);
+    hook.inner.attach(&hook.plugin, handler);
     S_OK
 }
 
@@ -596,7 +595,6 @@ unsafe extern "C" fn get_device(host: *mut Handle, name: *const c_char) -> *mut 
 unsafe extern "C" fn device_hook(
     device: *mut Handle,
     which: u8,
-    is_default: u8,
     cb: Option<CommandFn>,
     ctx: *mut c_void,
 ) -> HRESULT {
@@ -610,7 +608,7 @@ unsafe extern "C" fn device_hook(
         _ => return E_INVALIDARG,
     };
     let handler = move |cmd: &mut Command| unsafe { call_command(cb, ctx.get(), cmd) };
-    device.inner.attach_hook(kind, &device.plugin, is_default != 0, Arc::new(handler));
+    device.inner.attach_hook(kind, &device.plugin, Arc::new(handler));
     S_OK
 }
 
@@ -831,7 +829,7 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![(p1_host.id(), b"from-p1".to_vec())]);
 
         // Single-chain hook across C ABI (p2 -> p1 -> default) with call_provider.
-        work.attach_default(|h| {
+        work.attach(|h| {
             let out: Vec<u8> = h.data().iter().map(|b| b + 10).collect();
             h.set(&out);
             SdkFlow::Stop
@@ -875,7 +873,7 @@ mod tests {
         base_host
             .device("x")
             .unwrap()
-            .on_command_default(|cmd| match cmd.opcode {
+            .on_command(|cmd| match cmd.opcode {
                 1 => {
                     cmd.reply(&[0xEE]);
                     srs_plugin::Flow::Stop

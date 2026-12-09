@@ -9,7 +9,7 @@
 //!   core sections (`[platform]`, `[launch]`, core `[device.*]`) are missing and non-destructively
 //!   appends only the missing sections without overwriting any user-edited keys.
 //!
-//! Because it uses `attach_default`, any other plugin attaching to `pre_launch` runs ahead of
+//! Because it uses `attach`, any other plugin attaching to `pre_launch` runs ahead of
 //! `auto` and can return `Flow::Stop` (empty buffer) to bypass it cleanly.
 
 use std::collections::BTreeMap;
@@ -112,7 +112,7 @@ pub fn init(host: Host) -> Result<()> {
 
     let launch = host.service("launch")?;
     let hook = launch.hook("pre_launch")?;
-    hook.attach_default(|_h| {
+    hook.attach(|_h| {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let config_path = std::env::var_os("SRS_CONFIG")
             .map(PathBuf::from)
@@ -597,7 +597,7 @@ mod tests {
             .unwrap()
             .hook("pre_launch")
             .unwrap()
-            .attach_default(move |h| {
+            .attach(move |h| {
                 assert!(h.data().is_empty(), "pre_launch carries empty payload");
                 flag.store(true, Ordering::SeqCst);
                 Flow::Continue

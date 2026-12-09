@@ -28,8 +28,8 @@
 
 ### 钩子排序规则
 - **无手写数字优先级**：插件代码不能自报优先级数字，避免互相攀比。
-- 同一条 `Hook` 链内：普通插件排在前，按 `srs.toml` 的 `[plugin.<name>] priority` 与加载顺序确定次序（后加载 / 更高配置优先级者先执行）；服务自带的 `default` 处理者固定排在链尾兜底。
-- 启动时总线打印完整链条日志（如 `hook.nfc.detect -> hinata_srs.dll -> builtin(default)`），让用户一眼看清执行顺序。
+- 同一条 `Hook` 链内：普通插件排在前，按 `srs.toml` 的 `[plugin.<name>] priority` 与加载顺序确定次序（后加载 / 更高配置优先级者先执行）（内置模块最先加载，天然排在链尾兜底）。
+- 启动时总线打印完整链条日志（如 `hook.nfc.detect -> hinata_srs.dll -> builtin`），让用户一眼看清执行顺序。
 
 ## 3. 两层边界：`Device` 层与 `Service` 层
 
@@ -113,4 +113,4 @@ Service 层 (全局能力服务：nfc / io4 / 未来的 net)
 - **`builtin` 仅保留给历史硬件设备模拟模块**（`io4`、`nfc`、`led15070`、`vfd`、`nusec`、`hwmon`、`net`），用于兼容旧版 `requires = "builtin"` 与 `[plugin.builtin.*]` 配置。
 - **新的功能型内置插件必须是独立的一等插件**（与 `legacy`、`maimai`、`chunithm`、`ongeki` 及外部 DLL 平权），不使用 `builtin` 命名空间：
   - **`launch`**（`provides = ["launch"]`）：纯生命周期管道，提供 `Service("launch")`，无条件触发 `Hook("pre_launch")`（读配置前，空载荷；不提供运行时暗改启动参数的钩子，保证 `srs.toml` 为唯一真相），并广播 `launch.config.resolved` / `launch.process.started` / `launch.process.exited`。
-  - **`auto`**（`uses = ["launch"]`，配置节 `[plugin.auto]`）：通过 `attach_default` 挂载到 `launch` 的 `pre_launch` 钩子，完全自治：自行读取当前目录与 `srs.toml`，文件缺失时自动检测游戏目录（`Sinmai.exe`、`ChusanApp.exe`、`mu3.exe`、`amdaemon.exe`、`DEVICE/`、`segatools.ini`）并生成默认配置；文件存在但核心配置段缺失时无损补全；完整或被禁用时直接 `Flow::Continue` 放行。
+  - **`auto`**（`uses = ["launch"]`，配置节 `[plugin.auto]`）：挂载到 `launch` 的 `pre_launch` 钩子，完全自治：自行读取当前目录与 `srs.toml`，文件缺失时自动检测游戏目录（`Sinmai.exe`、`ChusanApp.exe`、`mu3.exe`、`amdaemon.exe`、`DEVICE/`、`segatools.ini`）并生成默认配置；文件存在但核心配置段缺失时无损补全；完整或被禁用时直接 `Flow::Continue` 放行。
