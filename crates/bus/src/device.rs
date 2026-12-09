@@ -56,7 +56,7 @@ pub trait RawDevice: Send + Sync {
 pub(crate) struct Kind {
     pub name: String,
     names: CommandNames,
-    /// `command` hook chain: ordered by plugin ID descending (last-loaded / highest priority first).
+    /// `command` hook chain: ordered by `Plugin::priority_key` descending (highest priority first).
     command_hooks: RwLock<Chain>,
     /// `reply` hook chain: post-execution reply modifiers.
     reply_hooks: RwLock<Chain>,
@@ -90,7 +90,7 @@ impl Kind {
         let mut handlers = slot.write().unwrap();
         let mut list = handlers.to_vec();
         list.push((plugin.clone(), handler));
-        list.sort_by_key(|(p, _)| std::cmp::Reverse(p.id));
+        list.sort_by_key(|(p, _)| std::cmp::Reverse(p.priority_key()));
         *handlers = list.into();
     }
 
@@ -136,7 +136,7 @@ impl Device {
     pub(crate) fn claim(&self, plugin: &Arc<Plugin>, raw: Arc<dyn RawDevice>) {
         let mut claims = self.claims.write().unwrap();
         claims.push((plugin.clone(), raw));
-        claims.sort_by_key(|(plugin, _)| plugin.id);
+        claims.sort_by_key(|(plugin, _)| plugin.priority_key());
     }
 
     /// The plugin that replaced this device. Of several, the one loaded last.

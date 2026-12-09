@@ -518,12 +518,12 @@ fn main() {
     let config_path = std::env::var_os("SRS_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("srs.toml"));
-    let doc: &'static TomlDoc = Box::leak(Box::new(
+    let (doc, launch_session) =
         plugins::bootstrap_launch(bus, &config_path).unwrap_or_else(|reason| {
             eprintln!("srs: launch aborted by plugin: {reason}");
             std::process::exit(1);
-        }),
-    ));
+        });
+    let doc: &'static TomlDoc = Box::leak(Box::new(doc));
 
     // Always read [launch] so valid keys never trigger unused-setting warnings in CLI mode.
     let cfg_daemon = doc.get_str("launch.daemon", "");
@@ -559,7 +559,7 @@ fn main() {
     let game_id = doc.get_str("platform.game_id", "SDEZ");
     devices::register(doc, bus);
     let idle: &'static [String] =
-        Box::leak(plugins::load_plugins(doc, &game_id, bus).into_boxed_slice());
+        Box::leak(plugins::load_plugins(launch_session, doc, &game_id).into_boxed_slice());
 
     let warned = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = mpsc::channel::<()>();

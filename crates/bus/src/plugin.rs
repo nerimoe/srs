@@ -16,11 +16,34 @@ struct Queue {
     overflowing: bool,
 }
 
+/// Runtime precedence of a plugin, decoupled from topological startup order (`Plugin::id`).
+///
+/// Built-in plugins (`external: false`) always sort below external plugins (`external: true`),
+/// regardless of user-configured priorities or startup sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PluginOrder {
+    pub external: bool,
+    pub priority: i64,
+    pub position: usize,
+}
+
+impl PluginOrder {
+    pub const fn builtin(tier: i64, position: usize) -> Self {
+        Self { external: false, priority: tier, position }
+    }
+
+    pub const fn external(priority: i64, position: usize) -> Self {
+        Self { external: true, priority, position }
+    }
+}
+
 /// A loaded plugin. Messages for it are delivered on a thread of its own, so a plugin that
 /// blocks only holds up itself.
 pub struct Plugin {
-    /// Position in load order. `builtin` is 0.
+    /// Unique identifier assigned in startup order.
     pub id: usize,
+    /// Runtime priority order, independent of topological startup sequence.
+    pub order: PluginOrder,
     /// Name it chose: `[plugin.<name>]` in the config, and how others import its interfaces.
     pub name: String,
     /// What the user knows it as: the DLL.
@@ -31,15 +54,21 @@ pub struct Plugin {
 }
 
 impl Plugin {
-    pub(crate) fn new(id: usize, name: &str, file: &str) -> Self {
+    pub(crate) fn new(id: usize, order: PluginOrder, name: &str, file: &str) -> Self {
         Self {
             id,
+            order,
             name: name.to_string(),
             file: file.to_string(),
             alive: AtomicBool::new(true),
             queue: Mutex::default(),
             ready: Condvar::new(),
         }
+    }
+
+    /// Strict total ordering key for hooks, device claims, and state priority.
+    pub fn priority_key(&self) -> (PluginOrder, usize) {
+        (self.order, self.id)
     }
 
     pub fn alive(&self) -> bool {

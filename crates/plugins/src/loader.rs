@@ -10,7 +10,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
 
-use bus::Bus;
+use bus::{Bus, PluginOrder};
 use srs_plugin::abi::{CFile, CFound, Handle, Info, InfoFn, InitFn, Str, ABI_VERSION};
 use srs_plugin::run_init;
 use winhook::dprintf;
@@ -65,8 +65,8 @@ struct Unknown {
 
 /// A plugin that is ready to start, and what it said about itself.
 struct Candidate<E> {
-    /// Start order: priority, then position in the folder.
-    order: (i64, usize),
+    /// Runtime priority order: built-in vs external tier, user priority, then folder position.
+    order: PluginOrder,
     file: String,
     name: String,
     version: String,
@@ -101,7 +101,7 @@ fn load_native(path: &Path) -> Result<Candidate<Entry>, String> {
     let init = info.init.ok_or("it has no init")?;
     unsafe {
         Ok(Candidate {
-            order: (0, 0),
+            order: PluginOrder::external(0, 0),
             file: file_name(path),
             name: text(info.name),
             version: text(info.version),
@@ -135,7 +135,7 @@ fn load_hosted(loader: &Loader, file: &Unknown) -> Option<Candidate<Entry>> {
     }
     unsafe {
         Some(Candidate {
-            order: (0, 0),
+            order: PluginOrder::external(0, 0),
             file: file_name(&file.path),
             name: text(found.name),
             version: text(found.version),
@@ -171,7 +171,7 @@ fn objection<E>(plugin: &Candidate<E>, doc: &TomlDoc, game_id: &str) -> Option<S
     if !doc.get_bool(&key("enable"), true) {
         return Some("it is disabled".into());
     }
-    if !games.is_empty() && !games.iter().any(|g| g == game_id) {
+    if !game_id.is_empty() && !games.is_empty() && !games.iter().any(|g| g == game_id) {
         return Some(format!("it is only for {}", games.join(", ")));
     }
     if parse_version(&plugin.min_srs) > SRS_VERSION {
@@ -187,13 +187,11 @@ fn objection<E>(plugin: &Candidate<E>, doc: &TomlDoc, game_id: &str) -> Option<S
 /// - `provides` conflicts (when two waiting plugins provide the same service, the higher-order
 ///   one starts first so it wins `provide_service`).
 fn start_in_order<E>(
-    already_running: BTreeSet<String>,
-    already_provided: BTreeSet<String>,
+    running: &mut BTreeSet<String>,
+    provided: &mut BTreeSet<String>,
     mut waiting: Vec<Candidate<E>>,
     mut start: impl FnMut(Candidate<E>) -> Option<Vec<Candidate<E>>>,
 ) -> Vec<(Candidate<E>, String)> {
-    let mut running = already_running;
-    let mut provided = already_provided;
     loop {
         waiting.sort_by_key(|p| p.order);
         let base_ready = |p: &Candidate<E>| {
@@ -281,9 +279,10 @@ fn start(
     context: &'static Context,
     name: &str,
     file: &str,
+    order: PluginOrder,
     init: impl FnOnce(*mut Handle) -> HRESULT,
 ) -> bool {
-    let Some(plugin) = context.bus.add_plugin(name, file) else {
+    let Some(plugin) = context.bus.add_plugin_ordered(name, file, order) else {
         return false;
     };
     let hr = init(make_host(&plugin, context));
@@ -328,7 +327,7 @@ impl Startup {
         let doc = self.context.doc;
         let priority =
             doc.get_int(&format!("plugin.{}.priority", plugin.name), 0);
-        plugin.order = (priority, position);
+        plugin.order = PluginOrder::external(priority, position);
         if let Some(why) = objection(&plugin, doc, &self.context.game_id.to_string_lossy()) {
             self.reject(plugin, &why);
             return None;
@@ -336,31 +335,11 @@ impl Startup {
         Some(plugin)
     }
 
-    /// Sorts the files into plugins and unknown ones. Each file ends up in one place only: a DLL
-    /// that is a plugin is never offered to loaders, whatever else it exports.
-    fn scan(&mut self) -> Vec<Candidate<Entry>> {
+    /// Admits a batch of previously scanned `(position, candidate)` pairs.
+    fn admit_all(&mut self, scanned: Vec<(usize, Candidate<Entry>)>) -> Vec<Candidate<Entry>> {
         let mut plugins = Vec::new();
-        for (position, path) in find_files().into_iter().enumerate() {
-            let is_dll = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
-            let dll = match is_dll {
-                true => std::fs::read(&path).map_or(Dll::Invalid, |bytes| inspect(&bytes)),
-                false => Dll::Exports(Vec::new()),
-            };
-            let result = match dll {
-                Dll::Exports(exports) if exports.iter().any(|e| e == "srs_plugin_info") => {
-                    load_native(&path)
-                }
-                Dll::Exports(exports) => {
-                    self.unknown.push((position, Unknown { path, exports }));
-                    continue;
-                }
-                Dll::WrongArchitecture => Err("it is not a 64-bit DLL".to_string()),
-                Dll::Invalid => Err("it is not a DLL".to_string()),
-            };
-            match result {
-                Ok(plugin) => plugins.extend(self.admit(plugin, position)),
-                Err(why) => dprintf!("Plugins: {} is not used: {why}\n", file_name(&path)),
-            }
+        for (position, plugin) in scanned {
+            plugins.extend(self.admit(plugin, position));
         }
         plugins
     }
@@ -383,7 +362,7 @@ impl Startup {
     }
 
     fn start(&mut self, plugin: Candidate<Entry>) -> Option<Vec<Candidate<Entry>>> {
-        let Candidate { file, name, version, entry, .. } = plugin;
+        let Candidate { order, file, name, version, entry, .. } = plugin;
         match entry {
             Entry::BuiltinModule(builtin_plugin, svc, init) => {
                 if let Some(owner) = self.context.bus.service_provider(svc) {
@@ -404,7 +383,7 @@ impl Startup {
                 return Some(Vec::new());
             }
             Entry::BuiltinPlugin(init) => {
-                let ok = start(self.context, &name, &file, |host| unsafe { run_init(host, init) });
+                let ok = start(self.context, &name, &file, order, |host| unsafe { run_init(host, init) });
                 if !ok {
                     self.idle.push(name);
                     return None;
@@ -412,7 +391,7 @@ impl Startup {
                 return Some(self.ask_loaders());
             }
             Entry::Native(init) => {
-                let ok = start(self.context, &name, &file, |host| unsafe { init(host) });
+                let ok = start(self.context, &name, &file, order, |host| unsafe { init(host) });
                 if !ok {
                     self.idle.push(name);
                     return None;
@@ -421,7 +400,7 @@ impl Startup {
                 Some(self.ask_loaders())
             }
             Entry::Hosted(init, ctx) => {
-                let ok = start(self.context, &name, &file, |host| unsafe { init(ctx.get(), host) });
+                let ok = start(self.context, &name, &file, order, |host| unsafe { init(ctx.get(), host) });
                 if !ok {
                     self.idle.push(name);
                     return None;
@@ -433,62 +412,83 @@ impl Startup {
     }
 }
 
-/// Bootstraps the independent `launch` and `auto` plugins before config loading, invokes
-/// `Hook("pre_launch")` unconditionally, and then reads `config_path` from disk.
-pub fn bootstrap_launch(bus: &'static Bus, config_path: &Path) -> Result<TomlDoc, String> {
-    let empty_doc: &'static TomlDoc = Box::leak(Box::new(TomlDoc::default()));
+/// Returns true if a plugin participates in the pre-config launch phase (`provides` or `uses`
+/// `"launch"` without depending on any other plugin or service).
+fn is_launch_phase<E>(p: &Candidate<E>) -> bool {
+    let touches_launch =
+        p.provides.iter().any(|s| s == "launch") || p.uses.iter().any(|s| s == "launch");
+    touches_launch && p.requires.is_empty() && p.uses.iter().all(|s| s == "launch")
+}
+
+/// Scans the plugins folder once, splitting native plugins from files reserved for loaders.
+fn scan_folder() -> (Vec<(usize, Candidate<Entry>)>, Vec<(usize, Unknown)>) {
+    let mut plugins = Vec::new();
+    let mut unknown = Vec::new();
+    for (position, path) in find_files().into_iter().enumerate() {
+        let is_dll = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+        let dll = match is_dll {
+            true => std::fs::read(&path).map_or(Dll::Invalid, |bytes| inspect(&bytes)),
+            false => Dll::Exports(Vec::new()),
+        };
+        let result = match dll {
+            Dll::Exports(exports) if exports.iter().any(|e| e == "srs_plugin_info") => {
+                load_native(&path)
+            }
+            Dll::Exports(exports) => {
+                unknown.push((position, Unknown { path, exports }));
+                continue;
+            }
+            Dll::WrongArchitecture => Err("it is not a 64-bit DLL".to_string()),
+            Dll::Invalid => Err("it is not a DLL".to_string()),
+        };
+        match result {
+            Ok(plugin) => plugins.push((position, plugin)),
+            Err(why) => dprintf!("Plugins: {} is not used: {why}\n", file_name(&path)),
+        }
+    }
+    (plugins, unknown)
+}
+
+/// Carries scanned plugins and phase-1 scheduler state from [`bootstrap_launch`] into
+/// [`load_plugins`] so the plugins folder is scanned only once and `launch`/`auto` share the
+/// exact same scheduler as external plugins.
+pub struct LaunchSession {
+    bus: &'static Bus,
+    running: BTreeSet<String>,
+    provided: BTreeSet<String>,
+    deferred: Vec<(usize, Candidate<Entry>)>,
+    unknown: Vec<(usize, Unknown)>,
+    idle: Vec<String>,
+    loaders: Vec<Loader>,
+}
+
+/// Phase 1: scans the plugins folder, starts all launch-phase plugins (`launch`, `auto`, and any
+/// external plugin that `provides` or `uses` `"launch"`) through the unified scheduler, runs
+/// `Hook("pre_launch")`, and then reads the final `config_path` from disk.
+pub fn bootstrap_launch(
+    bus: &'static Bus,
+    config_path: &Path,
+) -> Result<(TomlDoc, LaunchSession), String> {
+    let pre_doc: &'static TomlDoc =
+        Box::leak(Box::new(TomlDoc::load_file(config_path).unwrap_or_default()));
     let boot_ctx: &'static Context = Box::leak(Box::new(Context {
         bus,
-        doc: empty_doc,
+        doc: pre_doc,
         game_id: CString::new("").unwrap_or_default(),
         loaders: Mutex::default(),
     }));
 
-    if !bus.has_plugin("launch") {
-        let _ = start(boot_ctx, "launch", "launch", |host| unsafe { run_init(host, launch::init) });
-    }
+    let (scanned, unknown) = scan_folder();
+    let (launch_ext, deferred): (Vec<_>, Vec<_>) =
+        scanned.into_iter().partition(|(_, p)| is_launch_phase(p));
 
-    let auto_enabled = std::env::var("SRS_AUTO")
-        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or(true);
-    if auto_enabled && !bus.has_plugin("auto") {
-        let _ = start(boot_ctx, "auto", "auto", |host| unsafe { run_init(host, auto::init) });
-    }
+    let mut startup =
+        Startup { context: boot_ctx, unknown: Vec::new(), loaders_asked: 0, idle: Vec::new() };
+    let mut phase1 = startup.admit_all(launch_ext);
 
-    launch::run_pre_launch(bus)?;
-
-    let doc = TomlDoc::load_file(config_path).unwrap_or_else(|| {
-        dprintf!("Config: cannot read {}, using defaults\n", config_path.display());
-        TomlDoc::default()
-    });
-    launch::emit_config_resolved(bus, &config_path.to_string_lossy());
-    Ok(doc)
-}
-
-/// Starts `builtin` modules, independent built-in plugins (`launch`, `auto`, `legacy`, games),
-/// and plugins from the plugins folder in unified service-dependency order. External plugins
-/// declaring `provides` for a built-in service (e.g. `"nfc"`) run ahead of `builtin`'s module
-/// and override it; if they fail, `builtin` runs as automatic fallback.
-pub fn load_plugins(doc: &'static TomlDoc, game_id: &str, bus: &'static Bus) -> Vec<String> {
-    let context: &'static Context = Box::leak(Box::new(Context {
-        bus,
-        doc,
-        game_id: CString::new(game_id).unwrap_or_default(),
-        loaders: Mutex::default(),
-    }));
-    let mut running = BTreeSet::new();
-    let mut provided = BTreeSet::new();
-    let mut startup = Startup { context, unknown: Vec::new(), loaders_asked: 0, idle: Vec::new() };
-    let mut plugins = startup.scan();
-
-    if bus.has_plugin("launch") {
-        running.insert("launch".into());
-        if bus.service_provider("launch").is_some() {
-            provided.insert("launch".into());
-        }
-    } else if doc.get_bool("plugin.launch.enable", true) {
-        plugins.push(Candidate {
-            order: (i64::MIN, 0),
+    if pre_doc.get_bool("plugin.launch.enable", true) {
+        phase1.push(Candidate {
+            order: PluginOrder::builtin(0, 0),
             file: "launch".to_string(),
             name: "launch".to_string(),
             version: String::new(),
@@ -504,13 +504,12 @@ pub fn load_plugins(doc: &'static TomlDoc, game_id: &str, bus: &'static Bus) -> 
         startup.idle.push("launch".to_string());
     }
 
-    if bus.has_plugin("auto") {
-        running.insert("auto".into());
-        let _ = doc.get_bool("plugin.auto.enable", true);
-        let _ = doc.get_bool("plugin.auto.write_file", true);
-    } else if doc.get_bool("plugin.auto.enable", true) {
-        plugins.push(Candidate {
-            order: (i64::MIN + 2, 1),
+    let env_auto = std::env::var("SRS_AUTO")
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+    if env_auto && pre_doc.get_bool("plugin.auto.enable", true) {
+        phase1.push(Candidate {
+            order: PluginOrder::builtin(2, 1),
             file: "auto".to_string(),
             name: "auto".to_string(),
             version: String::new(),
@@ -526,11 +525,67 @@ pub fn load_plugins(doc: &'static TomlDoc, game_id: &str, bus: &'static Bus) -> 
         startup.idle.push("auto".to_string());
     }
 
-    if let Some(builtin_plugin) = bus.add_plugin("builtin", "builtin") {
-        running.insert("builtin".into());
+    let mut running = BTreeSet::new();
+    let mut provided = BTreeSet::new();
+    for (plugin, why) in
+        start_in_order(&mut running, &mut provided, phase1, |plugin| startup.start(plugin))
+    {
+        startup.reject(plugin, &why);
+    }
+
+    launch::run_pre_launch(bus)?;
+
+    let doc = TomlDoc::load_file(config_path).unwrap_or_else(|| {
+        dprintf!("Config: cannot read {}, using defaults\n", config_path.display());
+        TomlDoc::default()
+    });
+    for key in pre_doc.used_keys() {
+        doc.mark_used(&key);
+    }
+    launch::emit_config_resolved(bus, &config_path.to_string_lossy());
+
+    let loaders = boot_ctx.loaders.lock().unwrap().clone();
+    Ok((
+        doc,
+        LaunchSession {
+            bus,
+            running,
+            provided,
+            deferred,
+            unknown,
+            idle: startup.idle,
+            loaders,
+        },
+    ))
+}
+
+/// Phase 2: starts `builtin` hardware modules, game plugins, `legacy`, and all remaining external
+/// plugins in unified service-dependency order. External plugins declaring `provides` for a
+/// built-in service (e.g. `"nfc"`) run ahead of `builtin`'s module and override it; if they fail,
+/// `builtin` runs as automatic fallback.
+pub fn load_plugins(mut session: LaunchSession, doc: &'static TomlDoc, game_id: &str) -> Vec<String> {
+    let bus = session.bus;
+    let context: &'static Context = Box::leak(Box::new(Context {
+        bus,
+        doc,
+        game_id: CString::new(game_id).unwrap_or_default(),
+        loaders: Mutex::new(session.loaders),
+    }));
+    let mut startup = Startup {
+        context,
+        unknown: session.unknown,
+        loaders_asked: 0,
+        idle: session.idle,
+    };
+    let mut plugins = startup.admit_all(session.deferred);
+
+    if let Some(builtin_plugin) =
+        bus.add_plugin_ordered("builtin", "builtin", PluginOrder::builtin(0, 0))
+    {
+        session.running.insert("builtin".into());
         for (idx, (svc, init)) in builtin::MODULES.iter().enumerate() {
             plugins.push(Candidate {
-                order: (i64::MIN, idx),
+                order: PluginOrder::builtin(0, idx),
                 file: format!("builtin.{svc}"),
                 name: format!("builtin.{svc}"),
                 version: String::new(),
@@ -554,7 +609,7 @@ pub fn load_plugins(doc: &'static TomlDoc, game_id: &str, bus: &'static Bus) -> 
         };
         if matches && doc.get_bool(&key("enable"), true) {
             plugins.push(Candidate {
-                order: (i64::MIN + 1, idx),
+                order: PluginOrder::builtin(1, idx),
                 file: game.name.to_string(),
                 name: game.name.to_string(),
                 version: String::new(),
@@ -571,7 +626,7 @@ pub fn load_plugins(doc: &'static TomlDoc, game_id: &str, bus: &'static Bus) -> 
 
     if doc.get_bool("plugin.legacy.enable", true) {
         plugins.push(Candidate {
-            order: (i64::MIN + 2, 0),
+            order: PluginOrder::builtin(2, 0),
             file: "legacy".to_string(),
             name: "legacy".to_string(),
             version: String::new(),
@@ -591,8 +646,12 @@ pub fn load_plugins(doc: &'static TomlDoc, game_id: &str, bus: &'static Bus) -> 
     }
 
     plugins.extend(startup.ask_loaders());
-    for (plugin, why) in start_in_order(running, provided, plugins, |plugin| startup.start(plugin))
-    {
+    for (plugin, why) in start_in_order(
+        &mut session.running,
+        &mut session.provided,
+        plugins,
+        |plugin| startup.start(plugin),
+    ) {
         startup.reject(plugin, &why);
     }
     for (_, file) in &startup.unknown {
@@ -611,7 +670,7 @@ mod tests {
 
     fn plugin(name: &str, requires: &str) -> Candidate<()> {
         Candidate {
-            order: (0, 0),
+            order: PluginOrder::external(0, 0),
             file: format!("{name}.dll"),
             name: name.to_string(),
             version: String::new(),
@@ -638,8 +697,9 @@ mod tests {
             plugin("broken", ""),
         ];
         let mut started = Vec::new();
-        let base = BTreeSet::from(["builtin".to_string(), "legacy".to_string()]);
-        let failed = start_in_order(base, BTreeSet::new(), plugins, |p| {
+        let mut base = BTreeSet::from(["builtin".to_string(), "legacy".to_string()]);
+        let mut provided = BTreeSet::new();
+        let failed = start_in_order(&mut base, &mut provided, plugins, |p| {
             started.push(p.name.clone());
             match p.name.as_str() {
                 "broken" => None,
@@ -668,25 +728,26 @@ mod tests {
 
         let mut low_net = plugin("net_default", "");
         low_net.provides = words("net");
-        low_net.order = (0, 0);
+        low_net.order = PluginOrder::external(0, 0);
 
         let mut high_net = plugin("net_custom", "");
         high_net.provides = words("net");
-        high_net.order = (10, 1);
+        high_net.order = PluginOrder::external(10, 1);
 
         let mut hinata = plugin("hinata", "");
         hinata.provides = words("hinata.remote");
         hinata.uses = words("nfc");
-        hinata.order = (0, 2);
+        hinata.order = PluginOrder::external(0, 2);
 
         let mut orphan = plugin("orphan", "");
         orphan.uses = words("missing_svc");
 
         let mut started = Vec::new();
-        let base_services = BTreeSet::from(["nfc".to_string()]);
+        let mut running = BTreeSet::new();
+        let mut base_services = BTreeSet::from(["nfc".to_string()]);
         let failed = start_in_order(
-            BTreeSet::new(),
-            base_services,
+            &mut running,
+            &mut base_services,
             vec![consumer, low_net, high_net, hinata, orphan],
             |p| {
                 started.push(p.name.clone());
@@ -724,21 +785,22 @@ mod tests {
     fn external_provider_overrides_builtin_and_falls_back_on_failure() {
         let mut builtin_nfc = plugin("builtin.nfc", "");
         builtin_nfc.provides = words("nfc");
-        builtin_nfc.order = (i64::MIN, 0);
+        builtin_nfc.order = PluginOrder::builtin(0, 0);
 
         let mut custom_nfc = plugin("custom_nfc", "");
         custom_nfc.provides = words("nfc");
-        custom_nfc.order = (0, 0);
+        custom_nfc.order = PluginOrder::external(0, 0);
 
         let mut consumer = plugin("consumer", "");
         consumer.uses = words("nfc");
-        consumer.order = (0, 1);
+        consumer.order = PluginOrder::external(0, 1);
 
         // Case 1: custom_nfc succeeds -> runs before builtin.nfc and consumer.
         let mut started = Vec::new();
+        let (mut running, mut provided) = (BTreeSet::new(), BTreeSet::new());
         let failed = start_in_order(
-            BTreeSet::new(),
-            BTreeSet::new(),
+            &mut running,
+            &mut provided,
             vec![builtin_nfc, custom_nfc, consumer],
             |p| {
                 started.push(p.name.clone());
@@ -751,18 +813,19 @@ mod tests {
         // Case 2: custom_nfc fails init -> builtin.nfc runs as fallback, consumer still starts!
         let mut builtin_nfc = plugin("builtin.nfc", "");
         builtin_nfc.provides = words("nfc");
-        builtin_nfc.order = (i64::MIN, 0);
+        builtin_nfc.order = PluginOrder::builtin(0, 0);
         let mut broken_nfc = plugin("broken_nfc", "");
         broken_nfc.provides = words("nfc");
-        broken_nfc.order = (0, 0);
+        broken_nfc.order = PluginOrder::external(0, 0);
         let mut consumer = plugin("consumer", "");
         consumer.uses = words("nfc");
-        consumer.order = (0, 1);
+        consumer.order = PluginOrder::external(0, 1);
 
         let mut started = Vec::new();
+        let (mut running, mut provided) = (BTreeSet::new(), BTreeSet::new());
         let failed = start_in_order(
-            BTreeSet::new(),
-            BTreeSet::new(),
+            &mut running,
+            &mut provided,
             vec![builtin_nfc, broken_nfc, consumer],
             |p| {
                 started.push(p.name.clone());
@@ -771,5 +834,50 @@ mod tests {
         );
         assert!(failed.is_empty());
         assert_eq!(started, ["broken_nfc", "builtin.nfc", "consumer"]);
+    }
+
+    #[test]
+    fn launch_phase_partitioning_and_external_override() {
+        let mut ext_launch = plugin("custom_launch", "");
+        ext_launch.provides = words("launch");
+        assert!(is_launch_phase(&ext_launch));
+
+        let mut ext_pre = plugin("pre_hook", "");
+        ext_pre.uses = words("launch");
+        assert!(is_launch_phase(&ext_pre));
+
+        let mut mixed = plugin("mixed", "");
+        mixed.uses = words("launch io4");
+        assert!(!is_launch_phase(&mixed));
+
+        let mut nfc = plugin("my_nfc", "");
+        nfc.uses = words("nfc");
+        assert!(!is_launch_phase(&nfc));
+
+        let mut builtin_launch = plugin("launch", "");
+        builtin_launch.provides = words("launch");
+        builtin_launch.order = PluginOrder::builtin(0, 0);
+
+        let mut builtin_auto = plugin("auto", "");
+        builtin_auto.uses = words("launch");
+        builtin_auto.order = PluginOrder::builtin(2, 1);
+
+        let mut started = Vec::new();
+        let (mut running, mut provided) = (BTreeSet::new(), BTreeSet::new());
+        let failed = start_in_order(
+            &mut running,
+            &mut provided,
+            vec![builtin_launch, builtin_auto, ext_launch, ext_pre],
+            |p| {
+                started.push(p.name.clone());
+                Some(Vec::new())
+            },
+        );
+        assert!(failed.is_empty());
+        let pos = |n: &str| started.iter().position(|x| x == n).unwrap();
+        assert!(pos("custom_launch") < pos("launch"));
+        assert!(pos("custom_launch") < pos("pre_hook"));
+        assert!(pos("custom_launch") < pos("auto"));
+        assert!(provided.contains("launch"));
     }
 }

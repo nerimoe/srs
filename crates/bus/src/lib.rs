@@ -21,7 +21,7 @@ pub use interface::{
     DataFn, Event, Hook, HookBuf, HookFlow, HookFn, HookOutcome, Interface, MapFn, Member,
     SourcedDataFn, State,
 };
-pub use plugin::Plugin;
+pub use plugin::{Plugin, PluginOrder};
 
 use device::Kind;
 
@@ -117,14 +117,35 @@ impl Bus {
 
     // ---- Plugins ----
 
-    /// `None` if the name is taken.
+    /// `None` if the name is taken. Uses default external priority in load order.
     pub fn add_plugin(&self, name: &str, file: &str) -> Option<Arc<Plugin>> {
+        self.add_plugin_inner(name, file, None)
+    }
+
+    /// `None` if the name is taken. Assigns an explicit runtime priority independent of start order.
+    pub fn add_plugin_ordered(
+        &self,
+        name: &str,
+        file: &str,
+        order: PluginOrder,
+    ) -> Option<Arc<Plugin>> {
+        self.add_plugin_inner(name, file, Some(order))
+    }
+
+    fn add_plugin_inner(
+        &self,
+        name: &str,
+        file: &str,
+        order: Option<PluginOrder>,
+    ) -> Option<Arc<Plugin>> {
         let mut plugins = self.plugins.write().unwrap();
         if let Some(other) = plugins.iter().find(|p| p.alive() && p.name == name) {
             dprintf!("Plugins: {file}: {} is already called '{name}'\n", other.file);
             return None;
         }
-        let plugin = Arc::new(Plugin::new(plugins.len(), name, file));
+        let id = plugins.len();
+        let order = order.unwrap_or_else(|| PluginOrder::external(0, id));
+        let plugin = Arc::new(Plugin::new(id, order, name, file));
         plugins.push(plugin.clone());
         Some(plugin)
     }
@@ -262,7 +283,7 @@ impl Bus {
 
 impl DeviceRef {
     /// Attaches a handler to a device hook (`DeviceHook::Command` or `DeviceHook::Reply`).
-    /// Handlers run in descending plugin ID order (last-loaded / highest priority first).
+    /// Handlers run in descending `Plugin::priority_key` order (highest priority first).
     pub fn attach_hook(&self, which: DeviceHook, plugin: &Arc<Plugin>, handler: CommandFn) {
         let handler = match &self.device {
             // All units share the hook chain, so filter when bound to a single unit.
@@ -602,5 +623,44 @@ mod tests {
         event.publish_from(b.id as u32, b"hi");
         a.flush();
         assert_eq!(*seen.lock().unwrap(), vec![(b.id as u32, b"hi".to_vec())]);
+    }
+
+    #[test]
+    fn runtime_priority_follows_plugin_order_not_startup_id() {
+        let bus = Bus::default();
+        let x = bus.add_device("x", None, NAMES);
+        // External high-priority provider starts FIRST (smallest id), followed by lower-priority
+        // external plugin, followed by a built-in plugin (largest id).
+        let ext_high = bus.add_plugin_ordered("ext_high", "ext_high.dll", PluginOrder::external(10, 0)).unwrap();
+        let ext_low = bus.add_plugin_ordered("ext_low", "ext_low.dll", PluginOrder::external(0, 1)).unwrap();
+        let builtin_late = bus.add_plugin_ordered("maimai", "maimai", PluginOrder::builtin(1, 0)).unwrap();
+        assert!(ext_high.id < ext_low.id && ext_low.id < builtin_late.id);
+
+        // State ordering: ext_high > ext_low > builtin_late
+        let state = State::default();
+        state.set(&builtin_late, &[1]);
+        state.set(&ext_low, &[2]);
+        state.set(&ext_high, &[3]);
+        let vals: Vec<u8> = state.values().iter().map(|v| v[0]).collect();
+        assert_eq!(vals, [3, 2, 1]);
+
+        // Hook ordering: ext_high > ext_low > builtin_late
+        let hook = Hook::default();
+        hook.attach(&builtin_late, Arc::new(|buf| { let mut v = buf.as_slice().to_vec(); v.push(1); buf.set(&v); HookFlow::Continue }));
+        hook.attach(&ext_low, Arc::new(|buf| { let mut v = buf.as_slice().to_vec(); v.push(2); buf.set(&v); HookFlow::Continue }));
+        hook.attach(&ext_high, Arc::new(|buf| { let mut v = buf.as_slice().to_vec(); v.push(3); buf.set(&v); HookFlow::Continue }));
+        assert_eq!(hook.run(&[]).1, vec![3, 2, 1]);
+
+        // Device command hook & claim ordering: ext_high wins over ext_low and builtin_late
+        let dev = bus.device(&ext_high, "x").unwrap();
+        dev.on_command(&builtin_late, Arc::new(|cmd| { cmd.out.push(1); HookFlow::Stop }));
+        dev.on_command(&ext_low, Arc::new(|cmd| { cmd.out.push(2); HookFlow::Stop }));
+        dev.on_command(&ext_high, Arc::new(|cmd| { cmd.out.push(3); HookFlow::Stop }));
+        assert_eq!(run(&x, 1), Some((vec![3], 0)));
+
+        assert!(dev.claim(&builtin_late, Arc::new(DummyRaw)));
+        assert!(dev.claim(&ext_low, Arc::new(DummyRaw)));
+        assert!(dev.claim(&ext_high, Arc::new(DummyRaw)));
+        assert_eq!(x.claimants().iter().map(|p| p.id).collect::<Vec<_>>(), vec![ext_high.id, ext_low.id, builtin_late.id]);
     }
 }

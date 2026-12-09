@@ -14,4 +14,4 @@ mod loader;
 
 pub use builtin::init as builtin_init;
 pub use host::test::TestBus;
-pub use loader::{bootstrap_launch, load_plugins};
+pub use loader::{bootstrap_launch, load_plugins, LaunchSession};

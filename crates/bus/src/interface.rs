@@ -3,7 +3,7 @@
 //! - state: others set it, the owner reads the latest values whenever it likes
 //! - input: others send one-off async messages to the owner
 //! - event: any plugin with the handle can publish, anyone can subscribe
-//! - hook: single ordered chain (`Flow::Continue` / `Flow::Stop`), with default handlers at the tail
+//! - hook: single ordered chain (`Flow::Continue` / `Flow::Stop`), ordered by plugin priority
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,7 +37,7 @@ impl StateStore {
         let mut entries: Vec<Entry> =
             self.entries.iter().filter(|(p, _, _)| p.id != plugin.id).cloned().collect();
         entries.extend(entry);
-        entries.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.id));
+        entries.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.priority_key()));
         self.entries = entries.into();
     }
 }
@@ -296,7 +296,7 @@ impl Hook {
         let mut guard = self.entries.lock().unwrap();
         let mut entries: Vec<HookEntry> = guard.iter().cloned().collect();
         entries.push((plugin.clone(), handler));
-        entries.sort_by_key(|(p, _)| std::cmp::Reverse(p.id));
+        entries.sort_by_key(|(p, _)| std::cmp::Reverse(p.priority_key()));
         self.count.store(entries.len(), Ordering::Relaxed);
         *guard = entries.into();
     }
