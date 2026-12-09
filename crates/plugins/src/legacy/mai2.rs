@@ -1,10 +1,10 @@
-use std::sync::Mutex;
+use std::time::Duration;
 
 use srs_plugin::abi::HResult;
 use srs_plugin::builtin::{Button, Io4};
-use srs_plugin::{Host, Pass, Result};
+use srs_plugin::games::Maimai;
+use srs_plugin::{Host, Result};
 
-use super::Poller;
 use crate::loader::Library;
 
 type InitFn = unsafe extern "C" fn() -> HResult;
@@ -23,8 +23,8 @@ const BUTTONS: [&str; 9] = [
 ];
 
 /// Buttons of one mask, from bit 0 up.
-fn buttons(io4: &Io4, names: &[String]) -> Result<Vec<Button>> {
-    names.iter().map(|name| io4.button(name)).collect()
+fn buttons(maimai: &Maimai, names: &[String]) -> Result<Vec<Button>> {
+    names.iter().map(|name| maimai.button(name)).collect()
 }
 
 fn set_buttons(buttons: &[Button], mask: u16) {
@@ -43,8 +43,9 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
         return Ok(false);
     };
     let io4: Io4 = host.plugin("builtin").import()?;
-    let op = buttons(&io4, &["test".into(), "service".into()])?;
-    let players = ["p1", "p2"].map(|p| buttons(&io4, &BUTTONS.map(|b| format!("{p}_{b}"))));
+    let maimai: Maimai = host.plugin("maimai").import()?;
+    let op = [io4.test()?, io4.service()?];
+    let players = ["p1", "p2"].map(|p| buttons(&maimai, &BUTTONS.map(|b| format!("{p}_{b}"))));
     let [p1, p2] = players;
     let (p1, p2) = (p1?, p2?);
 
@@ -58,43 +59,44 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
 
     let get_op = sym!("get_opbtns", OpButtonsFn);
     let get_game = sym!("get_gamebtns", GameButtonsFn);
-    let poller = Poller::new(move || unsafe {
-        let (mut op, mut p1, mut p2) = (0u8, 0u16, 0u16);
-        if poll() < 0 {
-            return None;
-        }
-        if let Some(f) = get_op {
-            f(&mut op);
-        }
-        if let Some(f) = get_game {
-            f(&mut p1, &mut p2);
-        }
-        Some((op, p1, p2))
-    });
-    let last = Mutex::new((0, 0, 0));
-    host.device("io4")?.on_request("poll", move |_| {
-        if let Some(Some(now @ (now_op, now_p1, now_p2))) = poller.next() {
-            // mai2io reports each coin for exactly one poll.
-            if now_op & OPBTN_COIN != 0 {
-                let _ = io4.insert_coin(0, 1);
+    std::thread::Builder::new()
+        .name("legacy-mai2-poll".into())
+        .spawn(move || {
+            let mut last = (0u8, 0u16, 0u16);
+            loop {
+                unsafe {
+                    if poll() >= 0 {
+                        let (mut now_op, mut now_p1, mut now_p2) = (0u8, 0u16, 0u16);
+                        if let Some(f) = get_op {
+                            f(&mut now_op);
+                        }
+                        if let Some(f) = get_game {
+                            f(&mut now_p1, &mut now_p2);
+                        }
+                        // mai2io reports each coin for exactly one poll.
+                        if now_op & OPBTN_COIN != 0 {
+                            let _ = io4.insert_coin(0, 1);
+                        }
+                        let now = (now_op & (OPBTN_TEST | OPBTN_SERVICE), now_p1, now_p2);
+                        if last != now {
+                            last = now;
+                            let (test, service) =
+                                (now_op & OPBTN_TEST != 0, now_op & OPBTN_SERVICE != 0);
+                            set_buttons(&op, test as u16 | (service as u16) << 1);
+                            set_buttons(&p1, now_p1);
+                            set_buttons(&p2, now_p2);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
-            let mut last = last.lock().unwrap();
-            if *last != now {
-                *last = now;
-                let (test, service) = (now_op & OPBTN_TEST != 0, now_op & OPBTN_SERVICE != 0);
-                set_buttons(&op, test as u16 | (service as u16) << 1);
-                set_buttons(&p1, now_p1);
-                set_buttons(&p2, now_p2);
-            }
-        }
-        Pass
-    })?;
+        })?;
 
     let leds_ok = sym!("led_init", InitFn).is_none_or(|f| unsafe { f() } >= 0);
     let leds = [
-        ("fet_updated", sym!("led_set_fet_output", LedFn)),
-        ("dc_updated", sym!("led_dc_update", LedFn)),
-        ("gs_updated", sym!("led_gs_update", LedFn)),
+        ("led15070.fet.updated", sym!("led_set_fet_output", LedFn)),
+        ("led15070.dc.updated", sym!("led_dc_update", LedFn)),
+        ("led15070.gs.updated", sym!("led_gs_update", LedFn)),
     ];
     if leds_ok && leds.iter().any(|(_, f)| f.is_some()) {
         if let Ok(boards) = host.plugin("builtin").interface("led15070") {
@@ -114,7 +116,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
         })?;
     }
     if let Some(f) = sym!("led_billboard_set", LedFn) {
-        io4.interface.subscribe("unique_changed", move |data| {
+        io4.interface.subscribe("io4.unique.changed", move |data| {
             let &[_, _, r1, r2, g1, g2, b1, b2, ..] = data else {
                 return;
             };

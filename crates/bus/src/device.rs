@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use windows_sys::core::HRESULT;
@@ -7,11 +6,31 @@ use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
 use winhook::dprintf;
 use winhook::log::log_commands;
 
-use crate::command::{Command, CommandFn};
+use crate::command::{Chain, Command, CommandFn};
+use crate::interface::{Event, HookFlow};
 use crate::plugin::Plugin;
 
-/// Names a device gives to its opcodes. Others are called `0x<opcode>`.
+/// Names a device gives to its opcodes, used for readable command logging.
 pub type CommandNames = &'static [(u32, &'static str)];
+
+/// Which hook point on a `Device` a handler attaches to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceHook {
+    /// Pre-execution command handler chain (`Flow::Stop` handles the command; `Flow::Continue`
+    /// falls through to the next handler / default).
+    Command,
+    /// Post-execution reply hook chain (mutates `cmd.out`/`cmd.status`/`cmd.reply` after the
+    /// command handler finishes, without bypassing builtin logic, simple `State`, or `Event`s).
+    Reply,
+}
+
+/// What a device's command parser talks to: either a local `Device` (in unit tests) or an IPC
+/// proxy to `srs.exe`.
+pub trait Endpoint: Send + Sync {
+    /// Returns `true` if a plugin handled `opcode`, `false` if unimplemented.
+    fn dispatch(&self, opcode: u32, cmd: &mut Command) -> bool;
+    fn raw(&self) -> Option<Arc<dyn RawDevice>>;
+}
 
 /// Replaces a whole device, including its command parser.
 pub trait RawDevice: Send + Sync {
@@ -32,12 +51,17 @@ pub trait RawDevice: Send + Sync {
     }
 }
 
-/// Handlers of a kind of device. Units of the same kind share them.
+/// Device-level hooks (`command`, `reply`) and broadcast (`device.<kind>.command`) shared by all
+/// units of a device kind.
 pub(crate) struct Kind {
     pub name: String,
     names: CommandNames,
-    /// Per opcode, in load order.
-    handlers: RwLock<BTreeMap<u32, Vec<(Arc<Plugin>, CommandFn)>>>,
+    /// `command` hook chain: plugin handlers first (last-loaded first), then default handlers.
+    command_hooks: RwLock<Chain>,
+    /// `reply` hook chain: post-execution reply modifiers.
+    reply_hooks: RwLock<Chain>,
+    /// Broadcasts `device.<kind>.command` snapshots when at least one plugin subscribes.
+    command_event: Arc<Event>,
 }
 
 impl Kind {
@@ -45,14 +69,9 @@ impl Kind {
         Self {
             name: name.to_string(),
             names,
-            handlers: RwLock::default(),
-        }
-    }
-
-    fn opcode(&self, command: &str) -> Option<u32> {
-        match command.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => self.names.iter().find(|(_, name)| *name == command).map(|(op, _)| *op),
+            command_hooks: RwLock::new(Arc::from(Vec::new())),
+            reply_hooks: RwLock::new(Arc::from(Vec::new())),
+            command_event: Arc::new(Event::default()),
         }
     }
 
@@ -63,28 +82,42 @@ impl Kind {
         }
     }
 
-    /// False if there is no such command.
-    pub fn add_handler(&self, plugin: &Arc<Plugin>, command: &str, handler: CommandFn) -> bool {
-        let Some(opcode) = self.opcode(command) else {
-            return false;
+    pub fn attach_hook(
+        &self,
+        which: DeviceHook,
+        plugin: &Arc<Plugin>,
+        is_default: bool,
+        handler: CommandFn,
+    ) {
+        let slot = match which {
+            DeviceHook::Command => &self.command_hooks,
+            DeviceHook::Reply => &self.reply_hooks,
         };
-        let mut handlers = self.handlers.write().unwrap();
-        let chain = handlers.entry(opcode).or_default();
-        chain.push((plugin.clone(), handler));
-        chain.sort_by_key(|(plugin, _)| plugin.id);
-        true
+        let mut handlers = slot.write().unwrap();
+        let mut list = handlers.to_vec();
+        list.push((plugin.clone(), is_default, handler));
+        // Non-default handlers first, then default; within each group last-loaded (highest id) first.
+        list.sort_by_key(|(p, def, _)| (*def, std::cmp::Reverse(p.id)));
+        *handlers = list.into();
     }
 
-    /// Who handles which command, the plugin that is asked first in front.
-    pub fn chains(&self) -> Vec<(String, Vec<Arc<Plugin>>)> {
-        let handlers = self.handlers.read().unwrap();
-        let chains = handlers.iter().map(|(opcode, chain)| {
-            let alive = chain.iter().rev().map(|(p, _)| p.clone()).filter(|p| p.alive());
-            let mut plugins: Vec<_> = alive.collect();
-            plugins.dedup_by_key(|p| p.id);
-            (self.command_name(*opcode), plugins)
-        });
-        chains.collect()
+    pub fn command_event(&self) -> Arc<Event> {
+        self.command_event.clone()
+    }
+
+    pub fn hooks_chain(&self, which: DeviceHook) -> Vec<(Arc<Plugin>, bool)> {
+        let slot = match which {
+            DeviceHook::Command => &self.command_hooks,
+            DeviceHook::Reply => &self.reply_hooks,
+        };
+        let handlers = slot.read().unwrap();
+        let mut plugins: Vec<_> = handlers
+            .iter()
+            .filter(|(p, _, _)| p.alive())
+            .map(|(p, def, _)| (p.clone(), *def))
+            .collect();
+        plugins.dedup_by_key(|(p, def)| (p.id, *def));
+        plugins
     }
 }
 
@@ -125,37 +158,79 @@ impl Device {
         claims.iter().rev().map(|(p, _)| p.clone()).filter(|p| p.alive()).collect()
     }
 
-    /// Asks the plugins that handle `opcode`, the one loaded last first, until one does not
-    /// pass. `None` if nobody is left.
-    pub fn dispatch(&self, opcode: u32, cmd: &mut Command) -> Option<HRESULT> {
-        cmd.unit = self.unit;
+    /// Runs the `command` hook chain (stopping on `HookFlow::Stop`), then the `reply` hook chain
+    /// if handled, and finally broadcasts `device.<kind>.command` if subscribed.
+    pub fn dispatch(&self, opcode: u32, cmd: &mut Command) -> bool {
         // No lock is held while plugins run.
-        let chain: Vec<_> = {
-            let handlers = self.kind.handlers.read().unwrap();
-            let chain = handlers.get(&opcode).into_iter().flatten().rev();
-            chain.filter(|(plugin, _)| plugin.alive()).map(|(_, f)| f.clone()).collect()
-        };
-        let (status, reply) = (cmd.status, cmd.reply);
-        let result = chain.iter().find_map(|handler| {
-            let hr = handler(cmd);
-            if hr != S_FALSE {
-                cmd.out.truncate(cmd.out_cap);
-                return Some(hr);
+        let chain = self.kind.command_hooks.read().unwrap().clone();
+        let preset_status = cmd.status;
+        let preset_reply = cmd.reply;
+        cmd.opcode = opcode;
+        cmd.unit = self.unit;
+        cmd.handled = false;
+
+        for (plugin, _, handler) in chain.iter() {
+            if !plugin.alive() {
+                continue;
             }
             cmd.out.clear();
-            cmd.status = status;
-            cmd.reply = reply;
-            None
-        });
-        if log_commands() {
-            let (name, unit, data) = (self.kind.command_name(opcode), cmd.unit, cmd.data);
-            match result {
-                Some(hr) => {
-                    dprintf!("{name}[{unit}] {data:02x?} -> 0x{hr:08x} {:02x?}\n", cmd.out)
-                }
-                None => dprintf!("{name}[{unit}] {data:02x?} -> nobody handles it\n"),
+            cmd.status = preset_status;
+            cmd.reply = preset_reply;
+            if handler(cmd) == HookFlow::Stop {
+                cmd.handled = true;
+                break;
             }
         }
-        result
+
+        if cmd.handled {
+            cmd.out.truncate(cmd.out_cap);
+            let replies = self.kind.reply_hooks.read().unwrap().clone();
+            if !replies.is_empty() {
+                for (plugin, _, handler) in replies.iter() {
+                    if !plugin.alive() {
+                        continue;
+                    }
+                    if handler(cmd) == HookFlow::Stop {
+                        break;
+                    }
+                }
+                cmd.out.truncate(cmd.out_cap);
+            }
+        } else {
+            cmd.out.clear();
+        }
+
+        if self.kind.command_event.has_subscribers() {
+            let req_len = cmd.data.len().min(u16::MAX as usize);
+            let mut payload = Vec::with_capacity(15 + req_len + cmd.out.len());
+            payload.extend_from_slice(&cmd.opcode.to_le_bytes());
+            payload.extend_from_slice(&cmd.unit.to_le_bytes());
+            payload.extend_from_slice(&cmd.status.to_le_bytes());
+            payload.push(cmd.handled as u8);
+            payload.extend_from_slice(&(req_len as u16).to_le_bytes());
+            payload.extend_from_slice(&cmd.data[..req_len]);
+            payload.extend_from_slice(&cmd.out);
+            self.kind.command_event.publish(&payload);
+        }
+
+        if log_commands() {
+            let (name, unit, data) = (self.kind.command_name(opcode), cmd.unit, cmd.data);
+            if cmd.handled {
+                dprintf!("{name}[{unit}] {data:02x?} -> status={} {:02x?}\n", cmd.status, cmd.out);
+            } else {
+                dprintf!("{name}[{unit}] {data:02x?} -> nobody handles it\n");
+            }
+        }
+        cmd.handled
+    }
+}
+
+impl Endpoint for Device {
+    fn dispatch(&self, opcode: u32, cmd: &mut Command) -> bool {
+        Device::dispatch(self, opcode, cmd)
+    }
+
+    fn raw(&self) -> Option<Arc<dyn RawDevice>> {
+        Device::raw(self)
     }
 }

@@ -1,18 +1,23 @@
-//! Interfaces of the `builtin` plugin. See `docs/plugins.md` for payloads.
+//! Interfaces and wire types of the `builtin` services (`nfc`, `io4`, `vfd`).
+
+use std::ops::Deref;
 
 use crate::{Import, Interface, Result, State};
+
+/// Wire type byte for ISO 14443-A / MIFARE cards (matching SEGA `kDETECT_CARDTYPE_14443A`).
+pub const CARD_TYPE_MIFARE: u8 = 0x10;
+/// Wire type byte for FeliCa cards (matching SEGA `kDETECT_CARDTYPE_FELICA`).
+pub const CARD_TYPE_FELICA: u8 = 0x20;
 
 /// A card lying on the reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Card {
-    Aime {
-        luid: [u8; 10],
-        uid: Option<[u8; 4]>,
-    },
-    /// MIFARE card given by the contents of blocks 1 and 2 (needed for Banapassport).
+    /// ISO 14443-A / MIFARE Classic card with optional UID (0..=7 bytes) and full Sector 0
+    /// (blocks 0..=3, 64 bytes).
     Mifare {
-        blocks: [u8; 32],
-        uid: Option<[u8; 4]>,
+        uid: [u8; 7],
+        uid_len: u8,
+        sector0: [u8; 64],
     },
     Felica {
         idm: [u8; 8],
@@ -21,26 +26,88 @@ pub enum Card {
 }
 
 impl Card {
+    /// Helper for an Aime card: builds a MIFARE card with the 10-byte BCD access code placed in
+    /// block 2 (`sector0[38..48]`).
     pub fn aime(luid: [u8; 10]) -> Self {
-        Card::Aime { luid, uid: None }
+        Self::aime_with_uid(luid, &[])
+    }
+
+    /// Helper for an Aime card with an explicit UID (4 or 7 bytes; empty for default).
+    pub fn aime_with_uid(luid: [u8; 10], uid: &[u8]) -> Self {
+        let mut sector0 = [0u8; 64];
+        sector0[38..48].copy_from_slice(&luid);
+        Self::mifare(uid, sector0)
+    }
+
+    /// ISO 14443-A / MIFARE card with full 64-byte Sector 0 (blocks 0..=3).
+    pub fn mifare(uid: &[u8], sector0: [u8; 64]) -> Self {
+        let mut buf = [0u8; 7];
+        let len = uid.len().min(7);
+        buf[..len].copy_from_slice(&uid[..len]);
+        Card::Mifare {
+            uid: buf,
+            uid_len: len as u8,
+            sector0,
+        }
+    }
+
+    /// MIFARE card constructed from blocks 1 and 2 (32 bytes, e.g. Banapassport).
+    pub fn mifare_blocks(uid: &[u8], blocks12: [u8; 32]) -> Self {
+        let mut sector0 = [0u8; 64];
+        sector0[16..48].copy_from_slice(&blocks12);
+        Self::mifare(uid, sector0)
+    }
+
+    pub fn felica(idm: [u8; 8], pmm: Option<[u8; 8]>) -> Self {
+        Card::Felica { idm, pmm }
+    }
+
+    /// Explicit UID bytes of a MIFARE card, if provided.
+    pub fn uid(&self) -> Option<&[u8]> {
+        match self {
+            Card::Mifare { uid, uid_len, .. } if *uid_len > 0 => Some(&uid[..*uid_len as usize]),
+            _ => None,
+        }
+    }
+
+    /// Builds the SEGA `0x42 CARD_DETECT` entry bytes (after the leading count byte).
+    pub fn to_detect_payload(&self, default_uid: &[u8], default_pmm: &[u8; 8]) -> Vec<u8> {
+        match self {
+            Card::Mifare { uid, uid_len, .. } => {
+                let uid = if *uid_len > 0 { &uid[..*uid_len as usize] } else { default_uid };
+                let mut out = Vec::with_capacity(2 + uid.len());
+                out.push(CARD_TYPE_MIFARE);
+                out.push(uid.len() as u8);
+                out.extend_from_slice(uid);
+                out
+            }
+            Card::Felica { idm, pmm } => {
+                let pmm = pmm.as_ref().unwrap_or(default_pmm);
+                let mut out = Vec::with_capacity(18);
+                out.push(CARD_TYPE_FELICA);
+                out.push(16);
+                out.extend_from_slice(idm);
+                out.extend_from_slice(pmm);
+                out
+            }
+        }
     }
 
     pub fn to_bytes(self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
-            Card::Aime { luid, uid } => {
-                out.push(1);
-                out.extend(luid);
-                out.extend(uid.into_iter().flatten());
-            }
-            Card::Mifare { blocks, uid } => {
-                out.push(2);
-                out.extend(blocks);
-                out.extend(uid.into_iter().flatten());
+            Card::Mifare { uid, uid_len, sector0 } => {
+                let len = (uid_len as usize).min(7);
+                out.reserve(2 + len + 64);
+                out.push(CARD_TYPE_MIFARE);
+                out.push(len as u8);
+                out.extend_from_slice(&uid[..len]);
+                out.extend_from_slice(&sector0);
             }
             Card::Felica { idm, pmm } => {
-                out.push(3);
-                out.extend(idm);
+                out.reserve(1 + 8 + if pmm.is_some() { 8 } else { 0 });
+                out.push(CARD_TYPE_FELICA);
+                out.extend_from_slice(&idm);
                 out.extend(pmm.into_iter().flatten());
             }
         }
@@ -48,31 +115,155 @@ impl Card {
     }
 
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
-        /// Splits `rest` into a required part and an all-or-nothing optional part.
-        fn parts<const N: usize, const M: usize>(
-            rest: &[u8],
-        ) -> Option<([u8; N], Option<[u8; M]>)> {
-            let head = rest.get(..N)?.try_into().ok()?;
-            match &rest[N..] {
-                [] => Some((head, None)),
-                tail => Some((head, Some(tail.try_into().ok()?))),
-            }
-        }
-        let (kind, rest) = data.split_first()?;
+        let (&kind, rest) = data.split_first()?;
         match kind {
-            1 => parts(rest).map(|(luid, uid)| Card::Aime { luid, uid }),
-            2 => parts(rest).map(|(blocks, uid)| Card::Mifare { blocks, uid }),
-            3 => parts(rest).map(|(idm, pmm)| Card::Felica { idm, pmm }),
+            CARD_TYPE_MIFARE => {
+                let (&uid_len, rest) = rest.split_first()?;
+                let len = uid_len as usize;
+                if len > 7 || rest.len() != len + 64 {
+                    return None;
+                }
+                let mut uid = [0u8; 7];
+                uid[..len].copy_from_slice(&rest[..len]);
+                let sector0: [u8; 64] = rest[len..].try_into().ok()?;
+                Some(Card::Mifare { uid, uid_len, sector0 })
+            }
+            CARD_TYPE_FELICA => {
+                let idm: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+                let pmm = match &rest[8..] {
+                    [] => None,
+                    tail => Some(tail.try_into().ok()?),
+                };
+                Some(Card::Felica { idm, pmm })
+            }
             _ => None,
         }
     }
 }
 
-/// The card reader.
+/// A card reported by `nfc` along with the plugin ID that supplied it (`0` = `builtin`)
+/// and the monotonic state revision (`rev`) returned by `set_card`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardEvent {
+    pub source: u32,
+    pub rev: u64,
+    pub card: Card,
+}
+
+impl CardEvent {
+    pub fn to_bytes(self) -> Vec<u8> {
+        let card = self.card.to_bytes();
+        let mut out = Vec::with_capacity(12 + card.len());
+        out.extend_from_slice(&self.source.to_le_bytes());
+        out.extend_from_slice(&self.rev.to_le_bytes());
+        out.extend_from_slice(&card);
+        out
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        let source = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?);
+        let rev = u64::from_le_bytes(data.get(4..12)?.try_into().ok()?);
+        let card = Card::from_bytes(data.get(12..)?)?;
+        Some(Self { source, rev, card })
+    }
+}
+
+/// Wire payload returned by a `nfc` `detect` hook handler (`Handled`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectResult {
+    pub source: u32,
+    pub rev: u64,
+    /// Exact SEGA `0x42` entry bytes (after the count byte).
+    pub detect_payload: Vec<u8>,
+    /// Optional card metadata used to emit `card_read` / `card_detected` events.
+    pub card: Option<Card>,
+}
+
+impl DetectResult {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let card_bytes = self.card.map(Card::to_bytes).unwrap_or_default();
+        let mut out = Vec::with_capacity(14 + self.detect_payload.len() + card_bytes.len());
+        out.extend_from_slice(&self.source.to_le_bytes());
+        out.extend_from_slice(&self.rev.to_le_bytes());
+        out.extend_from_slice(&(self.detect_payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.detect_payload);
+        out.extend_from_slice(&card_bytes);
+        out
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        let source = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?);
+        let rev = u64::from_le_bytes(data.get(4..12)?.try_into().ok()?);
+        let plen = u16::from_le_bytes(data.get(12..14)?.try_into().ok()?) as usize;
+        let detect_payload = data.get(14..14 + plen)?.to_vec();
+        let tail = data.get(14 + plen..)?;
+        let card = if tail.is_empty() { None } else { Some(Card::from_bytes(tail)?) };
+        Some(Self { source, rev, detect_payload, card })
+    }
+}
+
+/// Wire request passed into `nfc` `transact` hook handlers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactReq<'a> {
+    pub opcode: u32,
+    pub data: &'a [u8],
+}
+
+impl<'a> TransactReq<'a> {
+    pub fn encode(opcode: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + data.len());
+        out.extend_from_slice(&opcode.to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> Option<Self> {
+        let opcode = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+        Some(Self { opcode, data: &bytes[4..] })
+    }
+}
+
+/// Wire response returned by `nfc` `transact` pipeline handlers (`Handled`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactResp {
+    pub status: u32,
+    pub data: Vec<u8>,
+}
+
+impl TransactResp {
+    pub fn ok(data: impl Into<Vec<u8>>) -> Self {
+        Self { status: 0, data: data.into() }
+    }
+
+    pub fn err(status: u32) -> Self {
+        Self { status, data: Vec::new() }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + self.data.len());
+        out.extend_from_slice(&self.status.to_le_bytes());
+        out.extend_from_slice(&self.data);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let status = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+        Some(Self { status, data: bytes[4..].to_vec() })
+    }
+}
+
+/// The card reader service (`"nfc"`).
 #[derive(Clone, Copy)]
 pub struct Nfc {
     pub interface: Interface,
     card: State,
+}
+
+impl Deref for Nfc {
+    type Target = Interface;
+    fn deref(&self) -> &Interface {
+        &self.interface
+    }
 }
 
 impl Import for Nfc {
@@ -84,37 +275,77 @@ impl Import for Nfc {
 }
 
 impl Nfc {
-    /// Puts a card on the reader until the next call. `None` takes it away.
-    pub fn set_card(&self, card: Option<Card>) {
+    /// Puts a card on the reader until changed or released. Returns the monotonic state revision
+    /// (> 0) for `Some`, or `0` after releasing for `None`.
+    pub fn set_card(&self, card: Option<Card>) -> u64 {
         match card {
             Some(card) => self.card.set(&card.to_bytes()),
-            None => self.card.clear(),
+            None => {
+                self.card.release();
+                0
+            }
         }
     }
 
+    /// Withdraws this plugin's card from the reader.
+    pub fn release_card(&self) {
+        self.card.release();
+    }
+
+
+    /// Fired on `START_POLLING` (`true`) and `STOP_POLLING` (`false`).
+    pub fn on_polling_changed(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
+        self.interface.subscribe("nfc.polling.changed", move |data| {
+            if let &[on] = data {
+                f(on != 0);
+            }
+        })
+    }
+
+    /// Fired every time `CARD_DETECT` hands a card to the game.
+    pub fn on_card_read(&self, f: impl Fn(CardEvent) + Send + Sync + 'static) -> Result<()> {
+        self.interface.subscribe("nfc.card.read", move |data| {
+            if let Some(ev) = CardEvent::from_bytes(data) {
+                f(ev);
+            }
+        })
+    }
+
+    /// Edge-triggered: fired when the game first sees a card or a different card.
+    pub fn on_card_detected(&self, f: impl Fn(CardEvent) + Send + Sync + 'static) -> Result<()> {
+        self.interface.subscribe("nfc.card.detected", move |data| {
+            if let Some(ev) = CardEvent::from_bytes(data) {
+                f(ev);
+            }
+        })
+    }
+
+    /// Edge-triggered: fired when the card disappears from `CARD_DETECT`.
+    pub fn on_card_removed(&self, f: impl Fn() + Send + Sync + 'static) -> Result<()> {
+        self.interface.subscribe("nfc.card.removed", move |_| f())
+    }
+
     pub fn on_led_changed(&self, f: impl Fn(u8, u8, u8) + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("led_changed", move |data| {
+        self.interface.subscribe("nfc.led.changed", move |data| {
             if let &[r, g, b] = data {
                 f(r, g, b)
             }
         })
     }
-
-    /// The game noticed a card (`Some`) or its absence.
-    pub fn on_card_changed(
-        &self,
-        f: impl Fn(Option<Card>) + Send + Sync + Clone + 'static,
-    ) -> Result<()> {
-        let removed = f.clone();
-        self.interface.subscribe("card_removed", move |_| removed(None))?;
-        self.interface.subscribe("card_detected", move |data| f(Card::from_bytes(data)))
-    }
 }
 
-/// Buttons, levers and coins.
+/// Raw IO4 I/O control board channels. Game-specific controls live in game plugins (e.g.
+/// `maimai`, `ongeki`, `chunithm`).
 #[derive(Clone, Copy)]
 pub struct Io4 {
     pub interface: Interface,
+}
+
+impl Deref for Io4 {
+    type Target = Interface;
+    fn deref(&self) -> &Interface {
+        &self.interface
+    }
 }
 
 impl Import for Io4 {
@@ -125,33 +356,57 @@ impl Import for Io4 {
 }
 
 #[derive(Clone, Copy)]
-pub struct Button(State);
+pub struct Button(pub State);
 
 impl Button {
     pub fn set(&self, pressed: bool) {
-        self.0.set(&[pressed as u8])
+        self.0.set(&[pressed as u8]);
+    }
+
+    pub fn release(&self) {
+        self.0.release();
     }
 }
 
 #[derive(Clone, Copy)]
-pub struct Axis(State);
+pub struct Adc(pub State);
 
-impl Axis {
-    /// From `i16::MIN` (left) to `i16::MAX` (right).
-    pub fn set(&self, position: i16) {
-        self.0.set(&position.to_le_bytes())
+impl Adc {
+    /// Raw 16-bit unsigned ADC / spinner value.
+    pub fn set(&self, value: u16) {
+        self.0.set(&value.to_le_bytes());
+    }
+
+    /// Withdraws this plugin's value so lower-priority plugins or defaults take over.
+    pub fn release(&self) {
+        self.0.release();
     }
 }
 
 impl Io4 {
-    /// A button of the current game, e.g. `p1_button1`. Fails if the game has no such button.
-    pub fn button(&self, name: &str) -> Result<Button> {
-        self.interface.state(&format!("button.{name}")).map(Button)
+    /// One switch bit: `group` in `0..=1`, `bit` in `0..=15`.
+    pub fn switch(&self, group: usize, bit: u8) -> Result<Button> {
+        self.interface.state(&format!("switch.{group}.{bit}")).map(Button)
     }
 
-    /// A lever of the current game, e.g. `lever`.
-    pub fn axis(&self, name: &str) -> Result<Axis> {
-        self.interface.state(&format!("axis.{name}")).map(Axis)
+    /// Cabinet TEST switch (`switch.0.9`).
+    pub fn test(&self) -> Result<Button> {
+        self.interface.state("test").map(Button)
+    }
+
+    /// Cabinet SERVICE switch (`switch.0.6`).
+    pub fn service(&self) -> Result<Button> {
+        self.interface.state("service").map(Button)
+    }
+
+    /// Raw 16-bit ADC channel `0..=7`.
+    pub fn adc(&self, channel: usize) -> Result<Adc> {
+        self.interface.state(&format!("adc.{channel}")).map(Adc)
+    }
+
+    /// Raw 16-bit spinner channel `0..=3`.
+    pub fn spinner(&self, channel: usize) -> Result<Adc> {
+        self.interface.state(&format!("spinner.{channel}")).map(Adc)
     }
 
     pub fn insert_coin(&self, chute: u8, count: u16) -> Result<()> {
@@ -159,15 +414,80 @@ impl Io4 {
         self.interface.send("coin", &[chute, a, b])
     }
 
-    /// The board's two groups of switches as bits, 1 = pressed. For games without named
-    /// buttons.
+    /// The board's two groups of switches as bits, 1 = pressed (merged by bitwise OR).
     pub fn set_switches(&self, groups: [u16; 2]) -> Result<()> {
         let bytes: Vec<u8> = groups.into_iter().flat_map(u16::to_le_bytes).collect();
-        self.interface.state("switches").map(|state| state.set(&bytes))
+        self.interface.state("switches").map(|state| {
+            state.set(&bytes);
+        })
+    }
+
+    /// Declares which switch bits are active-low on this cabinet (merged by bitwise OR).
+    pub fn set_active_low(&self, masks: [u16; 2]) -> Result<()> {
+        let bytes: Vec<u8> = masks.into_iter().flat_map(u16::to_le_bytes).collect();
+        self.interface.state("active_low").map(|state| {
+            state.set(&bytes);
+        })
     }
 
     pub fn on_gpio_changed(&self, f: impl Fn(&[u8]) + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("gpio_changed", f)
+        self.interface.subscribe("io4.gpio.changed", f)
+    }
+
+    pub fn on_button_changed(&self, f: impl Fn([u16; 2]) + Send + Sync + 'static) -> Result<()> {
+        self.interface.subscribe("io4.button.changed", move |data| {
+            if let &[a, b, c, d] = data {
+                f([u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])]);
+            }
+        })
+    }
+
+    pub fn on_coin_inserted(&self, f: impl Fn(u8, u16, u16) + Send + Sync + 'static) -> Result<()> {
+        self.interface.subscribe("io4.coin.inserted", move |data| {
+            if let &[chute, a, b, c, d] = data {
+                f(chute, u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+            }
+        })
+    }
+}
+
+/// 64-byte IO4 IN poll report flowing through the `"io4"` service's `"poll"` hook.
+///
+/// Layout matches the SEGA IO4 HID IN report byte-for-byte so handlers can read or mutate
+/// fields on the stack with zero allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Io4Frame(pub [u8; 64]);
+
+impl Io4Frame {
+    pub fn from_slice(data: &[u8]) -> Option<Self> {
+        let bytes: [u8; 64] = data.try_into().ok()?;
+        Some(Self(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 64] {
+        &self.0
+    }
+
+    pub fn adc(&self, channel: usize) -> u16 {
+        let off = 1 + channel * 2;
+        u16::from_le_bytes([self.0[off], self.0[off + 1]])
+    }
+
+    pub fn set_adc(&mut self, channel: usize, value: u16) {
+        let off = 1 + channel * 2;
+        self.0[off..off + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn switches(&self) -> [u16; 2] {
+        [
+            u16::from_le_bytes([self.0[29], self.0[30]]),
+            u16::from_le_bytes([self.0[31], self.0[32]]),
+        ]
+    }
+
+    pub fn set_switches(&mut self, groups: [u16; 2]) {
+        self.0[29..31].copy_from_slice(&groups[0].to_le_bytes());
+        self.0[31..33].copy_from_slice(&groups[1].to_le_bytes());
     }
 }
 
@@ -214,18 +534,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn card_encoding_roundtrips_and_rejects_bad_lengths() {
+    fn card_and_event_encoding_roundtrip_and_reject_bad_lengths() {
         let cards = [
             Card::aime([7; 10]),
-            Card::Aime { luid: [7; 10], uid: Some([1, 2, 3, 4]) },
-            Card::Mifare { blocks: [9; 32], uid: None },
-            Card::Felica { idm: [3; 8], pmm: Some([4; 8]) },
+            Card::aime_with_uid([7; 10], &[1, 2, 3, 4]),
+            Card::mifare(&[1, 2, 3, 4, 5, 6, 7], [9; 64]),
+            Card::mifare_blocks(&[4, 3, 2, 1], [5; 32]),
+            Card::felica([3; 8], None),
+            Card::felica([3; 8], Some([4; 8])),
         ];
         for card in cards {
             assert_eq!(Card::from_bytes(&card.to_bytes()), Some(card));
+            let ev = CardEvent { source: 2, rev: 42, card };
+            assert_eq!(CardEvent::from_bytes(&ev.to_bytes()), Some(ev));
+            let dr = DetectResult {
+                source: 3,
+                rev: 7,
+                detect_payload: card.to_detect_payload(&[1, 2, 3, 4], &[0xAA; 8]),
+                card: Some(card),
+            };
+            assert_eq!(DetectResult::from_bytes(&dr.to_bytes()), Some(dr));
         }
-        assert_eq!(Card::from_bytes(&[1, 0, 0]), None);
-        assert_eq!(Card::from_bytes(&[3; 12]), None);
-        assert_eq!(Card::from_bytes(&[9; 11]), None);
+        assert_eq!(Card::from_bytes(&[CARD_TYPE_MIFARE, 8, 0, 0]), None);
+        assert_eq!(Card::from_bytes(&[CARD_TYPE_MIFARE, 0, 1, 2]), None);
+        assert_eq!(Card::from_bytes(&[CARD_TYPE_FELICA; 12]), None);
+        assert_eq!(Card::from_bytes(&[0x99; 11]), None);
+        assert_eq!(CardEvent::from_bytes(&[0; 11]), None);
+
+        let req_bytes = TransactReq::encode(0x52, &[1, 2, 3]);
+        let req = TransactReq::decode(&req_bytes).unwrap();
+        assert_eq!(req.opcode, 0x52);
+        assert_eq!(req.data, &[1, 2, 3]);
+
+        let resp = TransactResp::ok(vec![9, 8, 7]);
+        assert_eq!(TransactResp::from_bytes(&resp.to_bytes()), Some(resp));
     }
 }

@@ -6,15 +6,27 @@ use std::ffi::{c_char, c_void};
 
 pub type HResult = i32;
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 3;
 
 pub const S_OK: HResult = 0;
 pub const S_FALSE: HResult = 1;
 pub const E_FAIL: HResult = 0x8000_4005_u32 as i32;
 pub const E_NOTIMPL: HResult = 0x8000_4001_u32 as i32;
 
-/// Everything the host hands out (host, interface, export, state, event, device) starts like
-/// this. They stay valid for the life of the process and may be used from any thread.
+/// Hook handler return codes (`Flow::Continue` / `Flow::Stop`).
+pub const HOOK_CONTINUE: i32 = 0;
+pub const HOOK_STOP: i32 = 1;
+
+/// Device hook kinds for `device_hook`.
+pub const DEV_HOOK_COMMAND: u8 = 0;
+pub const DEV_HOOK_REPLY: u8 = 1;
+
+/// Bitflags returned by `hook_run` / `hook_call_provider`.
+pub const HOOK_OUT_STOPPED: i32 = 1;
+pub const HOOK_OUT_MODIFIED: i32 = 2;
+
+/// Everything the host hands out (host, interface, export, state, event, pipeline, device) starts
+/// like this. They stay valid for the life of the process and may be used from any thread.
 #[repr(C)]
 pub struct Handle {
     pub api: *const Api,
@@ -23,14 +35,16 @@ pub struct Handle {
 #[repr(C)]
 pub struct CCommand {
     pub struct_size: u32,
+    pub opcode: u32,
     pub unit: u32,
+    pub status: u32,
+    pub reply: u32,
+    pub handled: u32,
     pub data: *const u8,
     pub len: usize,
     pub out: *mut u8,
     pub out_cap: usize,
     pub out_len: usize,
-    pub status: u32,
-    pub reply: u32,
 }
 
 #[repr(C)]
@@ -56,7 +70,33 @@ pub struct CRawDevice {
 }
 
 pub type DataFn = unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
-pub type CommandFn = unsafe extern "C" fn(ctx: *mut c_void, cmd: *mut CCommand) -> HResult;
+pub type SourcedDataFn =
+    unsafe extern "C" fn(ctx: *mut c_void, sender: u32, data: *const u8, len: usize);
+pub type SourceDataFn =
+    unsafe extern "C" fn(ctx: *mut c_void, source: u32, rev: u64, data: *const u8, len: usize);
+pub type MapStateFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    data: *const u8,
+    len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32;
+pub type CommandFn = unsafe extern "C" fn(ctx: *mut c_void, cmd: *mut CCommand) -> i32;
+
+/// Caller-owned sink callback for returning arbitrary-length byte buffers across DLL boundaries
+/// without sharing allocators or truncating at a fixed stack size.
+pub type WriteBytesFn = unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
+
+/// Hook handler callback. Returns `HOOK_CONTINUE` or `HOOK_STOP`.
+/// To replace the flowing payload, call `write_out(write_ctx, ptr, len)` before returning.
+pub type HookFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    input: *const u8,
+    input_len: usize,
+    write_out: WriteBytesFn,
+    write_ctx: *mut c_void,
+) -> i32;
 
 pub type Str = *const c_char;
 type H = *mut Handle;
@@ -88,17 +128,73 @@ pub struct Api {
     pub add_event: unsafe extern "C" fn(export: H, name: Str) -> H,
 
     pub state_set: unsafe extern "C" fn(state: H, data: *const u8, len: usize),
-    pub state_clear: unsafe extern "C" fn(state: H),
+    pub state_release: unsafe extern "C" fn(state: H),
     pub state_for_each: unsafe extern "C" fn(state: H, cb: Option<DataFn>, ctx: *mut c_void),
     pub publish: unsafe extern "C" fn(event: H, data: *const u8, len: usize),
 
     pub get_device: unsafe extern "C" fn(host: H, name: Str) -> H,
-    pub on_request:
-        unsafe extern "C" fn(device: H, command: Str, cb: Option<CommandFn>, ctx: *mut c_void) -> HResult,
+    pub device_hook: unsafe extern "C" fn(
+        device: H,
+        which: u8,
+        is_default: u8,
+        cb: Option<CommandFn>,
+        ctx: *mut c_void,
+    ) -> HResult,
     pub claim_device: unsafe extern "C" fn(device: H, raw: *const CRawDevice) -> HResult,
 
     pub add_loader:
         unsafe extern "C" fn(host: H, cb: Option<LoaderFn>, ctx: *mut c_void) -> HResult,
+
+    pub plugin_id: unsafe extern "C" fn(host: H) -> u32,
+    pub state_set_rev: unsafe extern "C" fn(state: H, data: *const u8, len: usize) -> u64,
+    pub state_for_each_source:
+        unsafe extern "C" fn(state: H, cb: Option<SourceDataFn>, ctx: *mut c_void),
+    pub add_mapped_state: unsafe extern "C" fn(
+        export: H,
+        name: Str,
+        target: H,
+        cb: Option<MapStateFn>,
+        ctx: *mut c_void,
+    ) -> H,
+
+    // ---- ABI v3: Global Services, Single-Chain Hooks, Device Replies, and Open Events ----
+    pub provide_service: unsafe extern "C" fn(host: H, name: Str) -> H,
+    pub get_service: unsafe extern "C" fn(host: H, name: Str) -> H,
+    pub service_provider:
+        unsafe extern "C" fn(host: H, name: Str, out: *mut c_char, cap: usize) -> usize,
+
+    pub add_hook: unsafe extern "C" fn(export: H, name: Str) -> H,
+    pub get_hook: unsafe extern "C" fn(interface: H, name: Str) -> H,
+    pub hook_attach: unsafe extern "C" fn(
+        hook: H,
+        is_default: u8,
+        cb: Option<HookFn>,
+        ctx: *mut c_void,
+    ) -> HResult,
+    pub hook_is_empty: unsafe extern "C" fn(hook: H) -> i32,
+    pub hook_run: unsafe extern "C" fn(
+        hook: H,
+        input: *const u8,
+        input_len: usize,
+        out_provider: *mut u32,
+        write_out: WriteBytesFn,
+        write_ctx: *mut c_void,
+    ) -> i32,
+    pub hook_call_provider: unsafe extern "C" fn(
+        hook: H,
+        provider: u32,
+        input: *const u8,
+        input_len: usize,
+        write_out: WriteBytesFn,
+        write_ctx: *mut c_void,
+    ) -> i32,
+
+    pub get_event: unsafe extern "C" fn(interface: H, name: Str) -> H,
+    pub event_subscribe_sourced:
+        unsafe extern "C" fn(event: H, cb: Option<SourcedDataFn>, ctx: *mut c_void) -> HResult,
+    pub event_has_subscribers: unsafe extern "C" fn(event: H) -> i32,
+
+    pub device_event: unsafe extern "C" fn(device: H) -> H,
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -122,6 +218,9 @@ pub struct CFound {
     pub games: Str,
     pub requires: Str,
     pub min_srs: Str,
+    pub provides: Str,
+    pub uses: Str,
+    pub optional: Str,
     /// Called at most once, when it is this plugin's turn to start.
     pub init: Option<unsafe extern "C" fn(ctx: *mut c_void, host: H) -> HResult>,
     pub ctx: *mut c_void,
@@ -143,10 +242,16 @@ pub struct Info {
     pub version: Str,
     /// Game IDs it is for. Empty: all.
     pub games: Str,
-    /// Plugins that must be running before it.
+    /// Legacy: plugins that must be running before it.
     pub requires: Str,
     /// Oldest srs it works with, such as `0.2`.
     pub min_srs: Str,
+    /// Global services this plugin provides (e.g. `"nfc"`, `"hinata.remote"`).
+    pub provides: Str,
+    /// Global services that must be available before this plugin starts.
+    pub uses: Str,
+    /// Global services to wait for if another plugin provides them, without failing if absent.
+    pub optional: Str,
     pub init: Option<InitFn>,
 }
 

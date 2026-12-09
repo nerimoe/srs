@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::core::HRESULT;
@@ -32,6 +32,7 @@ use winhook::procaddr::proc_addr_table_push;
 
 use crate::config::NetenvConfig;
 
+#[derive(Clone, Copy)]
 struct NetenvInfo {
     local_ip: Ipv4Addr,
     router_ip: Ipv4Addr,
@@ -41,15 +42,32 @@ struct NetenvInfo {
     mac: [u8; 6],
 }
 
-static NETENV: OnceLock<NetenvInfo> = OnceLock::new();
+static NETENV: OnceLock<RwLock<NetenvInfo>> = OnceLock::new();
 static BROADCAST_LOGGED: AtomicBool = AtomicBool::new(false);
 static mut NEXT_SENDTO: *const c_void = ptr::null();
 
 const MTU: u32 = 4200;
 const MIB_IPPROTO_NETMGMT: u32 = 3;
 
-fn env() -> &'static NetenvInfo {
-    NETENV.get().expect("set before the hooks are installed")
+fn env() -> NetenvInfo {
+    *NETENV.get().expect("set before the hooks are installed").read().unwrap()
+}
+
+/// Overrides virtual LAN parameters at runtime (e.g. supplied by the `net` plugin service).
+pub fn set_override(
+    local_ip: Ipv4Addr,
+    router_ip: Ipv4Addr,
+    subnet: Ipv4Addr,
+    broadcast: Option<Ipv4Addr>,
+    mac: [u8; 6],
+) {
+    let info = NetenvInfo { local_ip, router_ip, subnet, broadcast, mac };
+    if let Some(cell) = NETENV.get() {
+        *cell.write().unwrap() = info;
+        dprintf!("Netenv: Plugin override Virtual LAN {}/24 (gw {})\n", info.local_ip, info.router_ip);
+    } else {
+        let _ = NETENV.set(RwLock::new(info));
+    }
 }
 
 /// An address the way the socket API stores it.
@@ -232,7 +250,7 @@ unsafe extern "system" fn hook_get_if_table(
     _order: i32,
 ) -> u32 {
     put(out, size, || {
-        let mac = &env().mac;
+        let mac = env().mac;
         let mut table: MIB_IFTABLE = std::mem::zeroed();
         table.dwNumEntries = 1;
         let row = &mut table.table[0];
@@ -242,7 +260,7 @@ unsafe extern "system" fn hook_get_if_table(
         row.dwMtu = MTU;
         row.dwSpeed = 1_000_000_000;
         row.dwPhysAddrLen = mac.len() as u32;
-        row.bPhysAddr[..mac.len()].copy_from_slice(mac);
+        row.bPhysAddr[..mac.len()].copy_from_slice(&mac);
         row.dwAdminStatus = 1;
         row.dwOperStatus = IF_OPER_STATUS_OPERATIONAL;
         table
@@ -349,13 +367,15 @@ pub fn init(cfg: &NetenvConfig, subnet: u32) -> HRESULT {
 
     let subnet = Ipv4Addr::from(subnet);
     let [a, b, c, _] = subnet.octets();
-    let env = NETENV.get_or_init(|| NetenvInfo {
+    let info = NetenvInfo {
         local_ip: Ipv4Addr::new(a, b, c, cfg.addr_suffix),
         router_ip: Ipv4Addr::new(a, b, c, cfg.router_suffix),
         subnet,
         broadcast: cfg.redirect_broadcast.then_some(cfg.broadcast),
         mac: cfg.mac_addr,
-    });
+    };
+    let cell = NETENV.get_or_init(|| RwLock::new(info));
+    let env = *cell.read().unwrap();
     dprintf!("Netenv: Virtual LAN {}/24 (gw {})\n", env.local_ip, env.router_ip);
 
     let iphlp_syms = [

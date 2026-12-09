@@ -1,8 +1,4 @@
-/* Logs what the card reader does. Shows how to write a plugin in C, listen to `builtin`, and
-   look at a command without taking it away from anyone.
-
-       [plugin.lights]
-       log_polls = false
+/* Logs what the card reader does. Shows how to write a plugin in C and listen to `builtin`.
 
    Build it with build.bat. */
 
@@ -30,14 +26,6 @@ static void on_card(void *ctx, const uint8_t *card, size_t len)
     srs_log(srs, (const char *) ctx);
 }
 
-/* The game waits for this one. */
-static HRESULT on_poll(void *ctx, srs_command *cmd)
-{
-    srs_log(srs, "the game looks for a card");
-
-    return SRS_PASS;
-}
-
 static HRESULT init(srs_host *host)
 {
     srs_interface *nfc;
@@ -49,13 +37,9 @@ static HRESULT init(srs_host *host)
         return E_FAIL;
     }
 
-    srs_subscribe(nfc, "led_changed", on_led, NULL);
-    srs_subscribe(nfc, "card_detected", on_card, "card detected");
-    srs_subscribe(nfc, "card_removed", on_card, "card removed");
-
-    if (srs_config_bool(host, "log_polls", 0)) {
-        srs_on_request(srs_get_device(host, "nfc"), "poll", on_poll, NULL);
-    }
+    srs_subscribe(nfc, "nfc.led.changed", on_led, NULL);
+    srs_subscribe(nfc, "nfc.card.detected", on_card, "card detected");
+    srs_subscribe(nfc, "nfc.card.removed", on_card, "card removed");
 
     return S_OK;
 }

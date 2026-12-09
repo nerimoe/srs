@@ -437,11 +437,12 @@ unsafe fn wstr_to_string(ptr: *const u16) -> String {
 
 unsafe fn complete_sync_ovl(ovl: *mut OVERLAPPED, transferred: usize) {
     if !ovl.is_null() {
-        (*ovl).InternalHigh = transferred;
+        std::ptr::addr_of_mut!((*ovl).InternalHigh).write_unaligned(transferred);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        (*ovl).Internal = STATUS_SUCCESS_USIZE;
-        if !(*ovl).hEvent.is_null() {
-            SetEvent((*ovl).hEvent);
+        std::ptr::addr_of_mut!((*ovl).Internal).write_unaligned(STATUS_SUCCESS_USIZE);
+        let h_event = std::ptr::addr_of!((*ovl).hEvent).read_unaligned();
+        if !h_event.is_null() {
+            SetEvent(h_event);
         }
     }
 }

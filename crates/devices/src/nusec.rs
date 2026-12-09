@@ -1,10 +1,10 @@
 //! The keychip's security driver.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use windows_sys::core::HRESULT;
 
-use bus::{Bus, CommandNames};
+use bus::{CommandNames, Endpoint};
 use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp};
 
 use crate::device::IoctlDevice;
@@ -17,7 +17,7 @@ const fn ioctl(function: u32, access: u32) -> u32 {
     (0x22 << 16) | (access << 14) | (function << 2)
 }
 
-const COMMANDS: CommandNames = &[
+pub const COMMANDS: CommandNames = &[
     (ioctl(0x845, FILE_WRITE_ACCESS), "ping"),
     (ioctl(0x854, FILE_RW), "get_play_count"),
     (ioctl(0x855, FILE_RW), "add_play_count"),
@@ -38,8 +38,8 @@ const COMMANDS: CommandNames = &[
 
 static NUSEC: OnceLock<IoctlDevice> = OnceLock::new();
 
-pub fn init(bus: &Bus) -> HRESULT {
-    match IoctlDevice::new(r"\??\FddDriver", bus.add_device("nusec", None, COMMANDS)) {
+pub fn init(device: Arc<dyn Endpoint>) -> HRESULT {
+    match IoctlDevice::new(r"\??\FddDriver", device) {
         Ok(dev) => _ = NUSEC.set(dev),
         Err(hr) => return hr,
     }

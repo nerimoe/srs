@@ -9,15 +9,16 @@ Runs arcade games on a normal Windows PC (x64): emulates the cabinet's system an
 
 ## Use
 
-Copy [config/mai2.example.toml](config/mai2.example.toml) next to amdaemon.exe as `srs.toml`, then:
+Copy [config/mai2.example.toml](config/mai2.example.toml) next to amdaemon.exe as `srs.toml`, then run `srs.exe` (uses `[launch]` in `srs.toml`), or pass a target directly:
 
 ```powershell
+srs.exe
 srs.exe amdaemon.exe -f -c config_common.json config_server.json config_client.json
 ```
 
-Plugins go into a `plugins` folder next to `srs.exe`. See [examples](examples) for some, such as playing with an Xbox controller.
+Plugins and the bus run once inside `srs.exe`, shared by all game processes it starts. Put plugins into a `plugins` folder next to `srs.exe`. See [examples](examples) for some, such as playing with an Xbox controller.
 
-The code that runs inside the game has to be a DLL. It is part of `srs.exe`, which puts it into `%LOCALAPPDATA%\srs`.
+The platform hooks and device parsers run inside each game process as a DLL and talk to `srs.exe` over IPC. That DLL is embedded in `srs.exe`, which extracts it into `%LOCALAPPDATA%\srs`.
 
 Set `SRS_LOG_STDERR=1` to log to the console, and `SRS_LOG_COMMANDS=1` to also log every command the game sends to a device.
 
@@ -30,11 +31,11 @@ cargo test --workspace
 
 ```text
 crates/
-├── srs/          # srs.exe: starts the game and loads the hook DLL into it
-├── hook/         # The hook DLL inside srs.exe
+├── srs/          # srs.exe: hosts the bus and plugins, starts the game, injects the hook DLL
+├── hook/         # The hook DLL inside srs.exe (platform hooks and device parsers)
 ├── winhook/      # Generic Win32 hooking, virtual COM ports, TOML parser
 ├── platform/     # The cabinet's system: registry, file system, network, clock, ...
-├── bus/          # Connects devices and plugins
+├── bus/          # Connects devices and plugins across processes (IPC)
 ├── devices/      # The cabinet's hardware: decodes commands, encodes replies
 ├── plugins/      # Plugin loader, and the plugins that come with srs: `builtin`, `legacy`
 └── srs-plugin/   # For writing plugins in Rust

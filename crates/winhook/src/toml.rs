@@ -48,6 +48,7 @@ impl TomlDoc {
         let mut pending_val = String::new();
         let mut bracket_depth: i32 = 0;
 
+        let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         for raw_line in src.lines() {
             let line = strip_comment(raw_line).trim();
             if line.is_empty() {
@@ -110,6 +111,16 @@ impl TomlDoc {
     pub fn unused_keys(&self) -> Vec<&str> {
         let used = self.used.lock().unwrap();
         self.entries.keys().filter(|k| !used.contains(*k)).map(String::as_str).collect()
+    }
+
+    /// Keys that something asked for.
+    pub fn used_keys(&self) -> Vec<String> {
+        self.used.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Marks `key` as used (e.g. read by a connected game process).
+    pub fn mark_used(&self, key: &str) {
+        self.used.lock().unwrap().insert(key.to_string());
     }
 
     pub fn get_str(&self, key: &str, default: &str) -> String {

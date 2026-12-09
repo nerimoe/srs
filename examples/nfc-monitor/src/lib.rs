@@ -1,0 +1,92 @@
+//! Example plugin combining `Device` layer hooks and `Service("nfc")` events:
+//! - Patches a single NFC command reply (`0x30` Get FW Version) via `device("nfc")?.on_reply(...)`
+//!   without bypassing `builtin::nfc`, virtual card `State("card")`, or LED/card broadcasts.
+//! - Subscribes to `nfc.card.detected`, `nfc.led.changed`, and `device.nfc.command`.
+//!
+//! Settings in `srs.toml`:
+//! ```toml
+//! [plugin.nfc_monitor]
+//! enable = true
+//! fw_version = ""       # non-empty overrides opcode 0x30 reply
+//! log_commands = false  # subscribe to raw device.nfc.command frames
+//! ```
+
+use srs_plugin::builtin::Nfc;
+use srs_plugin::{plugin, Flow, Host, Result};
+
+const CMD_GET_FW_VERSION: u32 = 0x30;
+
+plugin! {
+    name: "nfc_monitor",
+    uses: ["nfc"],
+    init: init,
+}
+
+fn parse_raw_header(frame: &[u8]) -> Option<(u32, u32)> {
+    if frame.len() < 12 {
+        return None;
+    }
+    let opcode = u32::from_le_bytes(frame[0..4].try_into().ok()?);
+    let status = u32::from_le_bytes(frame[4..8].try_into().ok()?);
+    Some((opcode, status))
+}
+
+fn init(host: Host) -> Result<()> {
+    let cfg = host.config();
+    let fw_override = cfg.string("fw_version", "");
+    let log_commands = cfg.bool("log_commands", false);
+
+    // 1. Service-level events (fire regardless of whether a physical or virtual reader answered)
+    let nfc = host.service_as::<Nfc>()?;
+    nfc.on_card_detected(|ev| {
+        eprintln!(
+            "nfc_monitor: card detected card={:?} source={} rev={}",
+            ev.card, ev.source, ev.rev
+        );
+    })?;
+    nfc.on_led_changed(|r, g, b| {
+        eprintln!("nfc_monitor: led rgb=({r}, {g}, {b})");
+    })?;
+
+    // 2. Device-level reply hook: patch a single opcode while keeping builtin::nfc intact
+    let dev = host.device("nfc")?;
+    if !fw_override.is_empty() {
+        let reply_bytes = fw_override.into_bytes();
+        dev.on_reply(move |cmd| {
+            if cmd.opcode == CMD_GET_FW_VERSION {
+                cmd.clear_reply();
+                cmd.reply(&reply_bytes);
+            }
+            Flow::Continue
+        })?;
+    }
+
+    // 3. Device-level raw command stream (zero overhead when unsubscribed)
+    if log_commands {
+        dev.command_event()?.subscribe(|frame| {
+            if let Some((opcode, status)) = parse_raw_header(frame) {
+                eprintln!(
+                    "nfc_monitor: raw cmd=0x{opcode:02X} status={status} len={}",
+                    frame.len()
+                );
+            }
+        })?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_command_event_header() {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0x30u32.to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_raw_header(&frame), Some((0x30, 0)));
+        assert_eq!(parse_raw_header(&[0; 4]), None);
+    }
+}

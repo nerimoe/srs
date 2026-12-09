@@ -6,7 +6,7 @@ use std::process::Command;
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
-    for name in ["bus", "devices", "hook", "platform", "plugins", "srs-plugin", "winhook"] {
+    for name in ["bus", "devices", "hook", "platform", "winhook"] {
         println!("cargo:rerun-if-changed={}", root.join("crates").join(name).display());
     }
     println!("cargo:rerun-if-changed={}", root.join("Cargo.toml").display());

@@ -9,37 +9,26 @@ pub const FELICA_CMD_WRITE_WITHOUT_ENCRYPTION: u8 = 0x08;
 pub const FELICA_CMD_GET_SYSTEM_CODE: u8 = 0x0C;
 pub const FELICA_CMD_ACTIVE: u8 = 0xA4;
 
-/// Virtual MIFARE Classic card state (Aime / Banapass block emulation).
-#[derive(Debug, Default, Clone)]
+/// Virtual MIFARE Classic card state (full Sector 0: blocks 0..=3, 64 bytes).
+#[derive(Debug, Clone)]
 pub struct MifareCard {
-    pub block1: [u8; 16],
-    pub block2: [u8; 16],
+    pub sector0: [u8; 64],
+}
+
+impl Default for MifareCard {
+    fn default() -> Self {
+        Self { sector0: [0; 64] }
+    }
 }
 
 impl MifareCard {
-    pub fn populate_aime(&mut self, luid: &[u8; 10]) -> HRESULT {
-        self.block1 = [0u8; 16];
-        self.block2 = [0u8; 16];
-        for &b in luid {
-            if (b & 0xF0) > 0x90 || (b & 0x0F) > 0x09 {
-                return E_INVALIDARG;
-            }
-        }
-        self.block2[6..16].copy_from_slice(luid);
-        S_OK
+    pub fn populate_sector0(&mut self, sector0: &[u8; 64]) {
+        self.sector0 = *sector0;
     }
 
-    pub fn populate_raw_blocks(&mut self, blocks_32: &[u8; 32]) {
-        self.block1.copy_from_slice(&blocks_32[0..16]);
-        self.block2.copy_from_slice(&blocks_32[16..32]);
-    }
-
-    pub fn read_block(&self, block_no: u8) -> [u8; 16] {
-        match block_no {
-            1 => self.block1,
-            2 => self.block2,
-            _ => [0u8; 16],
-        }
+    pub fn read_block(&self, block_no: u8) -> Option<[u8; 16]> {
+        let start = (block_no as usize).checked_mul(16)?;
+        self.sector0.get(start..start + 16)?.try_into().ok()
     }
 }
 

@@ -1,0 +1,292 @@
+//! Built-in game namespace plugins (`maimai`, `ongeki`, `chunithm`).
+//!
+//! Each game plugin exports a `controls` interface whose states are mapped directly onto
+//! `builtin/io4` hardware channels under the calling plugin's own ID, so game-level plugins and
+//! raw hardware plugins obey load-order priority cleanly with zero inversion.
+
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN};
+
+use srs_plugin::builtin::{Adc, Button, Io4};
+use srs_plugin::{Host, Result};
+
+use crate::builtin::keys::Key;
+
+pub struct GamePlugin {
+    pub name: &'static str,
+    pub games: &'static [&'static str],
+    pub init: fn(Host) -> Result<()>,
+}
+
+pub const ALL: &[GamePlugin] = &[
+    GamePlugin { name: "maimai", games: &["SDEZ", "SDGA", "SDGB"], init: init_maimai },
+    GamePlugin { name: "ongeki", games: &["SDDT"], init: init_ongeki },
+    GamePlugin { name: "chunithm", games: &["SDHD", "SDGS", "SDBT"], init: init_chunithm },
+];
+
+struct ButtonSpec {
+    name: &'static str,
+    group: usize,
+    bit: u8,
+    active_low: bool,
+    default_key: &'static str,
+}
+
+const MAIMAI_BUTTONS: &[ButtonSpec] = &[
+    ButtonSpec { name: "p1_button1", group: 0, bit: 2, active_low: true, default_key: "W" },
+    ButtonSpec { name: "p1_button2", group: 0, bit: 3, active_low: true, default_key: "E" },
+    ButtonSpec { name: "p1_button3", group: 0, bit: 0, active_low: true, default_key: "D" },
+    ButtonSpec { name: "p1_button4", group: 0, bit: 15, active_low: true, default_key: "C" },
+    ButtonSpec { name: "p1_button5", group: 0, bit: 14, active_low: true, default_key: "X" },
+    ButtonSpec { name: "p1_button6", group: 0, bit: 13, active_low: true, default_key: "Z" },
+    ButtonSpec { name: "p1_button7", group: 0, bit: 12, active_low: true, default_key: "A" },
+    ButtonSpec { name: "p1_button8", group: 0, bit: 11, active_low: true, default_key: "Q" },
+    ButtonSpec { name: "p1_select", group: 0, bit: 1, active_low: false, default_key: "3" },
+    ButtonSpec { name: "p2_button1", group: 1, bit: 2, active_low: true, default_key: "Numpad8" },
+    ButtonSpec { name: "p2_button2", group: 1, bit: 3, active_low: true, default_key: "Numpad9" },
+    ButtonSpec { name: "p2_button3", group: 1, bit: 0, active_low: true, default_key: "Numpad6" },
+    ButtonSpec { name: "p2_button4", group: 1, bit: 15, active_low: true, default_key: "Numpad3" },
+    ButtonSpec { name: "p2_button5", group: 1, bit: 14, active_low: true, default_key: "Numpad2" },
+    ButtonSpec { name: "p2_button6", group: 1, bit: 13, active_low: true, default_key: "Numpad1" },
+    ButtonSpec { name: "p2_button7", group: 1, bit: 12, active_low: true, default_key: "Numpad4" },
+    ButtonSpec { name: "p2_button8", group: 1, bit: 11, active_low: true, default_key: "Numpad7" },
+    ButtonSpec { name: "p2_select", group: 1, bit: 4, active_low: false, default_key: "NumpadMultiply" },
+];
+
+const ONGEKI_BUTTONS: &[ButtonSpec] = &[
+    ButtonSpec { name: "left1", group: 0, bit: 0, active_low: false, default_key: "A" },
+    ButtonSpec { name: "left2", group: 0, bit: 5, active_low: false, default_key: "S" },
+    ButtonSpec { name: "left3", group: 0, bit: 4, active_low: false, default_key: "D" },
+    ButtonSpec { name: "right1", group: 0, bit: 1, active_low: false, default_key: "J" },
+    ButtonSpec { name: "right2", group: 1, bit: 0, active_low: false, default_key: "K" },
+    ButtonSpec { name: "right3", group: 0, bit: 15, active_low: false, default_key: "L" },
+    ButtonSpec { name: "left_side", group: 1, bit: 15, active_low: true, default_key: "Q" },
+    ButtonSpec { name: "right_side", group: 0, bit: 14, active_low: true, default_key: "E" },
+    ButtonSpec { name: "left_menu", group: 1, bit: 14, active_low: false, default_key: "U" },
+    ButtonSpec { name: "right_menu", group: 0, bit: 13, active_low: false, default_key: "O" },
+];
+
+const CHUNITHM_BUTTONS: &[ButtonSpec] = &[
+    ButtonSpec { name: "ir1", group: 0, bit: 13, active_low: true, default_key: "1" },
+    ButtonSpec { name: "ir2", group: 1, bit: 13, active_low: true, default_key: "2" },
+    ButtonSpec { name: "ir3", group: 0, bit: 12, active_low: true, default_key: "3" },
+    ButtonSpec { name: "ir4", group: 1, bit: 12, active_low: true, default_key: "4" },
+    ButtonSpec { name: "ir5", group: 0, bit: 11, active_low: true, default_key: "5" },
+    ButtonSpec { name: "ir6", group: 1, bit: 11, active_low: true, default_key: "6" },
+];
+
+fn active_low_mask(specs: &[ButtonSpec]) -> [u16; 2] {
+    let mut masks = [0u16; 2];
+    for spec in specs {
+        if spec.active_low {
+            masks[spec.group] |= 1 << spec.bit;
+        }
+    }
+    masks
+}
+
+fn wire_buttons(
+    host: Host,
+    io4: &Io4,
+    specs: &[ButtonSpec],
+) -> Result<(srs_plugin::Export, Vec<(Key, Button)>)> {
+    let export = host.export("controls")?;
+    let keyboard = host.config().section("keyboard");
+    let use_keyboard = keyboard.bool("enable", true);
+
+    io4.set_active_low(active_low_mask(specs))?;
+
+    let mut keys = Vec::new();
+    for spec in specs {
+        let switch = io4.switch(spec.group, spec.bit)?;
+        export.alias_state(spec.name, switch.0)?;
+        let key = Key::load(host, &keyboard, spec.name, spec.default_key);
+        if use_keyboard && key.0 != 0 {
+            keys.push((key, switch));
+        }
+    }
+    Ok((export, keys))
+}
+
+fn spawn_keyboard_poll(
+    name: &str,
+    keys: Vec<(Key, Button)>,
+    mouse_lever: Option<Adc>,
+) -> Result<()> {
+    if keys.is_empty() && mouse_lever.is_none() {
+        return Ok(());
+    }
+    std::thread::Builder::new()
+        .name(format!("{name}-kb"))
+        .spawn(move || {
+            let mut last_keys = vec![false; keys.len()];
+            let mut last_adc = None;
+            loop {
+                for ((key, button), last) in keys.iter().zip(&mut last_keys) {
+                    let down = key.down();
+                    if down != *last {
+                        *last = down;
+                        button.set(down);
+                    }
+                }
+                if let Some(adc) = mouse_lever {
+                    let val = lever_to_adc(mouse_position());
+                    if last_adc != Some(val) {
+                        last_adc = Some(val);
+                        adc.set(val);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        })?;
+    Ok(())
+}
+
+fn lever_to_adc(position: i16) -> u16 {
+    !((position as u16) ^ 0x8000)
+}
+
+fn mouse_position() -> i16 {
+    let mut point = POINT { x: 0, y: 0 };
+    let width = unsafe {
+        GetCursorPos(&mut point);
+        GetSystemMetrics(SM_CXSCREEN).max(1)
+    };
+    let x = point.x.clamp(0, width) as i64;
+    (x * u16::MAX as i64 / width as i64 + i16::MIN as i64) as i16
+}
+
+fn init_maimai(host: Host) -> Result<()> {
+    let io4: Io4 = host.plugin("builtin").import()?;
+    let (_, keys) = wire_buttons(host, &io4, MAIMAI_BUTTONS)?;
+    spawn_keyboard_poll("maimai", keys, None)
+}
+
+fn init_ongeki(host: Host) -> Result<()> {
+    let io4: Io4 = host.plugin("builtin").import()?;
+    let (export, keys) = wire_buttons(host, &io4, ONGEKI_BUTTONS)?;
+
+    let adc0 = io4.adc(0)?;
+    export.map_state("lever", adc0.0, |data| {
+        let [a, b] = *data else {
+            return None;
+        };
+        Some(lever_to_adc(i16::from_le_bytes([a, b])).to_le_bytes().to_vec())
+    })?;
+
+    // Center fallback under ongeki's own low plugin ID; any user plugin writing `ongeki.lever`
+    // or `io4.adc.0` overrides it automatically and falls back cleanly on `release()`.
+    adc0.set(lever_to_adc(0));
+
+    let keyboard = host.config().section("keyboard");
+    let use_keyboard = keyboard.bool("enable", true);
+    let lever_src = keyboard.string("lever", "Mouse");
+    let mouse_lever = (use_keyboard && lever_src.eq_ignore_ascii_case("mouse")).then_some(adc0);
+    spawn_keyboard_poll("ongeki", keys, mouse_lever)
+}
+
+fn init_chunithm(host: Host) -> Result<()> {
+    let io4: Io4 = host.plugin("builtin").import()?;
+    let (_, keys) = wire_buttons(host, &io4, CHUNITHM_BUTTONS)?;
+    spawn_keyboard_poll("chunithm", keys, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use srs_plugin::builtin::Io4;
+    use srs_plugin::games::{Chunithm, Maimai, Ongeki};
+
+    use super::*;
+    use crate::host::test::TestBus;
+
+    fn words(report: &[u8], at: usize) -> [u16; 2] {
+        [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
+    }
+
+    fn setup(game_id: &str, game_plugin: &GamePlugin, extra: &str) -> (TestBus, devices::io4::Board) {
+        let config = format!(
+            "[plugin.builtin.io4.keyboard]\nenable = false\n\
+             [plugin.{}.keyboard]\nenable = false\n{extra}",
+            game_plugin.name
+        );
+        let t = TestBus::new(game_id, &config);
+        let board = devices::io4::Board::new(t.bus.add_device("io4", None, devices::io4::COMMANDS));
+        let (_, builtin_host) = t.plugin("builtin");
+        crate::builtin::init(builtin_host).unwrap();
+        let (_, game_host) = t.plugin(game_plugin.name);
+        (game_plugin.init)(game_host).unwrap();
+        (t, board)
+    }
+
+    #[test]
+    fn game_tables_have_valid_unique_keys_and_bits() {
+        for (name, specs) in [
+            ("maimai", MAIMAI_BUTTONS),
+            ("ongeki", ONGEKI_BUTTONS),
+            ("chunithm", CHUNITHM_BUTTONS),
+        ] {
+            for (i, a) in specs.iter().enumerate() {
+                assert!(Key::parse(a.default_key).is_some(), "{name}.{}: bad key", a.name);
+                for b in &specs[..i] {
+                    assert_ne!(a.name, b.name, "{name}: duplicate name");
+                    assert_ne!((a.group, a.bit), (b.group, b.bit), "{name}: duplicate bit");
+                    assert_ne!(a.default_key, b.default_key, "{name}: duplicate default key");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn maimai_controls_map_active_low_ring_buttons() {
+        let (t, board) = setup("SDEZ", &ALL[0], "");
+        let (_, user) = t.plugin("pad");
+        let maimai: Maimai = user.plugin("maimai").import().unwrap();
+        assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D, 0xF80D]);
+
+        let b1 = maimai.p1_button(1).unwrap();
+        b1.set(true);
+        assert_eq!(words(&board.poll().unwrap(), 29)[0], 0xF809);
+        b1.set(false);
+        assert_eq!(words(&board.poll().unwrap(), 29)[0], 0xF80D);
+    }
+
+    #[test]
+    fn ongeki_lever_preserves_caller_priority_over_raw_adc0_and_releases_to_center() {
+        let (t, board) = setup("SDDT", &ALL[1], "");
+        // Default center value (0x7FFF) from ongeki plugin.
+        assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF);
+
+        let (_, raw_plug) = t.plugin("raw_plug");
+        let (_, xbox_plug) = t.plugin("xbox_plug");
+        let raw_adc0 = raw_plug.plugin("builtin").import::<Io4>().unwrap().adc(0).unwrap();
+        let lever = xbox_plug.plugin("ongeki").import::<Ongeki>().unwrap().lever().unwrap();
+
+        // Lower-priority raw_plug sets adc.0; higher-priority xbox_plug writes via ongeki.lever.
+        // Mapped state keeps xbox_plug's higher plugin ID, so xbox_plug wins without inversion!
+        raw_adc0.set(0x1111);
+        assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x1111);
+
+        lever.set(i16::MIN);
+        assert_eq!(words(&board.poll().unwrap(), 1)[0], 0xFFFF);
+        lever.set(100);
+        assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF - 100);
+
+        // Releasing lever hands control back to raw_plug, then releasing raw_plug falls back to center.
+        lever.release();
+        assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x1111);
+        raw_adc0.release();
+        assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF);
+    }
+
+    #[test]
+    fn chunithm_ir_beams_are_active_low() {
+        let (t, board) = setup("SDHD", &ALL[2], "");
+        let (_, user) = t.plugin("slider");
+        let chuni: Chunithm = user.plugin("chunithm").import().unwrap();
+        // No beam broken -> bits 11..=13 are 1 on both groups.
+        assert_eq!(words(&board.poll().unwrap(), 29), [0x3800, 0x3800]);
+        chuni.ir(1).unwrap().set(true);
+        chuni.ir(2).unwrap().set(true);
+        assert_eq!(words(&board.poll().unwrap(), 29), [0x1800, 0x1800]);
+    }
+}

@@ -5,48 +5,116 @@ mod device;
 pub mod hwmon;
 pub mod io4;
 pub mod led15070;
+pub mod net;
 pub mod nfc;
 pub mod nusec;
 mod port;
 pub mod vfd;
 
-use windows_sys::core::HRESULT;
+use std::sync::Arc;
 
-use bus::Bus;
+use windows_sys::core::HRESULT;
+use windows_sys::Win32::Foundation::E_FAIL;
+
+use bus::ipc::Client;
+use bus::{Bus, Endpoint};
+use winhook::dprintf;
 use winhook::iobuf::failed;
 use winhook::toml::TomlDoc;
 
-/// Creates the devices that are enabled in the config.
-pub fn init(doc: &TomlDoc, bus: &Bus) -> Result<(), HRESULT> {
+/// Registers the devices enabled in the config on the bus (in `srs.exe`), without installing
+/// any Win32 I/O hooks.
+pub fn register(doc: &TomlDoc, bus: &Bus) {
     let enabled = |name: &str| doc.get_bool(&format!("device.{name}.enable"), true);
-    let check = |hr: HRESULT| if failed(hr) { Err(hr) } else { Ok(()) };
-    let mut ports = Vec::new();
+    let mut used_ports = Vec::new();
 
     if enabled("nusec") {
-        check(nusec::init(bus))?;
+        bus.add_device("nusec", None, nusec::COMMANDS);
     }
     if enabled("hwmon") {
-        check(hwmon::init(bus))?;
+        bus.add_device("hwmon", None, hwmon::COMMANDS);
     }
     let led_ports = doc.get_u32_list("device.led15070.ports", &[]);
     if enabled("led15070") {
-        check(led15070::init(&led_ports, bus))?;
-        ports.extend(led_ports);
+        for (index, &port) in (0..).zip(&led_ports).filter(|(_, p)| **p != 0) {
+            bus.add_device("led15070", Some(index), led15070::COMMANDS);
+            used_ports.push(port);
+        }
+    }
+    let nfc_port = doc.get_u32("device.nfc.port", 1);
+    let _ = doc.get_bool("device.nfc.high_baudrate", true);
+    if enabled("nfc") {
+        bus.add_device("nfc", None, nfc::COMMANDS);
+        used_ports.push(nfc_port);
+    }
+    let vfd_port = doc.get_u32("device.vfd.port", 2);
+    if enabled("vfd") {
+        bus.add_device("vfd", None, vfd::COMMANDS);
+        used_ports.push(vfd_port);
+    }
+    if enabled("io4") {
+        bus.add_device("io4", None, io4::COMMANDS);
+    }
+    if enabled("net") {
+        bus.add_device("net", None, net::COMMANDS);
+    }
+    port::register(used_ports, bus);
+}
+
+/// Installs Win32 I/O hooks for the enabled devices in a game process and attaches each device
+/// to `srs.exe` over IPC.
+pub fn init(doc: &TomlDoc, client: &Client) -> Result<Option<net::NetenvOverride>, HRESULT> {
+    let enabled = |name: &str| doc.get_bool(&format!("device.{name}.enable"), true);
+    let check = |hr: HRESULT| if failed(hr) { Err(hr) } else { Ok(()) };
+    let attach = |id: &str| -> Result<Arc<dyn Endpoint>, HRESULT> {
+        client
+            .attach(id)
+            .map(|dev| dev as Arc<dyn Endpoint>)
+            .map_err(|e| {
+                dprintf!("Devices: cannot attach '{id}': {e}\n");
+                E_FAIL
+            })
+    };
+
+    if enabled("nusec") {
+        check(nusec::init(attach("nusec")?))?;
+    }
+    if enabled("hwmon") {
+        check(hwmon::init(attach("hwmon")?))?;
+    }
+    let led_ports = doc.get_u32_list("device.led15070.ports", &[]);
+    if enabled("led15070") {
+        let mut boards = Vec::new();
+        for (index, &port) in (0..).zip(&led_ports).filter(|(_, p)| **p != 0) {
+            boards.push((port, attach(&format!("led15070.{index}"))?));
+        }
+        check(led15070::init(&led_ports, boards))?;
     }
     let nfc_port = doc.get_u32("device.nfc.port", 1);
     let high_baudrate = doc.get_bool("device.nfc.high_baudrate", true);
     if enabled("nfc") {
-        check(nfc::init(nfc_port, high_baudrate, bus))?;
-        ports.push(nfc_port);
+        check(nfc::init(nfc_port, high_baudrate, attach("nfc")?))?;
     }
     let vfd_port = doc.get_u32("device.vfd.port", 2);
     if enabled("vfd") {
-        check(vfd::init(vfd_port, bus))?;
-        ports.push(vfd_port);
+        check(vfd::init(vfd_port, attach("vfd")?))?;
     }
     if enabled("io4") {
-        check(io4::init(bus))?;
+        check(io4::init(attach("io4")?))?;
     }
-    port::init(ports, bus);
-    Ok(())
+    let netenv_override = if enabled("net") {
+        net::init(attach("net")?)?
+    } else {
+        None
+    };
+
+    // Extra COM ports claimed by plugins during init in srs.exe.
+    let mut extra_ports = Vec::new();
+    for dev in client.devices().iter().filter(|d| d.extra_port) {
+        if let Some(port_no) = dev.id.strip_prefix("com").and_then(|n| n.parse::<u32>().ok()) {
+            extra_ports.push((port_no, attach(&dev.id)?));
+        }
+    }
+    check(port::init(extra_ports))?;
+    Ok(netenv_override)
 }

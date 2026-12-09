@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use windows_sys::core::HRESULT;
 
-use bus::{Bus, Command, CommandNames, Device};
+use bus::{Command, CommandNames, Endpoint};
 use winhook::dprintf;
 use winhook::iobuf::failed;
 use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp, IrpOp};
@@ -20,7 +20,7 @@ const MAX_BRIGHTNESS: u8 = 4;
 /// Not sent by the game: it opened the port.
 const OP_OPEN: u32 = 0x100;
 
-const COMMANDS: CommandNames = &[
+pub const COMMANDS: CommandNames = &[
     (OP_WRITE_STATIC as u32, "write_static"),
     (0x0B, "reset"),
     (OP_CLEAR_SCREEN as u32, "clear_screen"),
@@ -86,11 +86,11 @@ fn next_command<'a>(data: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
     Some((opcode, args))
 }
 
-pub struct Display(pub Arc<Device>);
+pub struct Display(pub Arc<dyn Endpoint>);
 
 impl Display {
-    pub fn new(bus: &Bus) -> Self {
-        Self(bus.add_device("vfd", None, COMMANDS))
+    pub fn new(device: Arc<dyn Endpoint>) -> Self {
+        Self(device)
     }
 
     pub fn opened(&self) {
@@ -102,13 +102,10 @@ impl Display {
         let (mut rest, mut tx) = (&received[..], Vec::new());
         while let Some((opcode, args)) = next_command(&mut rest) {
             let mut cmd = Command::new(args, 256);
-            match self.0.dispatch(opcode as u32, &mut cmd) {
-                None => dprintf!("VFD: Unknown command 0x{opcode:02x}\n"),
-                Some(hr) if failed(hr) => {
-                    dprintf!("VFD: Command 0x{opcode:02x} failed: 0x{:08x}\n", hr as u32)
-                }
-                Some(_) if cmd.reply => tx.extend(cmd.out),
-                Some(_) => {}
+            if !self.0.dispatch(opcode as u32, &mut cmd) {
+                dprintf!("VFD: Unknown command 0x{opcode:02x}\n");
+            } else if cmd.reply {
+                tx.extend(cmd.out);
             }
         }
         tx
@@ -117,9 +114,9 @@ impl Display {
 
 static VFD: OnceLock<(SerialDevice, Display)> = OnceLock::new();
 
-pub fn init(port_no: u32, bus: &Bus) -> HRESULT {
-    let display = Display::new(bus);
-    match SerialDevice::new(port_no, 115200, display.0.clone()) {
+pub fn init(port_no: u32, device: Arc<dyn Endpoint>) -> HRESULT {
+    let display = Display::new(device.clone());
+    match SerialDevice::new(port_no, 115200, device) {
         Ok(serial) => _ = VFD.set((serial, display)),
         Err(hr) => return hr,
     }

@@ -14,6 +14,10 @@ pub fn init_logging() {
     }
 }
 
+pub fn enable_stderr() {
+    LOG_STDERR.store(true, Ordering::Relaxed);
+}
+
 /// Whether to log every command the game sends to a device.
 pub fn log_commands() -> bool {
     LOG_COMMANDS.load(Ordering::Relaxed)

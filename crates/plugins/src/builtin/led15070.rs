@@ -1,10 +1,8 @@
 use std::collections::BTreeMap;
 
-use windows_sys::Win32::Foundation::E_INVALIDARG;
+use srs_plugin::{Device, Event, Flow, Host, Request, Result};
 
-use srs_plugin::{Device, Event, Failed, Handled, Host, Outcome, Request, Result};
-
-use super::Commands;
+use super::handle_state;
 
 const NLEDS: usize = 32;
 
@@ -35,9 +33,11 @@ impl Boards {
 }
 
 /// Event payloads start with the board index.
-fn publish(event: &Event, cmd: &Request, data: &[u8]) -> Outcome {
+fn publish(event: &Event, cmd: &Request, data: &[u8]) {
+    if !event.has_subscribers() {
+        return;
+    }
     event.publish(&[&[cmd.unit as u8], data].concat());
-    Handled
 }
 
 /// LEDs addressed by the multi flash/fade commands.
@@ -58,153 +58,130 @@ fn board_number(text: &str) -> [u8; 8] {
     number
 }
 
+impl Boards {
+    fn handle(&mut self, cmd: &mut Request) -> Flow {
+        match cmd.opcode {
+            0x10 => self.board(cmd).bootloader = false,
+            0xFD => self.board(cmd).bootloader = true,
+            0x28 | 0x30 | 0x34 | 0x35 | 0x36 | 0x37 | 0x38 | 0x3A | 0x3E | 0x7D | 0x7E | 0xFE => {}
+            0x31 => {
+                let &[index, r, g, b, ..] = cmd.data else {
+                    cmd.set_reply(false);
+                    return Flow::Stop;
+                };
+                let board = self.board(cmd);
+                if let Some(led) = board.gs.get_mut(index as usize) {
+                    *led = [r, g, b, 0];
+                    board.gs_fade[index as usize] = None;
+                }
+            }
+            0x32 => {
+                let &[start, count, skip, r, g, b, speed, ..] = cmd.data else {
+                    cmd.set_reply(false);
+                    return Flow::Stop;
+                };
+                let board = self.board(cmd);
+                for i in led_range(start, count, skip) {
+                    board.gs[i] = [r, g, b, speed];
+                    board.gs_fade[i] = None;
+                }
+            }
+            0x33 => {
+                let &[start, count, skip, r, g, b, speed, ..] = cmd.data else {
+                    cmd.set_reply(false);
+                    return Flow::Stop;
+                };
+                for i in led_range(start, count, skip) {
+                    self.board(cmd).gs_fade[i] = Some([r, g, b, speed]);
+                }
+            }
+            0x39 => match cmd.data.get(..3) {
+                Some(fet) => publish(&self.fet_updated, cmd, fet),
+                None => cmd.set_reply(false),
+            },
+            0x3B => {
+                let dc = self.board(cmd).dc;
+                publish(&self.dc_updated, cmd, dc.as_flattened());
+            }
+            0x3C => {
+                let event = self.gs_updated;
+                let board = self.board(cmd);
+                if board.gs_fade.iter().any(Option::is_some) {
+                    // First jump to the colors the fade starts from, then fade.
+                    let start = board.gs.map(|[r, g, b, _]| [r, g, b, 0]);
+                    publish(&event, cmd, start.as_flattened());
+                    for (led, fade) in board.gs.iter_mut().zip(&mut board.gs_fade) {
+                        *led = fade.take().unwrap_or(*led);
+                    }
+                }
+                publish(&event, cmd, board.gs.as_flattened());
+            }
+            0x3F => {
+                let &[start, end, skip, r, g, b, ..] = cmd.data else {
+                    cmd.set_reply(false);
+                    return Flow::Stop;
+                };
+                let (mut start, end) = (start as usize, end as usize);
+                if start + skip as usize <= end + 1 {
+                    start += skip as usize;
+                }
+                // At least one LED is always written.
+                for led in self.board(cmd).dc.iter_mut().take(end.max(start + 1)).skip(start) {
+                    *led = [r, g, b];
+                }
+            }
+            0x7B => {
+                let &[address, value, ..] = cmd.data else {
+                    cmd.set_reply(false);
+                    return Flow::Stop;
+                };
+                let Some(cell) = self.board(cmd).eeprom.get_mut(address as usize) else {
+                    cmd.set_reply(false);
+                    return Flow::Stop;
+                };
+                *cell = value;
+                cmd.reply(&[address, value]);
+            }
+            0x7C => {
+                let address = cmd.data.first().map_or(usize::MAX, |a| *a as usize);
+                let Some(value) = self.board(cmd).eeprom.get(address).copied() else {
+                    cmd.set_reply(false);
+                    return Flow::Stop;
+                };
+                cmd.reply(&[value]);
+            }
+            0xF0 => {
+                cmd.reply(&self.board_number);
+                cmd.reply(&[0xFF, self.fw_ver]);
+            }
+            0xF1 => cmd.reply(&[0; 4]),
+            0xF2 => cmd.reply(&self.fw_sum.to_be_bytes()),
+            0xF3 => {
+                let bootloader = self.board(cmd).bootloader;
+                cmd.reply(if bootloader { &[0, 1, 1] } else { &[1, 1, 4] });
+            }
+            _ => return Flow::Continue,
+        }
+        Flow::Stop
+    }
+}
+
 pub fn init(host: Host, device: Device) -> Result<()> {
     let config = host.config().section("led15070");
-    let export = host.export("led15070")?;
-    let led = Commands::new(
+    let export = host.provide("led15070")?;
+    handle_state(
         device,
         Boards {
             boards: BTreeMap::new(),
             board_number: board_number(&config.string("board_number", "15070-04")),
             fw_ver: config.int("fw_ver", 0x90) as u8,
             fw_sum: config.int("fw_sum", 0xADF7) as u16,
-            fet_updated: export.event("fet_updated")?,
-            dc_updated: export.event("dc_updated")?,
-            gs_updated: export.event("gs_updated")?,
+            fet_updated: export.event("led15070.fet.updated")?,
+            dc_updated: export.event("led15070.dc.updated")?,
+            gs_updated: export.event("led15070.gs.updated")?,
         },
-    );
-
-    led.on("reset", |st, cmd| {
-        st.board(cmd).bootloader = false;
-        Handled
-    })?;
-    led.on("to_boot_mode", |st, cmd| {
-        st.board(cmd).bootloader = true;
-        Handled
-    })?;
-    for command in [
-        "set_input",
-        "set_normal_12bit",
-        "set_palette_7_normal_led",
-        "set_palette_6_flash_led",
-        "set_15dc_out",
-        "set_15gs_out",
-        "set_psc_max",
-        "set_gs_palette",
-        "rotate",
-        "ack_on",
-        "ack_off",
-        "fw_update",
-    ] {
-        led.on(command, |_, _| Handled)?;
-    }
-
-    led.on("set_normal_8bit", |st, cmd| {
-        let &[index, r, g, b, ..] = cmd.data else {
-            return Failed(E_INVALIDARG);
-        };
-        let board = st.board(cmd);
-        if let Some(led) = board.gs.get_mut(index as usize) {
-            *led = [r, g, b, 0];
-            board.gs_fade[index as usize] = None;
-        }
-        Handled
-    })?;
-    led.on("set_multi_flash_8bit", |st, cmd| {
-        let &[start, count, skip, r, g, b, speed, ..] = cmd.data else {
-            return Failed(E_INVALIDARG);
-        };
-        let board = st.board(cmd);
-        for i in led_range(start, count, skip) {
-            board.gs[i] = [r, g, b, speed];
-            board.gs_fade[i] = None;
-        }
-        Handled
-    })?;
-    led.on("set_multi_fade_8bit", |st, cmd| {
-        let &[start, count, skip, r, g, b, speed, ..] = cmd.data else {
-            return Failed(E_INVALIDARG);
-        };
-        for i in led_range(start, count, skip) {
-            st.board(cmd).gs_fade[i] = Some([r, g, b, speed]);
-        }
-        Handled
-    })?;
-    led.on("set_dc_data", |st, cmd| {
-        let &[start, end, skip, r, g, b, ..] = cmd.data else {
-            return Failed(E_INVALIDARG);
-        };
-        let (mut start, end) = (start as usize, end as usize);
-        if start + skip as usize <= end + 1 {
-            start += skip as usize;
-        }
-        // At least one LED is always written.
-        for led in st.board(cmd).dc.iter_mut().take(end.max(start + 1)).skip(start) {
-            *led = [r, g, b];
-        }
-        Handled
-    })?;
-
-    led.on("set_fet", |st, cmd| match cmd.data.get(..3) {
-        Some(fet) => publish(&st.fet_updated, cmd, fet),
-        None => Failed(E_INVALIDARG),
-    })?;
-    led.on("dc_update", |st, cmd| {
-        let dc = st.board(cmd).dc;
-        publish(&st.dc_updated, cmd, dc.as_flattened())
-    })?;
-    led.on("gs_update", |st, cmd| {
-        let event = st.gs_updated;
-        let board = st.board(cmd);
-        if board.gs_fade.iter().any(Option::is_some) {
-            // First jump to the colors the fade starts from, then fade.
-            let start = board.gs.map(|[r, g, b, _]| [r, g, b, 0]);
-            publish(&event, cmd, start.as_flattened());
-            for (led, fade) in board.gs.iter_mut().zip(&mut board.gs_fade) {
-                *led = fade.take().unwrap_or(*led);
-            }
-        }
-        publish(&event, cmd, board.gs.as_flattened())
-    })?;
-
-    led.on("eeprom_write", |st, cmd| {
-        let &[address, value, ..] = cmd.data else {
-            return Failed(E_INVALIDARG);
-        };
-        let Some(cell) = st.board(cmd).eeprom.get_mut(address as usize) else {
-            return Failed(E_INVALIDARG);
-        };
-        *cell = value;
-        cmd.reply(&[address, value]);
-        Handled
-    })?;
-    led.on("eeprom_read", |st, cmd| {
-        let address = cmd.data.first().map_or(usize::MAX, |a| *a as usize);
-        let Some(value) = st.board(cmd).eeprom.get(address).copied() else {
-            return Failed(E_INVALIDARG);
-        };
-        cmd.reply(&[value]);
-        Handled
-    })?;
-
-    led.on("get_board_info", |st, cmd| {
-        cmd.reply(&st.board_number);
-        cmd.reply(&[0xFF, st.fw_ver]);
-        Handled
-    })?;
-    led.on("get_board_status", |_, cmd| {
-        cmd.reply(&[0; 4]);
-        Handled
-    })?;
-    led.on("get_fw_sum", |st, cmd| {
-        cmd.reply(&st.fw_sum.to_be_bytes());
-        Handled
-    })?;
-    led.on("get_protocol_ver", |st, cmd| {
-        let bootloader = st.board(cmd).bootloader;
-        cmd.reply(if bootloader { &[0, 1, 1] } else { &[1, 1, 4] });
-        Handled
-    })
+        Boards::handle,
+    )
 }
 
 #[cfg(test)]
@@ -226,8 +203,12 @@ mod tests {
 
     #[test]
     fn updates_name_the_board_and_start_fades_from_the_old_color() {
-        let rig = Rig::new("", "SDEZ", |bus| [0, 1].map(|i| Board::new(i, bus)));
-        let log = rig.record("led15070", &["fet_updated", "gs_updated"]);
+        let rig = Rig::new("", "SDEZ", |bus| {
+            [0, 1].map(|i| {
+                Board::new(bus.add_device("led15070", Some(i), devices::led15070::COMMANDS))
+            })
+        });
+        let log = rig.record("led15070", &["led15070.fet.updated", "led15070.gs.updated"]);
         rig.device[1].process(&mut request(0x39, &[10, 20, 30]));
         rig.device[1].process(&mut request(0x31, &[0, 1, 2, 3]));
         rig.device[1].process(&mut request(0x33, &[0, 1, 0, 7, 8, 9, 5]));

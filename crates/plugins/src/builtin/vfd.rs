@@ -1,11 +1,10 @@
-use windows_sys::Win32::Foundation::E_INVALIDARG;
-
 use srs_plugin::builtin::VfdState;
-use srs_plugin::{Device, Event, Failed, Handled, Host, Outcome, Request, Result};
+use srs_plugin::{Device, Event, Flow, Host, Request, Result};
 
-use super::Commands;
+use super::handle_state;
 
 const ENC_SHIFT_JIS: u8 = 2;
+const OP_OPEN: u32 = 0x100;
 
 struct Display {
     vfd: VfdState,
@@ -22,87 +21,97 @@ fn initial() -> VfdState {
 }
 
 impl Display {
-    fn change(&mut self, f: impl FnOnce(&mut VfdState)) -> Outcome {
+    fn change(&mut self, f: impl FnOnce(&mut VfdState)) {
         f(&mut self.vfd);
         self.state_changed.publish(self.vfd.as_bytes());
-        Handled
     }
 
-    fn write_text(&mut self, cmd: &mut Request) -> Outcome {
-        self.text_written.publish(&[self.vfd.as_bytes(), cmd.data].concat());
-        Handled
+    fn write_text(&mut self, cmd: &mut Request) {
+        if self.text_written.has_subscribers() {
+            self.text_written.publish(&[self.vfd.as_bytes(), cmd.data].concat());
+        }
+    }
+
+    fn handle(&mut self, cmd: &mut Request) -> Flow {
+        match cmd.opcode {
+            // Lets subscribers draw the initial state.
+            OP_OPEN => self.change(|_| {}),
+            0x0B => self.change(|vfd| *vfd = initial()),
+            0x0C => self.change(|vfd| vfd.clear_seq = vfd.clear_seq.wrapping_add(1)),
+            0x20 => {
+                if let [value] = *cmd.data {
+                    self.change(|vfd| vfd.brightness = value);
+                }
+            }
+            0x21 => {
+                if let [value] = *cmd.data {
+                    self.change(|vfd| vfd.screen_on = value);
+                }
+            }
+            0x22 => {
+                if let [x1, x0] = *cmd.data {
+                    self.change(|vfd| vfd.h_scroll = u16::from_be_bytes([x1, x0]));
+                }
+            }
+            // Request: x (be16), first line, width (be16), last line, pixels.
+            0x2E => self.image_drawn.publish(cmd.data),
+            0x30 => {
+                if let [x1, x0, y] = *cmd.data {
+                    self.change(|vfd| {
+                        vfd.cursor_x = u16::from_be_bytes([x1, x0]);
+                        vfd.cursor_y = y;
+                    });
+                }
+            }
+            0x32 => {
+                if let [value] = *cmd.data {
+                    self.change(|vfd| vfd.encoding = value);
+                }
+            }
+            // Request: x (be16), y, width (be16), height.
+            0x40 => {
+                if let [x1, x0, y, w1, w0, h] = *cmd.data {
+                    self.change(|vfd| {
+                        vfd.wnd_x0 = u16::from_be_bytes([x1, x0]);
+                        vfd.wnd_y0 = y;
+                        vfd.wnd_x1 = vfd.wnd_x0.wrapping_add(u16::from_be_bytes([w1, w0]));
+                        vfd.wnd_y1 = y.wrapping_add(h);
+                    });
+                }
+            }
+            0x41 => {
+                if let [value] = *cmd.data {
+                    self.change(|vfd| vfd.text_speed = value);
+                }
+            }
+            0x00 | 0x50 => self.write_text(cmd),
+            0x51 => self.change(|vfd| vfd.scroll_enabled = 1),
+            0x52 => self.change(|vfd| vfd.scroll_enabled = 0),
+            0x5B => cmd.reply(b"01.20\x01"),
+            0x5D => {
+                if let [value] = *cmd.data {
+                    self.change(|vfd| vfd.rotate = value);
+                }
+            }
+            0xA3 | 0xA4 => {}
+            _ => return Flow::Continue,
+        }
+        Flow::Stop
     }
 }
 
 pub fn init(host: Host, device: Device) -> Result<()> {
-    let export = host.export("vfd")?;
-    let vfd = Commands::new(
+    let export = host.provide("vfd")?;
+    handle_state(
         device,
         Display {
             vfd: initial(),
-            state_changed: export.event("state_changed")?,
-            text_written: export.event("text_written")?,
-            image_drawn: export.event("image_drawn")?,
+            state_changed: export.event("vfd.state.changed")?,
+            text_written: export.event("vfd.text.written")?,
+            image_drawn: export.event("vfd.image.drawn")?,
         },
-    );
-    /// A command that stores its only argument.
-    macro_rules! set_byte {
-        ($name:literal, $field:ident) => {
-            vfd.on($name, |st, cmd| match *cmd.data {
-                [value] => st.change(|vfd| vfd.$field = value),
-                _ => Failed(E_INVALIDARG),
-            })?
-        };
-    }
-
-    // Lets subscribers draw the initial state.
-    vfd.on("open", |st, _| st.change(|_| {}))?;
-    vfd.on("reset", |st, _| st.change(|vfd| *vfd = initial()))?;
-    vfd.on("clear_screen", |st, _| {
-        st.change(|vfd| vfd.clear_seq = vfd.clear_seq.wrapping_add(1))
-    })?;
-    set_byte!("set_brightness", brightness);
-    set_byte!("set_screen_on", screen_on);
-    set_byte!("set_encoding", encoding);
-    set_byte!("set_text_speed", text_speed);
-    set_byte!("rotate", rotate);
-    vfd.on("enable_scroll", |st, _| st.change(|vfd| vfd.scroll_enabled = 1))?;
-    vfd.on("disable_scroll", |st, _| st.change(|vfd| vfd.scroll_enabled = 0))?;
-    vfd.on("set_h_scroll", |st, cmd| match *cmd.data {
-        [x1, x0] => st.change(|vfd| vfd.h_scroll = u16::from_be_bytes([x1, x0])),
-        _ => Failed(E_INVALIDARG),
-    })?;
-    vfd.on("set_cursor", |st, cmd| match *cmd.data {
-        [x1, x0, y] => st.change(|vfd| {
-            vfd.cursor_x = u16::from_be_bytes([x1, x0]);
-            vfd.cursor_y = y;
-        }),
-        _ => Failed(E_INVALIDARG),
-    })?;
-    // Request: x (be16), y, width (be16), height.
-    vfd.on("set_text_wnd", |st, cmd| match *cmd.data {
-        [x1, x0, y, w1, w0, h] => st.change(|vfd| {
-            vfd.wnd_x0 = u16::from_be_bytes([x1, x0]);
-            vfd.wnd_y0 = y;
-            vfd.wnd_x1 = vfd.wnd_x0.wrapping_add(u16::from_be_bytes([w1, w0]));
-            vfd.wnd_y1 = y.wrapping_add(h);
-        }),
-        _ => Failed(E_INVALIDARG),
-    })?;
-
-    vfd.on("write_static", Display::write_text)?;
-    vfd.on("write_text", Display::write_text)?;
-    // Request: x (be16), first line, width (be16), last line, pixels.
-    vfd.on("draw_image", |st, cmd| {
-        st.image_drawn.publish(cmd.data);
-        Handled
-    })?;
-    vfd.on("get_version", |_, cmd| {
-        cmd.reply(b"01.20\x01");
-        Handled
-    })?;
-    vfd.on("create_char", |_, _| Handled)?;
-    vfd.on("create_char2", |_, _| Handled)
+        Display::handle,
+    )
 }
 
 #[cfg(test)]
@@ -112,8 +121,10 @@ mod tests {
 
     #[test]
     fn text_event_carries_the_state() {
-        let rig = Rig::new("", "SDEZ", devices::vfd::Display::new);
-        let log = rig.record("vfd", &["text_written"]);
+        let rig = Rig::new("", "SDEZ", |bus| {
+            devices::vfd::Display::new(bus.add_device("vfd", None, devices::vfd::COMMANDS))
+        });
+        let log = rig.record("vfd", &["vfd.text.written"]);
         let reply = rig.device.process(&mut b"\x1B\x41\x09\x1B\x50\x02hi\x1B\x5B\x01".to_vec());
         assert_eq!(reply, b"01.20\x01");
         let events = rig.recorded(&log);

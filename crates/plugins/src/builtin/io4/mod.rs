@@ -1,16 +1,16 @@
-mod wiring;
-
+use srs_plugin::Flow;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, E_FAIL, POINT};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN};
+use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
-use srs_plugin::{Device, Failed, Handled, Host, Outcome, Request, Result, State};
-use winhook::hr_from_win32;
+use srs_plugin::{Config, Device, Event, Hook, Host, Request, Result, State};
 
 use super::keys::Key;
-use wiring::Input;
+
+const IOCTL_HID_GET_MANUFACTURER_STRING: u32 = (0x0B << 16) | (110 << 2) | 2;
+const IOCTL_HID_GET_PRODUCT_STRING: u32 = (0x0B << 16) | (111 << 2) | 2;
+const OP_POLL: u32 = 0x100;
 
 const MANUFACTURER: &str = "SEGA";
 const PRODUCT: &str = concat!(
@@ -29,31 +29,31 @@ const PRODUCT: &str = concat!(
     "UQ1=41,6"
 );
 
-struct Button {
-    state: State,
-    key: Key,
-    group: usize,
-    mask: u16,
-}
-
-struct Axis {
-    state: State,
-    mouse: bool,
-    channel: usize,
-    reversed: bool,
-}
-
-/// Everything a poll reports. Reading it never waits for another plugin.
+/// Everything a poll reports. Pure hardware IO4 channels; reading never waits for another plugin.
 struct Panel {
-    buttons: Vec<Button>,
-    axes: Vec<Axis>,
-    active_low: [u16; 2],
-    /// Raw inputs of the board, for what has no name.
+    /// Individual switch bits: `[group][bit]`, `u8 != 0` = pressed, merged by OR.
+    bits: [[State; 16]; 2],
+    /// Bitmask switches (`[u16; 2]` LE), merged by bitwise OR.
     switches: State,
-    adcs: Vec<State>,
-    spinners: Vec<State>,
+    /// Cabinet active-low switch masks (`[u16; 2]` LE), merged by bitwise OR and XOR'd last.
+    active_low: State,
+    /// Per-bit active-low overrides explicitly set to `true` in `[plugin.builtin.io4.switch]`.
+    force_active_low: [u16; 2],
+    /// Per-bit active-low overrides explicitly set to `false` in `[plugin.builtin.io4.switch]`.
+    force_active_high: [u16; 2],
+    /// Optional per-bit keyboard bindings from `[plugin.builtin.io4.switch]`.
+    switch_keys: Vec<(usize, u8, Key)>,
+    adcs: [State; 8],
+    spinners: [State; 4],
     unique: State,
     coins: Arc<[AtomicU16; 2]>,
+    poll_hook: Hook,
+    button_changed: Event,
+    coin_inserted: Event,
+    last_switches: [AtomicU16; 2],
+    has_last_switches: AtomicBool,
+    test_key: Key,
+    service_key: Key,
     coin_key: Key,
     coin_key_down: AtomicBool,
 }
@@ -65,51 +65,56 @@ fn latest<const N: usize>(state: &State) -> Option<[u8; N]> {
     value
 }
 
-/// Horizontal mouse position, scaled to the whole range.
-fn mouse_position() -> i16 {
-    let mut point = POINT { x: 0, y: 0 };
-    let width = unsafe {
-        GetCursorPos(&mut point);
-        GetSystemMetrics(SM_CXSCREEN).max(1)
-    };
-    let x = point.x.clamp(0, width) as i64;
-    (x * u16::MAX as i64 / width as i64 + i16::MIN as i64) as i16
+fn or_words(state: &State) -> [u16; 2] {
+    let mut groups = [0u16; 2];
+    state.for_each(|data| {
+        if let &[a, b, c, d] = data {
+            groups[0] |= u16::from_le_bytes([a, b]);
+            groups[1] |= u16::from_le_bytes([c, d]);
+        }
+    });
+    groups
+}
+
+fn opt_bool(cfg: &Config, key: &str) -> Option<bool> {
+    let if_false = cfg.bool(key, false);
+    let if_true = cfg.bool(key, true);
+    (if_false == if_true).then_some(if_false)
 }
 
 impl Panel {
     fn switches(&self) -> [u16; 2] {
-        let mut groups = [0u16; 2];
-        self.switches.for_each(|data| {
-            if let &[a, b, c, d] = data {
-                groups[0] |= u16::from_le_bytes([a, b]);
-                groups[1] |= u16::from_le_bytes([c, d]);
-            }
-        });
-        for button in &self.buttons {
-            let mut pressed = button.key.down();
-            button.state.for_each(|data| pressed |= data.first().is_some_and(|p| *p != 0));
-            if pressed {
-                groups[button.group] |= button.mask;
+        let mut groups = or_words(&self.switches);
+        if self.test_key.down() {
+            groups[0] |= 1 << 9;
+        }
+        if self.service_key.down() {
+            groups[0] |= 1 << 6;
+        }
+        for &(group, bit, key) in &self.switch_keys {
+            if key.down() {
+                groups[group] |= 1 << bit;
             }
         }
-        [groups[0] ^ self.active_low[0], groups[1] ^ self.active_low[1]]
+        for (group, bits) in self.bits.iter().enumerate() {
+            for (bit, state) in bits.iter().enumerate() {
+                let mut pressed = false;
+                state.for_each(|data| pressed |= data.first().is_some_and(|p| *p != 0));
+                if pressed {
+                    groups[group] |= 1 << bit;
+                }
+            }
+        }
+        let plugin_active_low = or_words(&self.active_low);
+        let active_low = [
+            (plugin_active_low[0] | self.force_active_low[0]) & !self.force_active_high[0],
+            (plugin_active_low[1] | self.force_active_low[1]) & !self.force_active_high[1],
+        ];
+        [groups[0] ^ active_low[0], groups[1] ^ active_low[1]]
     }
 
     fn adcs(&self) -> [u16; 8] {
-        let mut adcs = [0; 8];
-        for axis in &self.axes {
-            let position = match latest(&axis.state) {
-                Some(bytes) => i16::from_le_bytes(bytes),
-                None if axis.mouse => mouse_position(),
-                None => 0,
-            };
-            let value = (position as u16) ^ 0x8000;
-            adcs[axis.channel] = if axis.reversed { !value } else { value };
-        }
-        for (adc, state) in adcs.iter_mut().zip(&self.adcs) {
-            *adc = latest(state).map_or(*adc, u16::from_le_bytes);
-        }
-        adcs
+        std::array::from_fn(|i| latest(&self.adcs[i]).map_or(0, u16::from_le_bytes))
     }
 
     fn spinners(&self) -> [u16; 4] {
@@ -119,127 +124,180 @@ impl Panel {
     fn chutes(&self) -> [u16; 2] {
         let down = self.coin_key.down();
         if !self.coin_key_down.swap(down, Ordering::Relaxed) && down {
-            self.coins[0].fetch_add(1, Ordering::Relaxed);
+            let total = self.coins[0].fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if self.coin_inserted.has_subscribers() {
+                let [a, b] = 1u16.to_le_bytes();
+                let [c, d] = total.to_le_bytes();
+                self.coin_inserted.publish(&[0, a, b, c, d]);
+            }
         }
         [0, 1].map(|i| self.coins[i].load(Ordering::Relaxed) << 8)
     }
 
-    /// Request: the system status byte. Reply: the 64-byte IN report.
-    fn poll(&self, cmd: &mut Request) -> Outcome {
-        let words =
-            [&self.adcs()[..], &self.spinners(), &self.chutes(), &self.switches()].concat();
-        cmd.reply(&[0x01]);
-        for word in words {
-            cmd.reply(&word.to_le_bytes());
+    /// Request: the system status byte. Reply: the 64-byte IN report. Allocates nothing.
+    fn poll(&self, cmd: &mut Request) {
+        let mut buf = [0u8; 64];
+        buf[0] = 0x01;
+        let mut pos = 1;
+        let words = [
+            &self.adcs()[..],
+            &self.spinners()[..],
+            &self.chutes()[..],
+            &self.switches()[..],
+        ];
+        for word in words.into_iter().flatten() {
+            buf[pos..pos + 2].copy_from_slice(&word.to_le_bytes());
+            pos += 2;
         }
-        cmd.reply(&[cmd.data.first().copied().unwrap_or(0), 0]);
-        let mut unique = None;
-        self.unique.for_each(|data| _ = unique.get_or_insert_with(|| data.to_vec()));
-        cmd.reply(&unique.unwrap_or_default());
-        Handled
+        buf[pos] = cmd.data.first().copied().unwrap_or(0);
+        buf[pos + 1] = 0;
+        pos += 2;
+        let mut unique = false;
+        self.unique.for_each(|data| {
+            if !std::mem::replace(&mut unique, true) {
+                let n = data.len().min(buf.len() - pos);
+                buf[pos..pos + n].copy_from_slice(&data[..n]);
+                pos += n;
+            }
+        });
+        let mut len = buf.len();
+        if !self.poll_hook.is_empty() {
+            self.poll_hook.run_in_place(&mut buf, &mut len);
+        }
+        let sw0 = u16::from_le_bytes([buf[29], buf[30]]);
+        let sw1 = u16::from_le_bytes([buf[31], buf[32]]);
+        let prev0 = self.last_switches[0].swap(sw0, Ordering::Relaxed);
+        let prev1 = self.last_switches[1].swap(sw1, Ordering::Relaxed);
+        let had = self.has_last_switches.swap(true, Ordering::Relaxed);
+        if had && (prev0 != sw0 || prev1 != sw1) && self.button_changed.has_subscribers() {
+            self.button_changed.publish(&buf[29..33]);
+        }
+        cmd.reply(&buf[..len]);
     }
 }
 
-fn reply_utf16(cmd: &mut Request, text: &str) -> Outcome {
+fn reply_utf16(cmd: &mut Request, text: &str) {
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     if bytes.len() > cmd.capacity() {
-        return Failed(hr_from_win32(ERROR_INSUFFICIENT_BUFFER));
+        cmd.set_status(ERROR_INSUFFICIENT_BUFFER);
+        return;
     }
     cmd.reply(&bytes);
-    Handled
 }
 
 pub fn init(host: Host, device: Device) -> Result<()> {
-    let config = host.config().section("io4");
-    let keyboard = config.section("keyboard");
+    let io4_cfg = host.config().section("io4");
+    let keyboard = io4_cfg.section("keyboard");
     let use_keyboard = keyboard.bool("enable", true);
     let key = |name: &str, default: &str| match Key::load(host, &keyboard, name, default) {
         key if use_keyboard => key,
         _ => Key(0),
     };
-    let export = host.export("io4")?;
-
-    // Custom wiring replaces that of the game.
-    let custom = config.string("wiring", "");
-    let text = match custom.is_empty() {
-        true => wiring::for_game(host.game_id()),
-        false => format!("{}{custom}", wiring::for_game("")),
-    };
-    let wires = wiring::parse(&text).or_else(|bad| {
-        host.log(format!("io4.wiring: cannot understand '{bad}'"));
-        wiring::parse("")
-    });
-
-    let (mut buttons, mut axes, mut active_low) = (Vec::new(), Vec::new(), [0; 2]);
-    for wire in wires.unwrap_or_default() {
-        match wire.input {
-            Input::Button { group, bit, active_low: low } => {
-                let mask = 1 << bit;
-                active_low[group] |= if low { mask } else { 0 };
-                buttons.push(Button {
-                    state: export.state(&format!("button.{}", wire.name))?,
-                    key: key(&wire.name, &wire.key),
-                    group,
-                    mask,
-                });
+    let switch_cfg = io4_cfg.section("switch");
+    let mut force_active_low = [0u16; 2];
+    let mut force_active_high = [0u16; 2];
+    let mut switch_keys = Vec::new();
+    for group in 0..2 {
+        for bit in 0..16u8 {
+            let entry = switch_cfg.section(&format!("{group}.{bit}"));
+            let k = Key::load(host, &entry, "key", "");
+            if use_keyboard && k.0 != 0 {
+                switch_keys.push((group, bit, k));
             }
-            Input::Axis { channel, reversed } => {
-                let source = keyboard.string(&wire.name, &wire.key);
-                axes.push(Axis {
-                    state: export.state(&format!("axis.{}", wire.name))?,
-                    mouse: use_keyboard && source.eq_ignore_ascii_case("mouse"),
-                    channel,
-                    reversed,
-                });
+            match opt_bool(&entry, "active_low") {
+                Some(true) => force_active_low[group] |= 1 << bit,
+                Some(false) => force_active_high[group] |= 1 << bit,
+                None => {}
             }
         }
     }
+    let export = host.provide("io4")?;
+
+    let mut bits_vec: Vec<[State; 16]> = Vec::with_capacity(2);
+    for group in 0..2 {
+        let mut group_bits = Vec::with_capacity(16);
+        for bit in 0..16 {
+            group_bits.push(export.state(&format!("switch.{group}.{bit}"))?);
+        }
+        bits_vec.push(group_bits.try_into().ok().unwrap());
+    }
+    let bits: [[State; 16]; 2] = bits_vec.try_into().ok().unwrap();
+
+    // Standard cabinet operator switches on every SEGA cabinet.
+    export.alias_state("test", bits[0][9])?;
+    export.alias_state("service", bits[0][6])?;
+
+    let poll_hook = export.hook("poll")?;
+    let button_changed = export.event("io4.button.changed")?;
+    let coin_inserted = export.event("io4.coin.inserted")?;
+    let gpio_changed = export.event("io4.gpio.changed")?;
+    let pwm_changed = export.event("io4.pwm.changed")?;
+    let unique_changed = export.event("io4.unique.changed")?;
 
     let coins: Arc<[AtomicU16; 2]> = Arc::default();
     let counter = coins.clone();
+    let coin_ev = coin_inserted;
     export.input("coin", move |data| {
         if let &[chute @ 0..=1, a, b] = data {
-            counter[chute as usize].fetch_add(u16::from_le_bytes([a, b]), Ordering::Relaxed);
+            let added = u16::from_le_bytes([a, b]);
+            let total = counter[chute as usize].fetch_add(added, Ordering::Relaxed).wrapping_add(added);
+            if coin_ev.has_subscribers() {
+                let [c, d] = total.to_le_bytes();
+                coin_ev.publish(&[chute, a, b, c, d]);
+            }
         }
     })?;
-    let raw = |name: &str, count: usize| -> Result<Vec<State>> {
-        (0..count).map(|i| export.state(&format!("{name}.{i}"))).collect()
-    };
+
+    let mut adcs = Vec::with_capacity(8);
+    for i in 0..8 {
+        adcs.push(export.state(&format!("adc.{i}"))?);
+    }
+    let mut spinners = Vec::with_capacity(4);
+    for i in 0..4 {
+        spinners.push(export.state(&format!("spinner.{i}"))?);
+    }
+
     let panel = Panel {
-        buttons,
-        axes,
-        active_low,
+        bits,
         switches: export.state("switches")?,
-        adcs: raw("adc", 8)?,
-        spinners: raw("spinner", 4)?,
+        active_low: export.state("active_low")?,
+        force_active_low,
+        force_active_high,
+        switch_keys,
+        adcs: adcs.try_into().ok().unwrap(),
+        spinners: spinners.try_into().ok().unwrap(),
         unique: export.state("unique")?,
         coins,
+        poll_hook,
+        button_changed,
+        coin_inserted,
+        last_switches: [AtomicU16::new(0), AtomicU16::new(0)],
+        has_last_switches: AtomicBool::new(false),
+        test_key: key("test", "F1"),
+        service_key: key("service", "F2"),
         coin_key: key("coin", "F3"),
         coin_key_down: AtomicBool::new(false),
     };
 
-    device.on_request("poll", move |cmd| panel.poll(cmd))?;
-    for (command, event) in [
-        ("set_gpio", "gpio_changed"),
-        ("set_pwm", "pwm_changed"),
-        ("set_unique", "unique_changed"),
-    ] {
-        let event = export.event(event)?;
-        device.on_request(command, move |cmd| {
-            event.publish(cmd.data);
-            Handled
-        })?;
-    }
-    for command in ["set_comm_timeout", "set_sampling_count", "clear_board_status"] {
-        device.on_request(command, |_| Handled)?;
-    }
-    device.on_request("update_firmware", |_| Failed(E_FAIL))?;
-    device.on_request("get_manufacturer", |cmd| reply_utf16(cmd, MANUFACTURER))?;
-    device.on_request("get_product", |cmd| reply_utf16(cmd, PRODUCT))
+    device.on_command_default(move |cmd| {
+        match cmd.opcode {
+            OP_POLL => panel.poll(cmd),
+            0x01 | 0x02 | 0x03 => {}
+            0x04 => gpio_changed.publish(cmd.data),
+            0x05 => pwm_changed.publish(cmd.data),
+            0x41 => unique_changed.publish(cmd.data),
+            IOCTL_HID_GET_MANUFACTURER_STRING => reply_utf16(cmd, MANUFACTURER),
+            IOCTL_HID_GET_PRODUCT_STRING => reply_utf16(cmd, PRODUCT),
+            _ => return Flow::Continue,
+        }
+        Flow::Stop
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::Foundation::E_FAIL;
+
     use srs_plugin::builtin::Io4;
 
     use super::*;
@@ -247,7 +305,9 @@ mod tests {
 
     fn rig(game_id: &str, config: &str) -> (Rig<devices::io4::Board>, Io4) {
         let config = format!("[plugin.builtin.io4.keyboard]\nenable = false\n{config}");
-        let rig = Rig::new(&config, game_id, devices::io4::Board::new);
+        let rig = Rig::new(&config, game_id, |bus| {
+            devices::io4::Board::new(bus.add_device("io4", None, devices::io4::COMMANDS))
+        });
         let io4 = rig.host.plugin("builtin").import().unwrap();
         (rig, io4)
     }
@@ -256,47 +316,109 @@ mod tests {
         [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
     }
 
+    /// Counts the allocations of the current thread.
+    mod counting {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static COUNT: Cell<usize> = const { Cell::new(0) };
+        }
+
+        struct Counting;
+
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                COUNT.with(|c| c.set(c.get() + 1));
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static ALLOC: Counting = Counting;
+
+        pub fn count() -> usize {
+            COUNT.with(Cell::get)
+        }
+    }
+
     #[test]
-    fn named_buttons_follow_the_wiring() {
+    fn polling_does_not_allocate() {
         let (rig, io4) = rig("SDEZ", "");
-        // Nothing pressed: the ring buttons read 1.
+        io4.set_active_low([0xF80D, 0xF80D]).unwrap();
+        io4.switch(0, 2).unwrap().set(true);
+        io4.adc(0).unwrap().set(0x1234);
+        let mut report = Vec::new();
+        rig.device.poll_into(&mut report).unwrap();
+        let before = counting::count();
+        for _ in 0..100 {
+            rig.device.poll_into(&mut report).unwrap();
+        }
+        assert_eq!(counting::count() - before, 0);
+        assert_eq!(words(&report, 29)[0], 0xF809);
+        // The counter works: a fresh buffer is one allocation.
+        let before = counting::count();
+        rig.device.poll().unwrap();
+        assert!(counting::count() > before);
+    }
+
+    #[test]
+    fn poll_hook_runs_zero_alloc_and_merges_with_simple_state() {
+        let (rig, io4) = rig("SDEZ", "");
+        // Simple State plugin sets switch(0, 2)
+        io4.switch(0, 2).unwrap().set(true);
+        // Hardware / macro plugin hooks `poll` and ORs switch(0, 4) into the aggregated frame
+        io4.on_hook("poll", |h| {
+            let mut frame = srs_plugin::builtin::Io4Frame::from_slice(h.data()).unwrap();
+            let mut sw = frame.switches();
+            sw[0] |= 1 << 4;
+            frame.set_switches(sw);
+            h.set(frame.as_bytes());
+            Flow::Continue
+        })
+        .unwrap();
+
+        let mut report = Vec::new();
+        rig.device.poll_into(&mut report).unwrap();
+        let before = counting::count();
+        for _ in 0..100 {
+            rig.device.poll_into(&mut report).unwrap();
+        }
+        assert_eq!(counting::count() - before, 0);
+        assert_eq!(words(&report, 29)[0], (1 << 2) | (1 << 4));
+    }
+
+    #[test]
+    fn switches_active_low_and_adc_release_work() {
+        let (rig, io4) = rig("SDEZ", "");
+        assert_eq!(words(&rig.device.poll().unwrap(), 29), [0, 0]);
+        io4.set_active_low([0xF80D, 0xF80D]).unwrap();
         assert_eq!(words(&rig.device.poll().unwrap(), 29), [0xF80D, 0xF80D]);
-        let button = io4.button("p1_button1").unwrap();
-        button.set(true);
-        io4.button("test").unwrap().set(true);
+
+        let sw = io4.switch(0, 2).unwrap();
+        sw.set(true);
+        io4.test().unwrap().set(true);
         io4.set_switches([0, 1 << 4]).unwrap();
         let report = rig.device.poll().unwrap();
         assert_eq!((report.len(), report[0]), (64, 1));
         assert_eq!(words(&report, 29), [0xF809 | 1 << 9, 0xF80D | 1 << 4]);
-        button.set(false);
+        sw.set(false);
         assert_eq!(words(&rig.device.poll().unwrap(), 29)[0], 0xF80D | 1 << 9);
-        assert!(io4.button("left1").is_err());
-    }
 
-    #[test]
-    fn levers_follow_the_wiring() {
-        let (rig, io4) = rig("SDDT", "");
-        assert_eq!(words(&rig.device.poll().unwrap(), 1)[0], 0x7FFF);
-        let lever = io4.axis("lever").unwrap();
-        lever.set(i16::MIN);
-        assert_eq!(words(&rig.device.poll().unwrap(), 1)[0], 0xFFFF);
-        lever.set(100);
-        assert_eq!(words(&rig.device.poll().unwrap(), 1)[0], 0x7FFF - 100);
-    }
-
-    #[test]
-    fn wiring_can_be_given_in_the_config() {
-        let (rig, io4) = rig("XXXX", "[plugin.builtin.io4]\nwiring = 'fire=!1.3=X stick=adc1'");
-        io4.axis("stick").unwrap().set(i16::MAX);
-        let report = rig.device.poll().unwrap();
-        assert_eq!((words(&report, 1), words(&report, 29)), ([0, 0xFFFF], [0, 1 << 3]));
-        assert!(io4.button("fire").is_ok() && io4.button("service").is_ok());
+        let adc0 = io4.adc(0).unwrap();
+        adc0.set(0x1234);
+        assert_eq!(words(&rig.device.poll().unwrap(), 1)[0], 0x1234);
+        adc0.release();
+        assert_eq!(words(&rig.device.poll().unwrap(), 1)[0], 0);
     }
 
     #[test]
     fn coins_add_up_and_reports_reach_subscribers() {
         let (rig, io4) = rig("SDEZ", "");
-        let log = rig.record("io4", &["gpio_changed"]);
+        let log = rig.record("io4", &["io4.gpio.changed"]);
         io4.insert_coin(0, 1).unwrap();
         io4.insert_coin(0, 2).unwrap();
         rig.builtin.flush();
@@ -305,7 +427,7 @@ mod tests {
         let board = &rig.device;
         assert_eq!(board.poll().unwrap()[33], 0x02);
         assert_eq!(board.write_report(&[0x10, 0x04, 7, 8]), 0);
-        assert_eq!(rig.recorded(&log), [("gpio_changed".to_string(), vec![7, 8])]);
+        assert_eq!(rig.recorded(&log), [("io4.gpio.changed".to_string(), vec![7, 8])]);
         assert_eq!(board.write_report(&[0x10, 0x01]), 0);
         assert_eq!(board.poll().unwrap()[33], 0x30);
         for bad in [[0x10, 0x85], [0x10, 0x77], [0x11, 0x04]] {
@@ -318,11 +440,44 @@ mod tests {
         let (rig, _) = rig("SDEZ", "");
         let device = rig.host.device("io4").unwrap();
         device
-            .on_request("poll", |cmd| {
-                cmd.reply(&[1, 0xAB]);
-                Handled
+            .on_command(|cmd| match cmd.opcode {
+                OP_POLL => {
+                    cmd.reply(&[1, 0xAB]);
+                    Flow::Stop
+                }
+                _ => Flow::Continue,
             })
             .unwrap();
         assert_eq!(rig.device.poll().unwrap()[..3], [1, 0xAB, 0]);
+    }
+
+    #[test]
+    fn switch_config_overrides_active_low_per_bit() {
+        let (rig, io4) = rig(
+            "SDEZ",
+            "[plugin.builtin.io4.switch]\n\
+             0.1.active_low = true\n\
+             0.2.active_low = false\n\
+             0.2.key = \"W\"\n\
+             1.15.active_low = true\n",
+        );
+        // Without any plugin mask: configured true bits idle high (1).
+        assert_eq!(words(&rig.device.poll().unwrap(), 29), [1 << 1, 1 << 15]);
+
+        // Plugin declares bits 0.2 and 0.3 active-low: config's explicit `0.2.active_low = false`
+        // overrides ONLY bit 0.2, leaving 0.3 active-low and 0.1 / 1.15 forced active-low.
+        io4.set_active_low([(1 << 2) | (1 << 3), 0]).unwrap();
+        assert_eq!(
+            words(&rig.device.poll().unwrap(), 29),
+            [(1 << 1) | (1 << 3), 1 << 15]
+        );
+
+        // Pressing 0.1 drops it to 0; pressing 0.2 raises it to 1.
+        io4.switch(0, 1).unwrap().set(true);
+        io4.switch(0, 2).unwrap().set(true);
+        assert_eq!(
+            words(&rig.device.poll().unwrap(), 29),
+            [(1 << 2) | (1 << 3), 1 << 15]
+        );
     }
 }

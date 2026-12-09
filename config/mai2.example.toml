@@ -5,6 +5,13 @@
 game_id = "SDEZ"
 platform_id = "ACA1"
 
+# Used when running srs.exe without a target. Both entries are optional.
+[launch]
+daemon = 'amdaemon.exe -f -c config_common.json config_server.json config_client.json'
+game = 'Sinmai.exe -screen-fullscreen 0'
+# default: true. false starts the game without the hook DLL.
+game_hook = false
+
 # ---- Devices: what the cabinet has, and where it is connected ----
 # enable = false leaves a device to the real hardware.
 
@@ -40,11 +47,21 @@ enable = true
 
 [plugin.builtin.io4.keyboard]
 enable = true
+# Standard cabinet operator switches.
 # Keys: letters, digits, F1-F24, Numpad0-Numpad9, Enter, Space, ... or a code like "0x42".
-# "" for none. Buttons that are not listed have a default key, too.
+# "" for none.
 test = "F1"
 service = "F2"
 coin = "F3"
+
+# Optional per-bit raw IO4 overrides (for custom / unsupported games, or overriding active_low):
+# [plugin.builtin.io4.switch]
+# 0.2.key = "W"
+# 0.2.active_low = true
+
+[plugin.maimai.keyboard]
+enable = true
+# Buttons that are not listed keep their defaults.
 p1_button1 = "W"
 p1_button2 = "E"
 p1_button3 = "D"

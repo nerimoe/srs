@@ -7,7 +7,7 @@ use windows_sys::Win32::Foundation::{BOOL, HMODULE};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::ExitProcess;
 
-use bus::Bus;
+use bus::ipc::Client;
 use platform::{platform_hook_init, PlatformConfig};
 use winhook::dprintf;
 use winhook::iobuf::failed;
@@ -17,52 +17,54 @@ use winhook::toml::TomlDoc;
 static SELF_MOD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STARTUP: AtomicUsize = AtomicUsize::new(0);
 
-/// Reports settings that do nothing, most likely because they are misspelled. `idle` are
-/// plugins that are there but not running, so nobody reads their settings.
-fn warn_unused(doc: &TomlDoc, idle: &[String]) {
-    for key in doc.unused_keys() {
-        let mut parts = key.split('.');
-        let unread = match (parts.next(), parts.next(), parts.next()) {
-            (Some("plugin"), Some("builtin"), Some(device)) => {
-                !doc.get_bool(&format!("device.{device}.enable"), true)
-            }
-            (Some("plugin"), Some(name), _) => idle.iter().any(|i| i == name),
-            _ => false,
-        };
-        if !unread {
-            dprintf!("Config: WARNING: nothing uses '{key}'\n");
-        }
-    }
+fn fatal(msg: &str) -> ! {
+    dprintf!("srs: {msg}\n");
+    unsafe { ExitProcess(1) };
 }
 
 extern "system" fn pre_startup() -> u32 {
     winhook::log::init_logging();
-    dprintf!("--- Begin srs startup ---\n");
+    dprintf!("--- Begin srs hook startup ---\n");
+
+    let pipe_name = match std::env::var("SRS_IPC") {
+        Ok(name) if !name.is_empty() => name,
+        _ => fatal("SRS_IPC is not set; start the game through srs.exe"),
+    };
+    let client = match Client::connect(&pipe_name) {
+        Ok(client) => client,
+        Err(err) => fatal(&format!("cannot connect to srs.exe: {err}")),
+    };
 
     let self_mod = SELF_MOD.load(Ordering::Acquire) as HMODULE;
-    let doc: &'static TomlDoc = Box::leak(Box::new(TomlDoc::load_default()));
-    let bus: &'static Bus = Box::leak(Box::default());
-
+    let doc = TomlDoc::load_default();
     let game_id = doc.get_str("platform.game_id", "SDEZ");
     let platform_id = doc.get_str("platform.platform_id", "ACA1");
 
     let check = |what: &str, hr: i32| {
         if failed(hr) {
-            dprintf!("srs: {what} failed: 0x{:08x}\n", hr as u32);
-            unsafe { ExitProcess(1) };
+            fatal(&format!("{what} failed: 0x{:08x}", hr as u32));
         }
     };
 
     // 1. Arcade OS environment
-    let hr = platform_hook_init(&PlatformConfig::load(doc), &game_id, &platform_id, self_mod);
+    let hr = platform_hook_init(&PlatformConfig::load(&doc), &game_id, &platform_id, self_mod);
     check("platform", hr);
-    // 2. Devices, which only decode commands
-    check("devices", devices::init(doc, bus).err().unwrap_or(0));
-    // 3. Plugins, which handle them. The first one is built in
-    let idle = plugins::load_plugins(doc, &game_id, bus);
-    warn_unused(doc, &idle);
+    // 2. Devices: command parsers backed by srs.exe over IPC
+    match devices::init(&doc, &client) {
+        Ok(Some(ov)) => {
+            platform::netenv::set_override(ov.local_ip, ov.router_ip, ov.subnet, ov.broadcast, ov.mac);
+        }
+        Ok(None) => {}
+        Err(hr) => check("devices", hr),
+    }
 
-    dprintf!("---  End  srs startup (game={game_id}, platform={platform_id}) ---\n");
+    // Tell srs.exe which config keys we read so unused-setting warnings cover both processes.
+    if let Err(err) = client.report_used_keys(&doc.used_keys()) {
+        dprintf!("srs: {err}\n");
+    }
+    drop(client);
+
+    dprintf!("---  End  srs hook startup (game={game_id}, platform={platform_id}) ---\n");
 
     let orig_addr = ORIG_STARTUP.load(Ordering::Acquire);
     if orig_addr != 0 {

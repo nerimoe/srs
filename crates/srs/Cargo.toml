@@ -8,5 +8,17 @@ build = "build.rs"
 name = "srs"
 path = "src/main.rs"
 
+[[example]]
+name = "test_plugin"
+path = "examples/test_plugin.rs"
+crate-type = ["cdylib"]
+
 [dependencies]
 windows-sys.workspace = true
+winhook.workspace = true
+bus.workspace = true
+devices.workspace = true
+plugins.workspace = true
+
+[dev-dependencies]
+srs-plugin.workspace = true

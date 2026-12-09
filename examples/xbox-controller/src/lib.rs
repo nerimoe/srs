@@ -1,6 +1,7 @@
-//! Plays with an Xbox controller. Shows how to feed buttons and levers to `builtin`.
+//! Plays with an Xbox controller. Shows how to feed buttons and levers through the game
+//! namespaces (`maimai`, `ongeki`) and `builtin/io4`.
 //!
-//! Every button can be changed in srs.toml, by the name the game's wiring gives it:
+//! Every button can be changed in srs.toml:
 //!
 //! ```toml
 //! [plugin.xbox_controller]
@@ -10,7 +11,8 @@
 
 use std::time::Duration;
 
-use srs_plugin::builtin::{Axis, Button, Io4};
+use srs_plugin::builtin::{Button, Io4};
+use srs_plugin::games::{Lever, Maimai, Ongeki};
 use srs_plugin::{plugin, Error, Host, Result};
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
@@ -94,7 +96,7 @@ fn lever(pad: &XINPUT_GAMEPAD) -> i16 {
 struct Controller {
     io4: Io4,
     buttons: Vec<(u32, Button)>,
-    lever: Option<Axis>,
+    lever: Option<Lever>,
     coin: u32,
     last: u32,
 }
@@ -115,6 +117,18 @@ impl Controller {
             axis.set(lever(pad));
         }
     }
+
+    fn release_all(&mut self) {
+        if self.last != 0 {
+            for (_, button) in &self.buttons {
+                button.set(false);
+            }
+            self.last = 0;
+        }
+        if let Some(axis) = &self.lever {
+            axis.release();
+        }
+    }
 }
 
 fn init(host: Host) -> Result<()> {
@@ -123,19 +137,56 @@ fn init(host: Host) -> Result<()> {
     let io4: Io4 = host.plugin("builtin").import()?;
 
     let ongeki = host.game_id() == "SDDT";
-    let (mut buttons, mut coin) = (Vec::new(), 0);
-    for (name, default) in if ongeki { ONGEKI } else { MAIMAI } {
-        let setting = config.string(name, default);
-        let bit = pad_bit(&setting)
-            .ok_or_else(|| Error(format!("{name}: there is no pad button '{setting}'")))?;
-        match *name {
-            "coin" => coin = bit,
-            _ => buttons.push((bit, io4.button(name)?)),
+    let (mut buttons, mut coin, lever) = (Vec::new(), 0, None);
+    if ongeki {
+        let game: Ongeki = host.plugin("ongeki").import()?;
+        for &(name, default) in ONGEKI {
+            let setting = config.string(name, default);
+            let bit = pad_bit(&setting)
+                .ok_or_else(|| Error(format!("{name}: there is no pad button '{setting}'")))?;
+            match name {
+                "coin" => coin = bit,
+                _ => buttons.push((bit, game.button(name)?)),
+            }
         }
+        let _ = lever;
+        let mut controller =
+            Controller { io4, buttons, lever: Some(game.lever()?), coin, last: 0 };
+        spawn_worker(host, pad_index, move |found, pad| {
+            if found {
+                controller.update(pad);
+            } else {
+                controller.release_all();
+            }
+        });
+    } else {
+        let game: Maimai = host.plugin("maimai").import()?;
+        for &(name, default) in MAIMAI {
+            let setting = config.string(name, default);
+            let bit = pad_bit(&setting)
+                .ok_or_else(|| Error(format!("{name}: there is no pad button '{setting}'")))?;
+            match name {
+                "coin" => coin = bit,
+                _ => buttons.push((bit, game.button(name)?)),
+            }
+        }
+        let mut controller = Controller { io4, buttons, lever, coin, last: 0 };
+        spawn_worker(host, pad_index, move |found, pad| {
+            if found {
+                controller.update(pad);
+            } else {
+                controller.release_all();
+            }
+        });
     }
-    let lever = if ongeki { Some(io4.axis("lever")?) } else { None };
-    let mut controller = Controller { io4, buttons, lever, coin, last: 0 };
+    Ok(())
+}
 
+fn spawn_worker(
+    host: Host,
+    pad_index: u32,
+    mut on_tick: impl FnMut(bool, &XINPUT_GAMEPAD) + Send + 'static,
+) {
     // init has to return quickly, so watch the controller on a thread.
     std::thread::spawn(move || {
         let mut connected = false;
@@ -146,13 +197,11 @@ fn init(host: Host) -> Result<()> {
                 connected = found;
                 host.log(if found { "controller connected" } else { "controller disconnected" });
             }
-            // If it is gone, `state` is all zeros and lets go of everything.
-            controller.update(&state.Gamepad);
+            on_tick(found, &state.Gamepad);
             // Looking for a missing controller is slow, so don't do it all the time.
             std::thread::sleep(Duration::from_millis(if found { 2 } else { 1000 }));
         }
     });
-    Ok(())
 }
 
 #[cfg(test)]

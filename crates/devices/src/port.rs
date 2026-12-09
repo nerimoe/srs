@@ -1,40 +1,50 @@
 //! COM ports nothing else emulates, for plugins that bring their own device.
 
-use std::sync::{Arc, Once, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use windows_sys::core::HRESULT;
+use windows_sys::Win32::Foundation::S_OK;
 
-use bus::{Bus, Device};
+use bus::{Bus, Endpoint};
 use winhook::dprintf;
 use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp};
 
 use crate::device::SerialDevice;
 
-static PORTS: RwLock<Vec<Arc<SerialDevice>>> = RwLock::new(Vec::new());
-static HOOK: Once = Once::new();
+static PORTS: OnceLock<Vec<SerialDevice>> = OnceLock::new();
 
-/// `used` are the ports of emulated devices.
-pub fn init(used: Vec<u32>, bus: &Bus) {
-    *USED.write().unwrap() = used;
-    bus.set_port_factory(add);
+/// Registers the port factory on `bus` (in `srs.exe`). `used` are the ports of emulated devices.
+pub fn register(used: Vec<u32>, bus: &Bus) {
+    bus.set_port_factory(move |bus, port_no| {
+        if used.contains(&port_no) {
+            dprintf!("Ports: COM{port_no} belongs to an emulated device, use that device's name\n");
+            return None;
+        }
+        Some(bus.add_device(&format!("com{port_no}"), None, &[]))
+    });
 }
 
-static USED: RwLock<Vec<u32>> = RwLock::new(Vec::new());
-
-fn add(bus: &Bus, port_no: u32) -> Option<Arc<Device>> {
-    if USED.read().unwrap().contains(&port_no) {
-        dprintf!("Ports: COM{port_no} belongs to an emulated device, use that device's name\n");
-        return None;
+/// Hooks the extra COM ports that plugins claimed in `srs.exe`.
+pub fn init(ports: Vec<(u32, Arc<dyn Endpoint>)>) -> HRESULT {
+    if ports.is_empty() {
+        return S_OK;
     }
-    let device = bus.add_device(&format!("com{port_no}"), None, &[]);
-    let port = SerialDevice::new(port_no, 115200, device.clone()).ok()?;
-    PORTS.write().unwrap().push(Arc::new(port));
-    HOOK.call_once(|| _ = iohook_push_handler(handle_irp));
-    Some(device)
+    let mut serials = Vec::with_capacity(ports.len());
+    for (port_no, device) in ports {
+        match SerialDevice::new(port_no, 115200, device) {
+            Ok(serial) => {
+                dprintf!("Ports: hooked COM{port_no} for plugin\n");
+                serials.push(serial);
+            }
+            Err(hr) => return hr,
+        }
+    }
+    let _ = PORTS.set(serials);
+    iohook_push_handler(handle_irp)
 }
 
 fn handle_irp(irp: &mut Irp) -> HRESULT {
-    let port = PORTS.read().unwrap().iter().find(|port| port.matches(irp)).cloned();
+    let port = PORTS.get().into_iter().flatten().find(|port| port.matches(irp));
     match port {
         // Without a plugin behind it, the port swallows everything.
         Some(port) => port.handle_irp(irp, |received| {

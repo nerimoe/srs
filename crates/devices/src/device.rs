@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, HANDLE, S_FALSE, S_OK};
 
-use bus::{Command, Device, RawDevice};
+use bus::{Command, Endpoint, RawDevice};
 use winhook::hr_from_win32;
 use winhook::iobuf::failed;
 use winhook::iohook::{iohook_open_nul_fd, Irp, IrpOp};
@@ -27,25 +27,27 @@ pub fn raw_ioctl(raw: &dyn RawDevice, irp: &mut Irp) -> Option<HRESULT> {
 }
 
 /// Runs an IOCTL as the command whose opcode is the IOCTL code.
-pub fn dispatch_ioctl(device: &Device, irp: &mut Irp) -> HRESULT {
+pub fn dispatch_ioctl(device: &dyn Endpoint, irp: &mut Irp) -> HRESULT {
     let data = unsafe { irp.read_write_bytes() }.to_vec();
     let mut cmd = Command::new(&data, irp.read_len);
-    match device.dispatch(irp.ioctl, &mut cmd) {
-        None => hr_from_win32(ERROR_INVALID_FUNCTION),
-        Some(hr) if failed(hr) => hr,
-        Some(_) => unsafe { irp.write_read_bytes(&cmd.out) },
+    if !device.dispatch(irp.ioctl, &mut cmd) {
+        return hr_from_win32(ERROR_INVALID_FUNCTION);
     }
+    if cmd.status != 0 {
+        return hr_from_win32(cmd.status);
+    }
+    unsafe { irp.write_read_bytes(&cmd.out) }
 }
 
 /// A device that only speaks IOCTLs.
 pub struct IoctlDevice {
     path: &'static str,
     fd: usize,
-    device: Arc<Device>,
+    device: Arc<dyn Endpoint>,
 }
 
 impl IoctlDevice {
-    pub fn new(path: &'static str, device: Arc<Device>) -> Result<Self, HRESULT> {
+    pub fn new(path: &'static str, device: Arc<dyn Endpoint>) -> Result<Self, HRESULT> {
         Ok(Self {
             path,
             fd: iohook_open_nul_fd()? as usize,
@@ -78,7 +80,7 @@ impl IoctlDevice {
             }
             IrpOp::Ioctl => raw
                 .and_then(|raw| raw_ioctl(&*raw, irp))
-                .unwrap_or_else(|| dispatch_ioctl(&self.device, irp)),
+                .unwrap_or_else(|| dispatch_ioctl(&*self.device, irp)),
             _ => hr_from_win32(ERROR_INVALID_FUNCTION),
         }
     }
@@ -88,7 +90,7 @@ impl IoctlDevice {
 pub struct SerialDevice {
     port_no: u32,
     fd: usize,
-    device: Arc<Device>,
+    device: Arc<dyn Endpoint>,
     uart: Mutex<VirtualUart>,
     /// Received bytes that do not form a complete frame yet. Held while commands run, which
     /// keeps them in order.
@@ -96,7 +98,7 @@ pub struct SerialDevice {
 }
 
 impl SerialDevice {
-    pub fn new(port_no: u32, baud_rate: u32, device: Arc<Device>) -> Result<Self, HRESULT> {
+    pub fn new(port_no: u32, baud_rate: u32, device: Arc<dyn Endpoint>) -> Result<Self, HRESULT> {
         let mut uart = VirtualUart::new(port_no)?;
         uart.baud_rate = baud_rate;
         Ok(Self {

@@ -4,8 +4,7 @@ use std::sync::{Arc, OnceLock};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::ERROR_CRC;
 
-use bus::{Bus, Command, CommandNames, Device};
-use winhook::iobuf::failed;
+use bus::{Command, CommandNames, Endpoint};
 use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp, IrpOp};
 use winhook::{dprintf, hr_from_win32};
 
@@ -24,7 +23,7 @@ const OP_RESET: u8 = 0x10;
 const OP_ACK_ON: u8 = 0x7D;
 const OP_ACK_OFF: u8 = 0x7E;
 
-const COMMANDS: CommandNames = &[
+pub const COMMANDS: CommandNames = &[
     (0x10, "reset"),
     (0x28, "set_input"),
     (0x30, "set_normal_12bit"),
@@ -130,15 +129,15 @@ fn ack_is_optional(opcode: u8) -> bool {
 }
 
 pub struct Board {
-    pub device: Arc<Device>,
+    pub device: Arc<dyn Endpoint>,
     /// Part of the protocol rather than of any handler, so it works whoever handles commands.
     acks: AtomicBool,
 }
 
 impl Board {
-    pub fn new(index: u32, bus: &Bus) -> Self {
+    pub fn new(device: Arc<dyn Endpoint>) -> Self {
         Self {
-            device: bus.add_device("led15070", Some(index), COMMANDS),
+            device,
             acks: AtomicBool::new(false),
         }
     }
@@ -162,25 +161,20 @@ impl Board {
         let mut cmd = Command::new(payload, MAX_REPLY);
         cmd.status = STATUS_OK as u32;
         cmd.reply = !ack_is_optional(*opcode) || self.acks.load(Ordering::Relaxed);
-        let result = self.device.dispatch(*opcode as u32, &mut cmd);
+        let handled = self.device.dispatch(*opcode as u32, &mut cmd);
         match *opcode {
             OP_RESET | OP_ACK_ON => self.acks.store(true, Ordering::Relaxed),
             OP_ACK_OFF => self.acks.store(false, Ordering::Relaxed),
             _ => {}
         }
-        match result {
-            None => dprintf!("LED 15070: Unhandled command {opcode:02x}\n"),
-            Some(hr) if failed(hr) => {
-                dprintf!("LED 15070: Command {opcode:02x} failed: 0x{:08x}\n", hr as u32)
-            }
-            Some(_) if cmd.reply => {
-                let len = 3 + cmd.out.len() as u8;
-                let mut body = vec![FRAME_SYNC, HOST_ADDR, BOARD_ADDR, len];
-                body.extend([cmd.status as u8, *opcode, REPORT_OK]);
-                body.extend(&cmd.out);
-                encode_frame(tx, &body);
-            }
-            Some(_) => {}
+        if !handled {
+            dprintf!("LED 15070: Unhandled command {opcode:02x}\n");
+        } else if cmd.reply {
+            let len = 3 + cmd.out.len() as u8;
+            let mut body = vec![FRAME_SYNC, HOST_ADDR, BOARD_ADDR, len];
+            body.extend([cmd.status as u8, *opcode, REPORT_OK]);
+            body.extend(&cmd.out);
+            encode_frame(tx, &body);
         }
     }
 }
@@ -188,11 +182,11 @@ impl Board {
 static BOARDS: OnceLock<Vec<(SerialDevice, Board)>> = OnceLock::new();
 
 /// The position of a port is the board's index. 0 means there is no such board.
-pub fn init(ports: &[u32], bus: &Bus) -> HRESULT {
+pub fn init(ports: &[u32], endpoints: Vec<(u32, Arc<dyn Endpoint>)>) -> HRESULT {
     let mut boards = Vec::new();
-    for (index, &port) in (0..).zip(ports).filter(|(_, port)| **port != 0) {
-        let board = Board::new(index, bus);
-        match SerialDevice::new(port, 115200, board.device.clone()) {
+    for (port, device) in endpoints {
+        let board = Board::new(device.clone());
+        match SerialDevice::new(port, 115200, device) {
             Ok(serial) => boards.push((serial, board)),
             Err(hr) => return hr,
         }
@@ -225,8 +219,6 @@ pub fn request(opcode: u8, payload: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use windows_sys::Win32::Foundation::S_OK;
-
     use super::*;
 
     #[test]
@@ -241,13 +233,17 @@ mod tests {
 
     #[test]
     fn acks_start_after_reset_and_bad_frames_do_not_stall() {
-        let bus = Bus::default();
-        let board = Board::new(0, &bus);
+        let bus = bus::Bus::default();
+        let board = Board::new(bus.add_device("led15070", Some(0), COMMANDS));
         let plugin = bus.add_plugin("test", "test").unwrap();
-        for command in ["reset", "set_normal_8bit", "get_board_status"] {
-            let device = bus.device(&plugin, "led15070").unwrap();
-            assert!(device.on_request(&plugin, command, Arc::new(|_| S_OK)));
-        }
+        let device = bus.device(&plugin, "led15070").unwrap();
+        device.on_command_default(
+            &plugin,
+            Arc::new(|cmd| match cmd.opcode {
+                0x10 | 0x31 | 0xF1 => bus::HookFlow::Stop,
+                _ => bus::HookFlow::Continue,
+            }),
+        );
         assert!(board.process(&mut request(0x31, &[0, 1, 2, 3])).is_empty());
         assert!(!board.process(&mut request(0x10, &[])).is_empty());
         assert!(!board.process(&mut request(0x31, &[0, 1, 2, 3])).is_empty());

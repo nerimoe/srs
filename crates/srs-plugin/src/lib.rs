@@ -1,10 +1,11 @@
 //! Write srs plugins in Rust. A plugin is a `cdylib`:
 //!
 //! ```no_run
-//! use srs_plugin::{builtin::Nfc, plugin, Handled, Host, Result};
+//! use srs_plugin::{builtin::Nfc, plugin, Host, Result};
 //!
 //! plugin! {
 //!     name: "example",
+//!     uses: ["nfc"],
 //!     init: init,
 //! }
 //!
@@ -12,18 +13,20 @@
 //!     // [plugin.example] in srs.toml
 //!     let port = host.config().string("port", "COM5");
 //!
-//!     // Use what another plugin offers
-//!     let nfc = host.plugin("builtin").import::<Nfc>()?;
+//!     // Use a global service by capability name
+//!     let nfc = host.service_as::<Nfc>()?;
 //!     nfc.on_led_changed(|r, g, b| println!("{r} {g} {b}"))?;
 //!     std::thread::spawn(move || {
 //!         println!("waiting for cards on {port}");
 //!         nfc.set_card(None);
 //!     });
 //!
-//!     // Be the hardware
-//!     host.device("nfc")?.on_request("get_hw_version", |cmd| {
-//!         cmd.reply(b"837-15396");
-//!         Handled
+//!     // Device hook: patch or intercept device commands using the same Flow::Continue / Flow::Stop
+//!     host.device("nfc")?.on_reply(|cmd| {
+//!         if cmd.opcode == 0x032 {
+//!             cmd.reply(b"837-15396");
+//!         }
+//!         srs_plugin::Flow::Continue
 //!     })
 //! }
 //! # fn main() {}
@@ -34,6 +37,7 @@
 
 pub mod abi;
 pub mod builtin;
+pub mod games;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt::Display;
@@ -97,6 +101,21 @@ unsafe extern "C" fn call_data<F: Fn(&[u8])>(ctx: *mut c_void, data: *const u8, 
     (*(ctx as *const F))(slice(data, len))
 }
 
+unsafe extern "C" fn call_sourced_data<F: Fn(u32, &[u8])>(
+    ctx: *mut c_void,
+    sender: u32,
+    data: *const u8,
+    len: usize,
+) {
+    (*(ctx as *const F))(sender, slice(data, len))
+}
+
+unsafe extern "C" fn write_to_vec(ctx: *mut c_void, data: *const u8, len: usize) {
+    let out = &mut *(ctx as *mut Vec<u8>);
+    out.clear();
+    out.extend_from_slice(slice(data, len));
+}
+
 /// The plugin's view of srs.
 #[derive(Clone, Copy)]
 pub struct Host(H);
@@ -120,6 +139,11 @@ impl Host {
         (version >> 24, version >> 16 & 0xFF, version & 0xFFFF)
     }
 
+    /// Unique ID of this plugin in load order (`builtin` is 0).
+    pub fn id(&self) -> u32 {
+        unsafe { (self.0.api().plugin_id)(self.0 .0) }
+    }
+
     /// `platform.game_id` from the config, e.g. `SDEZ`.
     pub fn game_id(&self) -> &'static str {
         let id = unsafe { CStr::from_ptr((self.0.api().game_id)(self.0 .0)) };
@@ -135,7 +159,43 @@ impl Host {
         }
     }
 
-    /// Another plugin, to use its interfaces. It must come before this one in the config.
+    /// Registers a global service under `name` (e.g. `"nfc"`, `"hinata.remote"`).
+    pub fn provide(&self, name: &str) -> Result<Export> {
+        let c_name = c_str(name);
+        let handle = unsafe { (self.0.api().provide_service)(self.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("service '{name}'")).map(Export)
+    }
+
+    /// Looks up a global service by `name`, regardless of which plugin provided it.
+    pub fn service(&self, name: &str) -> Result<Interface> {
+        let c_name = c_str(name);
+        let handle = unsafe { (self.0.api().get_service)(self.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("service '{name}'")).map(Interface)
+    }
+
+    /// Looks up a typed global service wrapper.
+    pub fn service_as<T: Import>(&self) -> Result<T> {
+        T::new(self.service(T::INTERFACE)?)
+    }
+
+    /// Returns the name of the plugin providing global service `name`, if any.
+    pub fn service_provider(&self, name: &str) -> Option<String> {
+        let H(host) = self.0;
+        let c_name = c_str(name);
+        let get = |out: *mut c_char, cap| unsafe {
+            (self.0.api().service_provider)(host, c_name.as_ptr(), out, cap)
+        };
+        let len = get(std::ptr::null_mut(), 0);
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len + 1];
+        get(buf.as_mut_ptr().cast(), buf.len());
+        buf.truncate(len);
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    /// Legacy: another plugin, to use its owner-scoped interfaces.
     pub fn plugin(&self, name: &str) -> PluginRef {
         PluginRef {
             host: *self,
@@ -143,7 +203,7 @@ impl Host {
         }
     }
 
-    /// Offers an interface to other plugins.
+    /// Legacy: offers an owner-scoped interface to other plugins.
     pub fn export(&self, name: &str) -> Result<Export> {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().export_interface)(self.0 .0, c_name.as_ptr()) };
@@ -214,6 +274,9 @@ pub struct Plugin {
     pub games: Vec<String>,
     pub requires: Vec<String>,
     pub min_srs: String,
+    pub provides: Vec<String>,
+    pub uses: Vec<String>,
+    pub optional: Vec<String>,
     init: Init,
 }
 
@@ -230,7 +293,10 @@ impl Plugin {
             games: Vec::new(),
             requires: Vec::new(),
             min_srs: String::new(),
-            init: Box::new(init),
+            provides: Vec::new(),
+            uses: Vec::new(),
+            optional: Vec::new(),
+                init: Box::new(init),
         }
     }
 
@@ -247,6 +313,9 @@ impl Plugin {
         found.games = text(&self.games.join(" "));
         found.requires = text(&self.requires.join(" "));
         found.min_srs = text(&self.min_srs);
+        found.provides = text(&self.provides.join(" "));
+        found.uses = text(&self.uses.join(" "));
+        found.optional = text(&self.optional.join(" "));
         found.init = Some(start);
         found.ctx = leak(Mutex::new(Some(self.init)));
     }
@@ -302,7 +371,7 @@ pub struct PluginRef {
     name: String,
 }
 
-/// A typed interface. Plugin authors can publish one for their own plugin.
+/// A typed service or interface wrapper. Plugin authors can publish one for their own service.
 pub trait Import: Sized {
     const INTERFACE: &'static str;
     fn new(interface: Interface) -> Result<Self>;
@@ -321,7 +390,7 @@ impl PluginRef {
     }
 }
 
-/// An interface of another plugin.
+/// A service or interface offered by a plugin.
 #[derive(Clone, Copy)]
 pub struct Interface(H);
 
@@ -329,7 +398,29 @@ impl Interface {
     pub fn state(&self, name: &str) -> Result<State> {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().get_state)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("'{name}'")).map(State)
+        H::check(handle, format!("state '{name}'")).map(State)
+    }
+
+    /// Gets a handle to a named hook defined by this service.
+    pub fn hook(&self, name: &str) -> Result<Hook> {
+        let c_name = c_str(name);
+        let handle = unsafe { (self.0.api().get_hook)(self.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("hook '{name}'")).map(Hook)
+    }
+
+    /// Attaches a handler to hook `name` on this service.
+    pub fn on_hook<F>(&self, name: &str, f: F) -> Result<()>
+    where
+        F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
+    {
+        self.hook(name)?.attach(f)
+    }
+
+    /// Gets a handle to an event, allowing both publishing and subscribing.
+    pub fn event(&self, name: &str) -> Result<Event> {
+        let c_name = c_str(name);
+        let handle = unsafe { (self.0.api().get_event)(self.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("event '{name}'")).map(Event)
     }
 
     /// Sends a message to one of its inputs, without waiting for it to arrive.
@@ -353,7 +444,7 @@ impl Interface {
     }
 }
 
-/// An interface this plugin offers.
+/// A service or interface this plugin offers.
 #[derive(Clone, Copy)]
 pub struct Export(H);
 
@@ -362,6 +453,59 @@ impl Export {
     pub fn state(&self, name: &str) -> Result<State> {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().add_state)(self.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("state '{name}'")).map(State)
+    }
+
+    /// Exports a direct alias onto `target`. Writes and releases apply on `target` under the
+    /// calling plugin's own ID.
+    pub fn alias_state(&self, name: &str, target: State) -> Result<State> {
+        let c_name = c_str(name);
+        let handle = unsafe {
+            (self.0.api().add_mapped_state)(
+                self.0 .0,
+                c_name.as_ptr(),
+                target.0 .0,
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        H::check(handle, format!("state '{name}'")).map(State)
+    }
+
+    /// Exports a transformed view onto `target`. Writes and releases apply on `target` under the
+    /// calling plugin's own ID.
+    pub fn map_state<F>(&self, name: &str, target: State, f: F) -> Result<State>
+    where
+        F: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    {
+        unsafe extern "C" fn call<F: Fn(&[u8]) -> Option<Vec<u8>>>(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32 {
+            match (*(ctx as *const F))(slice(data, len)) {
+                Some(mapped) => {
+                    let n = mapped.len().min(out_cap);
+                    std::ptr::copy_nonoverlapping(mapped.as_ptr(), out, n);
+                    *out_len = n;
+                    1
+                }
+                None => 0,
+            }
+        }
+        let c_name = c_str(name);
+        let handle = unsafe {
+            (self.0.api().add_mapped_state)(
+                self.0 .0,
+                c_name.as_ptr(),
+                target.0 .0,
+                Some(call::<F>),
+                leak(f),
+            )
+        };
         H::check(handle, format!("state '{name}'")).map(State)
     }
 
@@ -375,25 +519,34 @@ impl Export {
         }
     }
 
-    /// Messages this plugin sends to whoever subscribes.
+    /// Open broadcast channel that both the owner and other plugins can publish to / subscribe to.
     pub fn event(&self, name: &str) -> Result<Event> {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().add_event)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("event '{name}'")).map(Event)
     }
+
+    /// Defines a named single-chain extension hook on this service.
+    pub fn hook(&self, name: &str) -> Result<Hook> {
+        let c_name = c_str(name);
+        let handle = unsafe { (self.0.api().add_hook)(self.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("hook '{name}'")).map(Hook)
+    }
 }
 
-/// A value each plugin can set. It stays until changed or cleared.
+/// A value each plugin can set. It stays until changed or released.
 #[derive(Clone, Copy)]
 pub struct State(H);
 
 impl State {
-    pub fn set(&self, data: &[u8]) {
-        unsafe { (self.0.api().state_set)(self.0 .0, data.as_ptr(), data.len()) }
+    /// Sets this plugin's value and returns a monotonic revision (> 0).
+    pub fn set(&self, data: &[u8]) -> u64 {
+        unsafe { (self.0.api().state_set_rev)(self.0 .0, data.as_ptr(), data.len()) }
     }
 
-    pub fn clear(&self) {
-        unsafe { (self.0.api().state_clear)(self.0 .0) }
+    /// Withdraws this plugin's value so lower-priority plugins or fallbacks can take over.
+    pub fn release(&self) {
+        unsafe { (self.0.api().state_release)(self.0 .0) }
     }
 
     /// What all plugins have set, the one loaded last first.
@@ -408,31 +561,219 @@ impl State {
         let ctx = &mut f as *mut _ as *mut c_void;
         unsafe { (self.0.api().state_for_each)(self.0 .0, Some(cb), ctx) }
     }
+
+    /// What all plugins have set, with `(plugin_id, rev, data)`, the one loaded last first.
+    pub fn for_each_source(&self, mut f: impl FnMut(u32, u64, &[u8])) {
+        unsafe extern "C" fn call<F: FnMut(u32, u64, &[u8])>(
+            ctx: *mut c_void,
+            source: u32,
+            rev: u64,
+            data: *const u8,
+            len: usize,
+        ) {
+            (*(ctx as *mut F))(source, rev, slice(data, len))
+        }
+        fn thunk<F: FnMut(u32, u64, &[u8])>(_: &F) -> abi::SourceDataFn {
+            call::<F>
+        }
+        let cb = thunk(&f);
+        let ctx = &mut f as *mut _ as *mut c_void;
+        unsafe { (self.0.api().state_for_each_source)(self.0 .0, Some(cb), ctx) }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct Event(H);
 
 impl Event {
+    /// Lock-free check: returns `true` if at least one plugin subscribed to this event.
+    pub fn has_subscribers(&self) -> bool {
+        unsafe { (self.0.api().event_has_subscribers)(self.0 .0) != 0 }
+    }
+
     pub fn publish(&self, data: &[u8]) {
         unsafe { (self.0.api().publish)(self.0 .0, data.as_ptr(), data.len()) }
     }
+
+    pub fn subscribe<F: Fn(&[u8]) + Send + Sync + 'static>(&self, f: F) -> Result<()> {
+        self.subscribe_sourced(move |_sender, data| f(data))
+    }
+
+    pub fn subscribe_sourced<F: Fn(u32, &[u8]) + Send + Sync + 'static>(&self, f: F) -> Result<()> {
+        let cb = self.0.api().event_subscribe_sourced;
+        match unsafe { cb(self.0 .0, Some(call_sourced_data::<F>), leak(f)) } {
+            hr if hr < 0 => err("failed to subscribe to event"),
+            _ => Ok(()),
+        }
+    }
 }
 
-/// What became of a command.
+/// Control flow returned by a single-chain hook handler.
+#[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Handled,
-    /// Leave it to the plugin loaded before, in the end `builtin`.
-    Pass,
-    /// The device reports an error. The value is an HRESULT.
-    Failed(HResult),
+pub enum Flow {
+    /// Continue passing the (possibly modified) payload to the next handler in the chain.
+    Continue = abi::HOOK_CONTINUE,
+    /// Short-circuit the chain and return immediately.
+    Stop = abi::HOOK_STOP,
 }
 
-pub use Outcome::{Failed, Handled, Pass};
+/// Mutable view of the payload flowing through a [`Hook`] handler.
+pub struct HookCtx<'a> {
+    input: &'a [u8],
+    write_out: abi::WriteBytesFn,
+    write_ctx: *mut c_void,
+}
+
+impl<'a> HookCtx<'a> {
+    /// Current payload bytes entering this handler.
+    pub fn data(&self) -> &'a [u8] {
+        self.input
+    }
+
+    /// Replaces the payload bytes flowing out of this handler.
+    pub fn set(&mut self, bytes: &[u8]) {
+        unsafe { (self.write_out)(self.write_ctx, bytes.as_ptr(), bytes.len()) };
+    }
+}
+
+/// Result of running a [`Hook`] chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookOutcome {
+    /// Plugin ID that returned [`Flow::Stop`], or `None` if all handlers returned `Continue`.
+    pub stopped_by: Option<u32>,
+    /// `true` if any handler called `ctx.set(...)`.
+    pub modified: bool,
+}
+
+struct FixedSink<'a> {
+    buf: &'a mut [u8],
+    len: &'a mut usize,
+}
+
+unsafe extern "C" fn write_to_fixed(ctx: *mut c_void, data: *const u8, len: usize) {
+    let sink = &mut *(ctx as *mut FixedSink<'_>);
+    let n = len.min(sink.buf.len());
+    std::ptr::copy_nonoverlapping(data, sink.buf.as_mut_ptr(), n);
+    *sink.len = n;
+}
+
+#[derive(Clone, Copy)]
+pub struct Hook(H);
+
+impl Hook {
+    fn attach_inner<F>(&self, is_default: bool, f: F) -> Result<()>
+    where
+        F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
+    {
+        unsafe extern "C" fn call<F: Fn(&mut HookCtx<'_>) -> Flow>(
+            ctx: *mut c_void,
+            input: *const u8,
+            input_len: usize,
+            write_out: abi::WriteBytesFn,
+            write_ctx: *mut c_void,
+        ) -> i32 {
+            let mut hctx = HookCtx {
+                input: slice(input, input_len),
+                write_out,
+                write_ctx,
+            };
+            (*(ctx as *const F))(&mut hctx) as i32
+        }
+        let attach = self.0.api().hook_attach;
+        match unsafe { attach(self.0 .0, is_default as u8, Some(call::<F>), leak(f)) } {
+            hr if hr < 0 => err("failed to attach hook handler"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Attaches a plugin handler to this hook chain (ordered by `srs.toml` priority & load order).
+    pub fn attach<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
+    {
+        self.attach_inner(false, f)
+    }
+
+    /// Attaches the service's built-in fallback handler at the tail of this hook chain.
+    pub fn attach_default<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
+    {
+        self.attach_inner(true, f)
+    }
+
+    /// Lock-free check: returns `true` when no handlers are attached.
+    pub fn is_empty(&self) -> bool {
+        unsafe { (self.0.api().hook_is_empty)(self.0 .0) != 0 }
+    }
+
+    /// Runs the hook chain in-place on a fixed stack buffer (zero heap allocations for `len <= 128`).
+    pub fn run_in_place(&self, buf: &mut [u8], len: &mut usize) -> HookOutcome {
+        let mut provider = 0u32;
+        let in_len = (*len).min(buf.len());
+        let mut sink = FixedSink { buf, len };
+        let flags = unsafe {
+            (self.0.api().hook_run)(
+                self.0 .0,
+                sink.buf.as_ptr(),
+                in_len,
+                &mut provider,
+                write_to_fixed,
+                &mut sink as *mut FixedSink<'_> as *mut c_void,
+            )
+        };
+        HookOutcome {
+            stopped_by: (flags & abi::HOOK_OUT_STOPPED != 0).then_some(provider),
+            modified: flags & abi::HOOK_OUT_MODIFIED != 0,
+        }
+    }
+
+    /// Runs the hook chain and returns `(outcome, output_bytes)`.
+    pub fn run(&self, input: &[u8]) -> (HookOutcome, Vec<u8>) {
+        let mut provider = 0u32;
+        let mut out = Vec::new();
+        let flags = unsafe {
+            (self.0.api().hook_run)(
+                self.0 .0,
+                input.as_ptr(),
+                input.len(),
+                &mut provider,
+                write_to_vec,
+                &mut out as *mut Vec<u8> as *mut c_void,
+            )
+        };
+        let outcome = HookOutcome {
+            stopped_by: (flags & abi::HOOK_OUT_STOPPED != 0).then_some(provider),
+            modified: flags & abi::HOOK_OUT_MODIFIED != 0,
+        };
+        (outcome, out)
+    }
+
+    /// Invokes only handlers registered by `provider` (for stateful follow-up routing).
+    pub fn call_provider(&self, provider: u32, input: &[u8]) -> (HookOutcome, Vec<u8>) {
+        let mut out = Vec::new();
+        let flags = unsafe {
+            (self.0.api().hook_call_provider)(
+                self.0 .0,
+                provider,
+                input.as_ptr(),
+                input.len(),
+                write_to_vec,
+                &mut out as *mut Vec<u8> as *mut c_void,
+            )
+        };
+        let outcome = HookOutcome {
+            stopped_by: (flags & abi::HOOK_OUT_STOPPED != 0).then_some(provider),
+            modified: flags & abi::HOOK_OUT_MODIFIED != 0,
+        };
+        (outcome, out)
+    }
+}
 
 /// A command from the game. Framing, escaping and checksums are already handled.
 pub struct Request<'a> {
+    pub opcode: u32,
     /// LED board index; 0 for everything else.
     pub unit: u32,
     pub data: &'a [u8],
@@ -442,6 +783,7 @@ pub struct Request<'a> {
 impl Request<'_> {
     /// Appends to the reply. What does not fit is cut off.
     pub fn reply(&mut self, data: &[u8]) {
+        self.raw.handled = 1;
         let n = data.len().min(self.capacity());
         unsafe {
             let end = self.raw.out.add(self.raw.out_len);
@@ -450,19 +792,50 @@ impl Request<'_> {
         self.raw.out_len += n;
     }
 
+    /// Bytes written to the reply so far.
+    pub fn out(&self) -> &[u8] {
+        unsafe { slice(self.raw.out, self.raw.out_len) }
+    }
+
+    /// Mutable view of the bytes written to the reply so far (e.g. to tweak after `fallback()`).
+    pub fn out_mut(&mut self) -> &mut [u8] {
+        self.raw.handled = 1;
+        match self.raw.out.is_null() || self.raw.out_len == 0 {
+            true => &mut [],
+            false => unsafe { std::slice::from_raw_parts_mut(self.raw.out, self.raw.out_len) },
+        }
+    }
+
+    /// Clears any reply bytes written so far.
+    pub fn clear_reply(&mut self) {
+        self.raw.out_len = 0;
+    }
+
     /// How much more fits into the reply.
     pub fn capacity(&self) -> usize {
         self.raw.out_cap - self.raw.out_len
     }
 
-    /// Status byte of the reply (nfc, led15070). Preset to the usual one.
-    pub fn set_status(&mut self, status: u8) {
-        self.raw.status = status as u32;
+    /// Protocol status byte (serial devices) or Win32 error code (IOCTL devices).
+    pub fn status(&self) -> u32 {
+        self.raw.status
+    }
+
+    /// Protocol status byte of the reply (nfc, led15070) or Win32 error code (nusec, hwmon).
+    pub fn set_status(&mut self, status: impl Into<u32>) {
+        self.raw.handled = 1;
+        self.raw.status = status.into();
     }
 
     /// Whether to reply at all. Preset to what the hardware does.
     pub fn set_reply(&mut self, reply: bool) {
+        self.raw.handled = 1;
         self.raw.reply = reply as u32;
+    }
+
+    /// Whether a command handler has handled this command.
+    pub fn handled(&self) -> bool {
+        self.raw.handled != 0
     }
 }
 
@@ -491,35 +864,65 @@ pub trait RawDevice: Send + Sync + 'static {
 pub struct Device(H);
 
 impl Device {
-    /// Handles a command, given by name or as `0x<opcode>`. The plugin loaded last is asked
-    /// first. The game waits for `f`.
-    pub fn on_request<F>(&self, command: &str, f: F) -> Result<()>
+    fn attach_hook<F>(&self, which: u8, is_default: bool, f: F) -> Result<()>
     where
-        F: Fn(&mut Request) -> Outcome + Send + Sync + 'static,
+        F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
     {
-        unsafe extern "C" fn call<F: Fn(&mut Request) -> Outcome>(
+        unsafe extern "C" fn call<F: Fn(&mut Request) -> Flow>(
             ctx: *mut c_void,
             cmd: *mut CCommand,
-        ) -> HResult {
+        ) -> i32 {
             let raw = &mut *cmd;
             let mut request = Request {
+                opcode: raw.opcode,
                 unit: raw.unit,
                 data: slice(raw.data, raw.len),
                 raw,
             };
             match (*(ctx as *const F))(&mut request) {
-                Handled => abi::S_OK,
-                Pass => abi::S_FALSE,
-                Failed(hr) if hr < 0 => hr,
-                Failed(_) => abi::E_FAIL,
+                Flow::Continue => abi::HOOK_CONTINUE,
+                Flow::Stop => abi::HOOK_STOP,
             }
         }
-        let name = c_str(command);
-        let on_request = self.0.api().on_request;
-        match unsafe { on_request(self.0 .0, name.as_ptr(), Some(call::<F>), leak(f)) } {
-            hr if hr < 0 => err(format!("command '{command}' does not exist")),
+        let device_hook = self.0.api().device_hook;
+        match unsafe { device_hook(self.0 .0, which, is_default as u8, Some(call::<F>), leak(f)) } {
+            hr if hr < 0 => err("failed to attach device hook"),
             _ => Ok(()),
         }
+    }
+
+    /// Attaches a handler to this device's `command` hook. Return `Flow::Stop` to handle the
+    /// command (bypassing lower-priority handlers and `builtin`), or `Flow::Continue` to fall
+    /// through. The game waits for `f`.
+    pub fn on_command<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
+    {
+        self.attach_hook(abi::DEV_HOOK_COMMAND, false, f)
+    }
+
+    /// Attaches a default (tail) handler to this device's `command` hook, running only if no
+    /// higher-priority plugin returned `Flow::Stop`. Used by `builtin` modules.
+    pub fn on_command_default<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
+    {
+        self.attach_hook(abi::DEV_HOOK_COMMAND, true, f)
+    }
+
+    /// Attaches a post-execution handler to this device's `reply` hook, allowing single-opcode
+    /// reply patching without skipping built-in logic, simple `State`, or service `Event`s.
+    pub fn on_reply<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
+    {
+        self.attach_hook(abi::DEV_HOOK_REPLY, false, f)
+    }
+
+    /// Event channel (`device.<kind>.command`) broadcasting command/reply snapshots when subscribed.
+    pub fn command_event(&self) -> Result<Event> {
+        let handle = unsafe { (self.0.api().device_event)(self.0 .0) };
+        H::check(handle, "device command event").map(Event)
     }
 
     /// Takes over the whole device. Of several plugins, the one loaded last gets it.
@@ -610,41 +1013,91 @@ pub unsafe fn run_init(host: *mut Handle, init: impl FnOnce(Host) -> Result<()>)
     }
 }
 
-/// Makes this `cdylib` a plugin. `games`, `requires` and `min_srs` may be left out, but keep
-/// the order:
+#[doc(hidden)]
+pub const fn empty_info() -> abi::Info {
+    abi::Info {
+        struct_size: std::mem::size_of::<abi::Info>() as u32,
+        abi_version: abi::ABI_VERSION,
+        name: b"\0".as_ptr().cast(),
+        version: b"\0".as_ptr().cast(),
+        games: b"\0".as_ptr().cast(),
+        requires: b"\0".as_ptr().cast(),
+        min_srs: b"\0".as_ptr().cast(),
+        provides: b"\0".as_ptr().cast(),
+        uses: b"\0".as_ptr().cast(),
+        optional: b"\0".as_ptr().cast(),
+        init: None,
+    }
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __plugin_field {
+    ($info:ident, name: $v:literal $($rest:tt)*) => {
+        $info.name = ::std::concat!($v, "\0").as_ptr().cast();
+        $crate::__plugin_field!($info $($rest)*);
+    };
+    ($info:ident, games: [$($v:literal),* $(,)?] $($rest:tt)*) => {
+        $info.games = ::std::concat!($($v, " ",)* "\0").as_ptr().cast();
+        $crate::__plugin_field!($info $($rest)*);
+    };
+    ($info:ident, requires: [$($v:literal),* $(,)?] $($rest:tt)*) => {
+        $info.requires = ::std::concat!($($v, " ",)* "\0").as_ptr().cast();
+        $crate::__plugin_field!($info $($rest)*);
+    };
+    ($info:ident, provides: [$($v:literal),* $(,)?] $($rest:tt)*) => {
+        $info.provides = ::std::concat!($($v, " ",)* "\0").as_ptr().cast();
+        $crate::__plugin_field!($info $($rest)*);
+    };
+    ($info:ident, uses: [$($v:literal),* $(,)?] $($rest:tt)*) => {
+        $info.uses = ::std::concat!($($v, " ",)* "\0").as_ptr().cast();
+        $crate::__plugin_field!($info $($rest)*);
+    };
+    ($info:ident, optional: [$($v:literal),* $(,)?] $($rest:tt)*) => {
+        $info.optional = ::std::concat!($($v, " ",)* "\0").as_ptr().cast();
+        $crate::__plugin_field!($info $($rest)*);
+    };
+    ($info:ident, min_srs: $v:literal $($rest:tt)*) => {
+        $info.min_srs = ::std::concat!($v, "\0").as_ptr().cast();
+        $crate::__plugin_field!($info $($rest)*);
+    };
+    ($info:ident, init: $init:path, $($rest:tt)*) => {
+        unsafe extern "C" fn __srs_start(host: *mut $crate::abi::Handle) -> i32 {
+            unsafe { $crate::run_init(host, $init) }
+        }
+        $info.init = ::std::option::Option::Some(__srs_start);
+        $crate::__plugin_field!($info, $($rest)*);
+    };
+    ($info:ident, init: $init:path) => {
+        unsafe extern "C" fn __srs_start(host: *mut $crate::abi::Handle) -> i32 {
+            unsafe { $crate::run_init(host, $init) }
+        }
+        $info.init = ::std::option::Option::Some(__srs_start);
+    };
+    ($info:ident $(,)?) => {};
+}
+
+/// Makes this `cdylib` a plugin. Fields may appear in any order:
 ///
 /// ```ignore
 /// plugin! {
-///     name: "example",           // [plugin.example] in the config, and how others import from it
-///     games: ["SDEZ", "SDGA"],   // game IDs it is for. Leave out unless it is about a certain game
-///     requires: ["hinata"],      // plugins it imports from, besides builtin
-///     min_srs: "0.2",
+///     name: "hinata",
+///     provides: ["hinata.remote"],
+///     uses: ["nfc"],
+///     optional: ["vfd", "io4"],
 ///     init: init,
 /// }
 /// ```
 #[macro_export]
 macro_rules! plugin {
-    (
-        name: $name:literal
-        $(, games: [$($game:literal),* $(,)?])?
-        $(, requires: [$($requires:literal),* $(,)?])?
-        $(, min_srs: $min_srs:literal)?
-        , init: $init:path $(,)?
-    ) => {
+    ($($tt:tt)*) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn srs_plugin_info() -> *const $crate::abi::Info {
-            unsafe extern "C" fn start(host: *mut $crate::abi::Handle) -> i32 {
-                unsafe { $crate::run_init(host, $init) }
-            }
-            static INFO: $crate::abi::Info = $crate::abi::Info {
-                struct_size: ::std::mem::size_of::<$crate::abi::Info>() as u32,
-                abi_version: $crate::abi::ABI_VERSION,
-                name: ::std::concat!($name, "\0").as_ptr().cast(),
-                version: ::std::concat!(::std::env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
-                games: ::std::concat!($($($game, " ",)*)? "\0").as_ptr().cast(),
-                requires: ::std::concat!($($($requires, " ",)*)? "\0").as_ptr().cast(),
-                min_srs: ::std::concat!($($min_srs,)? "\0").as_ptr().cast(),
-                init: ::std::option::Option::Some(start),
+            static INFO: $crate::abi::Info = {
+                let mut info = $crate::empty_info();
+                info.version = ::std::concat!(::std::env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast();
+                $crate::__plugin_field!(info, $($tt)*);
+                info
             };
             &INFO
         }

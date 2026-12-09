@@ -26,13 +26,26 @@ dependencies = [
  "bus",
  "devices",
  "platform",
- "plugins",
  "windows-sys",
  "winhook",
 ]
 
 [[package]]
+name = "net-router"
+version = "0.1.0"
+dependencies = [
+ "srs-plugin",
+]
+
+[[package]]
 name = "network-card"
+version = "0.1.0"
+dependencies = [
+ "srs-plugin",
+]
+
+[[package]]
+name = "nfc-monitor"
 version = "0.1.0"
 dependencies = [
  "srs-plugin",
@@ -61,7 +74,12 @@ dependencies = [
 name = "srs"
 version = "0.1.0"
 dependencies = [
+ "bus",
+ "devices",
+ "plugins",
+ "srs-plugin",
  "windows-sys",
+ "winhook",
 ]
 
 [[package]]

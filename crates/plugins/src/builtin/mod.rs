@@ -3,27 +3,30 @@
 
 mod hwmon;
 mod io4;
-mod keys;
+pub(crate) mod keys;
 mod led15070;
+mod net;
 mod nfc;
 mod nusec;
 mod vfd;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use srs_plugin::{Device, Host, Outcome, Request, Result};
+use srs_plugin::{Device, Flow, Host, Request, Result};
+
+pub(crate) const MODULES: [(&str, fn(Host, Device) -> Result<()>); 7] = [
+    ("hwmon", hwmon::init),
+    ("io4", io4::init),
+    ("led15070", led15070::init),
+    ("net", net::init),
+    ("nfc", nfc::init),
+    ("nusec", nusec::init),
+    ("vfd", vfd::init),
+];
 
 pub fn init(host: Host) -> Result<()> {
     // A device that is disabled in the config does not exist, and its interface neither.
-    let modules: [(&str, fn(Host, Device) -> Result<()>); 6] = [
-        ("hwmon", hwmon::init),
-        ("io4", io4::init),
-        ("led15070", led15070::init),
-        ("nfc", nfc::init),
-        ("nusec", nusec::init),
-        ("vfd", vfd::init),
-    ];
-    for (name, init) in modules {
+    for (name, init) in MODULES {
         if let Ok(device) = host.device(name) {
             init(host, device)?;
         }
@@ -31,24 +34,14 @@ pub fn init(host: Host) -> Result<()> {
     Ok(())
 }
 
-/// Registers handlers that work on shared state.
-struct Commands<S> {
+/// Attaches a default (tail) device command handler that owns mutable state.
+fn handle_state<S: Send + 'static>(
     device: Device,
-    state: Arc<Mutex<S>>,
-}
-
-impl<S: Send + 'static> Commands<S> {
-    fn new(device: Device, state: S) -> Self {
-        Self {
-            device,
-            state: Arc::new(Mutex::new(state)),
-        }
-    }
-
-    fn on(&self, command: &str, f: fn(&mut S, &mut Request) -> Outcome) -> Result<()> {
-        let state = self.state.clone();
-        self.device.on_request(command, move |cmd| f(&mut state.lock().unwrap(), cmd))
-    }
+    state: S,
+    f: fn(&mut S, &mut Request) -> Flow,
+) -> Result<()> {
+    let state = Mutex::new(state);
+    device.on_command_default(move |cmd| f(&mut state.lock().unwrap(), cmd))
 }
 
 /// Runs `builtin` behind the real command parsers.

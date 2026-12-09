@@ -21,7 +21,23 @@ struct DnsRule {
     to: String, // empty => block (DNS_ERROR_RCODE_NAME_ERROR)
 }
 
+/// Decision returned by a dynamic DNS resolver (e.g. backed by the `net` device/plugin).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DnsDecision {
+    /// Redirect the query to a different host/IP.
+    Redirect(String),
+    /// Block resolution (`DNS_ERROR_RCODE_NAME_ERROR` / `WSAHOST_NOT_FOUND`).
+    Block,
+    /// Explicitly pass through to Windows DNS without consulting static `[dns]` rules.
+    Passthrough,
+    /// Defer to static `[dns]` rules from `srs.toml`.
+    Fallback,
+}
+
+type ResolverFn = Box<dyn Fn(&str) -> DnsDecision + Send + Sync>;
+
 static RULES: OnceLock<Mutex<Vec<DnsRule>>> = OnceLock::new();
+static RESOLVER: OnceLock<Mutex<Option<ResolverFn>>> = OnceLock::new();
 static INIT: OnceLock<()> = OnceLock::new();
 
 static mut NEXT_DNS_QUERY_A: *const c_void = ptr::null();
@@ -47,7 +63,27 @@ pub fn dns_hook_push(from: &str, to: Option<&str>) {
     }
 }
 
+/// Installs a dynamic DNS resolver callback (called before static `[dns]` rules).
+pub fn dns_hook_set_resolver(f: impl Fn(&str) -> DnsDecision + Send + Sync + 'static) {
+    dns_hook_init();
+    if let Ok(mut slot) = RESOLVER.get_or_init(|| Mutex::new(None)).lock() {
+        *slot = Some(Box::new(f));
+    }
+}
+
 fn match_rule(host: &str) -> Option<String> {
+    if let Some(cell) = RESOLVER.get() {
+        if let Ok(guard) = cell.lock() {
+            if let Some(ref resolver) = *guard {
+                match resolver(host) {
+                    DnsDecision::Redirect(to) => return Some(to),
+                    DnsDecision::Block => return Some(String::new()),
+                    DnsDecision::Passthrough => return None,
+                    DnsDecision::Fallback => {}
+                }
+            }
+        }
+    }
     let lower = host.to_ascii_lowercase();
     let g = rules().lock().ok()?;
     for r in g.iter() {
