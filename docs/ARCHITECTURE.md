@@ -112,7 +112,7 @@ Service 层 (全局能力服务：nfc / io4 / 未来的 net)
 
 所有内置模块与外部 DLL 全部平铺在同一轮 `start_in_order` 拓扑中，不存在两阶段启动特判或 `builtin` 共享总句柄：
 
-- **`auto`**（`provides = ["auto"]`，配置节 `[plugin.auto]`）：负责在 `config` 加载前检测游戏目录并生成/无损补全 `srs.toml`；外部插件声明 `provides = ["auto"]` 可完整替换。
+- **`auto`**（`provides = ["auto"]`，配置节 `[plugin.auto]`）：负责在 `config` 加载前检测游戏目录并生成/无损补全 `srs.toml`，同时通过 `Hook("record_default")` / `Hook("flush_defaults")` 收集外部插件在 `Service("config")` 中未命中的默认键值，并在启动收尾阶段无损补写回 `srs.toml`；外部插件声明 `provides = ["auto"]` 可完整替换。
 - **`config`**（`provides = ["config"]`，`optional = ["auto"]`）：默认读取 `srs.toml` 并通过 `Service("config")` 的 `Hook("get")` 提供配置查询；外部插件可挂 `Hook("get")` 覆盖单个配置项，或声明 `provides = ["config"]` 完整替换配置解析器/来源（如 INI/JSON/远端配置）。
 - **`devices`**（`provides = ["devices"]`，`uses = ["config"]`）：按配置向总线注册启用的硬件 `Device`。
 - **`launch`**（`provides = ["launch"]`，`uses = ["config"]`）：纯只读生命周期事件服务，广播 `launch.config.resolved` / `launch.process.started` / `launch.process.exited`。

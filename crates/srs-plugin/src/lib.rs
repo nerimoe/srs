@@ -330,6 +330,7 @@ pub const CONFIG_TAG_STR: u8 = 3;
 #[derive(Clone)]
 pub struct Config {
     get: Hook,
+    default: Option<Hook>,
     prefix: String,
 }
 
@@ -337,19 +338,23 @@ impl Import for Config {
     const INTERFACE: &'static str = "config";
 
     fn new(interface: Interface) -> Result<Self> {
-        Ok(Self { get: interface.hook("get")?, prefix: String::new() })
+        Ok(Self {
+            get: interface.hook("get")?,
+            default: interface.hook("default").ok(),
+            prefix: String::new(),
+        })
     }
 }
 
 impl Config {
     /// Scopes reads to `[plugin.<name>]`, e.g. `cfg.plugin(host.name())`.
     pub fn plugin(&self, name: &str) -> Self {
-        Self { get: self.get, prefix: format!("plugin.{name}.") }
+        Self { get: self.get, default: self.default, prefix: format!("plugin.{name}.") }
     }
 
     /// Scopes reads to a nested table, e.g. `cfg.plugin(host.name()).section("keyboard")`.
     pub fn section(&self, name: &str) -> Self {
-        Self { get: self.get, prefix: format!("{}{name}.", self.prefix) }
+        Self { get: self.get, default: self.default, prefix: format!("{}{name}.", self.prefix) }
     }
 
     fn query(&self, key: &str) -> Option<Vec<u8>> {
@@ -358,10 +363,33 @@ impl Config {
         if outcome.stopped_by.is_some() { Some(data) } else { None }
     }
 
+    fn report_default(&self, key: &str, tag: u8, value: &[u8]) {
+        let Some(hook) = self.default else {
+            return;
+        };
+        if hook.is_empty() {
+            return;
+        }
+        let full = format!("{}{key}", self.prefix);
+        let Ok(key_len) = u16::try_from(full.len()) else {
+            return;
+        };
+        let mut payload = Vec::with_capacity(2 + full.len() + 1 + value.len());
+        payload.extend_from_slice(&key_len.to_le_bytes());
+        payload.extend_from_slice(full.as_bytes());
+        payload.push(tag);
+        payload.extend_from_slice(value);
+        let _ = hook.run(&payload);
+    }
+
     pub fn bool(&self, key: &str, default: bool) -> bool {
         match self.query(key).as_deref() {
             Some([CONFIG_TAG_BOOL, b, ..]) => *b != 0,
-            _ => default,
+            Some(_) => default,
+            None => {
+                self.report_default(key, CONFIG_TAG_BOOL, &[default as u8]);
+                default
+            }
         }
     }
 
@@ -370,7 +398,11 @@ impl Config {
             Some([CONFIG_TAG_INT, rest @ ..]) if rest.len() == 8 => {
                 i64::from_le_bytes(rest.try_into().unwrap())
             }
-            _ => default,
+            Some(_) => default,
+            None => {
+                self.report_default(key, CONFIG_TAG_INT, &default.to_le_bytes());
+                default
+            }
         }
     }
 
@@ -379,7 +411,11 @@ impl Config {
             Some([CONFIG_TAG_STR, rest @ ..]) => {
                 std::str::from_utf8(rest).unwrap_or(default).to_string()
             }
-            _ => default.to_string(),
+            Some(_) => default.to_string(),
+            None => {
+                self.report_default(key, CONFIG_TAG_STR, default.as_bytes());
+                default.to_string()
+            }
         }
     }
 }

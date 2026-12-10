@@ -576,6 +576,9 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     let _ = doc.get_bool("plugin.auto.enable", true);
     let _ = doc.get_bool("plugin.auto.write_file", true);
 
+    // Flush any missing external-plugin defaults captured during startup into `srs.toml`.
+    auto::flush_defaults(bus);
+
     // Resolve final game_id (supporting external `config` overrides via Service("config")).
     let game_id = config::query_str(bus, &doc, "platform.game_id", "SDEZ");
     context.set_game_id(&game_id);
