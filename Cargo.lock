@@ -11,20 +11,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "devices"
-version = "0.1.0"
-dependencies = [
- "bus",
- "windows-sys",
- "winhook",
-]
-
-[[package]]
 name = "hook"
 version = "0.1.0"
 dependencies = [
  "bus",
- "devices",
  "platform",
  "windows-sys",
  "winhook",
@@ -64,7 +54,6 @@ name = "plugins"
 version = "0.1.0"
 dependencies = [
  "bus",
- "devices",
  "srs-plugin",
  "windows-sys",
  "winhook",
@@ -75,7 +64,6 @@ name = "srs"
 version = "0.1.0"
 dependencies = [
  "bus",
- "devices",
  "plugins",
  "srs-plugin",
  "windows-sys",
