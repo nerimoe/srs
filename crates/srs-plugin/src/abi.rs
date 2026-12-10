@@ -110,10 +110,7 @@ pub struct Api {
 
     pub log: unsafe extern "C" fn(host: H, message: Str),
     pub game_id: unsafe extern "C" fn(host: H) -> Str,
-    pub config_bool: unsafe extern "C" fn(host: H, key: Str, default: i32) -> i32,
-    pub config_int: unsafe extern "C" fn(host: H, key: Str, default: i64) -> i64,
-    pub config_string:
-        unsafe extern "C" fn(host: H, key: Str, default: Str, out: *mut c_char, cap: usize) -> usize,
+    pub plugin_name: unsafe extern "C" fn(host: H) -> Str,
 
     pub import_interface: unsafe extern "C" fn(host: H, plugin: Str, name: Str) -> H,
     pub get_state: unsafe extern "C" fn(interface: H, name: Str) -> H,

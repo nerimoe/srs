@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{plugin, Host, RawDevice, Result};
+use srs_plugin::{plugin, Config, Host, RawDevice, Result};
 
 const TEST_IOCTL: u32 = 0x8000_2000;
 
 plugin! {
     name: "test_plugin",
+    uses: ["config", "devices", "nfc"],
     init: init,
 }
 
@@ -54,7 +55,7 @@ impl RawDevice for EchoPort {
 }
 
 fn init(host: Host) -> Result<()> {
-    let cfg = host.config();
+    let cfg = host.service_as::<Config>()?.plugin(host.name());
     let stall_ms = cfg.int("stall_nfc_ms", 0).max(0) as u64;
     let present_card = cfg.bool("present_card", false);
 

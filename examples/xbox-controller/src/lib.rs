@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use srs_plugin::builtin::{Button, Io4};
 use srs_plugin::games::{Lever, Maimai, Ongeki};
-use srs_plugin::{plugin, Error, Host, Result};
+use srs_plugin::{plugin, Config, Error, Host, Result};
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
 };
@@ -21,6 +21,7 @@ use windows_sys::Win32::UI::Input::XboxController::{
 plugin! {
     name: "xbox_controller",
     games: ["SDEZ", "SDGA", "SDGB", "SDDT"],
+    uses: ["config", "io4"],
     init: init,
 }
 
@@ -132,7 +133,7 @@ impl Controller {
 }
 
 fn init(host: Host) -> Result<()> {
-    let config = host.config();
+    let config = host.service_as::<Config>()?.plugin(host.name());
     let pad_index = config.int("pad", 0) as u32;
     let io4: Io4 = host.service_as()?;
 

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use srs_plugin::builtin::{
     Card, CardEvent, DetectResult, TransactReq, TransactResp, CARD_TYPE_FELICA, CARD_TYPE_MIFARE,
 };
-use srs_plugin::{Device, Event, Flow, Hook, Host, Request, Result, State};
+use srs_plugin::{Config, Device, Event, Flow, Hook, Host, Request, Result, State};
 use winhook::iobuf::{failed, ConstIoBuf, IoBuf};
 
 use super::handle_state;
@@ -374,7 +374,7 @@ impl SoftCardProvider {
 }
 
 pub fn init(host: Host, device: Device) -> Result<()> {
-    let config = host.config();
+    let config = host.service_as::<Config>()?.plugin(host.name());
     let svc = host.provide("nfc")?;
     let cards = svc.state("card")?;
     let detect = svc.hook("detect")?;

@@ -157,33 +157,6 @@ fn parse_version(text: &str) -> Version {
     (next(), next(), next())
 }
 
-/// Adds implicit `optional` ordering for external plugins so normal plugins automatically wait
-/// for `config` and `devices` without having to spell them out in `uses`.
-fn add_implicit_optional<E>(plugin: &mut Candidate<E>) {
-    let provides = |svc: &str| plugin.provides.iter().any(|s| s == svc);
-    let mut add_opt = |svc: &str| {
-        if !plugin.uses.iter().any(|s| s == svc)
-            && !plugin.optional.iter().any(|s| s == svc)
-            && !plugin.provides.iter().any(|s| s == svc)
-        {
-            plugin.optional.push(svc.to_string());
-        }
-    };
-    if provides("auto") {
-        return;
-    }
-    if provides("config") {
-        add_opt("auto");
-        return;
-    }
-    if provides("devices") {
-        add_opt("config");
-        return;
-    }
-    add_opt("config");
-    add_opt("devices");
-}
-
 /// Says why a plugin should not run here, if so.
 fn objection<E>(
     plugin: &Candidate<E>,
@@ -349,7 +322,6 @@ impl Startup {
 
     fn prepare_external(&self, mut plugin: Candidate<Entry>, position: usize) -> Candidate<Entry> {
         plugin.order = PluginOrder::external(0, position);
-        add_implicit_optional(&mut plugin);
         plugin
     }
 
@@ -800,12 +772,12 @@ mod tests {
 
         let mut ext_config = plugin("ini_config", "");
         ext_config.provides = words("config");
+        ext_config.optional = words("auto");
         ext_config.order = PluginOrder::external(0, 0);
-        add_implicit_optional(&mut ext_config);
 
         let mut ext_user = plugin("pad", "");
+        ext_user.uses = words("config devices");
         ext_user.order = PluginOrder::external(0, 1);
-        add_implicit_optional(&mut ext_user);
 
         let mut started = Vec::new();
         let (mut running, mut provided) = (BTreeSet::new(), BTreeSet::new());

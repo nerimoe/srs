@@ -112,13 +112,17 @@ pub fn init(host: Host, config_path: &Path, context: &'static Context) -> Result
     let game_id = doc.get_str("platform.game_id", "SDEZ");
     context.set_game_id(&game_id);
 
+    init_from_doc(host, doc)
+}
+
+/// Exposes `Service("config")` backed by an already-loaded `TomlDoc`.
+pub fn init_from_doc(host: Host, doc: Arc<TomlDoc>) -> Result<()> {
     let svc = host.provide("config")?;
-    let reader = doc.clone();
     svc.hook("get")?.attach(move |h| {
         let Ok(key) = std::str::from_utf8(h.data()) else {
             return Flow::Continue;
         };
-        if let Some(val) = reader.get(key) {
+        if let Some(val) = doc.get(key) {
             if let Some(encoded) = encode_value(val) {
                 h.set(&encoded);
                 return Flow::Stop;

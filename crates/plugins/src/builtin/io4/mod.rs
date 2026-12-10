@@ -186,7 +186,7 @@ fn reply_utf16(cmd: &mut Request, text: &str) {
 }
 
 pub fn init(host: Host, device: Device) -> Result<()> {
-    let io4_cfg = host.config();
+    let io4_cfg = host.service_as::<Config>()?.plugin(host.name());
     let keyboard = io4_cfg.section("keyboard");
     let use_keyboard = keyboard.bool("enable", true);
     let key = |name: &str, default: &str| match Key::load(host, &keyboard, name, default) {

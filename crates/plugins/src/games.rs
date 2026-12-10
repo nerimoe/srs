@@ -8,7 +8,7 @@ use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN};
 
 use srs_plugin::builtin::{Adc, Button, Io4};
-use srs_plugin::{Host, Result};
+use srs_plugin::{Config, Host, Result};
 
 use crate::builtin::keys::Key;
 
@@ -91,7 +91,7 @@ fn wire_buttons(
     specs: &[ButtonSpec],
 ) -> Result<(srs_plugin::Export, Vec<(Key, Button)>)> {
     let export = host.export("controls")?;
-    let keyboard = host.config().section("keyboard");
+    let keyboard = host.service_as::<Config>()?.plugin(host.name()).section("keyboard");
     let use_keyboard = keyboard.bool("enable", true);
 
     io4.set_active_low(active_low_mask(specs))?;
@@ -178,7 +178,7 @@ fn init_ongeki(host: Host) -> Result<()> {
     // or `io4.adc.0` overrides it automatically and falls back cleanly on `release()`.
     adc0.set(lever_to_adc(0));
 
-    let keyboard = host.config().section("keyboard");
+    let keyboard = host.service_as::<Config>()?.plugin(host.name()).section("keyboard");
     let use_keyboard = keyboard.bool("enable", true);
     let lever_src = keyboard.string("lever", "Mouse");
     let mouse_lever = (use_keyboard && lever_src.eq_ignore_ascii_case("mouse")).then_some(adc0);

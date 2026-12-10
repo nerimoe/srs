@@ -12,13 +12,13 @@
 //! ```
 
 use srs_plugin::builtin::Nfc;
-use srs_plugin::{plugin, Flow, Host, Result};
+use srs_plugin::{plugin, Config, Flow, Host, Result};
 
 const CMD_GET_FW_VERSION: u32 = 0x30;
 
 plugin! {
     name: "nfc_monitor",
-    uses: ["nfc"],
+    uses: ["config", "nfc"],
     init: init,
 }
 
@@ -32,7 +32,7 @@ fn parse_raw_header(frame: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn init(host: Host) -> Result<()> {
-    let cfg = host.config();
+    let cfg = host.service_as::<Config>()?.plugin(host.name());
     let fw_override = cfg.string("fw_version", "");
     let log_commands = cfg.bool("log_commands", false);
 

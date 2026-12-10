@@ -18,10 +18,11 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{plugin, Event, Host, Result};
+use srs_plugin::{plugin, Config, Event, Host, Result};
 
 plugin! {
     name: "network_card",
+    uses: ["config", "nfc"],
     init: init,
 }
 
@@ -88,7 +89,7 @@ impl Server {
 }
 
 fn init(host: Host) -> Result<()> {
-    let config = host.config();
+    let config = host.service_as::<Config>()?.plugin(host.name());
     let listen = config.string("listen", "127.0.0.1:8765");
     let server = Server {
         nfc: host.service_as()?,

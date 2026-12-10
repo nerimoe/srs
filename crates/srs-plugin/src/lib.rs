@@ -1,17 +1,18 @@
 //! Write srs plugins in Rust. A plugin is a `cdylib`:
 //!
 //! ```no_run
-//! use srs_plugin::{builtin::Nfc, plugin, Host, Result};
+//! use srs_plugin::{builtin::Nfc, plugin, Config, Host, Result};
 //!
 //! plugin! {
 //!     name: "example",
-//!     uses: ["nfc"],
+//!     uses: ["config", "nfc"],
 //!     init: init,
 //! }
 //!
 //! fn init(host: Host) -> Result<()> {
-//!     // [plugin.example] in srs.toml
-//!     let port = host.config().string("port", "COM5");
+//!     // [plugin.example] in srs.toml via Service("config")
+//!     let cfg = host.service_as::<Config>()?.plugin(host.name());
+//!     let port = cfg.string("port", "COM5");
 //!
 //!     // Use a global service by capability name
 //!     let nfc = host.service_as::<Nfc>()?;
@@ -144,19 +145,16 @@ impl Host {
         unsafe { (self.0.api().plugin_id)(self.0 .0) }
     }
 
+    /// Name of this plugin (as declared in `plugin!`).
+    pub fn name(&self) -> &'static str {
+        let name = unsafe { CStr::from_ptr((self.0.api().plugin_name)(self.0 .0)) };
+        name.to_str().unwrap_or_default()
+    }
+
     /// `platform.game_id` from the config, e.g. `SDEZ`.
     pub fn game_id(&self) -> &'static str {
         let id = unsafe { CStr::from_ptr((self.0.api().game_id)(self.0 .0)) };
         id.to_str().unwrap_or_default()
-    }
-
-    /// This plugin's `[plugin.<name>]`. Read it in `init`: keys nobody has read by then are
-    /// reported to the user as mistakes.
-    pub fn config(&self) -> Config {
-        Config {
-            host: *self,
-            prefix: String::new(),
-        }
     }
 
     /// Registers a global service under `name` (e.g. `"nfc"`, `"hinata.remote"`).
@@ -321,48 +319,68 @@ impl Plugin {
     }
 }
 
+/// Wire tags for `Service("config")`'s `get` hook.
+pub const CONFIG_TAG_BOOL: u8 = 1;
+pub const CONFIG_TAG_INT: u8 = 2;
+pub const CONFIG_TAG_STR: u8 = 3;
+
+/// Typed wrapper for `Service("config")`.
+///
+/// Declare `uses: ["config"]` in `plugin!` and obtain it via `host.service_as::<Config>()?`.
 #[derive(Clone)]
 pub struct Config {
-    host: Host,
+    get: Hook,
     prefix: String,
 }
 
+impl Import for Config {
+    const INTERFACE: &'static str = "config";
+
+    fn new(interface: Interface) -> Result<Self> {
+        Ok(Self { get: interface.hook("get")?, prefix: String::new() })
+    }
+}
+
 impl Config {
-    /// `[plugin.<name>.<section>]`
-    pub fn section(&self, name: &str) -> Self {
-        Self {
-            host: self.host,
-            prefix: format!("{}{name}.", self.prefix),
-        }
+    /// Scopes reads to `[plugin.<name>]`, e.g. `cfg.plugin(host.name())`.
+    pub fn plugin(&self, name: &str) -> Self {
+        Self { get: self.get, prefix: format!("plugin.{name}.") }
     }
 
-    fn key(&self, key: &str) -> CString {
-        c_str(&format!("{}{key}", self.prefix))
+    /// Scopes reads to a nested table, e.g. `cfg.plugin(host.name()).section("keyboard")`.
+    pub fn section(&self, name: &str) -> Self {
+        Self { get: self.get, prefix: format!("{}{name}.", self.prefix) }
+    }
+
+    fn query(&self, key: &str) -> Option<Vec<u8>> {
+        let full = format!("{}{key}", self.prefix);
+        let (outcome, data) = self.get.run(full.as_bytes());
+        if outcome.stopped_by.is_some() { Some(data) } else { None }
     }
 
     pub fn bool(&self, key: &str, default: bool) -> bool {
-        let H(host) = self.host.0;
-        let key = self.key(key);
-        unsafe { (self.host.0.api().config_bool)(host, key.as_ptr(), default as i32) != 0 }
+        match self.query(key).as_deref() {
+            Some([CONFIG_TAG_BOOL, b, ..]) => *b != 0,
+            _ => default,
+        }
     }
 
     pub fn int(&self, key: &str, default: i64) -> i64 {
-        let H(host) = self.host.0;
-        let key = self.key(key);
-        unsafe { (self.host.0.api().config_int)(host, key.as_ptr(), default) }
+        match self.query(key).as_deref() {
+            Some([CONFIG_TAG_INT, rest @ ..]) if rest.len() == 8 => {
+                i64::from_le_bytes(rest.try_into().unwrap())
+            }
+            _ => default,
+        }
     }
 
     pub fn string(&self, key: &str, default: &str) -> String {
-        let H(host) = self.host.0;
-        let (key, default) = (self.key(key), c_str(default));
-        let get = |out: *mut c_char, cap| unsafe {
-            (self.host.0.api().config_string)(host, key.as_ptr(), default.as_ptr(), out, cap)
-        };
-        let len = get(std::ptr::null_mut(), 0);
-        let mut buf = vec![0u8; len + 1];
-        get(buf.as_mut_ptr().cast(), buf.len());
-        buf.truncate(len);
-        String::from_utf8_lossy(&buf).into_owned()
+        match self.query(key).as_deref() {
+            Some([CONFIG_TAG_STR, rest @ ..]) => {
+                std::str::from_utf8(rest).unwrap_or(default).to_string()
+            }
+            _ => default.to_string(),
+        }
     }
 }
 

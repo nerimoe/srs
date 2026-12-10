@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use srs_plugin::{Device, Event, Flow, Host, Request, Result};
+use srs_plugin::{Config, Device, Event, Flow, Host, Request, Result};
 
 use super::handle_state;
 
@@ -167,7 +167,7 @@ impl Boards {
 }
 
 pub fn init(host: Host, device: Device) -> Result<()> {
-    let config = host.config();
+    let config = host.service_as::<Config>()?.plugin(host.name());
     let export = host.provide("led15070")?;
     handle_state(
         device,

@@ -18,7 +18,7 @@ use srs_plugin::abi::{
     HOOK_STOP,
 };
 use winhook::dprintf;
-use winhook::toml::{TomlDoc, TomlValue};
+use winhook::toml::TomlDoc;
 
 pub type Version = (u32, u32, u32);
 
@@ -95,9 +95,7 @@ static API: Api = Api {
     srs_version: version_code(SRS_VERSION),
     log,
     game_id,
-    config_bool,
-    config_int,
-    config_string,
+    plugin_name,
     import_interface,
     get_state,
     send,
@@ -240,92 +238,12 @@ unsafe extern "C" fn plugin_id(host: *mut Handle) -> u32 {
     get::<HostObject>(host).plugin.id as u32
 }
 
+unsafe extern "C" fn plugin_name(host: *mut Handle) -> *const c_char {
+    get::<HostObject>(host).plugin.c_name.as_ptr()
+}
+
 unsafe extern "C" fn game_id(host: *mut Handle) -> *const c_char {
     get::<HostObject>(host).inner.game_id.read().unwrap().as_ptr()
-}
-
-unsafe fn config<T>(
-    host: *mut Handle,
-    key: *const c_char,
-    default: T,
-    expected: &str,
-    from_svc: impl FnOnce(crate::config::ConfigValue) -> Option<T>,
-    convert: impl FnOnce(&TomlValue) -> Option<T>,
-) -> T {
-    let host = get::<HostObject>(host);
-    let key = format!("plugin.{}.{}", host.plugin.name, text(key));
-    if let Some(svc_val) = crate::config::query(host.inner.bus, &key) {
-        return from_svc(svc_val).unwrap_or_else(|| {
-            dprintf!("Config: {key} should be {expected}, using the default\n");
-            default
-        });
-    }
-    let doc = host.inner.doc();
-    let Some(value) = doc.get(&key) else {
-        return default;
-    };
-    convert(value).unwrap_or_else(|| {
-        dprintf!("Config: {key} should be {expected}, using the default\n");
-        default
-    })
-}
-
-unsafe extern "C" fn config_bool(host: *mut Handle, key: *const c_char, default: i32) -> i32 {
-    config(
-        host,
-        key,
-        default,
-        "true or false",
-        |v| match v {
-            crate::config::ConfigValue::Bool(b) => Some(b as i32),
-            _ => None,
-        },
-        |v| match v {
-            TomlValue::Bool(b) => Some(*b as i32),
-            _ => None,
-        },
-    )
-}
-
-unsafe extern "C" fn config_int(host: *mut Handle, key: *const c_char, default: i64) -> i64 {
-    config(
-        host,
-        key,
-        default,
-        "a number",
-        |v| match v {
-            crate::config::ConfigValue::Int(n) => Some(n),
-            _ => None,
-        },
-        |v| match v {
-            TomlValue::Int(n) => Some(*n),
-            _ => None,
-        },
-    )
-}
-
-unsafe extern "C" fn config_string(
-    host: *mut Handle,
-    key: *const c_char,
-    default: *const c_char,
-    out: *mut c_char,
-    cap: usize,
-) -> usize {
-    let value = config(
-        host,
-        key,
-        text(default).to_string(),
-        "a \"string\"",
-        |v| match v {
-            crate::config::ConfigValue::Str(s) => Some(s),
-            _ => None,
-        },
-        |v| match v {
-            TomlValue::Str(s) => Some(s.clone()),
-            _ => None,
-        },
-    );
-    write_c_string(&value, out, cap)
 }
 
 unsafe extern "C" fn provide_service(host: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -790,11 +708,11 @@ pub mod test {
     impl TestBus {
         pub fn new(game_id: &str, config: &str) -> Self {
             let bus: &'static Bus = Box::leak(Box::default());
-            let context = Box::leak(Box::new(Context::new(
-                bus,
-                Arc::new(TomlDoc::parse(config)),
-                game_id,
-            )));
+            let doc = Arc::new(TomlDoc::parse(config));
+            let context = Box::leak(Box::new(Context::new(bus, doc.clone(), game_id)));
+            let cfg_plugin = bus.add_plugin("config", "config").unwrap();
+            let cfg_host = unsafe { Host::from_raw(make_host(&cfg_plugin, context)) };
+            crate::config::init_from_doc(cfg_host, doc).unwrap();
             Self { bus, context }
         }
 
@@ -996,7 +914,8 @@ mod tests {
         let config = "[plugin.a]\nport = 'COM3'\nled = 1\n[plugin.a.sub]\nn = 5\n[plugin.b]\nx = 1";
         let t = TestBus::new("SDEZ", config);
         let (_, host) = t.plugin("a");
-        let cfg = host.config();
+        let cfg = host.service_as::<srs_plugin::Config>().unwrap().plugin(host.name());
+        assert_eq!(host.name(), "a");
         assert_eq!(host.game_id(), "SDEZ");
         assert_eq!(host.version(), SRS_VERSION);
         assert_eq!(cfg.string("port", "COM5"), "COM3");

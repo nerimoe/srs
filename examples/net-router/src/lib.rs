@@ -13,13 +13,13 @@
 //! log = false
 //! ```
 
-use srs_plugin::{plugin, Flow, Host, Result};
+use srs_plugin::{plugin, Config, Flow, Host, Result};
 
 const STATUS_OK: u8 = 0;
 
 plugin! {
     name: "net_router",
-    uses: ["net"],
+    uses: ["config", "net"],
     init: init,
 }
 
@@ -36,7 +36,7 @@ fn format_rules(raw: &str) -> String {
 }
 
 fn init(host: Host) -> Result<()> {
-    let cfg = host.config();
+    let cfg = host.service_as::<Config>()?.plugin(host.name());
     let rules = cfg.string("rules", "");
     let block_suffix = cfg.string("block_suffix", "").to_ascii_lowercase();
     let log_events = cfg.bool("log", false);

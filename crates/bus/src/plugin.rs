@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -46,6 +47,8 @@ pub struct Plugin {
     pub order: PluginOrder,
     /// Name it chose: `[plugin.<name>]` in the config, and how others import its interfaces.
     pub name: String,
+    /// Null-terminated name for C ABI `plugin_name`.
+    pub c_name: CString,
     /// What the user knows it as: the DLL.
     pub file: String,
     alive: AtomicBool,
@@ -59,6 +62,7 @@ impl Plugin {
             id,
             order,
             name: name.to_string(),
+            c_name: CString::new(name).unwrap_or_default(),
             file: file.to_string(),
             alive: AtomicBool::new(true),
             queue: Mutex::default(),

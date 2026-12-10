@@ -137,9 +137,7 @@ struct srs_api {
 
     void (*log)(srs_host *, const char *message);
     const char *(*game_id)(srs_host *);
-    int32_t (*config_bool)(srs_host *, const char *key, int32_t def);
-    int64_t (*config_int)(srs_host *, const char *key, int64_t def);
-    size_t (*config_string)(srs_host *, const char *key, const char *def, char *out, size_t cap);
+    const char *(*plugin_name)(srs_host *);
 
     srs_interface *(*import_interface)(srs_host *, const char *plugin, const char *name);
     srs_state *(*get_state)(srs_interface *, const char *name);
@@ -220,24 +218,16 @@ static inline const char *srs_game_id(srs_host *host)
     return host->api->game_id(host);
 }
 
-/* Settings from [plugin.<name>]. Read them in init: keys nobody has read by then are reported
-   to the user as mistakes. "a.b" is key b in [plugin.<name>.a]. */
-static inline int srs_config_bool(srs_host *host, const char *key, int def)
+/* This plugin's registered name. */
+static inline const char *srs_plugin_name(srs_host *host)
 {
-    return host->api->config_bool(host, key, def);
+    return host->api->plugin_name(host);
 }
 
-static inline int64_t srs_config_int(srs_host *host, const char *key, int64_t def)
-{
-    return host->api->config_int(host, key, def);
-}
-
-/* UTF-8. Cut off if it does not fit; returns the full length. */
-static inline size_t srs_config_string(
-        srs_host *host, const char *key, const char *def, char *out, size_t cap)
-{
-    return host->api->config_string(host, key, def, out, cap);
-}
+/* Tagged value prefixes returned by Service("config") -> Hook("get"). */
+#define SRS_CONFIG_TAG_BOOL 1
+#define SRS_CONFIG_TAG_INT  2
+#define SRS_CONFIG_TAG_STR  3
 
 /* ---- Use what another plugin offers ---- */
 
