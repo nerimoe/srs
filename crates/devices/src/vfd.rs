@@ -1,11 +1,12 @@
-use std::sync::{Arc, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::core::HRESULT;
+use windows_sys::Win32::Foundation::S_OK;
 
-use bus::{Command, CommandNames, Endpoint};
+use bus::{Command, CommandNames, Endpoint, RawDevice};
 use winhook::dprintf;
-use winhook::iobuf::failed;
-use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp, IrpOp};
+use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp};
 
 use crate::device::SerialDevice;
 
@@ -86,15 +87,23 @@ fn next_command<'a>(data: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
     Some((opcode, args))
 }
 
-pub struct Display(pub Arc<dyn Endpoint>);
+pub struct Display {
+    pub device: Arc<dyn Endpoint>,
+    received: Mutex<Vec<u8>>,
+    readable: Mutex<VecDeque<u8>>,
+}
 
 impl Display {
     pub fn new(device: Arc<dyn Endpoint>) -> Self {
-        Self(device)
+        Self {
+            device,
+            received: Mutex::new(Vec::new()),
+            readable: Mutex::new(VecDeque::new()),
+        }
     }
 
     pub fn opened(&self) {
-        self.0.dispatch(OP_OPEN, &mut Command::new(&[], 0));
+        self.device.dispatch(OP_OPEN, &mut Command::new(&[], 0));
     }
 
     pub fn process(&self, received: &mut Vec<u8>) -> Vec<u8> {
@@ -102,7 +111,7 @@ impl Display {
         let (mut rest, mut tx) = (&received[..], Vec::new());
         while let Some((opcode, args)) = next_command(&mut rest) {
             let mut cmd = Command::new(args, 256);
-            if !self.0.dispatch(opcode as u32, &mut cmd) {
+            if !self.device.dispatch(opcode as u32, &mut cmd) {
                 dprintf!("VFD: Unknown command 0x{opcode:02x}\n");
             } else if cmd.reply {
                 tx.extend(cmd.out);
@@ -112,12 +121,41 @@ impl Display {
     }
 }
 
-static VFD: OnceLock<(SerialDevice, Display)> = OnceLock::new();
+impl RawDevice for Display {
+    fn on_open(&self) -> HRESULT {
+        self.received.lock().unwrap().clear();
+        self.readable.lock().unwrap().clear();
+        self.opened();
+        S_OK
+    }
+
+    fn on_write(&self, data: &[u8]) -> HRESULT {
+        let tx = {
+            let mut received = self.received.lock().unwrap();
+            received.extend_from_slice(data);
+            self.process(&mut received)
+        };
+        if !tx.is_empty() {
+            self.readable.lock().unwrap().extend(tx);
+        }
+        S_OK
+    }
+
+    fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+        let mut readable = self.readable.lock().unwrap();
+        let n = readable.len().min(out.len());
+        for slot in &mut out[..n] {
+            *slot = readable.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}
+
+static VFD: OnceLock<SerialDevice> = OnceLock::new();
 
 pub fn init(port_no: u32, device: Arc<dyn Endpoint>) -> HRESULT {
-    let display = Display::new(device.clone());
     match SerialDevice::new(port_no, 115200, device) {
-        Ok(serial) => _ = VFD.set((serial, display)),
+        Ok(serial) => _ = VFD.set(serial),
         Err(hr) => return hr,
     }
     dprintf!("VFD: enabled on COM{port_no}\n");
@@ -125,14 +163,10 @@ pub fn init(port_no: u32, device: Arc<dyn Endpoint>) -> HRESULT {
 }
 
 fn handle_irp(irp: &mut Irp) -> HRESULT {
-    let Some((serial, display)) = VFD.get().filter(|(serial, _)| serial.matches(irp)) else {
+    let Some(serial) = VFD.get().filter(|serial| serial.matches(irp)) else {
         return iohook_invoke_next(irp);
     };
-    let hr = serial.handle_irp(irp, |received| display.process(received));
-    if irp.op == IrpOp::Open && !failed(hr) {
-        display.opened();
-    }
-    hr
+    serial.handle_irp(irp)
 }
 
 #[cfg(test)]

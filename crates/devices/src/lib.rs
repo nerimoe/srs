@@ -17,14 +17,15 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::E_FAIL;
 
 use bus::ipc::Client;
-use bus::{Bus, Endpoint};
+use bus::{Bus, Endpoint, Plugin};
 use winhook::dprintf;
 use winhook::iobuf::failed;
 use winhook::toml::TomlDoc;
 
-/// Registers the devices enabled in the config on the bus (in `srs.exe`), without installing
-/// any Win32 I/O hooks.
-pub fn register(doc: &TomlDoc, bus: &Bus) {
+/// Registers the devices enabled in the config on the bus (in `srs.exe`) and claims each
+/// wire-protocol device under `owner` (`emulate`) so framing runs in `srs.exe` while any
+/// external plugin calling `claim()` automatically outranks `emulate` via `PluginOrder`.
+pub fn register(doc: &TomlDoc, bus: &Bus, owner: &Arc<Plugin>) {
     let enabled = |name: &str| doc.get_bool(&format!("plugin.emulate.{name}.enable"), true);
     let mut used_ports = Vec::new();
 
@@ -34,26 +35,33 @@ pub fn register(doc: &TomlDoc, bus: &Bus) {
     if enabled("hwmon") {
         bus.add_device("hwmon", None, hwmon::COMMANDS);
     }
+    let claim = |id: &str, raw: Arc<dyn bus::RawDevice>| {
+        bus.device(owner, id).expect("just registered").claim(owner, raw);
+    };
     let led_ports = doc.get_u32_list("plugin.emulate.led15070.ports", &[]);
     if enabled("led15070") {
         for (index, &port) in (0..).zip(&led_ports).filter(|(_, p)| **p != 0) {
-            bus.add_device("led15070", Some(index), led15070::COMMANDS);
+            let dev = bus.add_device("led15070", Some(index), led15070::COMMANDS);
+            claim(&dev.id, Arc::new(led15070::Board::new(dev.clone())));
             used_ports.push(port);
         }
     }
     let nfc_port = doc.get_u32("plugin.emulate.nfc.port", 1);
     let _ = doc.get_bool("plugin.emulate.nfc.high_baudrate", true);
     if enabled("nfc") {
-        bus.add_device("nfc", None, nfc::COMMANDS);
+        let dev = bus.add_device("nfc", None, nfc::COMMANDS);
+        claim(&dev.id, Arc::new(nfc::Reader::new(dev.clone())));
         used_ports.push(nfc_port);
     }
     let vfd_port = doc.get_u32("plugin.emulate.vfd.port", 2);
     if enabled("vfd") {
-        bus.add_device("vfd", None, vfd::COMMANDS);
+        let dev = bus.add_device("vfd", None, vfd::COMMANDS);
+        claim(&dev.id, Arc::new(vfd::Display::new(dev.clone())));
         used_ports.push(vfd_port);
     }
     if enabled("io4") {
-        bus.add_device("io4", None, io4::COMMANDS);
+        let dev = bus.add_device("io4", None, io4::COMMANDS);
+        claim(&dev.id, Arc::new(io4::Board::new(dev.clone())));
     }
     if enabled("net") {
         bus.add_device("net", None, net::COMMANDS);

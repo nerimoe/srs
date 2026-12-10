@@ -1,10 +1,11 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::ERROR_CRC;
+use windows_sys::Win32::Foundation::{ERROR_CRC, S_OK};
 
-use bus::{Command, CommandNames, Endpoint};
+use bus::{Command, CommandNames, Endpoint, RawDevice};
 use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp, IrpOp};
 use winhook::{dprintf, hr_from_win32};
 
@@ -132,6 +133,8 @@ pub struct Board {
     pub device: Arc<dyn Endpoint>,
     /// Part of the protocol rather than of any handler, so it works whoever handles commands.
     acks: AtomicBool,
+    received: Mutex<Vec<u8>>,
+    readable: Mutex<VecDeque<u8>>,
 }
 
 impl Board {
@@ -139,6 +142,8 @@ impl Board {
         Self {
             device,
             acks: AtomicBool::new(false),
+            received: Mutex::new(Vec::new()),
+            readable: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -179,15 +184,43 @@ impl Board {
     }
 }
 
-static BOARDS: OnceLock<Vec<(SerialDevice, Board)>> = OnceLock::new();
+impl RawDevice for Board {
+    fn on_open(&self) -> HRESULT {
+        self.received.lock().unwrap().clear();
+        self.readable.lock().unwrap().clear();
+        S_OK
+    }
+
+    fn on_write(&self, data: &[u8]) -> HRESULT {
+        let tx = {
+            let mut received = self.received.lock().unwrap();
+            received.extend_from_slice(data);
+            self.process(&mut received)
+        };
+        if !tx.is_empty() {
+            self.readable.lock().unwrap().extend(tx);
+        }
+        S_OK
+    }
+
+    fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+        let mut readable = self.readable.lock().unwrap();
+        let n = readable.len().min(out.len());
+        for slot in &mut out[..n] {
+            *slot = readable.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}
+
+static BOARDS: OnceLock<Vec<SerialDevice>> = OnceLock::new();
 
 /// The position of a port is the board's index. 0 means there is no such board.
 pub fn init(ports: &[u32], endpoints: Vec<(u32, Arc<dyn Endpoint>)>) -> HRESULT {
     let mut boards = Vec::new();
     for (port, device) in endpoints {
-        let board = Board::new(device.clone());
         match SerialDevice::new(port, 115200, device) {
-            Ok(serial) => boards.push((serial, board)),
+            Ok(serial) => boards.push(serial),
             Err(hr) => return hr,
         }
     }
@@ -198,14 +231,14 @@ pub fn init(ports: &[u32], endpoints: Vec<(u32, Arc<dyn Endpoint>)>) -> HRESULT 
 
 fn handle_irp(irp: &mut Irp) -> HRESULT {
     let mut boards = BOARDS.get().into_iter().flatten();
-    let Some((serial, board)) = boards.find(|(serial, _)| serial.matches(irp)) else {
+    let Some(serial) = boards.find(|serial| serial.matches(irp)) else {
         return iohook_invoke_next(irp);
     };
     // Games poll this port in a tight loop.
     if irp.op == IrpOp::Read && !irp.ovl.is_null() && serial.nothing_to_read() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    serial.handle_irp(irp, |received| board.process(received))
+    serial.handle_irp(irp)
 }
 
 /// A request as the game sends it, for tests.

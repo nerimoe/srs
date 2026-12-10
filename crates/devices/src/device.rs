@@ -86,15 +86,13 @@ impl IoctlDevice {
     }
 }
 
-/// A device on an emulated COM port.
+/// A pure raw COM port proxy in the game process. All framing and protocol handling runs in
+/// `srs.exe` via the device's `RawDevice` claimant (`emulate` by default, or an external plugin).
 pub struct SerialDevice {
     port_no: u32,
     fd: usize,
     device: Arc<dyn Endpoint>,
     uart: Mutex<VirtualUart>,
-    /// Received bytes that do not form a complete frame yet. Held while commands run, which
-    /// keeps them in order.
-    received: Mutex<Vec<u8>>,
 }
 
 impl SerialDevice {
@@ -106,7 +104,6 @@ impl SerialDevice {
             fd: uart.fd as usize,
             device,
             uart: Mutex::new(uart),
-            received: Mutex::default(),
         })
     }
 
@@ -121,25 +118,12 @@ impl SerialDevice {
         self.uart.lock().unwrap().readable.is_empty()
     }
 
-    /// `process` consumes complete frames from the received bytes and returns the bytes to
-    /// send back. It is not called while a plugin owns the raw device.
-    pub fn handle_irp(
-        &self,
-        irp: &mut Irp,
-        process: impl FnOnce(&mut Vec<u8>) -> Vec<u8>,
-    ) -> HRESULT {
+    pub fn handle_irp(&self, irp: &mut Irp) -> HRESULT {
         let raw = self.device.raw();
         if irp.op == IrpOp::Write {
             let data = unsafe { irp.read_write_bytes() }.to_vec();
             irp.write_pos = irp.write_len;
-            if let Some(raw) = raw {
-                return raw.on_write(&data);
-            }
-            let mut received = self.received.lock().unwrap();
-            received.extend(data);
-            let reply = process(&mut received);
-            self.uart.lock().unwrap().readable.extend(reply);
-            return S_OK;
+            return raw.map_or(S_OK, |raw| raw.on_write(&data));
         }
 
         if let Some(raw) = raw {

@@ -1,10 +1,12 @@
 mod sg;
 
-use std::sync::{Arc, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::core::HRESULT;
+use windows_sys::Win32::Foundation::S_OK;
 
-use bus::{Command, CommandNames, Endpoint};
+use bus::{Command, CommandNames, Endpoint, RawDevice};
 use winhook::dprintf;
 use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp};
 
@@ -62,11 +64,19 @@ pub const COMMANDS: CommandNames = &[
     (0x8F5, "led_to_normal_mode"),
 ];
 
-pub struct Reader(pub Arc<dyn Endpoint>);
+pub struct Reader {
+    device: Arc<dyn Endpoint>,
+    received: Mutex<Vec<u8>>,
+    readable: Mutex<VecDeque<u8>>,
+}
 
 impl Reader {
     pub fn new(device: Arc<dyn Endpoint>) -> Self {
-        Self(device)
+        Self {
+            device,
+            received: Mutex::default(),
+            readable: Mutex::default(),
+        }
     }
 
     /// Streams all complete frames out of `received`, leaving any trailing partial frame buffered.
@@ -98,7 +108,7 @@ impl Reader {
         cmd.reply = !matches!(opcode, OP_LED_RGB | OP_LED_THINCA);
         cmd.status = STATUS_OK as u32;
 
-        let handled = self.0.dispatch(opcode, &mut cmd);
+        let handled = self.device.dispatch(opcode, &mut cmd);
         if !cmd.reply {
             return None;
         }
@@ -113,13 +123,33 @@ impl Reader {
     }
 }
 
-static READER: OnceLock<(SerialDevice, Reader)> = OnceLock::new();
+impl RawDevice for Reader {
+    fn on_write(&self, data: &[u8]) -> HRESULT {
+        let mut received = self.received.lock().unwrap();
+        received.extend_from_slice(data);
+        let reply = self.process(&mut received);
+        if !reply.is_empty() {
+            self.readable.lock().unwrap().extend(reply);
+        }
+        S_OK
+    }
+
+    fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+        let mut readable = self.readable.lock().unwrap();
+        let n = out.len().min(readable.len());
+        for slot in &mut out[..n] {
+            *slot = readable.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}
+
+static READER: OnceLock<SerialDevice> = OnceLock::new();
 
 pub fn init(port_no: u32, high_baudrate: bool, device: Arc<dyn Endpoint>) -> HRESULT {
-    let reader = Reader::new(device.clone());
     let baud_rate = if high_baudrate { 115200 } else { 38400 };
     match SerialDevice::new(port_no, baud_rate, device) {
-        Ok(serial) => _ = READER.set((serial, reader)),
+        Ok(serial) => _ = READER.set(serial),
         Err(hr) => return hr,
     }
     dprintf!("NFC: enabled on COM{port_no}\n");
@@ -128,9 +158,7 @@ pub fn init(port_no: u32, high_baudrate: bool, device: Arc<dyn Endpoint>) -> HRE
 
 fn handle_irp(irp: &mut Irp) -> HRESULT {
     match READER.get() {
-        Some((serial, reader)) if serial.matches(irp) => {
-            serial.handle_irp(irp, |received| reader.process(received))
-        }
+        Some(serial) if serial.matches(irp) => serial.handle_irp(irp),
         _ => iohook_invoke_next(irp),
     }
 }

@@ -5,12 +5,12 @@ use std::time::Duration;
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
-    E_FAIL, HANDLE, S_OK,
+    E_FAIL, HANDLE, S_FALSE, S_OK,
 };
 use windows_sys::Win32::System::Threading::{ResetEvent, SetEvent};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
-use bus::{Command, CommandNames, Endpoint};
+use bus::{Command, CommandNames, Endpoint, RawDevice};
 use winhook::iobuf::failed;
 use winhook::iohook::{
     iohook_invoke_next, iohook_open_nul_fd, iohook_push_handler, Irp, IrpOp, STATUS_PENDING_USIZE,
@@ -61,6 +61,8 @@ pub struct Board {
     device: Arc<dyn Endpoint>,
     /// Part of the protocol rather than of any handler. Handed to `poll`, which reports it.
     system_status: AtomicU8,
+    /// Reused across `RawDevice::on_read` calls so 1000Hz polling does not allocate.
+    poll_buf: Mutex<Vec<u8>>,
 }
 
 impl Board {
@@ -68,6 +70,7 @@ impl Board {
         Self {
             device,
             system_status: AtomicU8::new(0x02),
+            poll_buf: Mutex::new(Vec::with_capacity(REPORT_LEN)),
         }
     }
 
@@ -91,44 +94,7 @@ impl Board {
         Ok(())
     }
 
-    /// Next IN report into `report`. Empty if a raw device has nothing to say yet.
-    fn read_report(&self, len: usize, report: &mut Vec<u8>) -> Result<(), HRESULT> {
-        if let Some(raw) = self.device.raw() {
-            report.clear();
-            report.resize(len, 0);
-            let n = raw.on_read(report)?;
-            report.truncate(n);
-            return Ok(());
-        }
-        if len < REPORT_LEN {
-            return Err(hr_from_win32(ERROR_INSUFFICIENT_BUFFER));
-        }
-        self.poll_into(report)
-    }
-
-    /// Waits until there is a report, or `keep_waiting` gives up on a silent raw device.
-    fn wait_report(
-        &self,
-        len: usize,
-        keep_waiting: impl Fn() -> bool,
-        report: &mut Vec<u8>,
-    ) -> Result<(), HRESULT> {
-        loop {
-            self.read_report(len, report)?;
-            if !report.is_empty() {
-                return Ok(());
-            }
-            if !keep_waiting() {
-                return Err(hr_from_win32(ERROR_OPERATION_ABORTED));
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     pub fn write_report(&self, data: &[u8]) -> HRESULT {
-        if let Some(raw) = self.device.raw() {
-            return raw.on_write(data);
-        }
         let &[OUT_REPORT_ID, opcode, ref payload @ ..] = data else {
             dprintf!("USB I/O(IO4): Unexpected OUT report {data:02x?}\n");
             return E_FAIL;
@@ -154,6 +120,46 @@ impl Board {
     }
 }
 
+impl RawDevice for Board {
+    fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+        if out.len() < REPORT_LEN {
+            return Err(hr_from_win32(ERROR_INSUFFICIENT_BUFFER));
+        }
+        let mut buf = self.poll_buf.lock().unwrap();
+        self.poll_into(&mut buf)?;
+        let n = buf.len().min(out.len());
+        out[..n].copy_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn on_write(&self, data: &[u8]) -> HRESULT {
+        self.write_report(data)
+    }
+
+    fn on_ioctl(&self, code: u32, input: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+        match code {
+            // Decline so `handle_read` in the hook DLL can handle both sync and overlapped reads.
+            IOCTL_HID_GET_INPUT_REPORT => Err(S_FALSE),
+            IOCTL_HID_SET_OUTPUT_REPORT => match self.write_report(input) {
+                hr if failed(hr) => Err(hr),
+                _ => Ok(0),
+            },
+            _ => {
+                let mut cmd = Command::new(input, out.len());
+                if !self.device.dispatch(code, &mut cmd) {
+                    return Err(hr_from_win32(ERROR_INVALID_FUNCTION));
+                }
+                if cmd.status != 0 {
+                    return Err(hr_from_win32(cmd.status));
+                }
+                let n = cmd.out.len().min(out.len());
+                out[..n].copy_from_slice(&cmd.out[..n]);
+                Ok(n)
+            }
+        }
+    }
+}
+
 struct PendingRead {
     ovl: usize,
     buf: usize,
@@ -163,7 +169,7 @@ struct PendingRead {
 
 struct Runtime {
     fd: usize,
-    board: Board,
+    device: Arc<dyn Endpoint>,
     reads: Mutex<mpsc::Sender<PendingRead>>,
     /// Bumped to abandon pending reads when the game cancels I/O or closes the device.
     session: AtomicU32,
@@ -179,7 +185,7 @@ pub fn init(device: Arc<dyn Endpoint>) -> HRESULT {
     let (tx, rx) = mpsc::channel();
     let rt = RUNTIME.get_or_init(|| Runtime {
         fd,
-        board: Board::new(device),
+        device,
         reads: Mutex::new(tx),
         session: AtomicU32::new(0),
     });
@@ -195,11 +201,36 @@ pub fn init(device: Arc<dyn Endpoint>) -> HRESULT {
     iohook_push_handler(handle_irp)
 }
 
+/// Waits until the raw device returns a non-empty report, or `keep_waiting` gives up.
+fn wait_raw_read(
+    device: &dyn Endpoint,
+    len: usize,
+    keep_waiting: impl Fn() -> bool,
+    report: &mut Vec<u8>,
+) -> Result<(), HRESULT> {
+    loop {
+        let Some(raw) = device.raw() else {
+            return Err(E_FAIL);
+        };
+        report.clear();
+        report.resize(len, 0);
+        let n = raw.on_read(report)?;
+        report.truncate(n);
+        if !report.is_empty() {
+            return Ok(());
+        }
+        if !keep_waiting() {
+            return Err(hr_from_win32(ERROR_OPERATION_ABORTED));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn complete_read(rt: &Runtime, read: PendingRead, report: &mut Vec<u8>) {
     // The real board reports about once per millisecond.
     std::thread::sleep(Duration::from_millis(1));
     let current = || rt.session.load(Ordering::Acquire) == read.session;
-    let result = rt.board.wait_report(read.len, current, report);
+    let result = wait_raw_read(&*rt.device, read.len, current, report);
     let ovl = read.ovl as *mut OVERLAPPED;
     unsafe {
         let status = match result {
@@ -234,7 +265,7 @@ fn handle_irp(irp: &mut Irp) -> HRESULT {
         return iohook_invoke_next(irp);
     }
 
-    let raw = rt.board.device.raw();
+    let raw = rt.device.raw();
     match irp.op {
         IrpOp::Open => {
             let hr = raw.map_or(S_OK, |raw| raw.on_open());
@@ -257,17 +288,21 @@ fn handle_irp(irp: &mut Irp) -> HRESULT {
             S_OK
         }
         IrpOp::Read => handle_read(rt, irp),
-        IrpOp::Write => rt.board.write_report(unsafe { irp.read_write_bytes() }),
+        IrpOp::Write => {
+            let data = unsafe { irp.read_write_bytes() };
+            raw.map_or(E_FAIL, |raw| raw.on_write(data))
+        }
         IrpOp::Ioctl => {
-            if let Some(hr) = raw.and_then(|raw| raw_ioctl(&*raw, irp)) {
+            if let Some(hr) = raw.as_deref().and_then(|raw| raw_ioctl(raw, irp)) {
                 return hr;
             }
             match irp.ioctl {
                 IOCTL_HID_GET_INPUT_REPORT => handle_read(rt, irp),
                 IOCTL_HID_SET_OUTPUT_REPORT => {
-                    rt.board.write_report(unsafe { irp.read_write_bytes() })
+                    let data = unsafe { irp.read_write_bytes() };
+                    raw.map_or(E_FAIL, |raw| raw.on_write(data))
                 }
-                _ => dispatch_ioctl(&*rt.board.device, irp),
+                _ => dispatch_ioctl(&*rt.device, irp),
             }
         }
         _ => hr_from_win32(ERROR_INVALID_FUNCTION),
@@ -279,7 +314,7 @@ fn handle_read(rt: &Runtime, irp: &mut Irp) -> HRESULT {
     if irp.ovl.is_null() {
         let current = || rt.session.load(Ordering::Acquire) == session;
         let mut report = Vec::new();
-        return match rt.board.wait_report(irp.read_len, current, &mut report) {
+        return match wait_raw_read(&*rt.device, irp.read_len, current, &mut report) {
             Ok(()) => unsafe { irp.write_read_bytes(&report) },
             Err(hr) => hr,
         };

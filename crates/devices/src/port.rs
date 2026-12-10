@@ -46,11 +46,7 @@ pub fn init(ports: Vec<(u32, Arc<dyn Endpoint>)>) -> HRESULT {
 fn handle_irp(irp: &mut Irp) -> HRESULT {
     let port = PORTS.get().into_iter().flatten().find(|port| port.matches(irp));
     match port {
-        // Without a plugin behind it, the port swallows everything.
-        Some(port) => port.handle_irp(irp, |received| {
-            received.clear();
-            Vec::new()
-        }),
+        Some(port) => port.handle_irp(irp),
         None => iohook_invoke_next(irp),
     }
 }

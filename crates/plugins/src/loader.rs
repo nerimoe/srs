@@ -505,7 +505,8 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
         move |host| {
             let _svc = host.provide("emulate")?;
             let doc = context.doc();
-            devices::register(&doc, bus);
+            let owner = bus.find_plugin("emulate").expect("emulate plugin registered");
+            devices::register(&doc, bus, &owner);
             Ok(())
         },
     ));

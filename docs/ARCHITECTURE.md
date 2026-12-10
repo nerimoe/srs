@@ -37,16 +37,22 @@
 
 ```text
 游戏进程 (amdaemon / game)
-  │  Hook DLL + Named Pipe IPC
+  │  srs_hook.dll 纯原始 Win32 I/O 代理 (COM/HID/IOCTL) + Named Pipe IPC
   ▼
-Device 层 (devices::* 协议帧拆包 / 校验)
-  ├─► on_command (执行前接管链，支持 Flow::Continue)
-  │     └─ 链尾：内置插件 (builtin::nfc / builtin::io4) 的单个默认命令处理器
-  ├─► on_reply (执行后覆写链：拿到完整回复后修改字节，不破坏内置状态与广播)
-  └─► device.<kind>.command 调试广播 (仅在 has_subscribers() 时触发)
+srs.exe 总线
+  ├─► RawDevice 认领层 (claim)
+  │     ├─ 外部插件 claim (PluginOrder 更高，自动接管原始字节流/IOCTL 透传)
+  │     └─ 内置 emulate 插件默认 claim：协议帧编解码 (nfc / led15070 / vfd / io4)
+  │           │  decode -> device.dispatch(opcode, cmd) -> encode
+  │           ▼
+  ├─► Device 命令层
+  │     ├─ on_command (执行前接管链，支持 Flow::Continue)
+  │     │     └─ 链尾：内置插件 (nfc / io4 / led15070 / vfd) 的默认命令处理器
+  │     ├─ on_reply (执行后覆写链：拿到完整回复后修改字节，不破坏内置状态与广播)
+  │     └─ device.<kind>.command 调试广播 (仅在 has_subscribers() 时触发)
   │
   ▼ (由内置插件驱动)
-Service 层 (全局能力服务：nfc / io4 / 未来的 net)
+Service 层 (全局能力服务：nfc / io4 / net / ...)
   ├─► State : 声明式多源简单输入 (合并 / 覆盖)
   ├─► Hook  : 业务级单链拦截/接管 (Flow::Continue / Flow::Stop)
   └─► Event : 精准命名的三段式业务广播
@@ -114,6 +120,6 @@ Service 层 (全局能力服务：nfc / io4 / 未来的 net)
 
 - **`auto`**（`provides = ["auto"]`，配置节 `[plugin.auto]`）：负责在 `config` 加载前检测游戏目录并生成/无损补全 `srs.toml`，同时通过 `Hook("record_default")` / `Hook("flush_defaults")` 统一收集所有内置与外部插件在 `Service("config")` 中未命中的非隐藏默认键值（不希望自动生成的键由插件自行标记 `.hidden()`），并在启动收尾阶段无损补写回 `srs.toml`；外部插件声明 `provides = ["auto"]` 可完整替换。
 - **`config`**（`provides = ["config"]`，`optional = ["auto"]`）：默认读取 `srs.toml` 并通过 `Service("config")` 的 `Hook("get")` 提供配置查询；外部插件可挂 `Hook("get")` 覆盖单个配置项，或声明 `provides = ["config"]` 完整替换配置解析器/来源（如 INI/JSON/远端配置）。
-- **`emulate`**（`provides = ["emulate"]`，`uses = ["config"]`，配置节 `[plugin.emulate.*]`）：按配置向总线注册启用的虚拟硬件 `Device`（端口、波特率、开关）。
+- **`emulate`**（`provides = ["emulate"]`，`uses = ["config"]`，配置节 `[plugin.emulate.*]`）：按配置向总线注册启用的虚拟硬件 `Device`（端口、波特率、开关），并通过 `claim` 以内置 `RawDevice` 身份在 `srs.exe` 内运行 `nfc`/`led15070`/`vfd`/`io4` 协议帧编解码（`srs_hook.dll` 仅作为纯原始 Win32 I/O 代理；外部插件 `claim` 同设备时按 `PluginOrder` 自动胜出）。
 - **`launch`**（`provides = ["launch"]`，`uses = ["config"]`）：纯只读生命周期事件服务，广播 `launch.config.resolved` / `launch.process.started` / `launch.process.exited`。
 - **7 个独立内置硬件插件**（`io4`、`nfc`、`net`、`led15070`、`vfd`、`nusec`、`hwmon`，`uses = ["config", "emulate"]`，配置节扁平化为 `[plugin.io4.*]`、`[plugin.nfc.*]` 等）、游戏插件（`maimai`、`ongeki`、`chunithm`）、`legacy` 及所有外部插件全部平权参与同一拓扑；任一插件初始化失败均独立 `remove_plugin` 回滚。

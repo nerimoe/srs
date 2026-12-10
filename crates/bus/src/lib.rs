@@ -117,6 +117,10 @@ impl Bus {
 
     // ---- Plugins ----
 
+    pub fn find_plugin(&self, name: &str) -> Option<Arc<Plugin>> {
+        self.plugins.read().unwrap().iter().find(|p| p.name == name).cloned()
+    }
+
     /// `None` if the name is taken. Uses default external priority in load order.
     pub fn add_plugin(&self, name: &str, file: &str) -> Option<Arc<Plugin>> {
         self.add_plugin_inner(name, file, None)
@@ -252,9 +256,14 @@ impl Bus {
             let Some(winner) = claimants.first() else {
                 continue;
             };
+            if !winner.order.external {
+                continue;
+            }
             dprintf!("Plugins: dev.{} -> {}\n", device.id, winner.file);
             for other in &claimants[1..] {
-                dprintf!("Plugins: WARNING: {} also wants dev.{}, but {} has priority\n", other.file, device.id, winner.file);
+                if other.order.external {
+                    dprintf!("Plugins: WARNING: {} also wants dev.{}, but {} has priority\n", other.file, device.id, winner.file);
+                }
             }
             for other in device.kind.hooks_chain(DeviceHook::Command) {
                 if other.order.external {
