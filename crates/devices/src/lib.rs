@@ -25,7 +25,7 @@ use winhook::toml::TomlDoc;
 /// Registers the devices enabled in the config on the bus (in `srs.exe`), without installing
 /// any Win32 I/O hooks.
 pub fn register(doc: &TomlDoc, bus: &Bus) {
-    let enabled = |name: &str| doc.get_bool(&format!("device.{name}.enable"), true);
+    let enabled = |name: &str| doc.get_bool(&format!("plugin.emulate.{name}.enable"), true);
     let mut used_ports = Vec::new();
 
     if enabled("nusec") {
@@ -34,20 +34,20 @@ pub fn register(doc: &TomlDoc, bus: &Bus) {
     if enabled("hwmon") {
         bus.add_device("hwmon", None, hwmon::COMMANDS);
     }
-    let led_ports = doc.get_u32_list("device.led15070.ports", &[]);
+    let led_ports = doc.get_u32_list("plugin.emulate.led15070.ports", &[]);
     if enabled("led15070") {
         for (index, &port) in (0..).zip(&led_ports).filter(|(_, p)| **p != 0) {
             bus.add_device("led15070", Some(index), led15070::COMMANDS);
             used_ports.push(port);
         }
     }
-    let nfc_port = doc.get_u32("device.nfc.port", 1);
-    let _ = doc.get_bool("device.nfc.high_baudrate", true);
+    let nfc_port = doc.get_u32("plugin.emulate.nfc.port", 1);
+    let _ = doc.get_bool("plugin.emulate.nfc.high_baudrate", true);
     if enabled("nfc") {
         bus.add_device("nfc", None, nfc::COMMANDS);
         used_ports.push(nfc_port);
     }
-    let vfd_port = doc.get_u32("device.vfd.port", 2);
+    let vfd_port = doc.get_u32("plugin.emulate.vfd.port", 2);
     if enabled("vfd") {
         bus.add_device("vfd", None, vfd::COMMANDS);
         used_ports.push(vfd_port);
@@ -64,7 +64,7 @@ pub fn register(doc: &TomlDoc, bus: &Bus) {
 /// Installs Win32 I/O hooks for the enabled devices in a game process and attaches each device
 /// to `srs.exe` over IPC.
 pub fn init(doc: &TomlDoc, client: &Client) -> Result<Option<net::NetenvOverride>, HRESULT> {
-    let enabled = |name: &str| doc.get_bool(&format!("device.{name}.enable"), true);
+    let enabled = |name: &str| doc.get_bool(&format!("plugin.emulate.{name}.enable"), true);
     let check = |hr: HRESULT| if failed(hr) { Err(hr) } else { Ok(()) };
     let attach = |id: &str| -> Result<Arc<dyn Endpoint>, HRESULT> {
         client
@@ -82,7 +82,7 @@ pub fn init(doc: &TomlDoc, client: &Client) -> Result<Option<net::NetenvOverride
     if enabled("hwmon") {
         check(hwmon::init(attach("hwmon")?))?;
     }
-    let led_ports = doc.get_u32_list("device.led15070.ports", &[]);
+    let led_ports = doc.get_u32_list("plugin.emulate.led15070.ports", &[]);
     if enabled("led15070") {
         let mut boards = Vec::new();
         for (index, &port) in (0..).zip(&led_ports).filter(|(_, p)| **p != 0) {
@@ -90,12 +90,12 @@ pub fn init(doc: &TomlDoc, client: &Client) -> Result<Option<net::NetenvOverride
         }
         check(led15070::init(&led_ports, boards))?;
     }
-    let nfc_port = doc.get_u32("device.nfc.port", 1);
-    let high_baudrate = doc.get_bool("device.nfc.high_baudrate", true);
+    let nfc_port = doc.get_u32("plugin.emulate.nfc.port", 1);
+    let high_baudrate = doc.get_bool("plugin.emulate.nfc.high_baudrate", true);
     if enabled("nfc") {
         check(nfc::init(nfc_port, high_baudrate, attach("nfc")?))?;
     }
-    let vfd_port = doc.get_u32("device.vfd.port", 2);
+    let vfd_port = doc.get_u32("plugin.emulate.vfd.port", 2);
     if enabled("vfd") {
         check(vfd::init(vfd_port, attach("vfd")?))?;
     }

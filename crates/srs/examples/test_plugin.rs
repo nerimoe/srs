@@ -14,7 +14,7 @@ const TEST_IOCTL: u32 = 0x8000_2000;
 
 plugin! {
     name: "test_plugin",
-    uses: ["config", "devices", "nfc"],
+    uses: ["config", "emulate", "nfc"],
     init: init,
 }
 

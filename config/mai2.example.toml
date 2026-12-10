@@ -15,26 +15,26 @@ game_hook = false
 # ---- Devices: what the cabinet has, and where it is connected ----
 # enable = false leaves a device to the real hardware.
 
-[device.io4]
+[plugin.emulate.io4]
 enable = true
 
-[device.nfc]
+[plugin.emulate.nfc]
 enable = true
 port = 1
 high_baudrate = true
 
-[device.led15070]
+[plugin.emulate.led15070]
 enable = true
 ports = [21, 23]
 
-[device.vfd]
+[plugin.emulate.vfd]
 enable = true
 port = 2
 
-[device.nusec]
+[plugin.emulate.nusec]
 enable = true
 
-[device.hwmon]
+[plugin.emulate.hwmon]
 enable = true
 
 # ---- Plugins: what the devices do ----

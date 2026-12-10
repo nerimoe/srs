@@ -497,13 +497,13 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
 
     plugins.push(builtin_candidate(
         PluginOrder::builtin(0, 2),
-        "devices",
+        "emulate",
         &[],
-        &["devices"],
+        &["emulate"],
         &["config"],
         &[],
         move |host| {
-            let _svc = host.provide("devices")?;
+            let _svc = host.provide("emulate")?;
             let doc = context.doc();
             devices::register(&doc, bus);
             Ok(())
@@ -527,7 +527,7 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
             svc,
             &[],
             &[svc],
-            &["config", "devices"],
+            &["config", "emulate"],
             &[],
             move |host| builtin::run_module(host, svc, init),
         ));
@@ -541,7 +541,7 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
             game.name,
             game.games,
             &[],
-            &["config", "devices"],
+            &["config", "emulate"],
             &["io4"],
             init,
         ));
@@ -553,7 +553,7 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
         "legacy",
         &[],
         &[],
-        &["config", "devices"],
+        &["config", "emulate"],
         &["nfc", "io4", "vfd", "led15070"],
         legacy::init,
     ));
@@ -768,10 +768,10 @@ mod tests {
         b_config.optional = words("auto");
         b_config.order = PluginOrder::builtin(0, 1);
 
-        let mut b_devices = plugin("devices", "");
-        b_devices.provides = words("devices");
-        b_devices.uses = words("config");
-        b_devices.order = PluginOrder::builtin(0, 2);
+        let mut b_emulate = plugin("emulate", "");
+        b_emulate.provides = words("emulate");
+        b_emulate.uses = words("config");
+        b_emulate.order = PluginOrder::builtin(0, 2);
 
         let mut ext_config = plugin("ini_config", "");
         ext_config.provides = words("config");
@@ -779,7 +779,7 @@ mod tests {
         ext_config.order = PluginOrder::external(0, 0);
 
         let mut ext_user = plugin("pad", "");
-        ext_user.uses = words("config devices");
+        ext_user.uses = words("config emulate");
         ext_user.order = PluginOrder::external(0, 1);
 
         let mut started = Vec::new();
@@ -787,7 +787,7 @@ mod tests {
         let failed = start_in_order(
             &mut running,
             &mut provided,
-            vec![b_auto, b_config, b_devices, ext_config, ext_user],
+            vec![b_auto, b_config, b_emulate, ext_config, ext_user],
             |p| {
                 started.push(p.name.clone());
                 Some(Vec::new())
@@ -795,10 +795,10 @@ mod tests {
         );
         assert!(failed.is_empty());
         let pos = |n: &str| started.iter().position(|x| x == n).unwrap();
-        // auto runs first -> external ini_config beats built-in config -> devices -> pad
+        // auto runs first -> external ini_config beats built-in config -> emulate -> pad
         assert!(pos("auto") < pos("ini_config"));
         assert!(pos("ini_config") < pos("config"));
-        assert!(pos("ini_config") < pos("devices"));
-        assert!(pos("devices") < pos("pad"));
+        assert!(pos("ini_config") < pos("emulate"));
+        assert!(pos("emulate") < pos("pad"));
     }
 }

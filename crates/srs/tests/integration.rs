@@ -368,23 +368,23 @@ platform_id = "ACA1"
 [vfs]
 enable = false
 
-[device.io4]
+[plugin.emulate.io4]
 enable = true
 
-[device.nfc]
+[plugin.emulate.nfc]
 enable = true
 port = 1
 
-[device.led15070]
+[plugin.emulate.led15070]
 enable = false
 
-[device.vfd]
+[plugin.emulate.vfd]
 enable = false
 
-[device.nusec]
+[plugin.emulate.nusec]
 enable = false
 
-[device.hwmon]
+[plugin.emulate.hwmon]
 enable = false
 
 [plugin.io4.keyboard]

@@ -437,7 +437,6 @@ fn warn_unused(doc: &TomlDoc, idle: &[String], host_only: bool) {
     for key in doc.unused_keys() {
         if host_only
             && !key.starts_with("launch.")
-            && !key.starts_with("device.")
             && !key.starts_with("plugin.")
         {
             continue;
@@ -446,7 +445,7 @@ fn warn_unused(doc: &TomlDoc, idle: &[String], host_only: bool) {
         let unread = match (parts.next(), parts.next(), parts.next()) {
             (Some("plugin"), Some(name), _) => {
                 idle.iter().any(|i| i == name)
-                    || !doc.get_bool(&format!("device.{name}.enable"), true)
+                    || !doc.get_bool(&format!("plugin.emulate.{name}.enable"), true)
             }
             _ => false,
         };

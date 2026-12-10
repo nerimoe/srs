@@ -6,7 +6,7 @@
 //!   generates and writes a ready-to-run `srs.toml` (importing key settings from `segatools.ini`
 //!   if present).
 //! - If `srs.toml` already exists (and `[plugin.auto] enable` is not `false`), it checks whether
-//!   core sections (`[platform]`, `[launch]`, core `[device.*]`) are missing and non-destructively
+//!   core sections (`[platform]`, `[launch]`, core `[plugin.emulate.*]`) are missing and non-destructively
 //!   appends only the missing sections without overwriting any user-edited keys.
 //!
 //! Any external plugin declaring `provides = ["auto"]` starts ahead of built-in `auto` and
@@ -405,29 +405,29 @@ fn build_missing_core_sections(dir: &Path, profile: &GameProfile, doc: &TomlDoc)
         patch.push('\n');
     }
 
-    if doc.get("device.io4.enable").is_none() {
-        patch.push_str("[device.io4]\nenable = true\n\n");
+    if doc.get("plugin.emulate.io4.enable").is_none() {
+        patch.push_str("[plugin.emulate.io4]\nenable = true\n\n");
     }
-    if doc.get("device.nfc.enable").is_none() && doc.get("device.nfc.port").is_none() {
+    if doc.get("plugin.emulate.nfc.enable").is_none() && doc.get("plugin.emulate.nfc.port").is_none() {
         let high_baudrate = ini_bool(&ini, "aime", "highBaudrate").unwrap_or(true);
         patch.push_str(&format!(
-            "[device.nfc]\nenable = true\nport = {}\nhigh_baudrate = {}\n\n",
+            "[plugin.emulate.nfc]\nenable = true\nport = {}\nhigh_baudrate = {}\n\n",
             profile.nfc_port, high_baudrate
         ));
     }
     if !profile.led_ports.is_empty()
-        && doc.get("device.led15070.enable").is_none()
-        && doc.get("device.led15070.ports").is_none()
+        && doc.get("plugin.emulate.led15070.enable").is_none()
+        && doc.get("plugin.emulate.led15070.ports").is_none()
     {
         let ports: Vec<String> = profile.led_ports.iter().map(|p| p.to_string()).collect();
         patch.push_str(&format!(
-            "[device.led15070]\nenable = true\nports = [{}]\n\n",
+            "[plugin.emulate.led15070]\nenable = true\nports = [{}]\n\n",
             ports.join(", ")
         ));
     }
-    if doc.get("device.vfd.enable").is_none() && doc.get("device.vfd.port").is_none() {
+    if doc.get("plugin.emulate.vfd.enable").is_none() && doc.get("plugin.emulate.vfd.port").is_none() {
         patch.push_str(&format!(
-            "[device.vfd]\nenable = true\nport = {}\n\n",
+            "[plugin.emulate.vfd]\nenable = true\nport = {}\n\n",
             profile.vfd_port
         ));
     }
@@ -508,26 +508,26 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
     }
     out.push('\n');
 
-    out.push_str("[device.io4]\nenable = true\n\n");
+    out.push_str("[plugin.emulate.io4]\nenable = true\n\n");
     out.push_str(&format!(
-        "[device.nfc]\nenable = true\nport = {}\nhigh_baudrate = {}\n\n",
+        "[plugin.emulate.nfc]\nenable = true\nport = {}\nhigh_baudrate = {}\n\n",
         profile.nfc_port, high_baudrate
     ));
 
     if !profile.led_ports.is_empty() {
         let ports: Vec<String> = profile.led_ports.iter().map(|p| p.to_string()).collect();
         out.push_str(&format!(
-            "[device.led15070]\nenable = true\nports = [{}]\n\n",
+            "[plugin.emulate.led15070]\nenable = true\nports = [{}]\n\n",
             ports.join(", ")
         ));
     }
 
     out.push_str(&format!(
-        "[device.vfd]\nenable = true\nport = {}\n\n",
+        "[plugin.emulate.vfd]\nenable = true\nport = {}\n\n",
         profile.vfd_port
     ));
-    out.push_str("[device.nusec]\nenable = true\n\n");
-    out.push_str("[device.hwmon]\nenable = true\n\n");
+    out.push_str("[plugin.emulate.nusec]\nenable = true\n\n");
+    out.push_str("[plugin.emulate.hwmon]\nenable = true\n\n");
 
     out.push_str(&format!(
         "[keychip]\nenable = true\nid = \"{}\"\nsubnet = \"{}\"\nregion = 1\nsystem_flag = 0x64\n\n",
@@ -684,7 +684,7 @@ mod tests {
         assert!(doc.get_str("launch.game", "").starts_with("Sinmai.exe"));
         assert!(!doc.get_bool("launch.game_hook", true));
         assert_eq!(doc.get_u32("launch.game_delay_ms", 0), 5000);
-        assert!(doc.get_bool("device.nusec.enable", false));
+        assert!(doc.get_bool("plugin.emulate.nusec.enable", false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -711,14 +711,14 @@ mod tests {
         // 2. Complete file -> NoOp.
         assert_eq!(ensure_config(&dir, &cfg), AutoAction::NoOp);
 
-        // 3. Partial file (only [dns], missing [platform]/[launch]/[device.*]) -> non-destructive completion.
+        // 3. Partial file (only [dns], missing [platform]/[launch]/[plugin.emulate.*]) -> non-destructive completion.
         std::fs::write(&cfg, "[dns]\ndefault = \"my.custom.server\"\n").unwrap();
         assert_eq!(ensure_config(&dir, &cfg), AutoAction::Completed);
         let doc = TomlDoc::load_file(&cfg).unwrap();
         assert_eq!(doc.get_str("dns.default", ""), "my.custom.server");
         assert_eq!(doc.get_str("platform.game_id", ""), "SDHD");
         assert!(doc.get_str("launch.game", "").starts_with("ChusanApp.exe"));
-        assert!(doc.get_bool("device.io4.enable", false));
+        assert!(doc.get_bool("plugin.emulate.io4.enable", false));
 
         // 4. Disabled via [plugin.auto] enable = false -> never modifies partial file.
         std::fs::write(&cfg, "[plugin.auto]\nenable = false\n[dns]\ndefault = \"only.dns\"\n").unwrap();

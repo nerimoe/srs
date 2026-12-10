@@ -86,6 +86,6 @@ Include `include/srs_plugin.h` and export `srs_plugin_info`:
 | `hwmon` | `State`: `cpu_temp` | — |
 | `auto` | *(replaceable via `provides = "auto"`)* | — |
 | `config` | `Hook`: `get` (key -> typed value), `default` (missing-key default capture) | — |
-| `devices` | *(registers enabled `Device`s; replaceable via `provides = "devices"`)* | — |
+| `emulate` | *(registers enabled `Device`s from `[plugin.emulate.*]`; replaceable via `provides = "emulate"`)* | — |
 | `launch` | — | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
 | *(all devices)* | `Device`: `on_command`, `on_reply`, `claim` | `device.<kind>.command` |
