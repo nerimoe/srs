@@ -12,15 +12,11 @@
 //! ```
 
 use srs_plugin::builtin::Nfc;
-use srs_plugin::{plugin, Config, Flow, Host, Result};
+use srs_plugin::{Config, Flow, Registrar};
 
 const CMD_GET_FW_VERSION: u32 = 0x30;
 
-plugin! {
-    name: "nfc_monitor",
-    uses: ["config", "nfc"],
-    init: init,
-}
+srs_plugin::export!(register);
 
 fn parse_raw_header(frame: &[u8]) -> Option<(u32, u32)> {
     if frame.len() < 12 {
@@ -31,13 +27,18 @@ fn parse_raw_header(frame: &[u8]) -> Option<(u32, u32)> {
     Some((opcode, status))
 }
 
-fn init(host: Host) -> Result<()> {
-    let cfg = host.service_as::<Config>()?.plugin(host.name());
-    let fw_override = cfg.string("fw_version", "");
-    let log_commands = cfg.bool("log_commands", false);
+fn register(reg: &mut Registrar) {
+    reg.name("nfc_monitor");
+    let cfg = reg.uses_as::<Config>();
+    let nfc = reg.uses_as::<Nfc>();
 
-    // 1. Service-level events (fire regardless of whether a physical or virtual reader answered)
-    let nfc = host.service_as::<Nfc>()?;
+    reg.on_init(move |host| {
+        let cfg = cfg.get(&host)?.plugin(host.name());
+        let fw_override = cfg.string("fw_version", "");
+        let log_commands = cfg.bool("log_commands", false);
+
+        // 1. Service-level events (fire regardless of whether a physical or virtual reader answered)
+        let nfc = nfc.get(&host)?;
     nfc.on_card_detected(|ev| {
         eprintln!(
             "nfc_monitor: card detected card={:?} source={} rev={}",
@@ -73,7 +74,8 @@ fn init(host: Host) -> Result<()> {
         })?;
     }
 
-    Ok(())
+        Ok(())
+    });
 }
 
 #[cfg(test)]

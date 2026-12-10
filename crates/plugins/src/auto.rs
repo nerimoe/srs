@@ -88,17 +88,26 @@ pub enum AutoAction {
     Completed,
 }
 
-/// Independent built-in plugin entry point (`name = "auto"`, `provides = ["auto"]`).
-pub fn init(host: Host) -> Result<()> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let config_path = std::env::var_os("SRS_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("srs.toml"));
-    init_with_paths(host, cwd, config_path)
+/// Independent built-in plugin registration (`name = "auto"`, `provides = ["auto"]`).
+pub fn register(reg: &mut srs_plugin::Registrar<'_>) {
+    reg.name("auto");
+    let svc = reg.provides("auto");
+    reg.on_init(move |host| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let config_path = std::env::var_os("SRS_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("srs.toml"));
+        init_with_paths(host, svc, cwd, config_path)
+    });
 }
 
-fn init_with_paths(host: Host, cwd: PathBuf, config_path: PathBuf) -> Result<()> {
-    let svc = host.provide("auto")?;
+fn init_with_paths(
+    host: Host,
+    svc_handle: srs_plugin::ProvideHandle,
+    cwd: PathBuf,
+    config_path: PathBuf,
+) -> Result<()> {
+    let svc = svc_handle.open(&host)?;
     let env_auto = std::env::var("SRS_AUTO")
         .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
@@ -769,26 +778,41 @@ mod tests {
         let context: &'static Context =
             Box::leak(Box::new(Context::new(bus, doc.clone(), "SDEZ")));
 
+        use srs_plugin::{Import, OptionalHandle, ProvideHandle, ServiceHandle};
+
         let auto_p = bus.add_plugin_ordered("auto", "auto", PluginOrder::builtin(0, 0)).unwrap();
-        let auto_host = unsafe { Host::from_raw(make_host(&auto_p, context)) };
-        init_with_paths(auto_host, dir.clone(), cfg_path.clone()).unwrap();
+        let auto_host = unsafe {
+            Host::from_raw(make_host(&auto_p, context, vec!["auto".into()], Vec::new()))
+        };
+        init_with_paths(auto_host, ProvideHandle(1), dir.clone(), cfg_path.clone()).unwrap();
 
         let cfg_p = bus.add_plugin_ordered("config", "config", PluginOrder::builtin(0, 1)).unwrap();
-        let cfg_host = unsafe { Host::from_raw(make_host(&cfg_p, context)) };
-        crate::config::init_from_doc(cfg_host, doc).unwrap();
+        let cfg_host = unsafe {
+            Host::from_raw(make_host(&cfg_p, context, vec!["config".into()], vec!["auto".into()]))
+        };
+        crate::config::init_from_doc(cfg_host, ProvideHandle(1), Some(OptionalHandle(1)), doc)
+            .unwrap();
 
         // Built-in plugin: visible keys ARE written; `.hidden()` keys are NOT written.
         let bi_p = bus.add_plugin_ordered("io4", "io4", PluginOrder::builtin(1, 0)).unwrap();
-        let bi_host = unsafe { Host::from_raw(make_host(&bi_p, context)) };
-        let bi_cfg = bi_host.service_as::<Config>().unwrap().plugin(bi_host.name());
+        let bi_host = unsafe {
+            Host::from_raw(make_host(&bi_p, context, Vec::new(), vec!["config".into()]))
+        };
+        let bi_cfg = Config::new(bi_host.resolve(ServiceHandle(1)).unwrap())
+            .unwrap()
+            .plugin(bi_host.name());
         assert!(bi_cfg.section("keyboard").bool("enable", true));
         assert!(!bi_cfg.section("switch").hidden().bool("0.0.active_low", false));
 
         // External plugin: visible keys written, existing preserved, `.hidden()` skipped.
         let ext_p =
             bus.add_plugin_ordered("ext_demo", "ext_demo.dll", PluginOrder::external(0, 0)).unwrap();
-        let ext_host = unsafe { Host::from_raw(make_host(&ext_p, context)) };
-        let ext_cfg = ext_host.service_as::<Config>().unwrap().plugin(ext_host.name());
+        let ext_host = unsafe {
+            Host::from_raw(make_host(&ext_p, context, Vec::new(), vec!["config".into()]))
+        };
+        let ext_cfg = Config::new(ext_host.resolve(ServiceHandle(1)).unwrap())
+            .unwrap()
+            .plugin(ext_host.name());
         assert_eq!(ext_cfg.string("existing", "ignored"), "keep");
         assert_eq!(ext_cfg.string("listen", "127.0.0.1:8765"), "127.0.0.1:8765");
         assert_eq!(ext_cfg.int("hold_ms", 1000), 1000);

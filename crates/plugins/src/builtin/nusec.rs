@@ -4,7 +4,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
 };
 
-use srs_plugin::{Config, Device, Event, Flow, Host, Request, Result};
+use srs_plugin::{Config, Device, Event, Flow, Host, ProvideHandle, Request, Result, TypedService};
 
 use super::handle_state;
 
@@ -148,9 +148,14 @@ impl Keychip {
     }
 }
 
-pub fn init(host: Host, device: Device) -> Result<()> {
-    let config = host.service_as::<Config>()?.plugin(host.name());
-    let export = host.provide("nusec")?;
+pub fn init(
+    host: Host,
+    device: Device,
+    svc: ProvideHandle,
+    cfg: TypedService<Config>,
+) -> Result<()> {
+    let config = cfg.get(&host)?.plugin(host.name());
+    let export = svc.open(&host)?;
     handle_state(
         device,
         Keychip {

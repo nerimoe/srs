@@ -1,7 +1,7 @@
 //! Built-in `net` service: lets plugins inject/override DNS rules, hook dynamic DNS resolution,
 //! customize virtual LAN parameters, or replace the entire `net` service via `provides: ["net"]`.
 
-use srs_plugin::{Device, Event, Flow, Hook, Host, Result, State};
+use srs_plugin::{Config, Device, Event, Flow, Hook, Host, ProvideHandle, Result, State, TypedService};
 
 const OP_DNS_RESOLVE: u32 = 0x01;
 const OP_GET_NETENV: u32 = 0x02;
@@ -54,8 +54,13 @@ fn emit_dns_event(ev: &Event, status: u8, host: &[u8], target: &[u8]) {
     ev.publish(&payload);
 }
 
-pub fn init(host: Host, device: Device) -> Result<()> {
-    let svc = host.provide("net")?;
+pub fn init(
+    host: Host,
+    device: Device,
+    svc: ProvideHandle,
+    _cfg: TypedService<Config>,
+) -> Result<()> {
+    let svc = svc.open(&host)?;
     let dns_rules: State = svc.state("dns_rules")?;
     let netenv_state: State = svc.state("netenv")?;
     let dns_resolve_hook: Hook = svc.hook("dns_resolve")?;
@@ -158,7 +163,7 @@ mod tests {
     #[test]
     fn dns_rules_state_hook_and_broadcasts_compose_cleanly() {
         let rig = Rig::new("", "SDEZ", |bus| bus.add_device("net", None, COMMANDS));
-        let net = rig.host.service("net").unwrap();
+        let net = rig.service("net");
         let events = rig.record("net", &["net.dns.resolved", "net.netenv.queried"]);
 
         // Without any plugin rules, falls back to static `[dns]` config.

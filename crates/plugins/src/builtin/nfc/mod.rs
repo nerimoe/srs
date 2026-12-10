@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use srs_plugin::builtin::{
     Card, CardEvent, DetectResult, TransactReq, TransactResp, CARD_TYPE_FELICA, CARD_TYPE_MIFARE,
 };
-use srs_plugin::{Config, Device, Event, Flow, Hook, Host, Request, Result, State};
+use srs_plugin::{Config, Device, Event, Flow, Hook, Host, ProvideHandle, Request, Result, State, TypedService};
 use winhook::iobuf::{failed, ConstIoBuf, IoBuf};
 
 use super::handle_state;
@@ -373,9 +373,14 @@ impl SoftCardProvider {
     }
 }
 
-pub fn init(host: Host, device: Device) -> Result<()> {
-    let config = host.service_as::<Config>()?.plugin(host.name());
-    let svc = host.provide("nfc")?;
+pub fn init(
+    host: Host,
+    device: Device,
+    svc: ProvideHandle,
+    cfg: TypedService<Config>,
+) -> Result<()> {
+    let config = cfg.get(&host)?.plugin(host.name());
+    let svc = svc.open(&host)?;
     let cards = svc.state("card")?;
     let detect = svc.hook("detect")?;
     let emulate = svc.hook("emulate")?;
@@ -453,7 +458,7 @@ mod tests {
         let rig = Rig::new(config, "SDEZ", |bus| {
             devices::nfc::Reader::new(bus.add_device("nfc", None, devices::nfc::COMMANDS))
         });
-        let nfc = rig.host.service_as::<Nfc>().unwrap();
+        let nfc = rig.service_as::<Nfc>();
         (rig, nfc)
     }
 

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::builtin::{Card, Nfc, VfdState};
-use srs_plugin::{Host, Result};
+use srs_plugin::{Host, OptionalHandle, Result, TypedService};
 
 use crate::loader::Library;
 
@@ -24,7 +24,12 @@ fn get_bytes<const N: usize>(f: Option<GetBytesFn>) -> Option<[u8; N]> {
     (unsafe { f?(UNIT, buf.as_mut_ptr(), N) } == S_OK).then_some(buf)
 }
 
-pub fn attach(lib: &Library, host: Host) -> Result<bool> {
+pub fn attach(
+    lib: &Library,
+    host: Host,
+    nfc_handle: TypedService<Nfc>,
+    vfd_handle: Option<OptionalHandle>,
+) -> Result<bool> {
     macro_rules! sym {
         ($name:literal, $ty:ty) => {
             unsafe { lib.symbol::<$ty>(concat!("aime_io_", $name)) }
@@ -33,7 +38,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
     let Some(poll) = sym!("nfc_poll", UnitFn) else {
         return Ok(false);
     };
-    let nfc: Nfc = host.service_as()?;
+    let nfc = nfc_handle.get(&host)?;
 
     // Always asked first: some DLLs set up their logging in here.
     if let Some(version) = sym!("get_api_version", unsafe extern "C" fn() -> u16) {
@@ -150,7 +155,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
     }
     let (set_text, set_state) = (sym!("vfd_set_text", VfdTextFn), sym!("vfd_set_state", VfdStateFn));
     if set_text.is_some() || set_state.is_some() {
-        if let Ok(vfd) = host.service("vfd") {
+        if let Some(vfd) = vfd_handle.and_then(|h| h.get(&host)) {
             vfd.subscribe("vfd.text.written", move |data| {
                 if let (Some((state, text)), Some(f)) = (VfdState::split_from(data), set_text) {
                     unsafe { f(text.as_ptr(), text.len(), &state) }

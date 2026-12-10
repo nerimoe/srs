@@ -12,9 +12,12 @@ mod vfd;
 
 use std::sync::Mutex;
 
-use srs_plugin::{Device, Flow, Host, Request, Result};
+use srs_plugin::{Config, Device, Flow, Host, ProvideHandle, Registrar, Request, Result, TypedService};
 
-pub(crate) const MODULES: [(&str, fn(Host, Device) -> Result<()>); 7] = [
+type ModuleInit = fn(Host, Device, ProvideHandle, TypedService<Config>) -> Result<()>;
+
+#[cfg(test)]
+const MODULES: [(&str, ModuleInit); 7] = [
     ("hwmon", hwmon::init),
     ("io4", io4::init),
     ("led15070", led15070::init),
@@ -24,24 +27,26 @@ pub(crate) const MODULES: [(&str, fn(Host, Device) -> Result<()>); 7] = [
     ("vfd", vfd::init),
 ];
 
-/// Runs one hardware module if its matching device is enabled on the bus.
-pub(crate) fn run_module(
-    host: Host,
-    name: &'static str,
-    init: fn(Host, Device) -> Result<()>,
-) -> Result<()> {
-    match host.device(name) {
-        Ok(device) => init(host, device),
+fn register_module(reg: &mut Registrar<'_>, name: &'static str, init: ModuleInit) {
+    reg.name(name);
+    let prov = reg.provides(name);
+    let cfg = reg.uses_as::<Config>();
+    let _emulate = reg.uses("emulate");
+    reg.on_init(move |host| match host.device(name) {
+        Ok(device) => init(host, device, prov, cfg),
         Err(_) => Ok(()),
-    }
+    });
 }
 
-pub fn init(host: Host) -> Result<()> {
-    for (name, init) in MODULES {
-        run_module(host, name, init)?;
-    }
-    Ok(())
-}
+pub(crate) const REGISTERS: [fn(&mut Registrar<'_>); 7] = [
+    |r| register_module(r, "hwmon", hwmon::init),
+    |r| register_module(r, "io4", io4::init),
+    |r| register_module(r, "led15070", led15070::init),
+    |r| register_module(r, "net", net::init),
+    |r| register_module(r, "nfc", nfc::init),
+    |r| register_module(r, "nusec", nusec::init),
+    |r| register_module(r, "vfd", vfd::init),
+];
 
 /// Attaches a default (tail) device command handler that owns mutable state.
 fn handle_state<S: Send + 'static>(
@@ -59,9 +64,13 @@ pub mod test {
     use std::sync::{Arc, Mutex};
 
     use bus::{Bus, Plugin};
-    use srs_plugin::Host;
+    use srs_plugin::{Config, Host, Import, Interface, ProvideHandle, ServiceHandle};
 
     use crate::host::test::TestBus;
+
+    const ALL_SERVICES: &[&str] = &[
+        "config", "hwmon", "io4", "led15070", "net", "nfc", "nusec", "vfd",
+    ];
 
     pub struct Rig<D> {
         pub device: D,
@@ -73,26 +82,46 @@ pub mod test {
 
     pub type Log = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
+    pub(crate) fn init_io4_for_test(t: &TestBus) {
+        let (_, h) = t.plugin_with("io4", &["io4"], &["config"]);
+        let dev = h.device("io4").unwrap();
+        let cfg = unsafe { std::mem::transmute::<u32, srs_plugin::TypedService<Config>>(1) };
+        super::io4::init(h, dev, ProvideHandle(1), cfg).unwrap();
+    }
+
     impl<D> Rig<D> {
         pub fn new(config: &str, game_id: &str, device: impl FnOnce(&Bus) -> D) -> Self {
             let t = TestBus::new(game_id, config);
             let device = device(t.bus);
             let mut first = None;
             for (name, init) in super::MODULES {
-                let (p, h) = t.plugin(name);
-                super::run_module(h, name, init).unwrap();
+                let (p, h) = t.plugin_with(name, &[name], &["config"]);
+                if let Ok(dev) = h.device(name) {
+                    let cfg =
+                        unsafe { std::mem::transmute::<u32, srs_plugin::TypedService<Config>>(1) };
+                    init(h, dev, ProvideHandle(1), cfg).unwrap();
+                }
                 if first.is_none() {
                     first = Some(p);
                 }
             }
-            let (plugin, host) = t.plugin("test");
+            let (plugin, host) = t.plugin_with("test", &[], ALL_SERVICES);
             Self { device, plugin, host, builtin: first.unwrap() }
+        }
+
+        pub fn service(&self, name: &str) -> Interface {
+            let idx = ALL_SERVICES.iter().position(|&s| s == name).expect("unknown test service");
+            self.host.resolve(ServiceHandle((idx + 1) as u32)).unwrap()
+        }
+
+        pub fn service_as<T: Import>(&self) -> T {
+            T::new(self.service(T::INTERFACE)).unwrap()
         }
 
         /// Records events of an interface.
         pub fn record(&self, interface: &str, events: &[&str]) -> Log {
             let log = Log::default();
-            let interface = self.host.service(interface).unwrap();
+            let interface = self.service(interface);
             for event in events {
                 let (log, name) = (log.clone(), event.to_string());
                 let push = move |data: &[u8]| log.lock().unwrap().push((name.clone(), data.to_vec()));

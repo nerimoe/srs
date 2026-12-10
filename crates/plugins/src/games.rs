@@ -8,20 +8,20 @@ use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN};
 
 use srs_plugin::builtin::{Adc, Button, Io4};
-use srs_plugin::{Config, Host, Result};
+use srs_plugin::{Config, Host, Registrar, Result};
 
 use crate::builtin::keys::Key;
 
 pub struct GamePlugin {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub name: &'static str,
-    pub games: &'static [&'static str],
-    pub init: fn(Host) -> Result<()>,
+    pub register: fn(&mut Registrar<'_>),
 }
 
 pub const ALL: &[GamePlugin] = &[
-    GamePlugin { name: "maimai", games: &["SDEZ", "SDGA", "SDGB"], init: init_maimai },
-    GamePlugin { name: "ongeki", games: &["SDDT"], init: init_ongeki },
-    GamePlugin { name: "chunithm", games: &["SDHD", "SDGS", "SDBT"], init: init_chunithm },
+    GamePlugin { name: "maimai", register: register_maimai },
+    GamePlugin { name: "ongeki", register: register_ongeki },
+    GamePlugin { name: "chunithm", register: register_chunithm },
 ];
 
 struct ButtonSpec {
@@ -87,11 +87,12 @@ fn active_low_mask(specs: &[ButtonSpec]) -> [u16; 2] {
 
 fn wire_buttons(
     host: Host,
+    cfg: &Config,
     io4: &Io4,
     specs: &[ButtonSpec],
 ) -> Result<(srs_plugin::Export, Vec<(Key, Button)>)> {
     let export = host.export("controls")?;
-    let keyboard = host.service_as::<Config>()?.plugin(host.name()).section("keyboard");
+    let keyboard = cfg.plugin(host.name()).section("keyboard");
     let use_keyboard = keyboard.bool("enable", true);
 
     io4.set_active_low(active_low_mask(specs))?;
@@ -156,15 +157,55 @@ fn mouse_position() -> i16 {
     (x * u16::MAX as i64 / width as i64 + i16::MIN as i64) as i16
 }
 
-fn init_maimai(host: Host) -> Result<()> {
-    let io4: Io4 = host.service_as()?;
-    let (_, keys) = wire_buttons(host, &io4, MAIMAI_BUTTONS)?;
+fn register_maimai(reg: &mut Registrar<'_>) {
+    reg.name("maimai").games(&["SDEZ", "SDGA", "SDGB"]);
+    let cfg = reg.uses_as::<Config>();
+    let _emulate = reg.uses("emulate");
+    let io4 = reg.optional_as::<Io4>();
+    reg.on_init(move |host| {
+        let Some(io4) = io4.get(&host) else {
+            return Ok(());
+        };
+        let cfg = cfg.get(&host)?;
+        init_maimai(host, &cfg, io4)
+    });
+}
+
+fn register_ongeki(reg: &mut Registrar<'_>) {
+    reg.name("ongeki").games(&["SDDT"]);
+    let cfg = reg.uses_as::<Config>();
+    let _emulate = reg.uses("emulate");
+    let io4 = reg.optional_as::<Io4>();
+    reg.on_init(move |host| {
+        let Some(io4) = io4.get(&host) else {
+            return Ok(());
+        };
+        let cfg = cfg.get(&host)?;
+        init_ongeki(host, &cfg, io4)
+    });
+}
+
+fn register_chunithm(reg: &mut Registrar<'_>) {
+    reg.name("chunithm").games(&["SDHD", "SDGS", "SDBT"]);
+    let cfg = reg.uses_as::<Config>();
+    let _emulate = reg.uses("emulate");
+    let io4 = reg.optional_as::<Io4>();
+    reg.on_init(move |host| {
+        let Some(io4) = io4.get(&host) else {
+            return Ok(());
+        };
+        let cfg = cfg.get(&host)?;
+        init_chunithm(host, &cfg, io4)
+    });
+}
+
+fn init_maimai(host: Host, cfg: &Config, io4: Io4) -> Result<()> {
+    let (_, keys) = wire_buttons(host, cfg, &io4, MAIMAI_BUTTONS)?;
     spawn_keyboard_poll("maimai", keys, None)
 }
 
-fn init_ongeki(host: Host) -> Result<()> {
-    let io4: Io4 = host.service_as()?;
-    let (export, keys) = wire_buttons(host, &io4, ONGEKI_BUTTONS)?;
+fn init_ongeki(host: Host, cfg: &Config, io4: Io4) -> Result<()> {
+    let (export, keys) = wire_buttons(host, cfg, &io4, ONGEKI_BUTTONS)?;
 
     let adc0 = io4.adc(0)?;
     export.map_state("lever", adc0.0, |data| {
@@ -178,16 +219,15 @@ fn init_ongeki(host: Host) -> Result<()> {
     // or `io4.adc.0` overrides it automatically and falls back cleanly on `release()`.
     adc0.set(lever_to_adc(0));
 
-    let keyboard = host.service_as::<Config>()?.plugin(host.name()).section("keyboard");
+    let keyboard = cfg.plugin(host.name()).section("keyboard");
     let use_keyboard = keyboard.bool("enable", true);
     let lever_src = keyboard.string("lever", "Mouse");
     let mouse_lever = (use_keyboard && lever_src.eq_ignore_ascii_case("mouse")).then_some(adc0);
     spawn_keyboard_poll("ongeki", keys, mouse_lever)
 }
 
-fn init_chunithm(host: Host) -> Result<()> {
-    let io4: Io4 = host.service_as()?;
-    let (_, keys) = wire_buttons(host, &io4, CHUNITHM_BUTTONS)?;
+fn init_chunithm(host: Host, cfg: &Config, io4: Io4) -> Result<()> {
+    let (_, keys) = wire_buttons(host, cfg, &io4, CHUNITHM_BUTTONS)?;
     spawn_keyboard_poll("chunithm", keys, None)
 }
 
@@ -204,6 +244,8 @@ mod tests {
     }
 
     fn setup(game_id: &str, game_plugin: &GamePlugin, extra: &str) -> (TestBus, devices::io4::Board) {
+        use srs_plugin::{Import, ServiceHandle};
+
         let config = format!(
             "[plugin.io4.keyboard]\nenable = false\n\
              [plugin.{}.keyboard]\nenable = false\n{extra}",
@@ -211,10 +253,16 @@ mod tests {
         );
         let t = TestBus::new(game_id, &config);
         let board = devices::io4::Board::new(t.bus.add_device("io4", None, devices::io4::COMMANDS));
-        let (_, io4_host) = t.plugin("io4");
-        crate::builtin::init(io4_host).unwrap();
-        let (_, game_host) = t.plugin(game_plugin.name);
-        (game_plugin.init)(game_host).unwrap();
+        crate::builtin::test::init_io4_for_test(&t);
+        let (_, game_host) = t.plugin_with(game_plugin.name, &[], &["config", "io4"]);
+        let cfg = Config::new(game_host.resolve(ServiceHandle(1)).unwrap()).unwrap();
+        let io4 = Io4::new(game_host.resolve(ServiceHandle(2)).unwrap()).unwrap();
+        match game_plugin.name {
+            "maimai" => init_maimai(game_host, &cfg, io4).unwrap(),
+            "ongeki" => init_ongeki(game_host, &cfg, io4).unwrap(),
+            "chunithm" => init_chunithm(game_host, &cfg, io4).unwrap(),
+            other => panic!("unknown game plugin {other}"),
+        }
         (t, board)
     }
 
@@ -256,9 +304,13 @@ mod tests {
         // Default center value (0x7FFF) from ongeki plugin.
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF);
 
-        let (_, raw_plug) = t.plugin("raw_plug");
+        let (_, raw_plug) = t.plugin_with("raw_plug", &[], &["io4"]);
         let (_, xbox_plug) = t.plugin("xbox_plug");
-        let raw_adc0 = raw_plug.service_as::<Io4>().unwrap().adc(0).unwrap();
+        let raw_adc0 =
+            <Io4 as srs_plugin::Import>::new(raw_plug.resolve(srs_plugin::ServiceHandle(1)).unwrap())
+                .unwrap()
+                .adc(0)
+                .unwrap();
         let lever = xbox_plug.plugin("ongeki").import::<Ongeki>().unwrap().lever().unwrap();
 
         // Lower-priority raw_plug sets adc.0; higher-priority xbox_plug writes via ongeki.lever.

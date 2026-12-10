@@ -6,7 +6,7 @@ use std::ffi::{c_char, c_void};
 
 pub type HResult = i32;
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 pub const S_OK: HResult = 0;
 pub const S_FALSE: HResult = 1;
@@ -153,9 +153,11 @@ pub struct Api {
         ctx: *mut c_void,
     ) -> H,
 
-    // ---- ABI v3: Global Services, Single-Chain Hooks, Device Replies, and Open Events ----
-    pub provide_service: unsafe extern "C" fn(host: H, name: Str) -> H,
-    pub get_service: unsafe extern "C" fn(host: H, name: Str) -> H,
+    // ---- ABI v4: Token-based Global Services, Single-Chain Hooks, Device Replies, Open Events ----
+    /// Opens a service declared via `CRegistrar::provide_service` using its 1-based token.
+    pub open_service: unsafe extern "C" fn(host: H, token: u32) -> H,
+    /// Resolves a service declared via `CRegistrar::use_service` or `optional_service` using its 1-based token.
+    pub resolve_service: unsafe extern "C" fn(host: H, token: u32) -> H,
     pub service_provider:
         unsafe extern "C" fn(host: H, name: Str, out: *mut c_char, cap: usize) -> usize,
 
@@ -203,54 +205,36 @@ pub struct CFile {
     pub export_count: usize,
 }
 
-/// A plugin made out of a file. Strings are copied after the call, and mean the same as in
-/// [`Info`].
+/// Runs once all declared dependencies are ready.
+pub type InitFn = unsafe extern "C" fn(ctx: *mut c_void, host: H) -> HResult;
+
+/// Registration-phase vtable passed to `srs_plugin_register` and `LoaderFn`.
+///
+/// Plugins declare their metadata and service dependencies here and receive 1-based tokens that
+/// are the ONLY way to open or resolve services inside `init`.
 #[repr(C)]
-pub struct CFound {
+pub struct CRegistrar {
     pub struct_size: u32,
-    pub name: Str,
-    pub version: Str,
-    pub games: Str,
-    pub requires: Str,
-    pub min_srs: Str,
-    pub provides: Str,
-    pub uses: Str,
-    pub optional: Str,
-    /// Called at most once, when it is this plugin's turn to start.
-    pub init: Option<unsafe extern "C" fn(ctx: *mut c_void, host: H) -> HResult>,
-    pub ctx: *mut c_void,
-}
-
-/// `S_OK` if it filled in `found`, `S_FALSE` if it does not know this kind of file.
-pub type LoaderFn =
-    unsafe extern "C" fn(ctx: *mut c_void, file: *const CFile, found: *mut CFound) -> HResult;
-
-pub type InitFn = unsafe extern "C" fn(host: H) -> HResult;
-
-/// What a plugin says about itself. Lists are separated by spaces; null means empty.
-#[repr(C)]
-pub struct Info {
-    pub struct_size: u32,
-    /// `ABI_VERSION` the plugin was built with.
     pub abi_version: u32,
-    pub name: Str,
-    pub version: Str,
-    /// Game IDs it is for. Empty: all.
-    pub games: Str,
-    /// Legacy: plugins that must be running before it.
-    pub requires: Str,
-    /// Oldest srs it works with, such as `0.2`.
-    pub min_srs: Str,
-    /// Global services this plugin provides (e.g. `"nfc"`, `"hinata.remote"`).
-    pub provides: Str,
-    /// Global services that must be available before this plugin starts.
-    pub uses: Str,
-    /// Global services to wait for if another plugin provides them, without failing if absent.
-    pub optional: Str,
-    pub init: Option<InitFn>,
+    pub ctx: *mut c_void,
+    pub set_name: unsafe extern "C" fn(ctx: *mut c_void, name: Str),
+    pub set_version: unsafe extern "C" fn(ctx: *mut c_void, version: Str),
+    pub add_game: unsafe extern "C" fn(ctx: *mut c_void, game_id: Str),
+    pub set_min_srs: unsafe extern "C" fn(ctx: *mut c_void, min_srs: Str),
+    pub require_plugin: unsafe extern "C" fn(ctx: *mut c_void, plugin: Str),
+    /// Declares a global service this plugin provides; returns a 1-based token for `open_service`.
+    pub provide_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str) -> u32,
+    /// Declares a required global service; returns a 1-based token for `resolve_service`.
+    pub use_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str) -> u32,
+    /// Declares an optional global service; returns a 1-based token for `resolve_service`.
+    pub optional_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str) -> u32,
+    /// Sets the `init` callback to run once dependencies are ready.
+    pub set_init: unsafe extern "C" fn(ctx: *mut c_void, init: Option<InitFn>, init_ctx: *mut c_void),
 }
 
-// Only points to constants.
-unsafe impl Sync for Info {}
+/// Entrypoint exported by native plugin DLLs (`srs_plugin_register`).
+pub type RegisterFn = unsafe extern "C" fn(reg: *mut CRegistrar) -> HResult;
 
-pub type InfoFn = unsafe extern "C" fn() -> *const Info;
+/// `S_OK` if it registered a plugin in `reg`, `S_FALSE` if it does not know this kind of file.
+pub type LoaderFn =
+    unsafe extern "C" fn(ctx: *mut c_void, file: *const CFile, reg: *mut CRegistrar) -> HResult;

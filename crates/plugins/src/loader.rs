@@ -11,8 +11,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 use bus::{Bus, PluginOrder};
-use srs_plugin::abi::{CFile, CFound, Handle, Info, InfoFn, InitFn, Str, ABI_VERSION};
-use srs_plugin::run_init;
+use srs_plugin::abi::{CFile, CRegistrar, Handle, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL};
+use srs_plugin::Registrar;
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
 
@@ -46,12 +46,9 @@ impl Library {
     }
 }
 
-enum Entry {
-    Native(InitFn),
-    /// Made by a loader.
-    Hosted(unsafe extern "C" fn(*mut c_void, *mut Handle) -> HRESULT, Ctx),
-    /// Any built-in plugin (`auto`, `config`, `devices`, `launch`, hardware modules, games, `legacy`).
-    Builtin(Box<dyn FnOnce(srs_plugin::Host) -> srs_plugin::Result<()>>),
+struct Entry {
+    init: InitFn,
+    ctx: Ctx,
 }
 
 /// A file that is not a plugin itself, but maybe some loader knows it.
@@ -60,7 +57,7 @@ struct Unknown {
     exports: Vec<String>,
 }
 
-/// A plugin that is ready to start, and what it said about itself.
+/// A plugin that is ready to start, and what it declared during `register`.
 struct Candidate<E> {
     /// Runtime priority order: built-in vs external tier, then folder/registration position.
     order: PluginOrder,
@@ -72,6 +69,8 @@ struct Candidate<E> {
     provides: Vec<String>,
     uses: Vec<String>,
     optional: Vec<String>,
+    /// Unified 1-based token table for `uses` + `optional` services.
+    imports: Vec<String>,
     min_srs: String,
     entry: E,
 }
@@ -83,34 +82,152 @@ unsafe fn text(s: Str) -> String {
     }
 }
 
-fn words(text: &str) -> Vec<String> {
-    text.split_whitespace().map(String::from).collect()
+#[derive(Default)]
+struct RegistrarState {
+    name: String,
+    version: String,
+    games: Vec<String>,
+    requires: Vec<String>,
+    provides: Vec<String>,
+    uses: Vec<String>,
+    optional: Vec<String>,
+    imports: Vec<String>,
+    min_srs: String,
+    init: Option<Entry>,
 }
 
-/// Loads a DLL that has `srs_plugin_info`. `Err` says why it is not used.
-fn load_native(path: &Path) -> Result<Candidate<Entry>, String> {
-    let lib = Library::load(path)?;
-    let info = unsafe { lib.symbol::<InfoFn>("srs_plugin_info") }.ok_or("it has no info")?;
-    let info: &Info = unsafe { info().as_ref() }.ok_or("it says nothing about itself")?;
-    if info.abi_version > ABI_VERSION {
+unsafe extern "C" fn reg_set_name(ctx: *mut c_void, name: Str) {
+    (*(ctx as *mut RegistrarState)).name = text(name);
+}
+
+unsafe extern "C" fn reg_set_version(ctx: *mut c_void, version: Str) {
+    (*(ctx as *mut RegistrarState)).version = text(version);
+}
+
+unsafe extern "C" fn reg_add_game(ctx: *mut c_void, game_id: Str) {
+    let g = text(game_id);
+    if !g.is_empty() {
+        (*(ctx as *mut RegistrarState)).games.push(g);
+    }
+}
+
+unsafe extern "C" fn reg_set_min_srs(ctx: *mut c_void, min_srs: Str) {
+    (*(ctx as *mut RegistrarState)).min_srs = text(min_srs);
+}
+
+unsafe extern "C" fn reg_require_plugin(ctx: *mut c_void, plugin: Str) {
+    let p = text(plugin);
+    if !p.is_empty() {
+        (*(ctx as *mut RegistrarState)).requires.push(p);
+    }
+}
+
+unsafe extern "C" fn reg_provide_service(ctx: *mut c_void, name: Str) -> u32 {
+    let state = &mut *(ctx as *mut RegistrarState);
+    let name = text(name);
+    if name.is_empty() {
+        return 0;
+    }
+    state.provides.push(name);
+    state.provides.len() as u32
+}
+
+unsafe extern "C" fn reg_use_service(ctx: *mut c_void, name: Str) -> u32 {
+    let state = &mut *(ctx as *mut RegistrarState);
+    let name = text(name);
+    if name.is_empty() {
+        return 0;
+    }
+    state.uses.push(name.clone());
+    state.imports.push(name);
+    state.imports.len() as u32
+}
+
+unsafe extern "C" fn reg_optional_service(ctx: *mut c_void, name: Str) -> u32 {
+    let state = &mut *(ctx as *mut RegistrarState);
+    let name = text(name);
+    if name.is_empty() {
+        return 0;
+    }
+    state.optional.push(name.clone());
+    state.imports.push(name);
+    state.imports.len() as u32
+}
+
+unsafe extern "C" fn reg_set_init(ctx: *mut c_void, init: Option<InitFn>, init_ctx: *mut c_void) {
+    let state = &mut *(ctx as *mut RegistrarState);
+    state.init = init.map(|init| Entry { init, ctx: Ctx(init_ctx) });
+}
+
+fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
+    CRegistrar {
+        struct_size: std::mem::size_of::<CRegistrar>() as u32,
+        abi_version: ABI_VERSION,
+        ctx: (state as *mut RegistrarState).cast(),
+        set_name: reg_set_name,
+        set_version: reg_set_version,
+        add_game: reg_add_game,
+        set_min_srs: reg_set_min_srs,
+        require_plugin: reg_require_plugin,
+        provide_service: reg_provide_service,
+        use_service: reg_use_service,
+        optional_service: reg_optional_service,
+        set_init: reg_set_init,
+    }
+}
+
+fn collect_registration(
+    order: PluginOrder,
+    file: String,
+    run: impl FnOnce(&mut CRegistrar) -> HRESULT,
+) -> Result<Candidate<Entry>, String> {
+    let mut state = RegistrarState::default();
+    let mut c_reg = make_c_registrar(&mut state);
+    let hr = run(&mut c_reg);
+    if hr == E_NOTIMPL {
         return Err("it was made for a newer srs, please update srs".into());
     }
-    let init = info.init.ok_or("it has no init")?;
-    unsafe {
-        Ok(Candidate {
-            order: PluginOrder::external(0, 0),
-            file: file_name(path),
-            name: text(info.name),
-            version: text(info.version),
-            games: words(&text(info.games)),
-            requires: words(&text(info.requires)),
-            provides: words(&text(info.provides)),
-            uses: words(&text(info.uses)),
-            optional: words(&text(info.optional)),
-            min_srs: text(info.min_srs),
-            entry: Entry::Native(init),
-        })
+    if hr != S_OK {
+        return Err(format!("register returned 0x{:08x}", hr as u32));
     }
+    let entry = state.init.ok_or("it has no init")?;
+    let file = if file.is_empty() { state.name.clone() } else { file };
+    Ok(Candidate {
+        order,
+        file,
+        name: state.name,
+        version: state.version,
+        games: state.games,
+        requires: state.requires,
+        provides: state.provides,
+        uses: state.uses,
+        optional: state.optional,
+        imports: state.imports,
+        min_srs: state.min_srs,
+        entry,
+    })
+}
+
+fn collect_builtin(
+    order: PluginOrder,
+    register: impl FnOnce(&mut Registrar<'_>),
+) -> Candidate<Entry> {
+    collect_registration(order, String::new(), |c_reg| {
+        let mut reg = unsafe { Registrar::from_raw(c_reg) };
+        register(&mut reg);
+        S_OK
+    })
+    .expect("built-in plugin registration failed")
+}
+
+/// Loads a DLL that exports `srs_plugin_register`. `Err` says why it is not used.
+fn load_native(path: &Path) -> Result<Candidate<Entry>, String> {
+    let lib = Library::load(path)?;
+    let register =
+        unsafe { lib.symbol::<RegisterFn>("srs_plugin_register") }.ok_or("it has no register")?;
+    collect_registration(PluginOrder::external(0, 0), file_name(path), |c_reg| unsafe {
+        register(c_reg)
+    })
 }
 
 /// Asks a loader whether it can make a plugin out of a file.
@@ -125,26 +242,10 @@ fn load_hosted(loader: &Loader, file: &Unknown) -> Option<Candidate<Entry>> {
         exports: exports.as_ptr(),
         export_count: exports.len(),
     };
-    let mut found: CFound = unsafe { std::mem::zeroed() };
-    found.struct_size = std::mem::size_of::<CFound>() as u32;
-    if unsafe { (loader.callback)(loader.ctx.get(), &c_file, &mut found) } != S_OK {
-        return None;
-    }
-    unsafe {
-        Some(Candidate {
-            order: PluginOrder::external(0, 0),
-            file: file_name(&file.path),
-            name: text(found.name),
-            version: text(found.version),
-            games: words(&text(found.games)),
-            requires: words(&text(found.requires)),
-            provides: words(&text(found.provides)),
-            uses: words(&text(found.uses)),
-            optional: words(&text(found.optional)),
-            min_srs: text(found.min_srs),
-            entry: Entry::Hosted(found.init?, Ctx(found.ctx)),
-        })
-    }
+    collect_registration(PluginOrder::external(0, 0), file_name(&file.path), |c_reg| unsafe {
+        (loader.callback)(loader.ctx.get(), &c_file, c_reg)
+    })
+    .ok()
 }
 
 fn file_name(path: &Path) -> String {
@@ -280,16 +381,32 @@ fn start(
     name: &str,
     file: &str,
     order: PluginOrder,
+    provides: Vec<String>,
+    imports: Vec<String>,
     init: impl FnOnce(*mut Handle) -> HRESULT,
 ) -> bool {
     let Some(plugin) = context.bus.add_plugin_ordered(name, file, order) else {
         return false;
     };
-    let hr = init(make_host(&plugin, context));
-    let ok = hr >= 0 && hr != S_FALSE;
+    let declared_provides = provides.clone();
+    let hr = init(make_host(&plugin, context, provides, imports));
+    let mut ok = hr >= 0 && hr != S_FALSE;
+    if ok && order.external {
+        for svc in &declared_provides {
+            if context.bus.service_provider(svc).as_deref() != Some(name) {
+                dprintf!(
+                    "Plugins: {file} declared provides '{svc}' but never opened it during init\n"
+                );
+                ok = false;
+                break;
+            }
+        }
+    }
     if !ok {
         context.bus.remove_plugin(&plugin);
-        dprintf!("Plugins: {file} is not used, it returned 0x{:08x}\n", hr as u32);
+        if hr < 0 || hr == S_FALSE {
+            dprintf!("Plugins: {file} is not used, it returned 0x{:08x}\n", hr as u32);
+        }
     }
     ok
 }
@@ -334,7 +451,7 @@ impl Startup {
                 false => Dll::Exports(Vec::new()),
             };
             let result = match dll {
-                Dll::Exports(exports) if exports.iter().any(|e| e == "srs_plugin_info") => {
+                Dll::Exports(exports) if exports.iter().any(|e| e == "srs_plugin_register") => {
                     load_native(&path)
                 }
                 Dll::Exports(exports) => {
@@ -401,57 +518,18 @@ impl Startup {
             return None;
         }
 
-        let Candidate { order, file, name, version, entry, .. } = plugin;
-        let ok = match entry {
-            Entry::Builtin(init) => {
-                start(self.context, &name, &file, order, |host| unsafe { run_init(host, init) })
-            }
-            Entry::Native(init) => {
-                let ok = start(self.context, &name, &file, order, |host| unsafe { init(host) });
-                if ok {
-                    dprintf!("Plugins: {file} runs as '{name}' {version}\n");
-                }
-                ok
-            }
-            Entry::Hosted(init, ctx) => {
-                let ok = start(self.context, &name, &file, order, |host| unsafe {
-                    init(ctx.get(), host)
-                });
-                if ok {
-                    dprintf!("Plugins: {file} runs as '{name}' {version}\n");
-                }
-                ok
-            }
-        };
+        let Candidate { order, file, name, version, provides, imports, entry, .. } = plugin;
+        let ok = start(self.context, &name, &file, order, provides, imports, |host| unsafe {
+            (entry.init)(entry.ctx.get(), host)
+        });
+        if ok && order.external {
+            dprintf!("Plugins: {file} runs as '{name}' {version}\n");
+        }
         if !ok {
             self.idle.push(name);
             return None;
         }
         Some(self.ask_loaders())
-    }
-}
-
-fn builtin_candidate(
-    order: PluginOrder,
-    name: &str,
-    games: &[&str],
-    provides: &[&str],
-    uses: &[&str],
-    optional: &[&str],
-    init: impl FnOnce(srs_plugin::Host) -> srs_plugin::Result<()> + 'static,
-) -> Candidate<Entry> {
-    Candidate {
-        order,
-        file: name.to_string(),
-        name: name.to_string(),
-        version: String::new(),
-        games: games.iter().map(|s| (*s).to_string()).collect(),
-        requires: Vec::new(),
-        provides: provides.iter().map(|s| (*s).to_string()).collect(),
-        uses: uses.iter().map(|s| (*s).to_string()).collect(),
-        optional: optional.iter().map(|s| (*s).to_string()).collect(),
-        min_srs: String::new(),
-        entry: Entry::Builtin(Box::new(init)),
     }
 }
 
@@ -473,91 +551,41 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     let mut startup = Startup { context, unknown: Vec::new(), loaders_asked: 0, idle: Vec::new() };
     let mut plugins = startup.scan();
 
-    // Tier 0: core infrastructure (`auto` -> `config` -> `devices`, `launch`)
-    plugins.push(builtin_candidate(
-        PluginOrder::builtin(0, 0),
-        "auto",
-        &[],
-        &["auto"],
-        &[],
-        &[],
-        auto::init,
-    ));
+    // Tier 0: core infrastructure (`auto` -> `config` -> `emulate`, `launch`)
+    plugins.push(collect_builtin(PluginOrder::builtin(0, 0), auto::register));
 
     let cfg_path = config_path.to_path_buf();
-    plugins.push(builtin_candidate(
-        PluginOrder::builtin(0, 1),
-        "config",
-        &[],
-        &["config"],
-        &[],
-        &["auto"],
-        move |host| config::init(host, &cfg_path, context),
-    ));
+    plugins.push(collect_builtin(PluginOrder::builtin(0, 1), move |reg| {
+        config::register(reg, &cfg_path, context);
+    }));
 
-    plugins.push(builtin_candidate(
-        PluginOrder::builtin(0, 2),
-        "emulate",
-        &[],
-        &["emulate"],
-        &["config"],
-        &[],
-        move |host| {
-            let _svc = host.provide("emulate")?;
+    plugins.push(collect_builtin(PluginOrder::builtin(0, 2), move |reg| {
+        reg.name("emulate");
+        let svc = reg.provides("emulate");
+        let _cfg = reg.uses("config");
+        reg.on_init(move |host| {
+            let _svc = svc.open(&host)?;
             let doc = context.doc();
             let owner = bus.find_plugin("emulate").expect("emulate plugin registered");
             devices::register(&doc, bus, &owner);
             Ok(())
-        },
-    ));
+        });
+    }));
 
-    plugins.push(builtin_candidate(
-        PluginOrder::builtin(0, 3),
-        "launch",
-        &[],
-        &["launch"],
-        &["config"],
-        &[],
-        launch::init,
-    ));
+    plugins.push(collect_builtin(PluginOrder::builtin(0, 3), launch::register));
 
     // Tier 1: 7 independent built-in hardware plugins
-    for (idx, &(svc, init)) in builtin::MODULES.iter().enumerate() {
-        plugins.push(builtin_candidate(
-            PluginOrder::builtin(1, idx),
-            svc,
-            &[],
-            &[svc],
-            &["config", "emulate"],
-            &[],
-            move |host| builtin::run_module(host, svc, init),
-        ));
+    for (idx, &register) in builtin::REGISTERS.iter().enumerate() {
+        plugins.push(collect_builtin(PluginOrder::builtin(1, idx), register));
     }
 
     // Tier 2: built-in game plugins (`maimai`, `ongeki`, `chunithm`)
     for (idx, game) in games::ALL.iter().enumerate() {
-        let init = game.init;
-        plugins.push(builtin_candidate(
-            PluginOrder::builtin(2, idx),
-            game.name,
-            game.games,
-            &[],
-            &["config", "emulate"],
-            &["io4"],
-            init,
-        ));
+        plugins.push(collect_builtin(PluginOrder::builtin(2, idx), game.register));
     }
 
     // Tier 3: `legacy` loader for old aimeio / mai2io DLLs
-    plugins.push(builtin_candidate(
-        PluginOrder::builtin(3, 0),
-        "legacy",
-        &[],
-        &[],
-        &["config", "emulate"],
-        &["nfc", "io4", "vfd", "led15070"],
-        legacy::init,
-    ));
+    plugins.push(collect_builtin(PluginOrder::builtin(3, 0), legacy::register));
 
     let mut running = BTreeSet::new();
     let mut provided = BTreeSet::new();
@@ -594,6 +622,10 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
 mod tests {
     use super::*;
 
+    fn words(text: &str) -> Vec<String> {
+        text.split_whitespace().map(String::from).collect()
+    }
+
     fn plugin(name: &str, requires: &str) -> Candidate<()> {
         Candidate {
             order: PluginOrder::external(0, 0),
@@ -605,6 +637,7 @@ mod tests {
             provides: Vec::new(),
             uses: Vec::new(),
             optional: Vec::new(),
+            imports: Vec::new(),
             min_srs: String::new(),
             entry: (),
         }

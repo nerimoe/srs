@@ -8,15 +8,11 @@ use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{plugin, Config, Host, RawDevice, Result};
+use srs_plugin::{Config, RawDevice, Registrar};
 
 const TEST_IOCTL: u32 = 0x8000_2000;
 
-plugin! {
-    name: "test_plugin",
-    uses: ["config", "emulate", "nfc"],
-    init: init,
-}
+srs_plugin::export!(register);
 
 struct EchoPort {
     buf: Mutex<Vec<u8>>,
@@ -54,31 +50,38 @@ impl RawDevice for EchoPort {
     }
 }
 
-fn init(host: Host) -> Result<()> {
-    let cfg = host.service_as::<Config>()?.plugin(host.name());
-    let stall_ms = cfg.int("stall_nfc_ms", 0).max(0) as u64;
-    let present_card = cfg.bool("present_card", false);
+fn register(reg: &mut Registrar) {
+    reg.name("test_plugin");
+    let cfg = reg.uses_as::<Config>();
+    let _emulate = reg.uses("emulate");
+    let nfc = reg.uses_as::<Nfc>();
 
-    // Claim an otherwise unused COM port.
-    let com7 = host.device("com7")?;
-    com7.claim(EchoPort { buf: Mutex::default() })?;
+    reg.on_init(move |host| {
+        let cfg = cfg.get(&host)?.plugin(host.name());
+        let stall_ms = cfg.int("stall_nfc_ms", 0).max(0) as u64;
+        let present_card = cfg.bool("present_card", false);
 
-    if present_card {
-        let nfc: Nfc = host.service_as()?;
-        nfc.set_card(Some(Card::aime([0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x23, 0x45, 0x67, 0x89])));
-    }
+        // Claim an otherwise unused COM port.
+        let com7 = host.device("com7")?;
+        com7.claim(EchoPort { buf: Mutex::default() })?;
 
-    if stall_ms > 0 {
-        let nfc_dev = host.device("nfc")?;
-        nfc_dev.on_command(move |cmd| match cmd.opcode {
-            0x030 => {
-                std::thread::sleep(Duration::from_millis(stall_ms));
-                cmd.reply(b"STALLED");
-                srs_plugin::Flow::Stop
-            }
-            _ => srs_plugin::Flow::Continue,
-        })?;
-    }
+        if present_card {
+            let nfc = nfc.get(&host)?;
+            nfc.set_card(Some(Card::aime([0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x23, 0x45, 0x67, 0x89])));
+        }
 
-    Ok(())
+        if stall_ms > 0 {
+            let nfc_dev = host.device("nfc")?;
+            nfc_dev.on_command(move |cmd| match cmd.opcode {
+                0x030 => {
+                    std::thread::sleep(Duration::from_millis(stall_ms));
+                    cmd.reply(b"STALLED");
+                    srs_plugin::Flow::Stop
+                }
+                _ => srs_plugin::Flow::Continue,
+            })?;
+        }
+
+        Ok(())
+    });
 }

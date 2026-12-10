@@ -116,21 +116,32 @@ pub fn query_str(bus: &Bus, doc: &TomlDoc, key: &str, default: &str) -> String {
 
 /// Built-in `config` plugin entry point: loads `config_path` into `TomlDoc`, updates `context`,
 /// and exposes `Service("config")` with `Hook("get")`.
-pub fn init(host: Host, config_path: &Path, context: &'static Context) -> Result<()> {
-    let doc = Arc::new(TomlDoc::load_file(config_path).unwrap_or_else(|| {
-        dprintf!("Config: cannot read {}, using defaults\n", config_path.display());
-        TomlDoc::default()
-    }));
-    context.set_doc(doc.clone());
-    let game_id = doc.get_str("platform.game_id", "SDEZ");
-    context.set_game_id(&game_id);
+pub fn register(reg: &mut srs_plugin::Registrar<'_>, config_path: &Path, context: &'static Context) {
+    reg.name("config");
+    let svc = reg.provides("config");
+    let auto = reg.optional("auto");
+    let cfg_path = config_path.to_path_buf();
+    reg.on_init(move |host| {
+        let doc = Arc::new(TomlDoc::load_file(&cfg_path).unwrap_or_else(|| {
+            dprintf!("Config: cannot read {}, using defaults\n", cfg_path.display());
+            TomlDoc::default()
+        }));
+        context.set_doc(doc.clone());
+        let game_id = doc.get_str("platform.game_id", "SDEZ");
+        context.set_game_id(&game_id);
 
-    init_from_doc(host, doc)
+        init_from_doc(host, svc, Some(auto), doc)
+    });
 }
 
 /// Exposes `Service("config")` backed by an already-loaded `TomlDoc`.
-pub fn init_from_doc(host: Host, doc: Arc<TomlDoc>) -> Result<()> {
-    let svc = host.provide("config")?;
+pub fn init_from_doc(
+    host: Host,
+    svc_handle: srs_plugin::ProvideHandle,
+    auto_handle: Option<srs_plugin::OptionalHandle>,
+    doc: Arc<TomlDoc>,
+) -> Result<()> {
+    let svc = svc_handle.open(&host)?;
     svc.hook("get")?.attach(move |h| {
         let Ok(key) = std::str::from_utf8(h.data()) else {
             return Flow::Continue;
@@ -145,7 +156,10 @@ pub fn init_from_doc(host: Host, doc: Arc<TomlDoc>) -> Result<()> {
     })?;
 
     let default_hook = svc.hook("default")?;
-    if let Ok(auto_record) = host.service("auto").and_then(|auto| auto.hook("record_default")) {
+    if let Some(auto_record) = auto_handle
+        .and_then(|h| h.get(&host))
+        .and_then(|auto| auto.hook("record_default").ok())
+    {
         default_hook.attach(move |h| {
             let _ = auto_record.run(h.data());
             Flow::Continue

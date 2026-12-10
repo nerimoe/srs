@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
-use srs_plugin::{Config, Device, Event, Hook, Host, Request, Result, State};
+use srs_plugin::{Config, Device, Event, Hook, Host, ProvideHandle, Request, Result, State, TypedService};
 
 use super::keys::Key;
 
@@ -185,8 +185,13 @@ fn reply_utf16(cmd: &mut Request, text: &str) {
     cmd.reply(&bytes);
 }
 
-pub fn init(host: Host, device: Device) -> Result<()> {
-    let io4_cfg = host.service_as::<Config>()?.plugin(host.name());
+pub fn init(
+    host: Host,
+    device: Device,
+    svc: ProvideHandle,
+    cfg: TypedService<Config>,
+) -> Result<()> {
+    let io4_cfg = cfg.get(&host)?.plugin(host.name());
     let keyboard = io4_cfg.section("keyboard");
     let use_keyboard = keyboard.bool("enable", true);
     let key = |name: &str, default: &str| match Key::load(host, &keyboard, name, default) {
@@ -211,7 +216,7 @@ pub fn init(host: Host, device: Device) -> Result<()> {
             }
         }
     }
-    let export = host.provide("io4")?;
+    let export = svc.open(&host)?;
 
     let mut bits_vec: Vec<[State; 16]> = Vec::with_capacity(2);
     for group in 0..2 {
@@ -308,7 +313,7 @@ mod tests {
         let rig = Rig::new(&config, game_id, |bus| {
             devices::io4::Board::new(bus.add_device("io4", None, devices::io4::COMMANDS))
         });
-        let io4 = rig.host.service_as().unwrap();
+        let io4 = rig.service_as();
         (rig, io4)
     }
 

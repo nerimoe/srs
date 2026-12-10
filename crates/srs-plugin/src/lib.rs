@@ -1,34 +1,36 @@
 //! Write srs plugins in Rust. A plugin is a `cdylib`:
 //!
 //! ```no_run
-//! use srs_plugin::{builtin::Nfc, plugin, Config, Host, Result};
+//! use srs_plugin::{builtin::Nfc, Config, Registrar, Result};
 //!
-//! plugin! {
-//!     name: "example",
-//!     uses: ["config", "nfc"],
-//!     init: init,
-//! }
+//! srs_plugin::export!(register);
 //!
-//! fn init(host: Host) -> Result<()> {
-//!     // [plugin.example] in srs.toml via Service("config")
-//!     let cfg = host.service_as::<Config>()?.plugin(host.name());
-//!     let port = cfg.string("port", "COM5");
+//! fn register(reg: &mut Registrar) {
+//!     reg.name("example");
+//!     let cfg = reg.uses_as::<Config>();
+//!     let nfc = reg.uses_as::<Nfc>();
 //!
-//!     // Use a global service by capability name
-//!     let nfc = host.service_as::<Nfc>()?;
-//!     nfc.on_led_changed(|r, g, b| println!("{r} {g} {b}"))?;
-//!     std::thread::spawn(move || {
-//!         println!("waiting for cards on {port}");
-//!         nfc.set_card(None);
+//!     reg.on_init(move |host| {
+//!         // [plugin.example] in srs.toml via Service("config")
+//!         let cfg = cfg.get(&host)?.plugin(host.name());
+//!         let port = cfg.string("port", "COM5");
+//!
+//!         // Resolve the declared service token
+//!         let nfc = nfc.get(&host)?;
+//!         nfc.on_led_changed(|r, g, b| println!("{r} {g} {b}"))?;
+//!         std::thread::spawn(move || {
+//!             println!("waiting for cards on {port}");
+//!             nfc.set_card(None);
+//!         });
+//!
+//!         // Device hook: patch or intercept device commands using Flow::Continue / Flow::Stop
+//!         host.device("nfc")?.on_reply(|cmd| {
+//!             if cmd.opcode == 0x032 {
+//!                 cmd.reply(b"837-15396");
+//!             }
+//!             srs_plugin::Flow::Continue
+//!         })
 //!     });
-//!
-//!     // Device hook: patch or intercept device commands using the same Flow::Continue / Flow::Stop
-//!     host.device("nfc")?.on_reply(|cmd| {
-//!         if cmd.opcode == 0x032 {
-//!             cmd.reply(b"837-15396");
-//!         }
-//!         srs_plugin::Flow::Continue
-//!     })
 //! }
 //! # fn main() {}
 //! ```
@@ -42,10 +44,11 @@ pub mod games;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt::Display;
+use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Mutex;
 
-use abi::{Api, CCommand, CFile, CFound, CRawDevice, HResult, Handle};
+use abi::{Api, CCommand, CFile, CRawDevice, CRegistrar, HResult, Handle};
 
 /// Why a plugin cannot start. Anything that is an error converts into it.
 #[derive(Debug)]
@@ -145,7 +148,7 @@ impl Host {
         unsafe { (self.0.api().plugin_id)(self.0 .0) }
     }
 
-    /// Name of this plugin (as declared in `plugin!`).
+    /// Name of this plugin (as declared in `register`).
     pub fn name(&self) -> &'static str {
         let name = unsafe { CStr::from_ptr((self.0.api().plugin_name)(self.0 .0)) };
         name.to_str().unwrap_or_default()
@@ -157,23 +160,22 @@ impl Host {
         id.to_str().unwrap_or_default()
     }
 
-    /// Registers a global service under `name` (e.g. `"nfc"`, `"hinata.remote"`).
-    pub fn provide(&self, name: &str) -> Result<Export> {
-        let c_name = c_str(name);
-        let handle = unsafe { (self.0.api().provide_service)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("service '{name}'")).map(Export)
+    /// Opens a global service declared via [`Registrar::provides`].
+    pub fn open(&self, handle: ProvideHandle) -> Result<Export> {
+        let raw = unsafe { (self.0.api().open_service)(self.0 .0, handle.0) };
+        H::check(raw, "declared provided service").map(Export)
     }
 
-    /// Looks up a global service by `name`, regardless of which plugin provided it.
-    pub fn service(&self, name: &str) -> Result<Interface> {
-        let c_name = c_str(name);
-        let handle = unsafe { (self.0.api().get_service)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("service '{name}'")).map(Interface)
+    /// Resolves a required global service declared via [`Registrar::uses`].
+    pub fn resolve(&self, handle: ServiceHandle) -> Result<Interface> {
+        let raw = unsafe { (self.0.api().resolve_service)(self.0 .0, handle.0) };
+        H::check(raw, "declared service").map(Interface)
     }
 
-    /// Looks up a typed global service wrapper.
-    pub fn service_as<T: Import>(&self) -> Result<T> {
-        T::new(self.service(T::INTERFACE)?)
+    /// Resolves an optional global service declared via [`Registrar::optional`].
+    pub fn resolve_opt(&self, handle: OptionalHandle) -> Option<Interface> {
+        let raw = unsafe { (self.0.api().resolve_service)(self.0 .0, handle.0) };
+        (!raw.is_null()).then(|| Interface(H(raw)))
     }
 
     /// Returns the name of the plugin providing global service `name`, if any.
@@ -216,29 +218,187 @@ impl Host {
     }
 
     /// Teaches srs to load another kind of plugin, such as scripts. `f` is asked about every file
-    /// in the plugins folder that is not a plugin itself, and returns a plugin for those it knows.
-    /// Each becomes a plugin like any other. Call this in `init`.
+    /// in the plugins folder that is not a plugin itself; return `true` after registering the
+    /// plugin into `reg`, or `false` if this file is not recognized. Call this in `init`.
     pub fn add_loader<F>(&self, f: F) -> Result<()>
     where
-        F: Fn(&File) -> Option<Plugin> + Send + Sync + 'static,
+        F: Fn(&File, &mut Registrar<'_>) -> bool + Send + Sync + 'static,
     {
-        unsafe extern "C" fn call<F: Fn(&File) -> Option<Plugin>>(
+        unsafe extern "C" fn call<F: Fn(&File, &mut Registrar<'_>) -> bool>(
             ctx: *mut c_void,
             file: *const CFile,
-            found: *mut CFound,
+            reg: *mut CRegistrar,
         ) -> HResult {
-            match (*(ctx as *const F))(&File(&*file)) {
-                Some(plugin) => {
-                    plugin.write_to(&mut *found);
-                    abi::S_OK
-                }
-                None => abi::S_FALSE,
+            let mut registrar = Registrar(&mut *reg);
+            match (*(ctx as *const F))(&File(&*file), &mut registrar) {
+                true => abi::S_OK,
+                false => abi::S_FALSE,
             }
         }
         match unsafe { (self.0.api().add_loader)(self.0 .0, Some(call::<F>), leak(f)) } {
             hr if hr < 0 => err("cannot add a loader"),
             _ => Ok(()),
         }
+    }
+}
+
+/// Token returned by [`Registrar::provides`]. Call [`Self::open`] inside `on_init`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProvideHandle(pub u32);
+
+impl ProvideHandle {
+    pub fn open(self, host: &Host) -> Result<Export> {
+        host.open(self)
+    }
+}
+
+/// Token returned by [`Registrar::uses`]. Call [`Self::get`] inside `on_init`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceHandle(pub u32);
+
+impl ServiceHandle {
+    pub fn get(self, host: &Host) -> Result<Interface> {
+        host.resolve(self)
+    }
+}
+
+/// Token returned by [`Registrar::optional`]. Call [`Self::get`] inside `on_init`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptionalHandle(pub u32);
+
+impl OptionalHandle {
+    pub fn get(self, host: &Host) -> Option<Interface> {
+        host.resolve_opt(self)
+    }
+}
+
+/// Typed token returned by [`Registrar::uses_as`]. Call [`Self::get`] inside `on_init`.
+pub struct TypedService<T>(u32, PhantomData<fn() -> T>);
+
+impl<T> Clone for TypedService<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for TypedService<T> {}
+
+impl<T: Import> TypedService<T> {
+    pub fn get(self, host: &Host) -> Result<T> {
+        T::new(host.resolve(ServiceHandle(self.0))?)
+    }
+}
+
+/// Typed token returned by [`Registrar::optional_as`]. Call [`Self::get`] inside `on_init`.
+pub struct TypedOptional<T>(u32, PhantomData<fn() -> T>);
+
+impl<T> Clone for TypedOptional<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for TypedOptional<T> {}
+
+impl<T: Import> TypedOptional<T> {
+    pub fn get(self, host: &Host) -> Option<T> {
+        host.resolve_opt(OptionalHandle(self.0)).and_then(|iface| T::new(iface).ok())
+    }
+}
+
+type Init = Box<dyn FnOnce(Host) -> Result<()> + Send>;
+
+/// Registration-phase builder passed to a plugin's `register` function.
+///
+/// Declare metadata, service provisions, and service imports here; pass the returned tokens into
+/// [`Self::on_init`] to open or resolve them at runtime.
+pub struct Registrar<'a>(&'a mut CRegistrar);
+
+impl Registrar<'_> {
+    /// # Safety
+    /// `raw` must point to a valid host-owned [`CRegistrar`] for the duration of `'a`.
+    pub unsafe fn from_raw<'a>(raw: &'a mut CRegistrar) -> Registrar<'a> {
+        Registrar(raw)
+    }
+
+    pub fn name(&mut self, name: impl AsRef<str>) -> &mut Self {
+        let s = c_str(name.as_ref());
+        unsafe { (self.0.set_name)(self.0.ctx, s.as_ptr()) };
+        self
+    }
+
+    pub fn version(&mut self, version: impl AsRef<str>) -> &mut Self {
+        let s = c_str(version.as_ref());
+        unsafe { (self.0.set_version)(self.0.ctx, s.as_ptr()) };
+        self
+    }
+
+    pub fn game(&mut self, game_id: impl AsRef<str>) -> &mut Self {
+        let s = c_str(game_id.as_ref());
+        unsafe { (self.0.add_game)(self.0.ctx, s.as_ptr()) };
+        self
+    }
+
+    pub fn games(&mut self, games: &[&str]) -> &mut Self {
+        for g in games {
+            self.game(g);
+        }
+        self
+    }
+
+    pub fn min_srs(&mut self, min_srs: impl AsRef<str>) -> &mut Self {
+        let s = c_str(min_srs.as_ref());
+        unsafe { (self.0.set_min_srs)(self.0.ctx, s.as_ptr()) };
+        self
+    }
+
+    pub fn requires(&mut self, plugin: impl AsRef<str>) -> &mut Self {
+        let s = c_str(plugin.as_ref());
+        unsafe { (self.0.require_plugin)(self.0.ctx, s.as_ptr()) };
+        self
+    }
+
+    /// Declares a global service this plugin provides; open it inside `on_init` via `.open(&host)`.
+    pub fn provides(&mut self, service: impl AsRef<str>) -> ProvideHandle {
+        let s = c_str(service.as_ref());
+        ProvideHandle(unsafe { (self.0.provide_service)(self.0.ctx, s.as_ptr()) })
+    }
+
+    /// Declares a required global service; resolve it inside `on_init` via `.get(&host)`.
+    pub fn uses(&mut self, service: impl AsRef<str>) -> ServiceHandle {
+        let s = c_str(service.as_ref());
+        ServiceHandle(unsafe { (self.0.use_service)(self.0.ctx, s.as_ptr()) })
+    }
+
+    /// Declares a required typed global service; resolve it inside `on_init` via `.get(&host)`.
+    pub fn uses_as<T: Import>(&mut self) -> TypedService<T> {
+        let h = self.uses(T::INTERFACE);
+        TypedService(h.0, PhantomData)
+    }
+
+    /// Declares an optional global service; resolve it inside `on_init` via `.get(&host)`.
+    pub fn optional(&mut self, service: impl AsRef<str>) -> OptionalHandle {
+        let s = c_str(service.as_ref());
+        OptionalHandle(unsafe { (self.0.optional_service)(self.0.ctx, s.as_ptr()) })
+    }
+
+    /// Declares an optional typed global service; resolve it inside `on_init` via `.get(&host)`.
+    pub fn optional_as<T: Import>(&mut self) -> TypedOptional<T> {
+        let h = self.optional(T::INTERFACE);
+        TypedOptional(h.0, PhantomData)
+    }
+
+    /// Sets the `init` callback that runs once all declared dependencies are available.
+    pub fn on_init<F>(&mut self, init: F)
+    where
+        F: FnOnce(Host) -> Result<()> + Send + 'static,
+    {
+        unsafe extern "C" fn start(ctx: *mut c_void, host: *mut Handle) -> HResult {
+            match (*(ctx as *const Mutex<Option<Init>>)).lock().unwrap().take() {
+                Some(init) => run_init(host, init),
+                None => abi::E_FAIL,
+            }
+        }
+        let boxed: Init = Box::new(init);
+        unsafe { (self.0.set_init)(self.0.ctx, Some(start), leak(Mutex::new(Some(boxed)))) };
     }
 }
 
@@ -263,62 +423,6 @@ impl File<'_> {
     }
 }
 
-type Init = Box<dyn FnOnce(Host) -> Result<()> + Send>;
-
-/// A plugin made by a loader. The fields mean the same as in [`plugin!`].
-pub struct Plugin {
-    pub name: String,
-    pub version: String,
-    pub games: Vec<String>,
-    pub requires: Vec<String>,
-    pub min_srs: String,
-    pub provides: Vec<String>,
-    pub uses: Vec<String>,
-    pub optional: Vec<String>,
-    init: Init,
-}
-
-impl Plugin {
-    /// `init` runs when it is this plugin's turn, and never if it is disabled or not for this
-    /// game. So load the file in there.
-    pub fn new(
-        name: impl Into<String>,
-        init: impl FnOnce(Host) -> Result<()> + Send + 'static,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            version: String::new(),
-            games: Vec::new(),
-            requires: Vec::new(),
-            min_srs: String::new(),
-            provides: Vec::new(),
-            uses: Vec::new(),
-            optional: Vec::new(),
-                init: Box::new(init),
-        }
-    }
-
-    fn write_to(self, found: &mut CFound) {
-        unsafe extern "C" fn start(ctx: *mut c_void, host: *mut Handle) -> HResult {
-            match (*(ctx as *const Mutex<Option<Init>>)).lock().unwrap().take() {
-                Some(init) => run_init(host, init),
-                None => abi::E_FAIL,
-            }
-        }
-        let text = |s: &str| c_str(s).into_raw() as *const c_char;
-        found.name = text(&self.name);
-        found.version = text(&self.version);
-        found.games = text(&self.games.join(" "));
-        found.requires = text(&self.requires.join(" "));
-        found.min_srs = text(&self.min_srs);
-        found.provides = text(&self.provides.join(" "));
-        found.uses = text(&self.uses.join(" "));
-        found.optional = text(&self.optional.join(" "));
-        found.init = Some(start);
-        found.ctx = leak(Mutex::new(Some(self.init)));
-    }
-}
-
 /// Wire tags for `Service("config")`'s `get` hook.
 pub const CONFIG_TAG_BOOL: u8 = 1;
 pub const CONFIG_TAG_INT: u8 = 2;
@@ -326,7 +430,7 @@ pub const CONFIG_TAG_STR: u8 = 3;
 
 /// Typed wrapper for `Service("config")`.
 ///
-/// Declare `uses: ["config"]` in `plugin!` and obtain it via `host.service_as::<Config>()?`.
+/// Declare via `let cfg = reg.uses_as::<Config>();` in `register` and resolve via `cfg.get(&host)?`.
 #[derive(Clone)]
 pub struct Config {
     get: Hook,
@@ -1068,93 +1172,51 @@ pub unsafe fn run_init(host: *mut Handle, init: impl FnOnce(Host) -> Result<()>)
     }
 }
 
-#[doc(hidden)]
-pub const fn empty_info() -> abi::Info {
-    abi::Info {
-        struct_size: std::mem::size_of::<abi::Info>() as u32,
-        abi_version: abi::ABI_VERSION,
-        name: b"\0".as_ptr().cast(),
-        version: b"\0".as_ptr().cast(),
-        games: b"\0".as_ptr().cast(),
-        requires: b"\0".as_ptr().cast(),
-        min_srs: b"\0".as_ptr().cast(),
-        provides: b"\0".as_ptr().cast(),
-        uses: b"\0".as_ptr().cast(),
-        optional: b"\0".as_ptr().cast(),
-        init: None,
+/// Runs a plugin's `register` callback against the host-provided [`CRegistrar`].
+///
+/// # Safety
+/// `reg` must be the valid pointer passed to `srs_plugin_register`.
+pub unsafe fn run_register(
+    reg: *mut CRegistrar,
+    default_version: &str,
+    register: impl FnOnce(&mut Registrar<'_>),
+) -> HResult {
+    if reg.is_null() {
+        return abi::E_FAIL;
     }
+    if (*reg).abi_version < abi::ABI_VERSION {
+        return abi::E_NOTIMPL;
+    }
+    let mut registrar = Registrar(&mut *reg);
+    if !default_version.is_empty() {
+        registrar.version(default_version);
+    }
+    register(&mut registrar);
+    abi::S_OK
 }
 
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __plugin_field {
-    ($info:ident, name: $v:literal $($rest:tt)*) => {
-        $info.name = ::std::concat!($v, "\0").as_ptr().cast();
-        $crate::__plugin_field!($info $($rest)*);
-    };
-    ($info:ident, games: [$($v:literal),* $(,)?] $($rest:tt)*) => {
-        $info.games = ::std::concat!($($v, " ",)* "\0").as_ptr().cast();
-        $crate::__plugin_field!($info $($rest)*);
-    };
-    ($info:ident, requires: [$($v:literal),* $(,)?] $($rest:tt)*) => {
-        $info.requires = ::std::concat!($($v, " ",)* "\0").as_ptr().cast();
-        $crate::__plugin_field!($info $($rest)*);
-    };
-    ($info:ident, provides: [$($v:literal),* $(,)?] $($rest:tt)*) => {
-        $info.provides = ::std::concat!($($v, " ",)* "\0").as_ptr().cast();
-        $crate::__plugin_field!($info $($rest)*);
-    };
-    ($info:ident, uses: [$($v:literal),* $(,)?] $($rest:tt)*) => {
-        $info.uses = ::std::concat!($($v, " ",)* "\0").as_ptr().cast();
-        $crate::__plugin_field!($info $($rest)*);
-    };
-    ($info:ident, optional: [$($v:literal),* $(,)?] $($rest:tt)*) => {
-        $info.optional = ::std::concat!($($v, " ",)* "\0").as_ptr().cast();
-        $crate::__plugin_field!($info $($rest)*);
-    };
-    ($info:ident, min_srs: $v:literal $($rest:tt)*) => {
-        $info.min_srs = ::std::concat!($v, "\0").as_ptr().cast();
-        $crate::__plugin_field!($info $($rest)*);
-    };
-    ($info:ident, init: $init:path, $($rest:tt)*) => {
-        unsafe extern "C" fn __srs_start(host: *mut $crate::abi::Handle) -> i32 {
-            unsafe { $crate::run_init(host, $init) }
-        }
-        $info.init = ::std::option::Option::Some(__srs_start);
-        $crate::__plugin_field!($info, $($rest)*);
-    };
-    ($info:ident, init: $init:path) => {
-        unsafe extern "C" fn __srs_start(host: *mut $crate::abi::Handle) -> i32 {
-            unsafe { $crate::run_init(host, $init) }
-        }
-        $info.init = ::std::option::Option::Some(__srs_start);
-    };
-    ($info:ident $(,)?) => {};
-}
-
-/// Makes this `cdylib` a plugin. Fields may appear in any order:
+/// Exports `srs_plugin_register` for a `cdylib` plugin.
 ///
 /// ```ignore
-/// plugin! {
-///     name: "hinata",
-///     provides: ["hinata.remote"],
-///     uses: ["nfc"],
-///     optional: ["vfd", "io4"],
-///     init: init,
+/// srs_plugin::export!(register);
+///
+/// fn register(reg: &mut srs_plugin::Registrar) {
+///     reg.name("hinata");
+///     let nfc = reg.uses_as::<srs_plugin::builtin::Nfc>();
+///     reg.on_init(move |host| {
+///         let nfc = nfc.get(&host)?;
+///         Ok(())
+///     });
 /// }
 /// ```
 #[macro_export]
-macro_rules! plugin {
-    ($($tt:tt)*) => {
+macro_rules! export {
+    ($register:path) => {
         #[unsafe(no_mangle)]
-        pub extern "C" fn srs_plugin_info() -> *const $crate::abi::Info {
-            static INFO: $crate::abi::Info = {
-                let mut info = $crate::empty_info();
-                info.version = ::std::concat!(::std::env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast();
-                $crate::__plugin_field!(info, $($tt)*);
-                info
-            };
-            &INFO
+        pub unsafe extern "C" fn srs_plugin_register(
+            reg: *mut $crate::abi::CRegistrar,
+        ) -> $crate::abi::HResult {
+            unsafe { $crate::run_register(reg, env!("CARGO_PKG_VERSION"), $register) }
         }
     };
 }

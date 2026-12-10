@@ -13,17 +13,12 @@ use std::time::Duration;
 
 use srs_plugin::builtin::{Button, Io4};
 use srs_plugin::games::{Lever, Maimai, Ongeki};
-use srs_plugin::{plugin, Config, Error, Host, Result};
+use srs_plugin::{Config, Error, Host, Registrar};
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
 };
 
-plugin! {
-    name: "xbox_controller",
-    games: ["SDEZ", "SDGA", "SDGB", "SDDT"],
-    uses: ["config", "io4"],
-    init: init,
-}
+srs_plugin::export!(register);
 
 /// Bits of `wButtons`, then two of our own for the triggers.
 const PAD: [(&str, u32); 16] = [
@@ -132,10 +127,15 @@ impl Controller {
     }
 }
 
-fn init(host: Host) -> Result<()> {
-    let config = host.service_as::<Config>()?.plugin(host.name());
-    let pad_index = config.int("pad", 0) as u32;
-    let io4: Io4 = host.service_as()?;
+fn register(reg: &mut Registrar) {
+    reg.name("xbox_controller").games(&["SDEZ", "SDGA", "SDGB", "SDDT"]);
+    let cfg = reg.uses_as::<Config>();
+    let io4 = reg.uses_as::<Io4>();
+
+    reg.on_init(move |host| {
+        let config = cfg.get(&host)?.plugin(host.name());
+        let pad_index = config.int("pad", 0) as u32;
+        let io4 = io4.get(&host)?;
 
     let ongeki = host.game_id() == "SDDT";
     let (mut buttons, mut coin, lever) = (Vec::new(), 0, None);
@@ -180,7 +180,8 @@ fn init(host: Host) -> Result<()> {
             }
         });
     }
-    Ok(())
+        Ok(())
+    });
 }
 
 fn spawn_worker(

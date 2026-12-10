@@ -13,6 +13,5 @@ pub mod launch;
 mod legacy;
 mod loader;
 
-pub use builtin::init as builtin_init;
 pub use host::test::TestBus;
 pub use loader::{load_plugins, LoadedPlugins};

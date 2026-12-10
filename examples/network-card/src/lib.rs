@@ -18,13 +18,9 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{plugin, Config, Event, Host, Result};
+use srs_plugin::{Config, Event, Registrar};
 
-plugin! {
-    name: "network_card",
-    uses: ["config", "nfc"],
-    init: init,
-}
+srs_plugin::export!(register);
 
 /// Reads a 20-digit access code.
 fn parse_card(text: &str) -> Option<Card> {
@@ -88,23 +84,29 @@ impl Server {
     }
 }
 
-fn init(host: Host) -> Result<()> {
-    let config = host.service_as::<Config>()?.plugin(host.name());
-    let listen = config.string("listen", "127.0.0.1:8765");
-    let server = Server {
-        nfc: host.service_as()?,
-        // Others can listen with host.plugin("network_card").interface("cards")
-        scanned: host.export("cards")?.event("scanned")?,
-        hold: Duration::from_millis(config.int("hold_ms", 1000).clamp(0, 60_000) as u64),
-    };
-    let listener = TcpListener::bind(&listen)?;
-    host.log(format!("listening on {listen}"));
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let _ = server.handle(stream);
-        }
+fn register(reg: &mut Registrar) {
+    reg.name("network_card");
+    let cfg = reg.uses_as::<Config>();
+    let nfc = reg.uses_as::<Nfc>();
+
+    reg.on_init(move |host| {
+        let config = cfg.get(&host)?.plugin(host.name());
+        let listen = config.string("listen", "127.0.0.1:8765");
+        let server = Server {
+            nfc: nfc.get(&host)?,
+            // Others can listen with host.plugin("network_card").interface("cards")
+            scanned: host.export("cards")?.event("scanned")?,
+            hold: Duration::from_millis(config.int("hold_ms", 1000).clamp(0, 60_000) as u64),
+        };
+        let listener = TcpListener::bind(&listen)?;
+        host.log(format!("listening on {listen}"));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = server.handle(stream);
+            }
+        });
+        Ok(())
     });
-    Ok(())
 }
 
 #[cfg(test)]

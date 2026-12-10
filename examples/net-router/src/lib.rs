@@ -13,15 +13,11 @@
 //! log = false
 //! ```
 
-use srs_plugin::{plugin, Config, Flow, Host, Result};
+use srs_plugin::{Config, Flow, Registrar};
 
 const STATUS_OK: u8 = 0;
 
-plugin! {
-    name: "net_router",
-    uses: ["config", "net"],
-    init: init,
-}
+srs_plugin::export!(register);
 
 fn format_rules(raw: &str) -> String {
     let mut out = String::new();
@@ -35,13 +31,18 @@ fn format_rules(raw: &str) -> String {
     out
 }
 
-fn init(host: Host) -> Result<()> {
-    let cfg = host.service_as::<Config>()?.plugin(host.name());
-    let rules = cfg.string("rules", "");
-    let block_suffix = cfg.string("block_suffix", "").to_ascii_lowercase();
-    let log_events = cfg.bool("log", false);
+fn register(reg: &mut Registrar) {
+    reg.name("net_router");
+    let cfg = reg.uses_as::<Config>();
+    let net = reg.uses("net");
 
-    let net = host.service("net")?;
+    reg.on_init(move |host| {
+        let cfg = cfg.get(&host)?.plugin(host.name());
+        let rules = cfg.string("rules", "");
+        let block_suffix = cfg.string("block_suffix", "").to_ascii_lowercase();
+        let log_events = cfg.bool("log", false);
+
+        let net = net.get(&host)?;
 
     // 1. Declarative DNS rules via State("dns_rules")
     let formatted = format_rules(&rules);
@@ -80,7 +81,8 @@ fn init(host: Host) -> Result<()> {
         })?;
     }
 
-    Ok(())
+        Ok(())
+    });
 }
 
 #[cfg(test)]

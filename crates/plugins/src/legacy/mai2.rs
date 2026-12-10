@@ -3,7 +3,7 @@ use std::time::Duration;
 use srs_plugin::abi::HResult;
 use srs_plugin::builtin::{Button, Io4};
 use srs_plugin::games::Maimai;
-use srs_plugin::{Host, Result};
+use srs_plugin::{Host, OptionalHandle, Result, TypedService};
 
 use crate::loader::Library;
 
@@ -33,7 +33,12 @@ fn set_buttons(buttons: &[Button], mask: u16) {
     }
 }
 
-pub fn attach(lib: &Library, host: Host) -> Result<bool> {
+pub fn attach(
+    lib: &Library,
+    host: Host,
+    io4_handle: TypedService<Io4>,
+    led_handle: Option<OptionalHandle>,
+) -> Result<bool> {
     macro_rules! sym {
         ($name:literal, $ty:ty) => {
             unsafe { lib.symbol::<$ty>(concat!("mai2_io_", $name)) }
@@ -42,7 +47,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
     let Some(poll) = sym!("poll", InitFn) else {
         return Ok(false);
     };
-    let io4: Io4 = host.service_as()?;
+    let io4 = io4_handle.get(&host)?;
     let maimai: Maimai = host.plugin("maimai").import()?;
     let op = [io4.test()?, io4.service()?];
     let players = ["p1", "p2"].map(|p| buttons(&maimai, &BUTTONS.map(|b| format!("{p}_{b}"))));
@@ -99,7 +104,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
         ("led15070.gs.updated", sym!("led_gs_update", LedFn)),
     ];
     if leds_ok && leds.iter().any(|(_, f)| f.is_some()) {
-        if let Ok(boards) = host.service("led15070") {
+        if let Some(boards) = led_handle.and_then(|h| h.get(&host)) {
             for (event, f) in leds {
                 if let Some(f) = f {
                     boards.subscribe(event, move |data| unsafe { f(data[0], data[1..].as_ptr()) })?;

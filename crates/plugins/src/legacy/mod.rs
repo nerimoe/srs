@@ -5,26 +5,59 @@ mod aime;
 mod mai2;
 
 use srs_plugin::abi::HResult;
-use srs_plugin::{Error, Host, Plugin, Result};
+use srs_plugin::builtin::{Io4, Nfc};
+use srs_plugin::{Error, Host, OptionalHandle, Registrar, Result, TypedService};
 
 use crate::loader::Library;
 
-pub fn init(host: Host) -> Result<()> {
-    host.add_loader(|file| {
-        if !file.has_export("aime_io_nfc_poll") && !file.has_export("mai2_io_poll") {
-            return None;
-        }
-        let path = file.path().to_path_buf();
-        Some(Plugin::new(file.stem(), move |host| {
-            let lib = Library::load(&path).map_err(Error)?;
-            attach(lib, host).map(|_| ())
-        }))
-    })
+pub fn register(reg: &mut Registrar<'_>) {
+    reg.name("legacy");
+    let _cfg = reg.uses("config");
+    let _emulate = reg.uses("emulate");
+    let _nfc = reg.optional("nfc");
+    let _io4 = reg.optional("io4");
+    let _vfd = reg.optional("vfd");
+    let _led = reg.optional("led15070");
+    reg.on_init(|host| {
+        host.add_loader(|file, reg| {
+            let has_aime = file.has_export("aime_io_nfc_poll");
+            let has_mai2 = file.has_export("mai2_io_poll");
+            if !has_aime && !has_mai2 {
+                return false;
+            }
+            reg.name(file.stem());
+            let nfc = has_aime.then(|| reg.uses_as::<Nfc>());
+            let vfd = has_aime.then(|| reg.optional("vfd"));
+            let io4 = has_mai2.then(|| reg.uses_as::<Io4>());
+            let led = has_mai2.then(|| reg.optional("led15070"));
+            let path = file.path().to_path_buf();
+            reg.on_init(move |host| {
+                let lib = Library::load(&path).map_err(Error)?;
+                attach(lib, host, nfc, vfd, io4, led).map(|_| ())
+            });
+            true
+        })
+    });
 }
 
-fn attach(lib: Library, host: Host) -> Result<bool> {
+fn attach(
+    lib: Library,
+    host: Host,
+    nfc: Option<TypedService<Nfc>>,
+    vfd: Option<OptionalHandle>,
+    io4: Option<TypedService<Io4>>,
+    led: Option<OptionalHandle>,
+) -> Result<bool> {
     // A DLL may implement both, and only one of them may work here.
-    match (aime::attach(&lib, host), mai2::attach(&lib, host)) {
+    let aime = match nfc {
+        Some(nfc) => aime::attach(&lib, host, nfc, vfd),
+        None => Ok(false),
+    };
+    let mai2 = match io4 {
+        Some(io4) => mai2::attach(&lib, host, io4, led),
+        None => Ok(false),
+    };
+    match (aime, mai2) {
         (Err(Error(why)), Ok(true)) | (Ok(true), Err(Error(why))) => {
             host.log(why);
             Ok(true)

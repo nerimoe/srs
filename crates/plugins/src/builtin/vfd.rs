@@ -1,5 +1,5 @@
 use srs_plugin::builtin::VfdState;
-use srs_plugin::{Device, Event, Flow, Host, Request, Result};
+use srs_plugin::{Config, Device, Event, Flow, Host, ProvideHandle, Request, Result, TypedService};
 
 use super::handle_state;
 
@@ -100,8 +100,13 @@ impl Display {
     }
 }
 
-pub fn init(host: Host, device: Device) -> Result<()> {
-    let export = host.provide("vfd")?;
+pub fn init(
+    host: Host,
+    device: Device,
+    svc: ProvideHandle,
+    _cfg: TypedService<Config>,
+) -> Result<()> {
+    let export = svc.open(&host)?;
     handle_state(
         device,
         Display {

@@ -1,14 +1,18 @@
-/* srs plugin API, version 3.
+/* srs plugin API, version 4.
 
-   A plugin is a 64-bit DLL in the `plugins` folder next to srs.exe. It exports one function that
-   tells srs about it, which SRS_PLUGIN writes for you:
+   A plugin is a 64-bit DLL in the `plugins` folder next to srs.exe. It exports one function:
 
-       static HRESULT init(srs_host *host) { ... return S_OK; }
+       SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)
+       {
+           srs_reg_name(reg, "example");
+           uint32_t h_nfc = srs_reg_use_service(reg, "nfc");
+           srs_reg_on_init(reg, my_init, (void *)(uintptr_t) h_nfc);
+           return S_OK;
+       }
 
-       SRS_PLUGIN(.name = "example", .init = init)
-
-   See srs_plugin_info_t for what else you can say. If init returns anything but S_OK, what it
-   registered is undone.
+   Service declarations and imports happen in `srs_plugin_register`, which returns 1-based tokens.
+   Inside `init`, services can ONLY be opened or resolved via those tokens. If `init` returns
+   anything but S_OK, what it registered is undone.
 
    There are two ways to take part:
 
@@ -32,7 +36,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SRS_ABI_VERSION 3
+#define SRS_ABI_VERSION 4
 
 /* Single-chain hook flow & outcome flags */
 #define SRS_HOOK_CONTINUE 0
@@ -109,25 +113,26 @@ typedef struct srs_file {
     size_t export_count;
 } srs_file;
 
-/* A plugin made out of a file. The strings are copied right after the call, and mean the same as
-   in srs_plugin_info_t. */
-typedef struct srs_found {
-    uint32_t struct_size;
-    const char *name;
-    const char *version;
-    const char *games;
-    const char *requires_plugins;
-    const char *min_srs;
-    const char *provides;
-    const char *uses;
-    const char *optional;
-    /* Called at most once, when it is this plugin's turn to start */
-    HRESULT (*init)(void *ctx, srs_host *host);
-    void *ctx;
-} srs_found;
+typedef HRESULT (*srs_init_fn)(void *ctx, srs_host *host);
 
-/* Return S_OK after filling in `found`, or S_FALSE if you don't know this kind of file. */
-typedef HRESULT (*srs_loader_fn)(void *ctx, const srs_file *file, srs_found *found);
+/* Registration-phase vtable passed to `srs_plugin_register` and `srs_loader_fn`. */
+typedef struct srs_registrar {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    void *ctx;
+    void (*set_name)(void *ctx, const char *name);
+    void (*set_version)(void *ctx, const char *version);
+    void (*add_game)(void *ctx, const char *game_id);
+    void (*set_min_srs)(void *ctx, const char *min_srs);
+    void (*require_plugin)(void *ctx, const char *plugin);
+    uint32_t (*provide_service)(void *ctx, const char *name);
+    uint32_t (*use_service)(void *ctx, const char *name);
+    uint32_t (*optional_service)(void *ctx, const char *name);
+    void (*set_init)(void *ctx, srs_init_fn init, void *init_ctx);
+} srs_registrar;
+
+/* Return S_OK after registering a plugin in `reg`, or S_FALSE if you don't know this file. */
+typedef HRESULT (*srs_loader_fn)(void *ctx, const srs_file *file, srs_registrar *reg);
 
 /* Use the functions below instead of this table. It only ever grows at the end. */
 struct srs_api {
@@ -166,9 +171,9 @@ struct srs_api {
     srs_state *(*add_mapped_state)(
             srs_exported *, const char *name, srs_state *target, srs_map_state_fn, void *ctx);
 
-    /* ABI v3: Global Services, Single-Chain Hooks, Device Replies, and Open Events */
-    srs_exported *(*provide_service)(srs_host *, const char *name);
-    srs_interface *(*get_service)(srs_host *, const char *name);
+    /* ABI v4: Token-based Global Services, Single-Chain Hooks, Device Replies, and Open Events */
+    srs_exported *(*open_service)(srs_host *, uint32_t token);
+    srs_interface *(*resolve_service)(srs_host *, uint32_t token);
     size_t (*service_provider)(srs_host *, const char *name, char *out, size_t cap);
 
     srs_hook *(*add_hook)(srs_exported *, const char *name);
@@ -391,16 +396,56 @@ static inline void srs_reply(srs_command *cmd, const void *data, size_t len)
     }
 }
 
-/* ---- ABI v3: Global Services, Single-Chain Hooks & Post-Reply ---- */
+/* ---- ABI v4: Registration & Token-based Global Services ---- */
 
-static inline srs_exported *srs_provide_service(srs_host *host, const char *name)
+static inline void srs_reg_name(srs_registrar *reg, const char *name)
 {
-    return host->api->provide_service(host, name);
+    reg->set_name(reg->ctx, name);
 }
 
-static inline srs_interface *srs_get_service(srs_host *host, const char *name)
+static inline void srs_reg_version(srs_registrar *reg, const char *version)
 {
-    return host->api->get_service(host, name);
+    reg->set_version(reg->ctx, version);
+}
+
+static inline void srs_reg_game(srs_registrar *reg, const char *game_id)
+{
+    reg->add_game(reg->ctx, game_id);
+}
+
+static inline void srs_reg_min_srs(srs_registrar *reg, const char *min_srs)
+{
+    reg->set_min_srs(reg->ctx, min_srs);
+}
+
+static inline uint32_t srs_reg_provide_service(srs_registrar *reg, const char *name)
+{
+    return reg->provide_service(reg->ctx, name);
+}
+
+static inline uint32_t srs_reg_use_service(srs_registrar *reg, const char *name)
+{
+    return reg->use_service(reg->ctx, name);
+}
+
+static inline uint32_t srs_reg_optional_service(srs_registrar *reg, const char *name)
+{
+    return reg->optional_service(reg->ctx, name);
+}
+
+static inline void srs_reg_on_init(srs_registrar *reg, srs_init_fn init, void *init_ctx)
+{
+    reg->set_init(reg->ctx, init, init_ctx);
+}
+
+static inline srs_exported *srs_open_service(srs_host *host, uint32_t token)
+{
+    return host->api->open_service(host, token);
+}
+
+static inline srs_interface *srs_resolve_service(srs_host *host, uint32_t token)
+{
+    return host->api->resolve_service(host, token);
 }
 
 static inline srs_hook *srs_add_hook(srs_exported *exported, const char *name)
@@ -442,31 +487,5 @@ static inline HRESULT srs_claim_device(srs_device *device, const srs_raw_device 
 #define SRS_EXPORT __declspec(dllexport)
 #endif
 
-/* What a plugin says about itself. Lists are separated by spaces. Only name and init are
-   required; SRS_PLUGIN fills in the first two. */
-typedef struct srs_plugin_info_t {
-    uint32_t struct_size;
-    uint32_t abi_version;
-    const char *name;     /* [plugin.<name>] in the config, and how others import from it */
-    const char *version;  /* Yours, for the log */
-    const char *games;    /* "SDEZ SDGA". Leave out unless it is about a certain game */
-    const char *requires_plugins; /* Plugins it imports from, besides builtin */
-    const char *min_srs;  /* "0.2" */
-    const char *provides;
-    const char *uses;
-    const char *optional;
-    HRESULT (*init)(srs_host *host);
-} srs_plugin_info_t;
-
-/* Put this after `init`, without a semicolon. Keep the order of the fields if it has to compile
-   as C++, which needs C++20. */
-#define SRS_PLUGIN(...)                                               \
-    SRS_EXPORT const srs_plugin_info_t *srs_plugin_info(void)         \
-    {                                                                 \
-        static const srs_plugin_info_t info = {                       \
-            .struct_size = sizeof(srs_plugin_info_t),                 \
-            .abi_version = SRS_ABI_VERSION,                           \
-            __VA_ARGS__                                               \
-        };                                                            \
-        return &info;                                                 \
-    }
+/* Export `srs_plugin_register(srs_registrar *reg)` from your DLL using `SRS_EXPORT`. */
+typedef HRESULT (*srs_register_fn)(srs_registrar *reg);

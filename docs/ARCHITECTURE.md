@@ -69,12 +69,13 @@ Service 层 (全局能力服务：nfc / io4 / net / ...)
 
 ## 4. 依赖解析与冲突裁决（Fail-Fast）
 
-### 两阶段校验
-1. **加载期（服务级 DAG 拓扑排序）**：
-   - 插件声明 `provides` / `uses` / `optional`。
-   - 加载器按 `provides -> uses` 拓扑排序，确保服务提供方的 `init()` 严格先于消费方执行。
-   - 若某插件 `uses` 的服务没有任何插件提供，**加载期直接拒绝启动**并明确报错，绝不进入半初始化状态。
-2. **`init()` 期（槽位严格查找）**：
+### 两阶段校验（`register` 发令牌 + `on_init` 仅认令牌，ABI v4）
+1. **登记期（`srs_plugin_register` / `Registrar`，单一事实源 + DAG 拓扑排序）**：
+   - 内置插件、外部 DLL（`srs_plugin::export!(register)`）与托管加载器插件全部统一通过 `register(reg)` 声明名称、版本、游戏列表及服务依赖（`provides` / `uses` / `optional`），并**当场拿回强类型令牌**（C ABI 中为 1-based `uint32_t` token）。
+   - 加载器按 `provides -> uses / optional` 拓扑排序，确保服务提供方的 `on_init` 严格先于消费方执行；若某插件 `uses` 的服务没有任何插件提供，**加载期直接拒绝启动**。
+2. **`on_init` 期（令牌强隔离 + 槽位严格查找）**：
+   - `Host` 在 `on_init` 阶段**彻底禁止按字符串注册或导入服务**，只能通过 `register` 发出的令牌调用 `open_service` / `resolve_service`，从 API 和 ABI 层面杜绝“用了服务却忘声明”的隐式依赖。
+   - 外部插件若声明了 `provides` 却在 `on_init` 中未实际打开该服务，加载器直接判定失败并回滚以允许内置版回退。
    - **只有服务提供方可以创建 `state` / `hook` / `event` 槽位**；消费方查找不存在的槽位必须立即返回 `Err`，严禁自动创建幽灵槽位。
 
 ### 服务覆盖与槽位缺失裁决

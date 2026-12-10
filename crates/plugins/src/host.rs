@@ -116,8 +116,8 @@ static API: Api = Api {
     state_set_rev,
     state_for_each_source,
     add_mapped_state,
-    provide_service,
-    get_service,
+    open_service,
+    resolve_service,
     service_provider,
     add_hook,
     get_hook,
@@ -153,11 +153,24 @@ unsafe fn get<'a, T>(handle: *mut Handle) -> &'a Object<T> {
     &*handle.cast()
 }
 
-pub fn make_host(plugin: &Arc<Plugin>, context: &'static Context) -> *mut Handle {
-    make(plugin, context)
+pub struct HostState {
+    pub context: &'static Context,
+    /// 1-based token table of services declared via `CRegistrar::provide_service`.
+    pub provides: Vec<String>,
+    /// 1-based token table of services declared via `CRegistrar::use_service` / `optional_service`.
+    pub imports: Vec<String>,
 }
 
-type HostObject = &'static Context;
+pub fn make_host(
+    plugin: &Arc<Plugin>,
+    context: &'static Context,
+    provides: Vec<String>,
+    imports: Vec<String>,
+) -> *mut Handle {
+    make(plugin, HostState { context, provides, imports })
+}
+
+type HostObject = HostState;
 type InterfaceObject = Arc<Interface>;
 type StateObject = Arc<State>;
 type EventObject = Arc<Event>;
@@ -243,20 +256,34 @@ unsafe extern "C" fn plugin_name(host: *mut Handle) -> *const c_char {
 }
 
 unsafe extern "C" fn game_id(host: *mut Handle) -> *const c_char {
-    get::<HostObject>(host).inner.game_id.read().unwrap().as_ptr()
+    get::<HostObject>(host).inner.context.game_id.read().unwrap().as_ptr()
 }
 
-unsafe extern "C" fn provide_service(host: *mut Handle, name: *const c_char) -> *mut Handle {
+unsafe extern "C" fn open_service(host: *mut Handle, token: u32) -> *mut Handle {
     let host = get::<HostObject>(host);
-    match host.inner.bus.provide_service(&host.plugin, text(name)) {
+    let Some(name) = token.checked_sub(1).and_then(|i| host.inner.provides.get(i as usize)) else {
+        dprintf!(
+            "Plugins: {} tried to open undeclared service token {token}\n",
+            host.plugin.file
+        );
+        return std::ptr::null_mut();
+    };
+    match host.inner.context.bus.provide_service(&host.plugin, name) {
         Some(interface) => make(&host.plugin, interface),
         None => std::ptr::null_mut(),
     }
 }
 
-unsafe extern "C" fn get_service(host: *mut Handle, name: *const c_char) -> *mut Handle {
+unsafe extern "C" fn resolve_service(host: *mut Handle, token: u32) -> *mut Handle {
     let host = get::<HostObject>(host);
-    match host.inner.bus.service(text(name)) {
+    let Some(name) = token.checked_sub(1).and_then(|i| host.inner.imports.get(i as usize)) else {
+        dprintf!(
+            "Plugins: {} tried to resolve undeclared service token {token}\n",
+            host.plugin.file
+        );
+        return std::ptr::null_mut();
+    };
+    match host.inner.context.bus.service(name) {
         Some(interface) => make(&host.plugin, interface),
         None => std::ptr::null_mut(),
     }
@@ -269,7 +296,7 @@ unsafe extern "C" fn service_provider(
     cap: usize,
 ) -> usize {
     let host = get::<HostObject>(host);
-    match host.inner.bus.service_provider(text(name)) {
+    match host.inner.context.bus.service_provider(text(name)) {
         Some(provider) => write_c_string(&provider, out, cap),
         None => 0,
     }
@@ -281,7 +308,7 @@ unsafe extern "C" fn import_interface(
     name: *const c_char,
 ) -> *mut Handle {
     let host = get::<HostObject>(host);
-    match host.inner.bus.import(&host.plugin, text(plugin), text(name)) {
+    match host.inner.context.bus.import(&host.plugin, text(plugin), text(name)) {
         Some(interface) => make(&host.plugin, interface),
         None => std::ptr::null_mut(),
     }
@@ -375,7 +402,7 @@ unsafe extern "C" fn event_has_subscribers(event: *mut Handle) -> i32 {
 
 unsafe extern "C" fn export_interface(host: *mut Handle, name: *const c_char) -> *mut Handle {
     let host = get::<HostObject>(host);
-    match host.inner.bus.export(&host.plugin, text(name)) {
+    match host.inner.context.bus.export(&host.plugin, text(name)) {
         Some(interface) => make(&host.plugin, interface),
         None => std::ptr::null_mut(),
     }
@@ -573,7 +600,7 @@ unsafe extern "C" fn publish(event: *mut Handle, data: *const u8, len: usize) {
 
 unsafe extern "C" fn get_device(host: *mut Handle, name: *const c_char) -> *mut Handle {
     let host = get::<HostObject>(host);
-    match host.inner.bus.device(&host.plugin, text(name)) {
+    match host.inner.context.bus.device(&host.plugin, text(name)) {
         Some(device) => make(&host.plugin, device),
         None => std::ptr::null_mut(),
     }
@@ -645,7 +672,7 @@ unsafe extern "C" fn add_loader(
         return E_INVALIDARG;
     };
     let (plugin, ctx) = (host.plugin.clone(), Ctx(ctx));
-    host.inner.loaders.lock().unwrap().push(Loader { plugin, callback, ctx });
+    host.inner.context.loaders.lock().unwrap().push(Loader { plugin, callback, ctx });
     S_OK
 }
 
@@ -711,14 +738,33 @@ pub mod test {
             let doc = Arc::new(TomlDoc::parse(config));
             let context = Box::leak(Box::new(Context::new(bus, doc.clone(), game_id)));
             let cfg_plugin = bus.add_plugin("config", "config").unwrap();
-            let cfg_host = unsafe { Host::from_raw(make_host(&cfg_plugin, context)) };
-            crate::config::init_from_doc(cfg_host, doc).unwrap();
+            let cfg_host = unsafe {
+                Host::from_raw(make_host(&cfg_plugin, context, vec!["config".into()], Vec::new()))
+            };
+            crate::config::init_from_doc(cfg_host, srs_plugin::ProvideHandle(1), None, doc)
+                .unwrap();
             Self { bus, context }
         }
 
         pub fn plugin(&self, name: &str) -> (Arc<Plugin>, Host) {
+            self.plugin_with(name, &[], &[])
+        }
+
+        pub fn plugin_with(
+            &self,
+            name: &str,
+            provides: &[&str],
+            imports: &[&str],
+        ) -> (Arc<Plugin>, Host) {
             let plugin = self.bus.add_plugin(name, name).unwrap();
-            let host = unsafe { Host::from_raw(make_host(&plugin, self.context)) };
+            let host = unsafe {
+                Host::from_raw(make_host(
+                    &plugin,
+                    self.context,
+                    provides.iter().map(|s| (*s).to_string()).collect(),
+                    imports.iter().map(|s| (*s).to_string()).collect(),
+                ))
+            };
             (plugin, host)
         }
     }
@@ -728,7 +774,7 @@ pub mod test {
 mod tests {
     use super::test::TestBus;
     use super::*;
-    use srs_plugin::{Flow as SdkFlow, HookOutcome as SdkOutcome};
+    use srs_plugin::{Flow as SdkFlow, HookOutcome as SdkOutcome, Import};
 
     #[test]
     fn plugins_offer_interfaces_to_each_other() {
@@ -789,12 +835,15 @@ mod tests {
     #[test]
     fn services_hooks_and_open_events_work_across_c_abi() {
         let t = TestBus::new("", "");
-        let (owner, owner_host) = t.plugin("shell");
-        let (p1, p1_host) = t.plugin("p1");
-        let (p2, p2_host) = t.plugin("p2");
+        let (owner, owner_host) = t.plugin_with("shell", &["demo"], &[]);
+        let (p1, p1_host) = t.plugin_with("p1", &["demo"], &["demo"]);
+        let (p2, p2_host) = t.plugin_with("p2", &[], &["demo"]);
 
-        let svc = owner_host.provide("demo").unwrap();
-        assert!(p1_host.provide("demo").is_err());
+        let svc = owner_host.open(srs_plugin::ProvideHandle(1)).unwrap();
+        // Undeclared token 2 fails, and duplicate provide by p1 fails.
+        assert!(owner_host.open(srs_plugin::ProvideHandle(2)).is_err());
+        assert!(p1_host.open(srs_plugin::ProvideHandle(1)).is_err());
+        assert!(owner_host.resolve(srs_plugin::ServiceHandle(1)).is_err());
         assert_eq!(p1_host.service_provider("demo").as_deref(), Some("shell"));
 
         let work = svc.hook("work").unwrap();
@@ -809,7 +858,7 @@ mod tests {
         })
         .unwrap();
 
-        let p1_svc = p1_host.service("demo").unwrap();
+        let p1_svc = p1_host.resolve(srs_plugin::ServiceHandle(1)).unwrap();
         p1_svc.event("broadcast").unwrap().publish(b"from-p1");
         owner.flush();
         assert_eq!(*seen.lock().unwrap(), vec![(p1_host.id(), b"from-p1".to_vec())]);
@@ -830,7 +879,7 @@ mod tests {
             })
             .unwrap();
         p2_host
-            .service("demo")
+            .resolve(srs_plugin::ServiceHandle(1))
             .unwrap()
             .on_hook("work", |h| {
                 let out: Vec<u8> = h.data().iter().map(|b| b * 2).collect();
@@ -913,8 +962,10 @@ mod tests {
     fn plugins_read_their_own_section() {
         let config = "[plugin.a]\nport = 'COM3'\nled = 1\n[plugin.a.sub]\nn = 5\n[plugin.b]\nx = 1";
         let t = TestBus::new("SDEZ", config);
-        let (_, host) = t.plugin("a");
-        let cfg = host.service_as::<srs_plugin::Config>().unwrap().plugin(host.name());
+        let (_, host) = t.plugin_with("a", &[], &["config"]);
+        let cfg = srs_plugin::Config::new(host.resolve(srs_plugin::ServiceHandle(1)).unwrap())
+            .unwrap()
+            .plugin(host.name());
         assert_eq!(host.name(), "a");
         assert_eq!(host.game_id(), "SDEZ");
         assert_eq!(host.version(), SRS_VERSION);
