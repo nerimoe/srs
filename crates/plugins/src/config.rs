@@ -125,11 +125,11 @@ pub fn init(host: Host, config_path: &Path, context: &'static Context) -> Result
     let game_id = doc.get_str("platform.game_id", "SDEZ");
     context.set_game_id(&game_id);
 
-    init_from_doc(host, context.bus, doc)
+    init_from_doc(host, doc)
 }
 
 /// Exposes `Service("config")` backed by an already-loaded `TomlDoc`.
-pub fn init_from_doc(host: Host, bus: &'static Bus, doc: Arc<TomlDoc>) -> Result<()> {
+pub fn init_from_doc(host: Host, doc: Arc<TomlDoc>) -> Result<()> {
     let svc = host.provide("config")?;
     svc.hook("get")?.attach(move |h| {
         let Ok(key) = std::str::from_utf8(h.data()) else {
@@ -147,19 +147,7 @@ pub fn init_from_doc(host: Host, bus: &'static Bus, doc: Arc<TomlDoc>) -> Result
     let default_hook = svc.hook("default")?;
     if let Ok(auto_record) = host.service("auto").and_then(|auto| auto.hook("record_default")) {
         default_hook.attach(move |h| {
-            let data = h.data();
-            if data.len() >= 3 {
-                let key_len = u16::from_le_bytes([data[0], data[1]]) as usize;
-                if let Some(key) = data.get(2..2 + key_len).and_then(|b| std::str::from_utf8(b).ok()) {
-                    if let Some(plugin_name) =
-                        key.strip_prefix("plugin.").and_then(|rest| rest.split('.').next())
-                    {
-                        if bus.is_external_plugin(plugin_name) {
-                            let _ = auto_record.run(data);
-                        }
-                    }
-                }
-            }
+            let _ = auto_record.run(h.data());
             Flow::Continue
         })?;
     }

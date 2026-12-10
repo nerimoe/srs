@@ -332,6 +332,7 @@ pub struct Config {
     get: Hook,
     default: Option<Hook>,
     prefix: String,
+    hidden: bool,
 }
 
 impl Import for Config {
@@ -342,6 +343,7 @@ impl Import for Config {
             get: interface.hook("get")?,
             default: interface.hook("default").ok(),
             prefix: String::new(),
+            hidden: false,
         })
     }
 }
@@ -349,12 +351,33 @@ impl Import for Config {
 impl Config {
     /// Scopes reads to `[plugin.<name>]`, e.g. `cfg.plugin(host.name())`.
     pub fn plugin(&self, name: &str) -> Self {
-        Self { get: self.get, default: self.default, prefix: format!("plugin.{name}.") }
+        Self {
+            get: self.get,
+            default: self.default,
+            prefix: format!("plugin.{name}."),
+            hidden: self.hidden,
+        }
     }
 
     /// Scopes reads to a nested table, e.g. `cfg.plugin(host.name()).section("keyboard")`.
     pub fn section(&self, name: &str) -> Self {
-        Self { get: self.get, default: self.default, prefix: format!("{}{name}.", self.prefix) }
+        Self {
+            get: self.get,
+            default: self.default,
+            prefix: format!("{}{name}.", self.prefix),
+            hidden: self.hidden,
+        }
+    }
+
+    /// Marks subsequent reads on this view as hidden: values are still read if present in config,
+    /// but missing keys are not reported to `auto` for automatic generation.
+    pub fn hidden(&self) -> Self {
+        Self {
+            get: self.get,
+            default: self.default,
+            prefix: self.prefix.clone(),
+            hidden: true,
+        }
     }
 
     fn query(&self, key: &str) -> Option<Vec<u8>> {
@@ -364,6 +387,9 @@ impl Config {
     }
 
     fn report_default(&self, key: &str, tag: u8, value: &[u8]) {
+        if self.hidden {
+            return;
+        }
         let Some(hook) = self.default else {
             return;
         };

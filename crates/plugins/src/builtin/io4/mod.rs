@@ -193,7 +193,7 @@ pub fn init(host: Host, device: Device) -> Result<()> {
         key if use_keyboard => key,
         _ => Key(0),
     };
-    let switch_cfg = io4_cfg.section("switch");
+    let switch_cfg = io4_cfg.section("switch").hidden();
     let mut force_active_low = [0u16; 2];
     let mut force_active_high = [0u16; 2];
     let mut switch_keys = Vec::new();

@@ -100,7 +100,7 @@ fn wire_buttons(
     for spec in specs {
         let switch = io4.switch(spec.group, spec.bit)?;
         export.alias_state(spec.name, switch.0)?;
-        let key = Key::load(host, &keyboard, spec.name, spec.default_key);
+        let key = Key::load(host, &keyboard.hidden(), spec.name, spec.default_key);
         if use_keyboard && key.0 != 0 {
             keys.push((key, switch));
         }

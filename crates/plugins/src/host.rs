@@ -712,7 +712,7 @@ pub mod test {
             let context = Box::leak(Box::new(Context::new(bus, doc.clone(), game_id)));
             let cfg_plugin = bus.add_plugin("config", "config").unwrap();
             let cfg_host = unsafe { Host::from_raw(make_host(&cfg_plugin, context)) };
-            crate::config::init_from_doc(cfg_host, bus, doc).unwrap();
+            crate::config::init_from_doc(cfg_host, doc).unwrap();
             Self { bus, context }
         }
 

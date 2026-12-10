@@ -28,11 +28,7 @@ struct GameProfile {
     game_id: &'static str,
     platform_id: &'static str,
     game_args: &'static str,
-    game_plugin: &'static str,
     led_ports: &'static [u32],
-    led_board: &'static str,
-    led_fw_ver: u32,
-    led_fw_sum: u32,
     nfc_port: u32,
     vfd_port: u32,
     game_delay_ms: u32,
@@ -44,11 +40,7 @@ const PROFILES: &[GameProfile] = &[
         game_id: "SDEZ",
         platform_id: "ACA1",
         game_args: "-screen-fullscreen 0 -popupwindow -screen-width 1080 -screen-height 960",
-        game_plugin: "maimai",
         led_ports: &[21, 23],
-        led_board: "15070-04",
-        led_fw_ver: 0x90,
-        led_fw_sum: 0xADF7,
         nfc_port: 1,
         vfd_port: 2,
         game_delay_ms: 5000,
@@ -58,11 +50,7 @@ const PROFILES: &[GameProfile] = &[
         game_id: "SDHD",
         platform_id: "ACA2",
         game_args: "",
-        game_plugin: "chunithm",
         led_ports: &[20, 21],
-        led_board: "15070-04",
-        led_fw_ver: 0x90,
-        led_fw_sum: 0xADF7,
         nfc_port: 1,
         vfd_port: 2,
         game_delay_ms: 5000,
@@ -72,11 +60,7 @@ const PROFILES: &[GameProfile] = &[
         game_id: "SDBT",
         platform_id: "ACA1",
         game_args: "",
-        game_plugin: "chunithm",
         led_ports: &[],
-        led_board: "15070-04",
-        led_fw_ver: 0x90,
-        led_fw_sum: 0xADF7,
         nfc_port: 1,
         vfd_port: 2,
         game_delay_ms: 5000,
@@ -86,11 +70,7 @@ const PROFILES: &[GameProfile] = &[
         game_id: "SDDT",
         platform_id: "ACA1",
         game_args: "",
-        game_plugin: "ongeki",
         led_ports: &[20, 21],
-        led_board: "15070-04",
-        led_fw_ver: 0x90,
-        led_fw_sum: 0xADF7,
         nfc_port: 1,
         vfd_port: 2,
         game_delay_ms: 5000,
@@ -549,42 +529,6 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
     out.push_str("[device.nusec]\nenable = true\n\n");
     out.push_str("[device.hwmon]\nenable = true\n\n");
 
-    out.push_str(
-        "[plugin.io4.keyboard]\nenable = true\ntest = \"F1\"\nservice = \"F2\"\ncoin = \"0x42\"\n\n",
-    );
-    out.push_str(&format!(
-        "[plugin.{}.keyboard]\nenable = true\n\n",
-        profile.game_plugin
-    ));
-
-    out.push_str("[plugin.nfc]\ngen = 3\nmobile_felica = false\nproxy_flag = 2\n");
-    if dir.join("DEVICE").join("authdata.bin").exists() {
-        out.push_str("authdata_path = 'DEVICE\\authdata.bin'\n");
-    }
-    out.push('\n');
-
-    out.push_str(
-        "[plugin.nfc.card_file]\nenable = true\nscan_key = \"Enter\"\naime_path = 'DEVICE\\aime.txt'\naime_gen = true\nfelica_path = 'DEVICE\\felica.txt'\n\n",
-    );
-
-    if !profile.led_ports.is_empty() {
-        out.push_str(&format!(
-            "[plugin.led15070]\nboard_number = \"{}\"\nfw_ver = 0x{:02X}\nfw_sum = 0x{:04X}\n\n",
-            profile.led_board, profile.led_fw_ver, profile.led_fw_sum
-        ));
-    }
-
-    if dir.join("DEVICE").join("ca.crt").exists() || dir.join("DEVICE").join("billing.pub").exists() {
-        out.push_str("[plugin.nusec]\n");
-        if dir.join("DEVICE").join("ca.crt").exists() {
-            out.push_str("billing_ca = 'DEVICE\\ca.crt'\n");
-        }
-        if dir.join("DEVICE").join("billing.pub").exists() {
-            out.push_str("billing_pub = 'DEVICE\\billing.pub'\n");
-        }
-        out.push_str("billing_type = 1\n\n");
-    }
-
     out.push_str(&format!(
         "[keychip]\nenable = true\nid = \"{}\"\nsubnet = \"{}\"\nregion = 1\nsystem_flag = 0x64\n\n",
         escape_basic(keychip_id),
@@ -740,7 +684,7 @@ mod tests {
         assert!(doc.get_str("launch.game", "").starts_with("Sinmai.exe"));
         assert!(!doc.get_bool("launch.game_hook", true));
         assert_eq!(doc.get_u32("launch.game_delay_ms", 0), 5000);
-        assert_eq!(doc.get_str("plugin.nusec.billing_ca", ""), r"DEVICE\ca.crt");
+        assert!(doc.get_bool("device.nusec.enable", false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -807,12 +751,12 @@ mod tests {
     }
 
     #[test]
-    fn auto_captures_only_external_plugin_defaults_and_writes_them_on_flush() {
+    fn auto_captures_visible_defaults_for_all_plugins_and_skips_hidden() {
         use crate::host::{make_host, Context};
         use bus::PluginOrder;
         use srs_plugin::Config;
 
-        let dir = temp_dir("ext-defaults");
+        let dir = temp_dir("all-defaults");
         let cfg_path = dir.join("srs.toml");
         std::fs::write(
             &cfg_path,
@@ -831,15 +775,16 @@ mod tests {
 
         let cfg_p = bus.add_plugin_ordered("config", "config", PluginOrder::builtin(0, 1)).unwrap();
         let cfg_host = unsafe { Host::from_raw(make_host(&cfg_p, context)) };
-        crate::config::init_from_doc(cfg_host, bus, doc).unwrap();
+        crate::config::init_from_doc(cfg_host, doc).unwrap();
 
-        // Built-in plugin reads a missing key -> must NOT be written into srs.toml.
+        // Built-in plugin: visible keys ARE written; `.hidden()` keys are NOT written.
         let bi_p = bus.add_plugin_ordered("io4", "io4", PluginOrder::builtin(1, 0)).unwrap();
         let bi_host = unsafe { Host::from_raw(make_host(&bi_p, context)) };
         let bi_cfg = bi_host.service_as::<Config>().unwrap().plugin(bi_host.name());
-        assert!(!bi_cfg.bool("secret_builtin_key", false));
+        assert!(bi_cfg.section("keyboard").bool("enable", true));
+        assert!(!bi_cfg.section("switch").hidden().bool("0.0.active_low", false));
 
-        // External plugin reads existing + missing keys -> only missing keys written with defaults.
+        // External plugin: visible keys written, existing preserved, `.hidden()` skipped.
         let ext_p =
             bus.add_plugin_ordered("ext_demo", "ext_demo.dll", PluginOrder::external(0, 0)).unwrap();
         let ext_host = unsafe { Host::from_raw(make_host(&ext_p, context)) };
@@ -848,17 +793,20 @@ mod tests {
         assert_eq!(ext_cfg.string("listen", "127.0.0.1:8765"), "127.0.0.1:8765");
         assert_eq!(ext_cfg.int("hold_ms", 1000), 1000);
         assert!(ext_cfg.section("adv").bool("fast", true));
+        assert!(!ext_cfg.hidden().bool("debug_dump", false));
 
         flush_defaults(bus);
 
         let updated = std::fs::read_to_string(&cfg_path).unwrap();
         assert_eq!(updated.matches("[plugin.ext_demo]").count(), 1);
         let after = TomlDoc::parse(&updated);
+        assert!(after.get_bool("plugin.io4.keyboard.enable", false));
+        assert!(after.get("plugin.io4.switch.0.0.active_low").is_none());
         assert_eq!(after.get_str("plugin.ext_demo.existing", ""), "keep");
         assert_eq!(after.get_str("plugin.ext_demo.listen", ""), "127.0.0.1:8765");
         assert_eq!(after.get_u32("plugin.ext_demo.hold_ms", 0), 1000);
         assert!(after.get_bool("plugin.ext_demo.adv.fast", false));
-        assert!(after.get("plugin.io4.secret_builtin_key").is_none());
+        assert!(after.get("plugin.ext_demo.debug_dump").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

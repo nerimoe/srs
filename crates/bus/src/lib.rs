@@ -117,15 +117,6 @@ impl Bus {
 
     // ---- Plugins ----
 
-    /// Returns true if a registered plugin with `name` is an external plugin.
-    pub fn is_external_plugin(&self, name: &str) -> bool {
-        self.plugins
-            .read()
-            .unwrap()
-            .iter()
-            .any(|p| p.name == name && p.order.external)
-    }
-
     /// `None` if the name is taken. Uses default external priority in load order.
     pub fn add_plugin(&self, name: &str, file: &str) -> Option<Arc<Plugin>> {
         self.add_plugin_inner(name, file, None)
