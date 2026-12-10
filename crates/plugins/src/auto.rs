@@ -3,8 +3,8 @@
 //! Runs ahead of `config` (`config` declares `optional = ["auto"]`) in the single flat startup
 //! topology. Completely self-managed:
 //! - If `srs.toml` does not exist and the directory looks like a supported SEGA arcade title, it
-//!   generates and writes a ready-to-run `srs.toml` (importing key settings from `segatools.ini`
-//!   if present).
+//!   generates and writes a ready-to-run `srs.toml` using native game files (`amdaemon`'s
+//!   `config_*.json` and game profile defaults).
 //! - If `srs.toml` already exists (and `[plugin.auto] enable` is not `false`), it checks whether
 //!   core sections (`[platform]`, `[launch]`, core `[plugin.emulate.*]`) are missing and non-destructively
 //!   appends only the missing sections without overwriting any user-edited keys.
@@ -358,7 +358,7 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
     let Some(found) = find_game_dir(dir) else {
         return AutoAction::NoOp;
     };
-    let patch = build_missing_core_sections(dir, &found, &doc);
+    let patch = build_missing_core_sections(&found, &doc);
     if patch.is_empty() {
         return AutoAction::NoOp;
     }
@@ -379,16 +379,18 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
     AutoAction::Completed
 }
 
-fn build_missing_core_sections(root_dir: &Path, found: &FoundGame, doc: &TomlDoc) -> String {
+fn build_missing_core_sections(found: &FoundGame, doc: &TomlDoc) -> String {
     let profile = found.profile;
     let mut patch = String::new();
-    let ini = read_segatools_ini(&found.game_dir, root_dir);
-    let (game_id, platform_id) = resolve_platform(&found.game_dir, profile, &ini);
+    let am = read_amdaemon_config(&found.game_dir);
+    let game_id = am.game_id.as_deref().unwrap_or(profile.game_id);
+    let platform_id = am.platform_id.as_deref().unwrap_or(profile.platform_id);
 
     if doc.get("platform.game_id").is_none() {
         patch.push_str(&format!(
             "[platform]\ngame_id = \"{}\"\nplatform_id = \"{}\"\n\n",
-            escape_basic(&game_id), escape_basic(&platform_id)
+            escape_basic(game_id),
+            escape_basic(platform_id)
         ));
     }
 
@@ -418,13 +420,15 @@ fn build_missing_core_sections(root_dir: &Path, found: &FoundGame, doc: &TomlDoc
     }
 
     if doc.get("plugin.emulate.io4.enable").is_none() {
-        patch.push_str("[plugin.emulate.io4]\nenable = true\n\n");
+        let io4_enable = am.io4_enable.unwrap_or(true);
+        patch.push_str(&format!("[plugin.emulate.io4]\nenable = {io4_enable}\n\n"));
     }
     if doc.get("plugin.emulate.nfc.enable").is_none() && doc.get("plugin.emulate.nfc.port").is_none() {
-        let high_baudrate = ini_bool(&ini, "aime", "highBaudrate").unwrap_or(true);
+        let nfc_enable = am.nfc_enable.unwrap_or(true);
+        let nfc_port = am.nfc_port.unwrap_or(profile.nfc_port);
+        let high_baudrate = am.nfc_high_baudrate.unwrap_or(true);
         patch.push_str(&format!(
-            "[plugin.emulate.nfc]\nenable = true\nport = {}\nhigh_baudrate = {}\n\n",
-            profile.nfc_port, high_baudrate
+            "[plugin.emulate.nfc]\nenable = {nfc_enable}\nport = {nfc_port}\nhigh_baudrate = {high_baudrate}\n\n"
         ));
     }
     if !profile.led_ports.is_empty()
@@ -438,21 +442,13 @@ fn build_missing_core_sections(root_dir: &Path, found: &FoundGame, doc: &TomlDoc
         ));
     }
     if doc.get("plugin.emulate.vfd.enable").is_none() && doc.get("plugin.emulate.vfd.port").is_none() {
+        let vfd_port = am.vfd_port.unwrap_or(profile.vfd_port);
         patch.push_str(&format!(
-            "[plugin.emulate.vfd]\nenable = true\nport = {}\n\n",
-            profile.vfd_port
+            "[plugin.emulate.vfd]\nenable = true\nport = {vfd_port}\n\n"
         ));
     }
     if doc.get("vfs.amfs").is_none() {
-        let amfs = ini_str(&ini, "vfs", "amfs").unwrap_or("amfs");
-        let option = ini_str(&ini, "vfs", "option").unwrap_or("option");
-        let appdata = ini_str(&ini, "vfs", "appdata").unwrap_or("appdata");
-        patch.push_str(&format!(
-            "[vfs]\nenable = true\namfs = \"{}\"\noption = \"{}\"\nappdata = \"{}\"\n\n",
-            escape_basic(amfs),
-            escape_basic(option),
-            escape_basic(appdata)
-        ));
+        patch.push_str("[vfs]\nenable = true\namfs = \"amfs\"\noption = \"option\"\nappdata = \"appdata\"\n\n");
     }
 
     patch
@@ -463,8 +459,9 @@ fn build_missing_core_sections(root_dir: &Path, found: &FoundGame, doc: &TomlDoc
 pub fn detect_and_generate(dir: &Path) -> Option<String> {
     let found = find_game_dir(dir)?;
     let profile = found.profile;
-    let ini = read_segatools_ini(&found.game_dir, dir);
-    let (game_id, platform_id) = resolve_platform(&found.game_dir, profile, &ini);
+    let am = read_amdaemon_config(&found.game_dir);
+    let game_id = am.game_id.as_deref().unwrap_or(profile.game_id);
+    let platform_id = am.platform_id.as_deref().unwrap_or(profile.platform_id);
     let has_amdaemon = exists_ci(&found.game_dir, "amdaemon.exe");
 
     let daemon_cmd = if has_amdaemon {
@@ -479,36 +476,22 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
         format!("{game_exe} {}", profile.game_args)
     };
 
-    let amfs = ini_str(&ini, "vfs", "amfs").unwrap_or("amfs");
-    let option = ini_str(&ini, "vfs", "option").unwrap_or("option");
-    let appdata = ini_str(&ini, "vfs", "appdata").unwrap_or("appdata");
-
-    let dns_default = ini_str(&ini, "dns", "default").unwrap_or("127.0.0.1");
-    let keychip_id = ini_str(&ini, "keychip", "id").unwrap_or("A69E-01A88888888");
-    let keychip_subnet = ini_str(&ini, "keychip", "subnet").unwrap_or("192.168.100.0");
-
-    let netenv_enable = ini_bool(&ini, "netenv", "enable").unwrap_or(true);
-    let addr_suffix = ini_u32(&ini, "netenv", "addrSuffix").unwrap_or(11);
-    let freeplay = ini_bool(&ini, "system", "freeplay").unwrap_or(false);
-    let dipsw1 = ini_bool(&ini, "system", "dipsw1").unwrap_or(true);
-    let high_baudrate = ini_bool(&ini, "aime", "highBaudrate").unwrap_or(true);
+    let io4_enable = am.io4_enable.unwrap_or(true);
+    let nfc_enable = am.nfc_enable.unwrap_or(true);
+    let nfc_port = am.nfc_port.unwrap_or(profile.nfc_port);
+    let high_baudrate = am.nfc_high_baudrate.unwrap_or(true);
+    let vfd_port = am.vfd_port.unwrap_or(profile.vfd_port);
 
     let mut out = String::with_capacity(2048);
-    if ini.is_empty() {
-        out.push_str(&format!(
-            "# Auto-generated by srs `auto` plugin for {} ({})\n\n",
-            game_id, profile.exe
-        ));
-    } else {
-        out.push_str(&format!(
-            "# Auto-generated by srs `auto` plugin for {} ({}, imported from segatools.ini)\n\n",
-            game_id, profile.exe
-        ));
-    }
+    out.push_str(&format!(
+        "# Auto-generated by srs `auto` plugin for {game_id} ({})\n\n",
+        profile.exe
+    ));
 
     out.push_str(&format!(
         "[platform]\ngame_id = \"{}\"\nplatform_id = \"{}\"\n\n",
-        escape_basic(&game_id), escape_basic(&platform_id)
+        escape_basic(game_id),
+        escape_basic(platform_id)
     ));
 
     out.push_str("[launch]\n");
@@ -523,10 +506,9 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
     }
     out.push('\n');
 
-    out.push_str("[plugin.emulate.io4]\nenable = true\n\n");
+    out.push_str(&format!("[plugin.emulate.io4]\nenable = {io4_enable}\n\n"));
     out.push_str(&format!(
-        "[plugin.emulate.nfc]\nenable = true\nport = {}\nhigh_baudrate = {}\n\n",
-        profile.nfc_port, high_baudrate
+        "[plugin.emulate.nfc]\nenable = {nfc_enable}\nport = {nfc_port}\nhigh_baudrate = {high_baudrate}\n\n"
     ));
 
     if !profile.led_ports.is_empty() {
@@ -538,35 +520,20 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
     }
 
     out.push_str(&format!(
-        "[plugin.emulate.vfd]\nenable = true\nport = {}\n\n",
-        profile.vfd_port
+        "[plugin.emulate.vfd]\nenable = true\nport = {vfd_port}\n\n"
     ));
     out.push_str("[plugin.emulate.nusec]\nenable = true\n\n");
     out.push_str("[plugin.emulate.hwmon]\nenable = true\n\n");
 
-    out.push_str(&format!(
-        "[keychip]\nenable = true\nid = \"{}\"\nsubnet = \"{}\"\nregion = 1\nsystem_flag = 0x64\n\n",
-        escape_basic(keychip_id),
-        escape_basic(keychip_subnet)
-    ));
-    out.push_str(&format!(
-        "[vfs]\nenable = true\namfs = \"{}\"\noption = \"{}\"\nappdata = \"{}\"\n\n",
-        escape_basic(amfs),
-        escape_basic(option),
-        escape_basic(appdata)
-    ));
-    out.push_str(&format!(
-        "[dns]\ndefault = \"{}\"\n\n",
-        escape_basic(dns_default)
-    ));
-    out.push_str(&format!(
-        "[netenv]\nenable = {}\naddr_suffix = {}\nrouter_suffix = 254\n\n",
-        netenv_enable, addr_suffix
-    ));
-    out.push_str(&format!(
-        "[system]\nenable = true\nfreeplay = {}\ndipsw1 = {}\n\n",
-        freeplay, dipsw1
-    ));
+    out.push_str(
+        "[keychip]\nenable = true\nid = \"A69E-01A88888888\"\nsubnet = \"192.168.100.0\"\nregion = 1\nsystem_flag = 0x64\n\n",
+    );
+    out.push_str(
+        "[vfs]\nenable = true\namfs = \"amfs\"\noption = \"option\"\nappdata = \"appdata\"\n\n",
+    );
+    out.push_str("[dns]\ndefault = \"127.0.0.1\"\n\n");
+    out.push_str("[netenv]\nenable = true\naddr_suffix = 11\nrouter_suffix = 254\n\n");
+    out.push_str("[system]\nenable = true\nfreeplay = false\ndipsw1 = true\n\n");
     out.push_str("[clock]\ntimezone = true\ntimewarp = false\nwriteable = false\n");
 
     Some(out)
@@ -658,90 +625,181 @@ fn extract_json_str(content: &str, keys: &[&str]) -> Option<String> {
     None
 }
 
-fn resolve_platform(
-    game_dir: &Path,
-    profile: &GameProfile,
-    ini: &BTreeMap<String, String>,
-) -> (String, String) {
-    let mut game_id = ini_str(ini, "platform", "gameId")
-        .filter(|s| is_four_char_id(s))
-        .map(|s| s.to_ascii_uppercase());
-    let mut platform_id = ini_str(ini, "platform", "platformId")
-        .filter(|s| is_four_char_id(s))
-        .map(|s| s.to_ascii_uppercase());
+#[derive(Default)]
+struct AmdaemonConfig {
+    game_id: Option<String>,
+    platform_id: Option<String>,
+    io4_enable: Option<bool>,
+    nfc_enable: Option<bool>,
+    nfc_port: Option<u32>,
+    nfc_high_baudrate: Option<bool>,
+    vfd_port: Option<u32>,
+}
 
-    if game_id.is_none() || platform_id.is_none() {
-        for candidate in AMDAEMON_CONFIGS {
-            if let Ok(content) = std::fs::read_to_string(game_dir.join(candidate)) {
-                if game_id.is_none() {
-                    game_id = extract_json_str(&content, &["game_id", "gameId"]);
+fn read_amdaemon_config(game_dir: &Path) -> AmdaemonConfig {
+    let mut cfg = AmdaemonConfig::default();
+    for candidate in AMDAEMON_CONFIGS {
+        let Ok(content) = std::fs::read_to_string(game_dir.join(candidate)) else {
+            continue;
+        };
+        if let Some(v) = extract_json_str(&content, &["game_id", "gameId"]) {
+            cfg.game_id = Some(v);
+        }
+        if let Some(v) = extract_json_str(&content, &["platform_id", "platformId"]) {
+            cfg.platform_id = Some(v);
+        }
+        if let Some(usb_io) = extract_json_object(&content, "usb_io") {
+            if let Some(v) = extract_json_bool(usb_io, "enable") {
+                cfg.io4_enable = Some(v);
+            }
+        }
+        if let Some(aime) = extract_json_object(&content, "aime") {
+            if let Some(v) = extract_json_bool(aime, "enable") {
+                cfg.nfc_enable = Some(v);
+            }
+            if let Some(v) = extract_json_bool(aime, "high_baudrate") {
+                cfg.nfc_high_baudrate = Some(v);
+            }
+            if let Some(port) = extract_json_array(aime, "unit")
+                .and_then(|arr| arr.get(1..))
+                .and_then(|inner| extract_delimited(inner, b'{', b'}'))
+                .and_then(|u0| extract_json_u32(u0, "port"))
+            {
+                cfg.nfc_port = Some(port);
+            }
+        }
+        if let Some(emoney) = extract_json_object(&content, "emoney") {
+            if let Some(v) = extract_json_u32(emoney, "display_port") {
+                cfg.vfd_port = Some(v);
+            }
+        }
+    }
+    cfg
+}
+
+fn extract_delimited(s: &str, open: u8, close: u8) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut start = None;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            c if c == open => {
+                if depth == 0 {
+                    start = Some(i);
                 }
-                if platform_id.is_none() {
-                    platform_id = extract_json_str(&content, &["platform_id", "platformId"]);
+                depth += 1;
+            }
+            c if c == close && depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[start?..=i]);
                 }
-                if game_id.is_some() && platform_id.is_some() {
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_json_value<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let trimmed = obj.trim_start();
+    let inner = trimmed.strip_prefix('{').unwrap_or(trimmed);
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                if depth == 0 {
                     break;
                 }
+                depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                let str_start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let str_end = i;
+                i += 1;
+                if depth == 0 && inner.get(str_start..str_end) == Some(key) {
+                    let rest = inner.get(i..)?.trim_start();
+                    if let Some(after_colon) = rest.strip_prefix(':') {
+                        return Some(after_colon.trim_start());
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn extract_json_object<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let val = find_json_value(json, key)?;
+    if !val.starts_with('{') {
+        return None;
+    }
+    extract_delimited(val, b'{', b'}')
+}
+
+fn extract_json_array<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let val = find_json_value(json, key)?;
+    if !val.starts_with('[') {
+        return None;
+    }
+    extract_delimited(val, b'[', b']')
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let val = find_json_value(json, key)?;
+    for (lit, b) in [("true", true), ("false", false)] {
+        if let Some(rest) = val.strip_prefix(lit) {
+            if !rest.as_bytes().first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                return Some(b);
             }
         }
     }
-
-    (
-        game_id.unwrap_or_else(|| profile.game_id.to_string()),
-        platform_id.unwrap_or_else(|| profile.platform_id.to_string()),
-    )
+    None
 }
 
-fn read_segatools_ini(game_dir: &Path, root_dir: &Path) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    let content = std::fs::read_to_string(game_dir.join("segatools.ini"))
-        .or_else(|_| std::fs::read_to_string(root_dir.join("segatools.ini")));
-    let Ok(content) = content else {
-        return map;
-    };
-    let mut section = String::new();
-    for raw in content.lines() {
-        let line = raw.split(';').next().unwrap_or("").trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = format!("{}.{}", section, k.trim().to_ascii_lowercase());
-            let val = v.trim();
-            if !val.is_empty() {
-                map.insert(key, val.to_string());
-            }
-        }
+fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
+    let val = find_json_value(json, key)?;
+    let digits_len = val.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
     }
-    map
+    val[..digits_len].parse().ok()
 }
-
-fn ini_str<'a>(ini: &'a BTreeMap<String, String>, sec: &str, key: &str) -> Option<&'a str> {
-    ini.get(&format!("{}.{}", sec.to_ascii_lowercase(), key.to_ascii_lowercase()))
-        .map(String::as_str)
-}
-
-fn ini_bool(ini: &BTreeMap<String, String>, sec: &str, key: &str) -> Option<bool> {
-    match ini_str(ini, sec, key)?.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" => Some(true),
-        "0" | "false" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-fn ini_u32(ini: &BTreeMap<String, String>, sec: &str, key: &str) -> Option<u32> {
-    let s = ini_str(ini, sec, key)?;
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok()
-    } else {
-        s.parse().ok()
-    }
-}
-
 fn escape_basic(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -767,39 +825,47 @@ mod tests {
     }
 
     #[test]
-    fn detects_maimai_and_imports_segatools_ini() {
+    fn detects_mai2_and_reads_amdaemon_json() {
         let dir = temp_dir("sdez");
-        std::fs::write(dir.join("Sinmai.exe"), b"").unwrap();
-        std::fs::write(dir.join("amdaemon.exe"), b"").unwrap();
-        std::fs::write(dir.join("config_common.json"), b"{}").unwrap();
-        std::fs::write(dir.join("config_server.json"), b"{}").unwrap();
-        std::fs::create_dir_all(dir.join("DEVICE")).unwrap();
-        std::fs::write(dir.join("DEVICE").join("ca.crt"), b"").unwrap();
+        let pkg = dir.join("Package");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("Sinmai.exe"), b"").unwrap();
+        std::fs::write(pkg.join("amdaemon.exe"), b"").unwrap();
         std::fs::write(
-            dir.join("segatools.ini"),
-            "[dns]\ndefault=play.example.test\n[keychip]\nid=A113-07238181337\n[system]\nfreeplay=1\n",
+            pkg.join("config_common.json"),
+            r#"{
+                "usb_io": { "enable": false },
+                "aime": {
+                    "enable": true,
+                    "unit": [ { "port": 3, "id": 1 } ],
+                    "high_baudrate": false
+                },
+                "emoney": { "enable": false, "display_port": 7 }
+            }"#,
         )
         .unwrap();
+        std::fs::write(pkg.join("config_server.json"), b"{}").unwrap();
 
-        let toml = detect_and_generate(&dir).expect("should detect SDEZ");
+        let toml = detect_and_generate(&dir).expect("should detect Package/Sinmai.exe");
         let doc = TomlDoc::parse(&toml);
         assert_eq!(doc.get_str("platform.game_id", ""), "SDEZ");
         assert_eq!(doc.get_str("platform.platform_id", ""), "ACA1");
-        assert_eq!(doc.get_str("dns.default", ""), "play.example.test");
-        assert_eq!(doc.get_str("keychip.id", ""), "A113-07238181337");
-        assert!(doc.get_bool("system.freeplay", false));
+        assert!(!doc.get_bool("plugin.emulate.io4.enable", true));
+        assert!(doc.get_bool("plugin.emulate.nfc.enable", false));
+        assert_eq!(doc.get_u32("plugin.emulate.nfc.port", 0), 3);
+        assert!(!doc.get_bool("plugin.emulate.nfc.high_baudrate", true));
+        assert_eq!(doc.get_u32("plugin.emulate.vfd.port", 0), 7);
         assert_eq!(
             doc.get_str("launch.daemon", ""),
-            "amdaemon.exe -f -c config_common.json config_server.json"
+            r"Package\amdaemon.exe -f -c Package\config_common.json Package\config_server.json"
         );
-        assert!(doc.get_str("launch.game", "").starts_with("Sinmai.exe"));
+        assert!(doc.get_str("launch.game", "").starts_with(r"Package\Sinmai.exe"));
         assert!(!doc.get_bool("launch.game_hook", true));
         assert_eq!(doc.get_u32("launch.game_delay_ms", 0), 5000);
         assert!(doc.get_bool("plugin.emulate.nusec.enable", false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
     #[test]
     fn detects_subdir_extra_json_configs_and_json_platform_ids() {
         let dir = temp_dir("bin-chusan");
