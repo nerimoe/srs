@@ -358,7 +358,7 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
     let Some(found) = find_game_dir(dir) else {
         return AutoAction::NoOp;
     };
-    let patch = build_missing_core_sections(&found, &doc);
+    let patch = build_missing_core_sections(dir, &found, &doc);
     if patch.is_empty() {
         return AutoAction::NoOp;
     }
@@ -379,18 +379,17 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
     AutoAction::Completed
 }
 
-fn build_missing_core_sections(found: &FoundGame, doc: &TomlDoc) -> String {
+fn build_missing_core_sections(root_dir: &Path, found: &FoundGame, doc: &TomlDoc) -> String {
     let profile = found.profile;
     let mut patch = String::new();
     let am = read_amdaemon_config(&found.game_dir);
-    let game_id = am.game_id.as_deref().unwrap_or(profile.game_id);
-    let platform_id = am.platform_id.as_deref().unwrap_or(profile.platform_id);
+    let (game_id, platform_id) = resolve_platform_ids(root_dir, found, &am);
 
     if doc.get("platform.game_id").is_none() {
         patch.push_str(&format!(
             "[platform]\ngame_id = \"{}\"\nplatform_id = \"{}\"\n\n",
-            escape_basic(game_id),
-            escape_basic(platform_id)
+            escape_basic(&game_id),
+            escape_basic(&platform_id)
         ));
     }
 
@@ -460,8 +459,7 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
     let found = find_game_dir(dir)?;
     let profile = found.profile;
     let am = read_amdaemon_config(&found.game_dir);
-    let game_id = am.game_id.as_deref().unwrap_or(profile.game_id);
-    let platform_id = am.platform_id.as_deref().unwrap_or(profile.platform_id);
+    let (game_id, platform_id) = resolve_platform_ids(dir, &found, &am);
     let has_amdaemon = exists_ci(&found.game_dir, "amdaemon.exe");
 
     let daemon_cmd = if has_amdaemon {
@@ -490,8 +488,8 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
 
     out.push_str(&format!(
         "[platform]\ngame_id = \"{}\"\nplatform_id = \"{}\"\n\n",
-        escape_basic(game_id),
-        escape_basic(platform_id)
+        escape_basic(&game_id),
+        escape_basic(&platform_id)
     ));
 
     out.push_str("[launch]\n");
@@ -623,6 +621,37 @@ fn extract_json_str(content: &str, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+fn resolve_platform_ids(
+    root_dir: &Path,
+    found: &FoundGame,
+    am: &AmdaemonConfig,
+) -> (String, String) {
+    let profile = found.profile;
+    let icf = crate::icf::read_icf_from_dirs(&found.game_dir, root_dir);
+
+    let game_id = icf
+        .as_ref()
+        .map(|h| h.game_id.clone())
+        .or_else(|| am.game_id.clone())
+        .unwrap_or_else(|| profile.game_id.to_string());
+
+    let platform_id = if let Some(hdr) = icf.as_ref().filter(|h| (1..=9).contains(&h.platform_gen)) {
+        format!("{}{}", hdr.platform_prefix, hdr.platform_gen)
+    } else if let Some(pid) = am.platform_id.as_ref() {
+        pid.clone()
+    } else if let Some(hdr) = icf.as_ref() {
+        if profile.platform_id.starts_with(&hdr.platform_prefix) {
+            profile.platform_id.to_string()
+        } else {
+            format!("{}0", hdr.platform_prefix)
+        }
+    } else {
+        profile.platform_id.to_string()
+    };
+
+    (game_id, platform_id)
 }
 
 #[derive(Default)]
@@ -845,10 +874,16 @@ mod tests {
         )
         .unwrap();
         std::fs::write(pkg.join("config_server.json"), b"{}").unwrap();
+        std::fs::create_dir_all(pkg.join("amfs")).unwrap();
+        std::fs::write(
+            pkg.join("amfs").join("ICF1"),
+            crate::icf::tests::make_test_icf(b"SDGA", b"ACA", 0),
+        )
+        .unwrap();
 
         let toml = detect_and_generate(&dir).expect("should detect Package/Sinmai.exe");
         let doc = TomlDoc::parse(&toml);
-        assert_eq!(doc.get_str("platform.game_id", ""), "SDEZ");
+        assert_eq!(doc.get_str("platform.game_id", ""), "SDGA");
         assert_eq!(doc.get_str("platform.platform_id", ""), "ACA1");
         assert!(!doc.get_bool("plugin.emulate.io4.enable", true));
         assert!(doc.get_bool("plugin.emulate.nfc.enable", false));

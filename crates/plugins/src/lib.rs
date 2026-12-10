@@ -8,6 +8,7 @@ pub mod config;
 mod exports;
 mod games;
 mod host;
+mod icf;
 pub mod launch;
 mod legacy;
 mod loader;
