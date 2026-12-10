@@ -191,7 +191,7 @@ pub fn init(
 
 #[cfg(test)]
 mod tests {
-    use devices::led15070::{request, Board};
+    use crate::emulate::led15070::{request, Board};
 
     use super::*;
     use crate::builtin::test::Rig;
@@ -210,7 +210,7 @@ mod tests {
     fn updates_name_the_board_and_start_fades_from_the_old_color() {
         let rig = Rig::new("", "SDEZ", |bus| {
             [0, 1].map(|i| {
-                Board::new(bus.add_device("led15070", Some(i), devices::led15070::COMMANDS))
+                Board::new(bus.add_device("led15070", Some(i), crate::emulate::led15070::COMMANDS))
             })
         });
         let log = rig.record("led15070", &["led15070.fet.updated", "led15070.gs.updated"]);

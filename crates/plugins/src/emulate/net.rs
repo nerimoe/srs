@@ -1,24 +1,30 @@
 //! Network control-plane device: routes DNS resolution and virtual LAN configuration to plugins
 //! in `srs.exe` over the standard bus/IPC channel.
 
+#[cfg(test)]
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 
-use windows_sys::core::HRESULT;
 
-use bus::{Command, CommandNames, Endpoint};
-use winhook::dns::{dns_hook_set_resolver, DnsDecision};
+use bus::CommandNames;
+#[cfg(test)]
+use bus::{Command, Endpoint};
+#[cfg(test)]
+use winhook::dns::DnsDecision;
 
 pub const OP_DNS_RESOLVE: u32 = 0x01;
 pub const OP_GET_NETENV: u32 = 0x02;
 
 /// Reply status codes for `OP_DNS_RESOLVE`.
+#[cfg(test)]
 pub const STATUS_OK: u32 = 0;
+#[cfg(test)]
 pub const STATUS_PASSTHROUGH: u32 = 1;
+#[cfg(test)]
 pub const STATUS_FALLBACK: u32 = 2;
 
 /// Wire size of `OP_GET_NETENV` reply:
 /// `local_ip(4) + router_ip(4) + subnet(4) + has_broadcast(1) + broadcast(4) + mac(6)`.
+#[cfg(test)]
 pub const NETENV_LEN: usize = 23;
 
 pub const COMMANDS: CommandNames = &[
@@ -27,6 +33,7 @@ pub const COMMANDS: CommandNames = &[
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub struct NetenvOverride {
     pub local_ip: Ipv4Addr,
     pub router_ip: Ipv4Addr,
@@ -35,6 +42,7 @@ pub struct NetenvOverride {
     pub mac: [u8; 6],
 }
 
+#[cfg(test)]
 impl NetenvOverride {
     pub fn decode(data: &[u8]) -> Option<Self> {
         if data.len() != NETENV_LEN {
@@ -55,6 +63,7 @@ impl NetenvOverride {
 }
 
 /// Dispatches a single DNS resolution query through `endpoint`.
+#[cfg(test)]
 pub fn resolve(endpoint: &dyn Endpoint, host: &str) -> DnsDecision {
     let mut cmd = Command::new(host.as_bytes(), 256);
     if !endpoint.dispatch(OP_DNS_RESOLVE, &mut cmd) {
@@ -77,6 +86,7 @@ pub fn resolve(endpoint: &dyn Endpoint, host: &str) -> DnsDecision {
 }
 
 /// Queries optional virtual LAN overrides from `endpoint`.
+#[cfg(test)]
 pub fn query_netenv(endpoint: &dyn Endpoint) -> Option<NetenvOverride> {
     let mut cmd = Command::new(&[], NETENV_LEN);
     if !endpoint.dispatch(OP_GET_NETENV, &mut cmd) || cmd.status != STATUS_OK {
@@ -85,16 +95,10 @@ pub fn query_netenv(endpoint: &dyn Endpoint) -> Option<NetenvOverride> {
     NetenvOverride::decode(&cmd.out)
 }
 
-/// Installs the dynamic DNS resolver backed by `endpoint` and returns any virtual LAN override.
-pub fn init(endpoint: Arc<dyn Endpoint>) -> Result<Option<NetenvOverride>, HRESULT> {
-    let netenv = query_netenv(endpoint.as_ref());
-    dns_hook_set_resolver(move |host| resolve(endpoint.as_ref(), host));
-    Ok(netenv)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn net_device_decodes_dns_decisions_and_netenv_override() {

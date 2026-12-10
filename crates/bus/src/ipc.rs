@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use winhook::dprintf;
 
 use crate::command::Command;
-use crate::device::{Device, Endpoint, RawDevice};
+use crate::device::{Device, Endpoint, RawDevice, Transport};
 use crate::Bus;
 
 /// Buffer size for the stack fast path. Larger messages fall back to the heap via `ERROR_MORE_DATA`.
@@ -63,14 +63,13 @@ const FLAG_REPLY: u8 = 1 << 1;
 
 // Flags in `OP_HELLO` device entries.
 pub const DEV_FLAG_CLAIMED: u8 = 1 << 0;
-pub const DEV_FLAG_EXTRA_PORT: u8 = 1 << 1;
 
 /// Info about a device registered on `srs.exe`, learned during the initial handshake.
 #[derive(Debug, Clone)]
 pub struct DeviceSummary {
     pub id: String,
     pub claimed: bool,
-    pub extra_port: bool,
+    pub transport: Transport,
 }
 
 /// Callback invoked when a hook reports the config keys it read.
@@ -494,13 +493,32 @@ fn encode_hello(bus: &Bus) -> Vec<u8> {
         if dev.claimed {
             flags |= DEV_FLAG_CLAIMED;
         }
-        if dev.extra_port {
-            flags |= DEV_FLAG_EXTRA_PORT;
-        }
         let bytes = dev.id.as_bytes();
         out.push(flags);
         out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(bytes);
+        match &dev.transport {
+            Transport::Virtual => out.push(0),
+            Transport::Serial { port, baud_rate, throttle_async_read } => {
+                out.push(1);
+                out.extend_from_slice(&port.to_le_bytes());
+                out.extend_from_slice(&baud_rate.to_le_bytes());
+                out.push(u8::from(*throttle_async_read));
+            }
+            Transport::Hid { path } => {
+                out.push(2);
+                let pb = path.as_bytes();
+                out.extend_from_slice(&(pb.len() as u16).to_le_bytes());
+                out.extend_from_slice(pb);
+            }
+            Transport::Ioctl { path } => {
+                out.push(3);
+                let pb = path.as_bytes();
+                out.extend_from_slice(&(pb.len() as u16).to_le_bytes());
+                out.extend_from_slice(pb);
+            }
+            Transport::Net => out.push(4),
+        }
     }
     out
 }
@@ -733,12 +751,32 @@ fn decode_hello(mut data: &[u8]) -> Option<Vec<DeviceSummary>> {
         let flags = *data.first()?;
         let len = le_u16(data, 1)? as usize;
         let id = std::str::from_utf8(data.get(3..3 + len)?).ok()?.to_string();
+        data = data.get(3 + len..)?;
+        let kind = *data.first()?;
+        data = &data[1..];
+        let transport = match kind {
+            0 => Transport::Virtual,
+            1 => {
+                let port = le_u32(data, 0)?;
+                let baud_rate = le_u32(data, 4)?;
+                let throttle_async_read = *data.get(8)? != 0;
+                data = &data[9..];
+                Transport::Serial { port, baud_rate, throttle_async_read }
+            }
+            2 | 3 => {
+                let plen = le_u16(data, 0)? as usize;
+                let path = std::str::from_utf8(data.get(2..2 + plen)?).ok()?.to_string();
+                data = &data[2 + plen..];
+                if kind == 2 { Transport::Hid { path } } else { Transport::Ioctl { path } }
+            }
+            4 => Transport::Net,
+            _ => return None,
+        };
         devices.push(DeviceSummary {
             id,
             claimed: flags & DEV_FLAG_CLAIMED != 0,
-            extra_port: flags & DEV_FLAG_EXTRA_PORT != 0,
+            transport,
         });
-        data = &data[3 + len..];
     }
     Some(devices)
 }

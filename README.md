@@ -36,7 +36,6 @@ crates/
 ├── winhook/      # Generic Win32 hooking, virtual COM ports, TOML parser
 ├── platform/     # The cabinet's system: registry, file system, network, clock, ...
 ├── bus/          # Connects devices and plugins across processes (IPC)
-├── devices/      # Cabinet hardware protocol codecs (used by the built-in `emulate` plugin)
 ├── plugins/      # Plugin loader and built-in plugins (`auto`, `config`, `emulate`, `io4`, `nfc`, `net`, `legacy`, ...)
 └── srs-plugin/   # Rust SDK for writing plugins (ABI v4)
 examples/              # Example plugins

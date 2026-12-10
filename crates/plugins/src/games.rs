@@ -263,7 +263,7 @@ mod tests {
         [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
     }
 
-    fn setup(game_id: &str, game_plugin: &GamePlugin, extra: &str) -> (TestBus, devices::io4::Board) {
+    fn setup(game_id: &str, game_plugin: &GamePlugin, extra: &str) -> (TestBus, crate::emulate::io4::Board) {
         use srs_plugin::{Import, ServiceHandle};
 
         let config = format!(
@@ -272,7 +272,7 @@ mod tests {
             game_plugin.name
         );
         let t = TestBus::new(game_id, &config);
-        let board = devices::io4::Board::new(t.bus.add_device("io4", None, devices::io4::COMMANDS));
+        let board = crate::emulate::io4::Board::new(t.bus.add_device("io4", None, crate::emulate::io4::COMMANDS));
         crate::builtin::test::init_io4_for_test(&t);
         let (_, game_host) = t.plugin_with(game_plugin.name, &[game_plugin.name], &["config", "io4"]);
         let cfg = Config::new(game_host.resolve(ServiceHandle(1)).unwrap()).unwrap();

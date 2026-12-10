@@ -8,4 +8,3 @@ windows-sys.workspace = true
 winhook.workspace = true
 bus.workspace = true
 srs-plugin.workspace = true
-devices.workspace = true

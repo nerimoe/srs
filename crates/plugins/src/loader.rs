@@ -543,7 +543,7 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
             let _svc = svc.open(&host)?;
             let doc = context.doc();
             let owner = bus.find_plugin("emulate").expect("emulate plugin registered");
-            devices::register(&doc, bus, &owner);
+            crate::emulate::register(&doc, bus, &owner);
             Ok(())
         });
     }));

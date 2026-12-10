@@ -1,14 +1,12 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
 use bus::{Command, CommandNames, Endpoint, RawDevice};
 use winhook::dprintf;
-use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp};
 
-use crate::device::SerialDevice;
 
 const OP_WRITE_STATIC: u8 = 0x00;
 const OP_CLEAR_SCREEN: u8 = 0x0C;
@@ -149,24 +147,6 @@ impl RawDevice for Display {
         }
         Ok(n)
     }
-}
-
-static VFD: OnceLock<SerialDevice> = OnceLock::new();
-
-pub fn init(port_no: u32, device: Arc<dyn Endpoint>) -> HRESULT {
-    match SerialDevice::new(port_no, 115200, device) {
-        Ok(serial) => _ = VFD.set(serial),
-        Err(hr) => return hr,
-    }
-    dprintf!("VFD: enabled on COM{port_no}\n");
-    iohook_push_handler(handle_irp)
-}
-
-fn handle_irp(irp: &mut Irp) -> HRESULT {
-    let Some(serial) = VFD.get().filter(|serial| serial.matches(irp)) else {
-        return iohook_invoke_next(irp);
-    };
-    serial.handle_irp(irp)
 }
 
 #[cfg(test)]

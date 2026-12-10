@@ -451,12 +451,12 @@ mod tests {
     use super::*;
     use crate::builtin::test::Rig;
 
-    type NfcRig = Rig<devices::nfc::Reader>;
+    type NfcRig = Rig<crate::emulate::nfc::Reader>;
 
     fn rig() -> (NfcRig, Nfc) {
         let config = "[plugin.nfc.card_file]\nenable = false";
         let rig = Rig::new(config, "SDEZ", |bus| {
-            devices::nfc::Reader::new(bus.add_device("nfc", None, devices::nfc::COMMANDS))
+            crate::emulate::nfc::Reader::new(bus.add_device("nfc", None, crate::emulate::nfc::COMMANDS))
         });
         let nfc = rig.service_as::<Nfc>();
         (rig, nfc)

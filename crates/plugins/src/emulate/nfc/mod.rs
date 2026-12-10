@@ -1,16 +1,14 @@
 mod sg;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
 use bus::{Command, CommandNames, Endpoint, RawDevice};
 use winhook::dprintf;
-use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp};
 
-use crate::device::SerialDevice;
 
 // The reader is two units on one bus. Opcodes are `address << 8 | command`.
 const ADDR_NFC: u8 = 0x00;
@@ -24,13 +22,7 @@ const MAX_REPLY: usize = 249;
 
 /// SEGA `eResponceCode` values (from AiMeNFCRW.h).
 pub const STATUS_OK: u8 = 0;
-pub const STATUS_CARD_ERROR: u8 = 1;
-pub const STATUS_NO_ACCEPT: u8 = 2;
 pub const STATUS_INVALID_COMMAND: u8 = 3;
-pub const STATUS_INVALID_DATA: u8 = 4;
-pub const STATUS_SEND_FIN: u8 = 8;
-pub const STATUS_NEW_READER: u8 = 0x10;
-pub const STATUS_NEW_READER3: u8 = 0x20;
 
 /// SEGA `eNFCCommandList` (AiMeNFCRW.h). Opcodes are `address << 8 | command`.
 pub const COMMANDS: CommandNames = &[
@@ -144,21 +136,3 @@ impl RawDevice for Reader {
     }
 }
 
-static READER: OnceLock<SerialDevice> = OnceLock::new();
-
-pub fn init(port_no: u32, high_baudrate: bool, device: Arc<dyn Endpoint>) -> HRESULT {
-    let baud_rate = if high_baudrate { 115200 } else { 38400 };
-    match SerialDevice::new(port_no, baud_rate, device) {
-        Ok(serial) => _ = READER.set(serial),
-        Err(hr) => return hr,
-    }
-    dprintf!("NFC: enabled on COM{port_no}\n");
-    iohook_push_handler(handle_irp)
-}
-
-fn handle_irp(irp: &mut Irp) -> HRESULT {
-    match READER.get() {
-        Some(serial) if serial.matches(irp) => serial.handle_irp(irp),
-        _ => iohook_invoke_next(irp),
-    }
-}

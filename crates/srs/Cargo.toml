@@ -17,7 +17,6 @@ crate-type = ["cdylib"]
 windows-sys.workspace = true
 winhook.workspace = true
 bus.workspace = true
-devices.workspace = true
 plugins.workspace = true
 
 [dev-dependencies]

@@ -308,10 +308,10 @@ mod tests {
     use super::*;
     use crate::builtin::test::Rig;
 
-    fn rig(game_id: &str, config: &str) -> (Rig<devices::io4::Board>, Io4) {
+    fn rig(game_id: &str, config: &str) -> (Rig<crate::emulate::io4::Board>, Io4) {
         let config = format!("[plugin.io4.keyboard]\nenable = false\n{config}");
         let rig = Rig::new(&config, game_id, |bus| {
-            devices::io4::Board::new(bus.add_device("io4", None, devices::io4::COMMANDS))
+            crate::emulate::io4::Board::new(bus.add_device("io4", None, crate::emulate::io4::COMMANDS))
         });
         let io4 = rig.service_as();
         (rig, io4)

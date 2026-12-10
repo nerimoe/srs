@@ -5,6 +5,7 @@
 pub mod auto;
 mod builtin;
 pub mod config;
+mod emulate;
 mod exports;
 mod games;
 mod host;

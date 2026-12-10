@@ -154,7 +154,7 @@ pub fn init(
 mod tests {
     use std::net::Ipv4Addr;
 
-    use devices::net::{query_netenv, resolve, COMMANDS};
+    use crate::emulate::net::{query_netenv, resolve, COMMANDS};
     use srs_plugin::Flow;
     use winhook::dns::DnsDecision;
 

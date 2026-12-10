@@ -114,21 +114,45 @@ impl Kind {
     }
 }
 
+/// Raw OS transport that exposes a device to the game process.
+///
+/// The hook DLL only knows how to proxy these generic transports over IPC; it has no knowledge
+/// of device-specific protocols (which live in the `emulate` plugin).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// Bus-only device (no Win32 hook in the game process).
+    Virtual,
+    /// Virtual COM port (`COM<port>`).
+    Serial {
+        port: u32,
+        baud_rate: u32,
+        throttle_async_read: bool,
+    },
+    /// Virtual HID device registered via SetupAPI under `HID_GUID`.
+    Hid { path: String },
+    /// Virtual Win32 IOCTL driver path (e.g. `\??\FddDriver`, `\\.\sghwmonitor`).
+    Ioctl { path: String },
+    /// Network control plane (DNS resolver hook + optional netenv override).
+    Net,
+}
+
 /// An emulated device, as its command parser sees it.
 pub struct Device {
     /// `nfc`, or `led15070.0` if there can be several.
     pub id: String,
     pub(crate) kind: Arc<Kind>,
     pub(crate) unit: u32,
+    pub transport: Transport,
     claims: RwLock<Vec<(Arc<Plugin>, Arc<dyn RawDevice>)>>,
 }
 
 impl Device {
-    pub(crate) fn new(id: String, kind: Arc<Kind>, unit: u32) -> Self {
+    pub(crate) fn new(id: String, kind: Arc<Kind>, unit: u32, transport: Transport) -> Self {
         Self {
             id,
             kind,
             unit,
+            transport,
             claims: RwLock::default(),
         }
     }

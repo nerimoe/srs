@@ -1,18 +1,10 @@
-//! The keychip's security driver.
+//! Keychip security driver IOCTL opcode names.
 
-use std::sync::{Arc, OnceLock};
-
-use windows_sys::core::HRESULT;
-
-use bus::{CommandNames, Endpoint};
-use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp};
-
-use crate::device::IoctlDevice;
+use bus::CommandNames;
 
 const FILE_WRITE_ACCESS: u32 = 2;
 const FILE_RW: u32 = 3;
 
-// CTL_CODE(FILE_DEVICE_UNKNOWN, function, METHOD_BUFFERED, access)
 const fn ioctl(function: u32, access: u32) -> u32 {
     (0x22 << 16) | (access << 14) | (function << 2)
 }
@@ -35,20 +27,3 @@ pub const COMMANDS: CommandNames = &[
     (ioctl(0x884, FILE_RW), "put_nearfull"),
     (ioctl(0x893, FILE_RW), "get_nvram_geometry"),
 ];
-
-static NUSEC: OnceLock<IoctlDevice> = OnceLock::new();
-
-pub fn init(device: Arc<dyn Endpoint>) -> HRESULT {
-    match IoctlDevice::new(r"\??\FddDriver", device) {
-        Ok(dev) => _ = NUSEC.set(dev),
-        Err(hr) => return hr,
-    }
-    iohook_push_handler(handle_irp)
-}
-
-fn handle_irp(irp: &mut Irp) -> HRESULT {
-    match NUSEC.get() {
-        Some(dev) if dev.matches(irp) => dev.handle_irp(irp),
-        _ => iohook_invoke_next(irp),
-    }
-}

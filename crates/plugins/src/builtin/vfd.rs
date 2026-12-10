@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn text_event_carries_the_state() {
         let rig = Rig::new("", "SDEZ", |bus| {
-            devices::vfd::Display::new(bus.add_device("vfd", None, devices::vfd::COMMANDS))
+            crate::emulate::vfd::Display::new(bus.add_device("vfd", None, crate::emulate::vfd::COMMANDS))
         });
         let log = rig.record("vfd", &["vfd.text.written"]);
         let reply = rig.device.process(&mut b"\x1B\x41\x09\x1B\x50\x02hi\x1B\x5B\x01".to_vec());

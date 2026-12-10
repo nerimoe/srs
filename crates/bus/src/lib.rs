@@ -10,13 +10,13 @@ mod interface;
 pub mod ipc;
 mod plugin;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use winhook::dprintf;
 
 pub use command::{Command, CommandFn};
-pub use device::{CommandNames, Device, DeviceHook, Endpoint, RawDevice};
+pub use device::{CommandNames, Device, DeviceHook, Endpoint, RawDevice, Transport};
 pub use interface::{
     DataFn, Event, Hook, HookBuf, HookFlow, HookFn, HookOutcome, Interface, MapFn, Member,
     SourcedDataFn, State,
@@ -34,7 +34,6 @@ pub struct Bus {
     services: RwLock<BTreeMap<String, Arc<Interface>>>,
     kinds: RwLock<BTreeMap<String, Arc<Kind>>>,
     devices: RwLock<BTreeMap<String, Arc<Device>>>,
-    extra_ports: RwLock<BTreeSet<String>>,
     port_factory: OnceLock<PortFactory>,
 }
 
@@ -48,8 +47,19 @@ pub struct DeviceRef {
 impl Bus {
     // ---- Devices ----
 
-    /// `unit` is for kinds that can exist more than once.
+    /// Registers a bus-only (`Transport::Virtual`) device.
     pub fn add_device(&self, kind: &str, unit: Option<u32>, names: CommandNames) -> Arc<Device> {
+        self.add_device_with_transport(kind, unit, names, Transport::Virtual)
+    }
+
+    /// Registers a device with the raw OS transport the game process should hook for it.
+    pub fn add_device_with_transport(
+        &self,
+        kind: &str,
+        unit: Option<u32>,
+        names: CommandNames,
+        transport: Transport,
+    ) -> Arc<Device> {
         let mut kinds = self.kinds.write().unwrap();
         let kind = kinds
             .entry(kind.to_string())
@@ -59,7 +69,7 @@ impl Bus {
             Some(unit) => format!("{}.{unit}", kind.name),
             None => kind.name.clone(),
         };
-        let device = Arc::new(Device::new(id.clone(), kind, unit.unwrap_or(0)));
+        let device = Arc::new(Device::new(id.clone(), kind, unit.unwrap_or(0), transport));
         self.devices.write().unwrap().insert(id, device.clone());
         device
     }
@@ -77,13 +87,12 @@ impl Bus {
 
     pub fn device_summaries(&self) -> Vec<ipc::DeviceSummary> {
         let devices = self.devices.read().unwrap();
-        let extra = self.extra_ports.read().unwrap();
         devices
             .iter()
             .map(|(id, dev)| ipc::DeviceSummary {
                 id: id.clone(),
                 claimed: dev.raw().is_some(),
-                extra_port: extra.contains(id),
+                transport: dev.transport.clone(),
             })
             .collect()
     }
@@ -97,9 +106,7 @@ impl Bus {
             }
             let port = name.strip_prefix("com").and_then(|n| n.parse().ok());
             device = port.and_then(|port| self.port_factory.get()?(self, port));
-            if let Some(ref dev) = device {
-                self.extra_ports.write().unwrap().insert(dev.id.clone());
-            }
+
         }
         let Some(device) = device else {
             // Built-in device modules probe their matching device silently when disabled.

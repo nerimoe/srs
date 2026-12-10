@@ -13,4 +13,3 @@ windows-sys.workspace = true
 winhook.workspace = true
 platform.workspace = true
 bus.workspace = true
-devices.workspace = true

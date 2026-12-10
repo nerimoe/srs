@@ -1,15 +1,13 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{ERROR_CRC, S_OK};
 
 use bus::{Command, CommandNames, Endpoint, RawDevice};
-use winhook::iohook::{iohook_invoke_next, iohook_push_handler, Irp, IrpOp};
 use winhook::{dprintf, hr_from_win32};
 
-use crate::device::SerialDevice;
 
 const FRAME_SYNC: u8 = 0xE0;
 const FRAME_ESC: u8 = 0xD0;
@@ -213,35 +211,8 @@ impl RawDevice for Board {
     }
 }
 
-static BOARDS: OnceLock<Vec<SerialDevice>> = OnceLock::new();
-
-/// The position of a port is the board's index. 0 means there is no such board.
-pub fn init(ports: &[u32], endpoints: Vec<(u32, Arc<dyn Endpoint>)>) -> HRESULT {
-    let mut boards = Vec::new();
-    for (port, device) in endpoints {
-        match SerialDevice::new(port, 115200, device) {
-            Ok(serial) => boards.push(serial),
-            Err(hr) => return hr,
-        }
-    }
-    let _ = BOARDS.set(boards);
-    dprintf!("LED 15070: enabled on ports {ports:?}\n");
-    iohook_push_handler(handle_irp)
-}
-
-fn handle_irp(irp: &mut Irp) -> HRESULT {
-    let mut boards = BOARDS.get().into_iter().flatten();
-    let Some(serial) = boards.find(|serial| serial.matches(irp)) else {
-        return iohook_invoke_next(irp);
-    };
-    // Games poll this port in a tight loop.
-    if irp.op == IrpOp::Read && !irp.ovl.is_null() && serial.nothing_to_read() {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    serial.handle_irp(irp)
-}
-
 /// A request as the game sends it, for tests.
+#[cfg(test)]
 pub fn request(opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut body = vec![FRAME_SYNC, BOARD_ADDR, HOST_ADDR, payload.len() as u8 + 1, opcode];
     body.extend(payload);

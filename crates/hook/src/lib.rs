@@ -1,5 +1,7 @@
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
+mod transport;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -50,12 +52,12 @@ extern "system" fn pre_startup() -> u32 {
     let hr = platform_hook_init(&PlatformConfig::load(&doc), &game_id, &platform_id, self_mod);
     check("platform", hr);
     // 2. Devices: pure raw Win32 I/O proxies backed by srs.exe over IPC
-    match devices::init(&doc, &client) {
+    match transport::init(&client) {
         Ok(Some(ov)) => {
             platform::netenv::set_override(ov.local_ip, ov.router_ip, ov.subnet, ov.broadcast, ov.mac);
         }
         Ok(None) => {}
-        Err(hr) => check("devices", hr),
+        Err(hr) => check("transport", hr),
     }
 
     // Tell srs.exe which config keys we read so unused-setting warnings cover both processes.
