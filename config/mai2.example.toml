@@ -12,40 +12,57 @@ game = 'Sinmai.exe -screen-fullscreen 0'
 # default: true. false starts the game without the hook DLL.
 game_hook = false
 
-# ---- Devices: what the cabinet has, and where it is connected ----
-# enable = false leaves a device to the real hardware.
+# ---- Layer 1: Raw OS Transports (`emulate.transport`) ----
+# Declares which OS paths / COM ports exist for the cabinet.
+# Only transports claimed by a protocol plugin (or external plugin) are hooked;
+# unclaimed transports pass straight through to real Windows hardware.
 
-[plugin.emulate.io4]
-enable = true
+[plugin.emulate.transport.io4]
+type = "hid"
+path = '$io4\vid_0ca3'
 
-[plugin.emulate.nfc]
-enable = true
+[plugin.emulate.transport.nfc]
+type = "serial"
 port = 1
-high_baudrate = true
+baud = 115200
 
-[plugin.emulate.led15070]
-enable = true
-ports = [21, 23]
+[plugin.emulate.transport.led15070.0]
+type = "serial"
+port = 21
+baud = 115200
+throttle_async_read = true
 
-[plugin.emulate.vfd]
-enable = true
+[plugin.emulate.transport.led15070.1]
+type = "serial"
+port = 23
+baud = 115200
+throttle_async_read = true
+
+[plugin.emulate.transport.vfd]
+type = "serial"
 port = 2
+baud = 115200
 
-[plugin.emulate.nusec]
-enable = true
+[plugin.emulate.transport.nusec]
+type = "ioctl"
+path = '\??\FddDriver'
 
-[plugin.emulate.hwmon]
-enable = true
+[plugin.emulate.transport.hwmon]
+type = "ioctl"
+path = '\\.\sghwmonitor'
 
-# ---- Plugins: what the devices do ----
-# Built-in hardware plugins (`io4`, `nfc`, `led15070`, `nusec`, ...) run on the same bus as
-# external DLLs. Put extra plugins, or a legacy aimeio.dll / mai2io.dll, into the `plugins` folder
-# next to srs.exe. Each plugin has its own section under `[plugin.<name>]`:
+[plugin.emulate.transport.net]
+type = "net"
+
+# ---- Layer 2 & 3: Protocol (`emulate.protocol.*`) & Handler (`emulate.handler.*`) ----
+# Dot-separated namespaces cascade `enable`: setting `[plugin.emulate] enable = false`
+# disables the whole subtree unless a child re-enables itself.
+# External DLLs in the `plugins` folder run on the same bus and can override any service.
 #
 # [plugin.hinata]
 # enable = true
 
-[plugin.io4.keyboard]
+[plugin.emulate.handler.io4.keyboard]
 enable = true
 # Standard cabinet operator switches.
 # Keys: letters, digits, F1-F24, Numpad0-Numpad9, Enter, Space, ... or a code like "0x42".
@@ -55,11 +72,11 @@ service = "F2"
 coin = "F3"
 
 # Optional per-bit raw IO4 overrides (for custom / unsupported games, or overriding active_low):
-# [plugin.io4.switch]
+# [plugin.emulate.handler.io4.switch]
 # 0.2.key = "W"
 # 0.2.active_low = true
 
-[plugin.mai2.keyboard]
+[plugin.game.mai2.keyboard]
 enable = true
 # Buttons that are not listed keep their defaults.
 p1_button1 = "W"
@@ -81,14 +98,14 @@ p2_button7 = "Numpad4"
 p2_button8 = "Numpad7"
 p2_select = "NumpadMultiply"
 
-[plugin.nfc]
+[plugin.emulate.handler.nfc]
 gen = 3
 mobile_felica = false
 # E-money: 2 or 3 depending on the game (useProxy in env.json)
 proxy_flag = 2
 authdata_path = 'DEVICE\authdata.bin'
 
-[plugin.nfc.card_file]
+[plugin.emulate.handler.nfc.card_file]
 enable = true
 scan_key = "Enter"
 aime_path = 'DEVICE\aime.txt'
@@ -96,12 +113,12 @@ aime_path = 'DEVICE\aime.txt'
 aime_gen = true
 felica_path = 'DEVICE\felica.txt'
 
-[plugin.led15070]
+[plugin.emulate.handler.led15070]
 board_number = "15070-04"
 fw_ver = 0x90
 fw_sum = 0xADF7
 
-[plugin.nusec]
+[plugin.emulate.handler.nusec]
 billing_ca = 'DEVICE\ca.crt'
 billing_pub = 'DEVICE\billing.pub'
 billing_type = 1

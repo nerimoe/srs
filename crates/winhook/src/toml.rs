@@ -102,6 +102,14 @@ impl TomlDoc {
         }
     }
 
+    pub fn keys_with_prefix(&self, prefix: &str) -> Vec<&str> {
+        self.entries
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .map(String::as_str)
+            .collect()
+    }
+
     pub fn get(&self, key: &str) -> Option<&TomlValue> {
         self.used.lock().unwrap().insert(key.to_string());
         self.entries.get(key)

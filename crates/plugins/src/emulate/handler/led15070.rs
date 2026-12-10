@@ -191,10 +191,10 @@ pub fn init(
 
 #[cfg(test)]
 mod tests {
-    use crate::emulate::led15070::{request, Board};
+    use crate::emulate::protocol::led15070::{request, Board};
 
     use super::*;
-    use crate::builtin::test::Rig;
+    use crate::emulate::handler::test::Rig;
 
     #[test]
     fn ranges_match_the_board() {
@@ -210,10 +210,10 @@ mod tests {
     fn updates_name_the_board_and_start_fades_from_the_old_color() {
         let rig = Rig::new("", "SDEZ", |bus| {
             [0, 1].map(|i| {
-                Board::new(bus.add_device("led15070", Some(i), crate::emulate::led15070::COMMANDS))
+                Board::new(bus.add_device("led15070", Some(i), crate::emulate::protocol::led15070::COMMANDS))
             })
         });
-        let log = rig.record("led15070", &["led15070.fet.updated", "led15070.gs.updated"]);
+        let log = rig.record("emulate.handler.led15070", &["led15070.fet.updated", "led15070.gs.updated"]);
         rig.device[1].process(&mut request(0x39, &[10, 20, 30]));
         rig.device[1].process(&mut request(0x31, &[0, 1, 2, 3]));
         rig.device[1].process(&mut request(0x33, &[0, 1, 0, 7, 8, 9, 5]));

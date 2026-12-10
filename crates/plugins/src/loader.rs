@@ -18,7 +18,7 @@ use winhook::toml::TomlDoc;
 
 use crate::exports::{inspect, Dll};
 use crate::host::{make_host, Context, Ctx, Loader, Version, SRS_VERSION};
-use crate::{auto, builtin, config, games, launch, legacy};
+use crate::{auto, config, emulate, games, launch, legacy};
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
 pub struct Library(HMODULE);
@@ -256,13 +256,25 @@ fn objection<E>(
     game_id: &str,
 ) -> Option<String> {
     let key = |key: &str| format!("plugin.{}.{key}", plugin.name);
-    if plugin.name.is_empty() || plugin.name.contains(['.', ' ']) {
+    let valid = !plugin.name.is_empty()
+        && !plugin.name.contains(' ')
+        && plugin.name.split('.').all(|seg| !seg.is_empty());
+    if !valid {
         return Some(format!("'{}' is not a valid name", plugin.name));
     }
-    let enabled = match bus {
-        Some(bus) => config::query_bool(bus, doc, &key("enable"), true),
-        None => doc.get_bool(&key("enable"), true),
-    };
+    let mut enabled = true;
+    let mut prefix = String::new();
+    for seg in plugin.name.split('.') {
+        if !prefix.is_empty() {
+            prefix.push('.');
+        }
+        prefix.push_str(seg);
+        let enable_key = format!("plugin.{prefix}.enable");
+        enabled = match bus {
+            Some(bus) => config::query_bool(bus, doc, &enable_key, enabled),
+            None => doc.get_bool(&enable_key, enabled),
+        };
+    }
     if !enabled {
         return Some("it is disabled".into());
     }
@@ -536,32 +548,28 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     }));
 
     plugins.push(collect_builtin(PluginOrder::builtin(0, 2), move |reg| {
-        reg.name("emulate");
-        let svc = reg.provides("emulate");
-        let _cfg = reg.uses("config");
-        reg.on_init(move |host| {
-            let _svc = svc.open(&host)?;
-            let doc = context.doc();
-            let owner = bus.find_plugin("emulate").expect("emulate plugin registered");
-            crate::emulate::register(&doc, bus, &owner);
-            Ok(())
-        });
+        emulate::transport::register(reg, bus, context);
     }));
 
     plugins.push(collect_builtin(PluginOrder::builtin(0, 3), launch::register));
 
-    // Tier 1: 7 independent built-in hardware plugins
-    for (idx, &register) in builtin::REGISTERS.iter().enumerate() {
-        plugins.push(collect_builtin(PluginOrder::builtin(1, idx), register));
+    // Tier 1: `emulate.protocol.*` wire-protocol codecs (`io4`, `nfc`, `led15070`, `vfd`)
+    for (idx, &register) in emulate::protocol::REGISTERS.iter().enumerate() {
+        plugins.push(collect_builtin(PluginOrder::builtin(1, idx), move |reg| register(reg, bus)));
     }
 
-    // Tier 2: built-in game plugins (`mai2`, `mu3`, `chusan`, `chuni`)
+    // Tier 2: `emulate.handler.*` default command executors & simple abstractions
+    for (idx, register) in emulate::handler::register_all(bus).into_iter().enumerate() {
+        plugins.push(collect_builtin(PluginOrder::builtin(2, idx), register));
+    }
+
+    // Tier 3: `game.*` cabinet control plugins (`game.mai2`, `game.mu3`, `game.chusan`, `game.chuni`)
     for (idx, game) in games::ALL.iter().enumerate() {
-        plugins.push(collect_builtin(PluginOrder::builtin(2, idx), game.register));
+        plugins.push(collect_builtin(PluginOrder::builtin(3, idx), game.register));
     }
 
-    // Tier 3: `legacy` loader for old aimeio / mai2io DLLs
-    plugins.push(collect_builtin(PluginOrder::builtin(3, 0), legacy::register));
+    // Tier 4: `legacy` loader for old aimeio / mai2io DLLs
+    plugins.push(collect_builtin(PluginOrder::builtin(4, 0), legacy::register));
 
     let mut provided = BTreeSet::new();
     for (plugin, why) in start_in_order(&mut provided, plugins, |p| startup.start(p))
@@ -810,5 +818,33 @@ mod tests {
         assert!(pos("ini_config") < pos("config"));
         assert!(pos("ini_config") < pos("emulate"));
         assert!(pos("emulate") < pos("pad"));
+    }
+    #[test]
+    fn namespace_enable_cascades_and_allows_child_override() {
+        let check = |p: &Candidate<()>, cfg: &str, game: &str| objection(p, None, &TomlDoc::parse(cfg), game).is_none();
+        let p_proto = plugin("emulate.protocol.nfc");
+        let p_handler = plugin("emulate.handler.nfc");
+        let p_other = plugin("game.mai2");
+
+        // Disabled at parent namespace cascades to all descendants.
+        let cfg = "[plugin.emulate]\nenable = false\n";
+        assert!(!check(&p_proto, cfg, "SDEZ"));
+        assert!(!check(&p_handler, cfg, "SDEZ"));
+        assert!(check(&p_other, cfg, "SDEZ"));
+
+        // Child re-enable overrides parent disable; sibling remains disabled.
+        let cfg = "[plugin.emulate]\nenable = false\n[plugin.emulate.protocol.nfc]\nenable = true\n";
+        assert!(check(&p_proto, cfg, "SDEZ"));
+        assert!(!check(&p_handler, cfg, "SDEZ"));
+
+        // Intermediate namespace disable cascades to its subtree only.
+        let cfg = "[plugin.emulate.protocol]\nenable = false\n";
+        assert!(!check(&p_proto, cfg, "SDEZ"));
+        assert!(check(&p_handler, cfg, "SDEZ"));
+
+        // Invalid dotted names are rejected.
+        assert!(!check(&plugin(".leading"), "", "SDEZ"));
+        assert!(!check(&plugin("trailing."), "", "SDEZ"));
+        assert!(!check(&plugin("empty..seg"), "", "SDEZ"));
     }
 }

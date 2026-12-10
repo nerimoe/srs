@@ -449,14 +449,14 @@ mod tests {
     use srs_plugin::builtin::Nfc;
 
     use super::*;
-    use crate::builtin::test::Rig;
+    use crate::emulate::handler::test::Rig;
 
-    type NfcRig = Rig<crate::emulate::nfc::Reader>;
+    type NfcRig = Rig<crate::emulate::protocol::nfc::Reader>;
 
     fn rig() -> (NfcRig, Nfc) {
-        let config = "[plugin.nfc.card_file]\nenable = false";
+        let config = "[plugin.emulate.handler.nfc.card_file]\nenable = false";
         let rig = Rig::new(config, "SDEZ", |bus| {
-            crate::emulate::nfc::Reader::new(bus.add_device("nfc", None, crate::emulate::nfc::COMMANDS))
+            crate::emulate::protocol::nfc::Reader::new(bus.add_device("nfc", None, crate::emulate::protocol::nfc::COMMANDS))
         });
         let nfc = rig.service_as::<Nfc>();
         (rig, nfc)
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn card_detect_requires_polling_and_reports_source_and_rev() {
         let (rig, nfc) = rig();
-        let log = rig.record("nfc", &["nfc.polling.changed", "nfc.card.detected", "nfc.card.removed", "nfc.card.read"]);
+        let log = rig.record("emulate.handler.nfc", &["nfc.polling.changed", "nfc.card.detected", "nfc.card.removed", "nfc.card.read"]);
 
         assert_eq!(run(&rig, 0, 0x42, &[]), Some((STATUS_NO_ACCEPT, vec![])));
 
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn status_and_reply_follow_the_hardware() {
         let (rig, _) = rig();
-        let log = rig.record("nfc", &["nfc.led.changed", "nfc.led.thinca"]);
+        let log = rig.record("emulate.handler.nfc", &["nfc.led.changed", "nfc.led.thinca"]);
         assert_eq!(run(&rig, 0, 0x62, &[]), Some((STATUS_INVALID_COMMAND, vec![])));
         assert_eq!(run(&rig, 0, 0x61, &[0; 0x2B]), Some((STATUS_NEW_READER3, vec![])));
         assert_eq!(run(&rig, 0, 0x64, &[]), Some((STATUS_SEND_FIN, vec![])));

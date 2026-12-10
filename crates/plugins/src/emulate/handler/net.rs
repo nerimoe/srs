@@ -154,17 +154,17 @@ pub fn init(
 mod tests {
     use std::net::Ipv4Addr;
 
-    use crate::emulate::net::{query_netenv, resolve, COMMANDS};
+    use super::super::net_wire::{query_netenv, resolve, COMMANDS};
     use srs_plugin::Flow;
     use winhook::dns::DnsDecision;
 
-    use crate::builtin::test::Rig;
+    use crate::emulate::handler::test::Rig;
 
     #[test]
     fn dns_rules_state_hook_and_broadcasts_compose_cleanly() {
         let rig = Rig::new("", "SDEZ", |bus| bus.add_device("net", None, COMMANDS));
-        let net = rig.service("net");
-        let events = rig.record("net", &["net.dns.resolved", "net.netenv.queried"]);
+        let net = rig.service("emulate.handler.net");
+        let events = rig.record("emulate.handler.net", &["net.dns.resolved", "net.netenv.queried"]);
 
         // Without any plugin rules, falls back to static `[dns]` config.
         assert_eq!(resolve(rig.device.as_ref(), "naominet.jp"), DnsDecision::Fallback);

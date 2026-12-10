@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics
 use srs_plugin::builtin::{Adc, Button, Io4};
 use srs_plugin::{Config, Host, ProvideHandle, Registrar, Result};
 
-use crate::builtin::keys::Key;
+use crate::emulate::handler::keys::Key;
 
 pub struct GamePlugin {
     #[cfg_attr(not(test), allow(dead_code))]
@@ -19,10 +19,10 @@ pub struct GamePlugin {
 }
 
 pub const ALL: &[GamePlugin] = &[
-    GamePlugin { name: "mai2", register: register_mai2 },
-    GamePlugin { name: "mu3", register: register_mu3 },
-    GamePlugin { name: "chusan", register: register_chusan },
-    GamePlugin { name: "chuni", register: register_chuni },
+    GamePlugin { name: "game.mai2", register: register_mai2 },
+    GamePlugin { name: "game.mu3", register: register_mu3 },
+    GamePlugin { name: "game.chusan", register: register_chusan },
+    GamePlugin { name: "game.chuni", register: register_chuni },
 ];
 
 struct ButtonSpec {
@@ -160,10 +160,9 @@ fn mouse_position() -> i16 {
 }
 
 fn register_mai2(reg: &mut Registrar<'_>) {
-    reg.name("mai2").games(&["SDEZ", "SDGA", "SDGB"]);
-    let svc = reg.provides("mai2");
+    reg.name("game.mai2").games(&["SDEZ", "SDGA", "SDGB"]);
+    let svc = reg.provides("game.mai2");
     let cfg = reg.uses_as::<Config>();
-    let _emulate = reg.uses("emulate");
     let io4 = reg.optional_as::<Io4>();
     reg.on_init(move |host| {
         let Some(io4) = io4.get(&host) else {
@@ -175,10 +174,9 @@ fn register_mai2(reg: &mut Registrar<'_>) {
 }
 
 fn register_mu3(reg: &mut Registrar<'_>) {
-    reg.name("mu3").games(&["SDDT"]);
-    let svc = reg.provides("mu3");
+    reg.name("game.mu3").games(&["SDDT"]);
+    let svc = reg.provides("game.mu3");
     let cfg = reg.uses_as::<Config>();
-    let _emulate = reg.uses("emulate");
     let io4 = reg.optional_as::<Io4>();
     reg.on_init(move |host| {
         let Some(io4) = io4.get(&host) else {
@@ -190,10 +188,9 @@ fn register_mu3(reg: &mut Registrar<'_>) {
 }
 
 fn register_chusan(reg: &mut Registrar<'_>) {
-    reg.name("chusan").games(&["SDHD", "SDGS"]);
-    let svc = reg.provides("chusan");
+    reg.name("game.chusan").games(&["SDHD", "SDGS"]);
+    let svc = reg.provides("game.chusan");
     let cfg = reg.uses_as::<Config>();
-    let _emulate = reg.uses("emulate");
     let io4 = reg.optional_as::<Io4>();
     reg.on_init(move |host| {
         let Some(io4) = io4.get(&host) else {
@@ -232,10 +229,9 @@ fn init_mu3(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()
 }
 
 fn register_chuni(reg: &mut Registrar<'_>) {
-    reg.name("chuni").games(&["SDBT"]);
-    let svc = reg.provides("chuni");
+    reg.name("game.chuni").games(&["SDBT"]);
+    let svc = reg.provides("game.chuni");
     let cfg = reg.uses_as::<Config>();
-    let _emulate = reg.uses("emulate");
     let io4 = reg.optional_as::<Io4>();
     reg.on_init(move |host| {
         let Some(io4) = io4.get(&host) else {
@@ -263,25 +259,25 @@ mod tests {
         [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
     }
 
-    fn setup(game_id: &str, game_plugin: &GamePlugin, extra: &str) -> (TestBus, crate::emulate::io4::Board) {
+    fn setup(game_id: &str, game_plugin: &GamePlugin, extra: &str) -> (TestBus, crate::emulate::protocol::io4::Board) {
         use srs_plugin::{Import, ServiceHandle};
 
         let config = format!(
-            "[plugin.io4.keyboard]\nenable = false\n\
+            "[plugin.emulate.handler.io4.keyboard]\nenable = false\n\
              [plugin.{}.keyboard]\nenable = false\n{extra}",
             game_plugin.name
         );
         let t = TestBus::new(game_id, &config);
-        let board = crate::emulate::io4::Board::new(t.bus.add_device("io4", None, crate::emulate::io4::COMMANDS));
-        crate::builtin::test::init_io4_for_test(&t);
-        let (_, game_host) = t.plugin_with(game_plugin.name, &[game_plugin.name], &["config", "io4"]);
+        let board = crate::emulate::protocol::io4::Board::new(t.bus.add_device("io4", None, crate::emulate::protocol::io4::COMMANDS));
+        crate::emulate::handler::test::init_io4_for_test(&t);
+        let (_, game_host) = t.plugin_with(game_plugin.name, &[game_plugin.name], &["config", "emulate.handler.io4"]);
         let cfg = Config::new(game_host.resolve(ServiceHandle(1)).unwrap()).unwrap();
         let io4 = Io4::new(game_host.resolve(ServiceHandle(2)).unwrap()).unwrap();
         match game_plugin.name {
-            "mai2" => init_mai2(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
-            "mu3" => init_mu3(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
-            "chusan" => init_chuni_ir(game_host, "chusan", ProvideHandle(1), &cfg, io4).unwrap(),
-            "chuni" => init_chuni_ir(game_host, "chuni", ProvideHandle(1), &cfg, io4).unwrap(),
+            "game.mai2" => init_mai2(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
+            "game.mu3" => init_mu3(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
+            "game.chusan" => init_chuni_ir(game_host, "chusan", ProvideHandle(1), &cfg, io4).unwrap(),
+            "game.chuni" => init_chuni_ir(game_host, "chuni", ProvideHandle(1), &cfg, io4).unwrap(),
             other => panic!("unknown game plugin {other}"),
         }
         (t, board)
@@ -308,7 +304,7 @@ mod tests {
     #[test]
     fn mai2_controls_map_active_low_ring_buttons() {
         let (t, board) = setup("SDEZ", &ALL[0], "");
-        let (_, user) = t.plugin_with("pad", &[], &["mai2"]);
+        let (_, user) = t.plugin_with("pad", &[], &["game.mai2"]);
         let mai2 = <Mai2 as srs_plugin::Import>::new(user.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D, 0xF80D]);
 
@@ -325,8 +321,8 @@ mod tests {
         // Default center value (0x7FFF) from mu3 plugin.
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF);
 
-        let (_, raw_plug) = t.plugin_with("raw_plug", &[], &["io4"]);
-        let (_, xbox_plug) = t.plugin_with("xbox_plug", &[], &["mu3"]);
+        let (_, raw_plug) = t.plugin_with("raw_plug", &[], &["emulate.handler.io4"]);
+        let (_, xbox_plug) = t.plugin_with("xbox_plug", &[], &["game.mu3"]);
         let raw_adc0 =
             <Io4 as srs_plugin::Import>::new(raw_plug.resolve(srs_plugin::ServiceHandle(1)).unwrap())
                 .unwrap()
@@ -354,7 +350,7 @@ mod tests {
     #[test]
     fn chusan_and_chuni_ir_beams_are_active_low() {
         let (t, board) = setup("SDHD", &ALL[2], "");
-        let (_, user) = t.plugin_with("slider", &[], &["chusan"]);
+        let (_, user) = t.plugin_with("slider", &[], &["game.chusan"]);
         let chuni = <Chusan as srs_plugin::Import>::new(user.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
         // No beam broken -> bits 11..=13 are 1 on both groups.
         assert_eq!(words(&board.poll().unwrap(), 29), [0x3800, 0x3800]);
@@ -362,7 +358,7 @@ mod tests {
         chuni.ir(2).unwrap().set(true);
         assert_eq!(words(&board.poll().unwrap(), 29), [0x1800, 0x1800]);
         let (t2, board2) = setup("SDBT", &ALL[3], "");
-        let (_, user2) = t2.plugin_with("slider", &[], &["chuni"]);
+        let (_, user2) = t2.plugin_with("slider", &[], &["game.chuni"]);
         let chuni_old = <Chuni as srs_plugin::Import>::new(user2.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
         chuni_old.ir(1).unwrap().set(true);
         assert_eq!(words(&board2.poll().unwrap(), 29), [0x1800, 0x3800]);

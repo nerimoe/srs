@@ -13,7 +13,7 @@ pub struct Mai2 {
 }
 
 impl Import for Mai2 {
-    const INTERFACE: &'static str = "mai2";
+    const INTERFACE: &'static str = "game.mai2";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }
@@ -66,7 +66,7 @@ pub struct Mu3 {
 }
 
 impl Import for Mu3 {
-    const INTERFACE: &'static str = "mu3";
+    const INTERFACE: &'static str = "game.mu3";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }
@@ -91,7 +91,7 @@ pub struct Chusan {
 }
 
 impl Import for Chusan {
-    const INTERFACE: &'static str = "chusan";
+    const INTERFACE: &'static str = "game.chusan";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }
@@ -111,7 +111,7 @@ pub struct Chuni {
 }
 
 impl Import for Chuni {
-    const INTERFACE: &'static str = "chuni";
+    const INTERFACE: &'static str = "game.chuni";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }

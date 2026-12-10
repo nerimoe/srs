@@ -368,32 +368,22 @@ platform_id = "ACA1"
 [vfs]
 enable = false
 
-[plugin.emulate.io4]
-enable = true
+[plugin.emulate.transport.io4]
+type = "hid"
+path = "$io4\\vid_0ca3"
 
-[plugin.emulate.nfc]
-enable = true
+[plugin.emulate.transport.nfc]
+type = "serial"
 port = 1
+baud = 38400
 
-[plugin.emulate.led15070]
+[plugin.emulate.handler.io4.keyboard]
 enable = false
 
-[plugin.emulate.vfd]
+[plugin.game.mai2.keyboard]
 enable = false
 
-[plugin.emulate.nusec]
-enable = false
-
-[plugin.emulate.hwmon]
-enable = false
-
-[plugin.io4.keyboard]
-enable = false
-
-[plugin.mai2.keyboard]
-enable = false
-
-[plugin.nfc.card_file]
+[plugin.emulate.handler.nfc.card_file]
 enable = false
 "#;
 

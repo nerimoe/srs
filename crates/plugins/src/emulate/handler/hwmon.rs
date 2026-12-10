@@ -1,3 +1,5 @@
+pub const COMMANDS: bus::CommandNames = &[((0x8000 << 16) | (1 << 14) | (0x800 << 2), "get_cpu_temp")];
+
 use srs_plugin::{Config, Device, Flow, Host, ProvideHandle, Result, TypedService};
 
 const GET_CPU_TEMP: u32 = (0x8000 << 16) | (1 << 14) | (0x800 << 2);

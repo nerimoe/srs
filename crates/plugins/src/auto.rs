@@ -418,33 +418,43 @@ fn build_missing_core_sections(root_dir: &Path, found: &FoundGame, doc: &TomlDoc
         patch.push('\n');
     }
 
-    if doc.get("plugin.emulate.io4.enable").is_none() {
-        let io4_enable = am.io4_enable.unwrap_or(true);
-        patch.push_str(&format!("[plugin.emulate.io4]\nenable = {io4_enable}\n\n"));
+    if doc.get("plugin.emulate.transport.io4.type").is_none() {
+        patch.push_str("[plugin.emulate.transport.io4]\ntype = \"hid\"\npath = '$io4\\vid_0ca3'\n\n");
+        if am.io4_enable == Some(false) {
+            patch.push_str("[plugin.emulate.protocol.io4]\nenable = false\n\n");
+        }
     }
-    if doc.get("plugin.emulate.nfc.enable").is_none() && doc.get("plugin.emulate.nfc.port").is_none() {
-        let nfc_enable = am.nfc_enable.unwrap_or(true);
+    if doc.get("plugin.emulate.transport.nfc.type").is_none() {
         let nfc_port = am.nfc_port.unwrap_or(profile.nfc_port);
-        let high_baudrate = am.nfc_high_baudrate.unwrap_or(true);
+        let nfc_baud = if am.nfc_high_baudrate.unwrap_or(true) { 115200 } else { 38400 };
         patch.push_str(&format!(
-            "[plugin.emulate.nfc]\nenable = {nfc_enable}\nport = {nfc_port}\nhigh_baudrate = {high_baudrate}\n\n"
+            "[plugin.emulate.transport.nfc]\ntype = \"serial\"\nport = {nfc_port}\nbaud = {nfc_baud}\n\n"
         ));
+        if am.nfc_enable == Some(false) {
+            patch.push_str("[plugin.emulate.protocol.nfc]\nenable = false\n\n");
+        }
     }
-    if !profile.led_ports.is_empty()
-        && doc.get("plugin.emulate.led15070.enable").is_none()
-        && doc.get("plugin.emulate.led15070.ports").is_none()
-    {
-        let ports: Vec<String> = profile.led_ports.iter().map(|p| p.to_string()).collect();
-        patch.push_str(&format!(
-            "[plugin.emulate.led15070]\nenable = true\nports = [{}]\n\n",
-            ports.join(", ")
-        ));
+    if !profile.led_ports.is_empty() && doc.get("plugin.emulate.transport.led15070.0.type").is_none() {
+        for (i, &port) in profile.led_ports.iter().enumerate() {
+            patch.push_str(&format!(
+                "[plugin.emulate.transport.led15070.{i}]\ntype = \"serial\"\nport = {port}\nthrottle_async_read = true\n\n"
+            ));
+        }
     }
-    if doc.get("plugin.emulate.vfd.enable").is_none() && doc.get("plugin.emulate.vfd.port").is_none() {
+    if doc.get("plugin.emulate.transport.vfd.type").is_none() {
         let vfd_port = am.vfd_port.unwrap_or(profile.vfd_port);
         patch.push_str(&format!(
-            "[plugin.emulate.vfd]\nenable = true\nport = {vfd_port}\n\n"
+            "[plugin.emulate.transport.vfd]\ntype = \"serial\"\nport = {vfd_port}\n\n"
         ));
+    }
+    if doc.get("plugin.emulate.transport.nusec.type").is_none() {
+        patch.push_str("[plugin.emulate.transport.nusec]\ntype = \"ioctl\"\npath = '\\??\\FddDriver'\n\n");
+    }
+    if doc.get("plugin.emulate.transport.hwmon.type").is_none() {
+        patch.push_str("[plugin.emulate.transport.hwmon]\ntype = \"ioctl\"\npath = '\\\\.\\sghwmonitor'\n\n");
+    }
+    if doc.get("plugin.emulate.transport.net.type").is_none() {
+        patch.push_str("[plugin.emulate.transport.net]\ntype = \"net\"\n\n");
     }
     if doc.get("vfs.amfs").is_none() {
         patch.push_str("[vfs]\nenable = true\namfs = \"amfs\"\noption = \"option\"\nappdata = \"appdata\"\n\n");
@@ -504,24 +514,28 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
     }
     out.push('\n');
 
-    out.push_str(&format!("[plugin.emulate.io4]\nenable = {io4_enable}\n\n"));
+    let nfc_baud = if high_baudrate { 115200 } else { 38400 };
+    out.push_str("[plugin.emulate.transport.io4]\ntype = \"hid\"\npath = '$io4\\vid_0ca3'\n\n");
     out.push_str(&format!(
-        "[plugin.emulate.nfc]\nenable = {nfc_enable}\nport = {nfc_port}\nhigh_baudrate = {high_baudrate}\n\n"
+        "[plugin.emulate.transport.nfc]\ntype = \"serial\"\nport = {nfc_port}\nbaud = {nfc_baud}\n\n"
     ));
-
-    if !profile.led_ports.is_empty() {
-        let ports: Vec<String> = profile.led_ports.iter().map(|p| p.to_string()).collect();
+    for (i, &port) in profile.led_ports.iter().enumerate() {
         out.push_str(&format!(
-            "[plugin.emulate.led15070]\nenable = true\nports = [{}]\n\n",
-            ports.join(", ")
+            "[plugin.emulate.transport.led15070.{i}]\ntype = \"serial\"\nport = {port}\nthrottle_async_read = true\n\n"
         ));
     }
-
     out.push_str(&format!(
-        "[plugin.emulate.vfd]\nenable = true\nport = {vfd_port}\n\n"
+        "[plugin.emulate.transport.vfd]\ntype = \"serial\"\nport = {vfd_port}\n\n"
     ));
-    out.push_str("[plugin.emulate.nusec]\nenable = true\n\n");
-    out.push_str("[plugin.emulate.hwmon]\nenable = true\n\n");
+    out.push_str("[plugin.emulate.transport.nusec]\ntype = \"ioctl\"\npath = '\\??\\FddDriver'\n\n");
+    out.push_str("[plugin.emulate.transport.hwmon]\ntype = \"ioctl\"\npath = '\\\\.\\sghwmonitor'\n\n");
+    out.push_str("[plugin.emulate.transport.net]\ntype = \"net\"\n\n");
+    if !io4_enable {
+        out.push_str("[plugin.emulate.protocol.io4]\nenable = false\n\n");
+    }
+    if !nfc_enable {
+        out.push_str("[plugin.emulate.protocol.nfc]\nenable = false\n\n");
+    }
 
     out.push_str(
         "[keychip]\nenable = true\nid = \"A69E-01A88888888\"\nsubnet = \"192.168.100.0\"\nregion = 1\nsystem_flag = 0x64\n\n",
@@ -885,11 +899,11 @@ mod tests {
         let doc = TomlDoc::parse(&toml);
         assert_eq!(doc.get_str("platform.game_id", ""), "SDGA");
         assert_eq!(doc.get_str("platform.platform_id", ""), "ACA1");
-        assert!(!doc.get_bool("plugin.emulate.io4.enable", true));
-        assert!(doc.get_bool("plugin.emulate.nfc.enable", false));
-        assert_eq!(doc.get_u32("plugin.emulate.nfc.port", 0), 3);
-        assert!(!doc.get_bool("plugin.emulate.nfc.high_baudrate", true));
-        assert_eq!(doc.get_u32("plugin.emulate.vfd.port", 0), 7);
+        assert!(!doc.get_bool("plugin.emulate.protocol.io4.enable", true));
+        assert!(doc.get_bool("plugin.emulate.protocol.nfc.enable", true));
+        assert_eq!(doc.get_u32("plugin.emulate.transport.nfc.port", 0), 3);
+        assert_eq!(doc.get_u32("plugin.emulate.transport.nfc.baud", 0), 38400);
+        assert_eq!(doc.get_u32("plugin.emulate.transport.vfd.port", 0), 7);
         assert_eq!(
             doc.get_str("launch.daemon", ""),
             r"Package\amdaemon.exe -f -c Package\config_common.json Package\config_server.json"
@@ -897,7 +911,7 @@ mod tests {
         assert!(doc.get_str("launch.game", "").starts_with(r"Package\Sinmai.exe"));
         assert!(!doc.get_bool("launch.game_hook", true));
         assert_eq!(doc.get_u32("launch.game_delay_ms", 0), 5000);
-        assert!(doc.get_bool("plugin.emulate.nusec.enable", false));
+        assert_eq!(doc.get_str("plugin.emulate.transport.nusec.type", ""), "ioctl");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -958,7 +972,7 @@ mod tests {
         assert_eq!(doc.get_str("dns.default", ""), "my.custom.server");
         assert_eq!(doc.get_str("platform.game_id", ""), "SDHD");
         assert!(doc.get_str("launch.game", "").starts_with("ChusanApp.exe"));
-        assert!(doc.get_bool("plugin.emulate.io4.enable", false));
+        assert_eq!(doc.get_str("plugin.emulate.transport.io4.type", ""), "hid");
 
         // 4. Disabled via [plugin.auto] enable = false -> never modifies partial file.
         std::fs::write(&cfg, "[plugin.auto]\nenable = false\n[dns]\ndefault = \"only.dns\"\n").unwrap();

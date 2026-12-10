@@ -3,7 +3,7 @@
 Runs arcade games on a normal Windows PC (x64): emulates the cabinet's system and hardware, in pure Rust.
 
 - **One `srs.exe` for all games.** `srs.toml` says which game it is and what the cabinet has.
-- **Everything is a plugin.** Built-in services (`auto`, `config`, `emulate`, `launch`, `io4`, `nfc`, `net`, `led15070`, `vfd`, `nusec`, `hwmon`) and external DLLs run on the same bus with the same ABI (v4). External plugins can feed input, subscribe to events, patch single device replies, claim raw devices, or replace any built-in service outright. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/plugins.md](docs/plugins.md), and [docs/HISTORY.md](docs/HISTORY.md).
+- **Everything is a plugin.** Built-in services (`auto`, `config`, `launch`, `emulate.transport`, `emulate.protocol.*`, `emulate.handler.*`, `game.*`) and external DLLs run on the same bus with the same ABI (v4). External plugins can feed input, subscribe to events, patch single device replies, claim raw devices, or replace any built-in service outright. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/plugins.md](docs/plugins.md), and [docs/HISTORY.md](docs/HISTORY.md).
 - **Legacy DLLs**: `aimeio.dll` / `mai2io.dll` work as plugins via the built-in `legacy` loader plugin.
 - **Not ported yet**: the Unity hook and touch (so maimai DX itself is not covered, only amdaemon), e-payment (Thinca), EWF, hwreset, `dns.replaceHost` and custom ports, and saving the keychip / LED EEPROM state to disk.
 
@@ -36,7 +36,7 @@ crates/
 ├── winhook/      # Generic Win32 hooking, virtual COM ports, TOML parser
 ├── platform/     # The cabinet's system: registry, file system, network, clock, ...
 ├── bus/          # Connects devices and plugins across processes (IPC)
-├── plugins/      # Plugin loader and built-in plugins (`auto`, `config`, `emulate`, `io4`, `nfc`, `net`, `legacy`, ...)
+├── plugins/      # Plugin loader and built-in plugins (`auto`, `config`, `emulate.{transport,protocol.*,handler.*}`, `game.*`, `legacy`, ...)
 └── srs-plugin/   # Rust SDK for writing plugins (ABI v4)
 examples/              # Example plugins
 include/srs_plugin.h   # C/C++ header for writing plugins (ABI v4)

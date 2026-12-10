@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use srs_plugin::builtin::Card;
 use srs_plugin::{Config, Host};
 
-use crate::builtin::keys::Key;
+use crate::emulate::handler::keys::Key;
 
 pub struct CardFile {
     host: Host,

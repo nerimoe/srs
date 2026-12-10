@@ -85,10 +85,22 @@ impl Bus {
         self.devices.read().unwrap().get(id).cloned()
     }
 
+    /// Returns all registered devices of a given `kind` (e.g. `led15070.0`, `led15070.1`).
+    pub fn device_units(&self, kind: &str) -> Vec<Arc<Device>> {
+        self.devices
+            .read()
+            .unwrap()
+            .values()
+            .filter(|d| d.kind.name == kind)
+            .cloned()
+            .collect()
+    }
+
     pub fn device_summaries(&self) -> Vec<ipc::DeviceSummary> {
         let devices = self.devices.read().unwrap();
         devices
             .iter()
+            .filter(|(_, dev)| dev.is_active())
             .map(|(id, dev)| ipc::DeviceSummary {
                 id: id.clone(),
                 claimed: dev.raw().is_some(),

@@ -55,7 +55,7 @@ pub trait RawDevice: Send + Sync {
 /// units of a device kind.
 pub(crate) struct Kind {
     pub name: String,
-    names: CommandNames,
+    names: RwLock<CommandNames>,
     /// `command` hook chain: ordered by `Plugin::priority_key` descending (highest priority first).
     command_hooks: RwLock<Chain>,
     /// `reply` hook chain: post-execution reply modifiers.
@@ -68,7 +68,7 @@ impl Kind {
     pub fn new(name: &str, names: CommandNames) -> Self {
         Self {
             name: name.to_string(),
-            names,
+            names: RwLock::new(names),
             command_hooks: RwLock::new(Arc::from(Vec::new())),
             reply_hooks: RwLock::new(Arc::from(Vec::new())),
             command_event: Arc::new(Event::default()),
@@ -76,7 +76,7 @@ impl Kind {
     }
 
     pub fn command_name(&self, opcode: u32) -> String {
-        match self.names.iter().find(|(op, _)| *op == opcode) {
+        match self.names.read().unwrap().iter().find(|(op, _)| *op == opcode) {
             Some((_, name)) => format!("cmd.{}.{name}", self.name),
             None => format!("cmd.{}.0x{opcode:02x}", self.name),
         }
@@ -92,6 +92,14 @@ impl Kind {
         list.push((plugin.clone(), handler));
         list.sort_by_key(|(p, _)| std::cmp::Reverse(p.priority_key()));
         *handlers = list.into();
+    }
+
+    pub fn set_command_names(&self, names: CommandNames) {
+        *self.names.write().unwrap() = names;
+    }
+
+    pub fn has_command_hooks(&self) -> bool {
+        self.command_hooks.read().unwrap().iter().any(|(p, _)| p.alive())
     }
 
     pub fn command_event(&self) -> Arc<Event> {
@@ -161,6 +169,15 @@ impl Device {
         let mut claims = self.claims.write().unwrap();
         claims.push((plugin.clone(), raw));
         claims.sort_by_key(|(plugin, _)| plugin.priority_key());
+    }
+
+    pub fn set_command_names(&self, names: CommandNames) {
+        self.kind.set_command_names(names);
+    }
+
+    /// True when at least one live plugin has claimed the raw transport or hooked commands.
+    pub fn is_active(&self) -> bool {
+        self.raw().is_some() || self.kind.has_command_hooks()
     }
 
     /// The plugin that replaced this device. Of several, the one loaded last.

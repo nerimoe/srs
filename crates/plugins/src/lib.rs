@@ -3,7 +3,6 @@
 //! DLLs). They all use the same ABI v4 plugin interface.
 
 pub mod auto;
-mod builtin;
 pub mod config;
 mod emulate;
 mod exports;

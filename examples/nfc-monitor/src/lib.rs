@@ -1,4 +1,4 @@
-//! Example plugin combining `Device` layer hooks and `Service("nfc")` events:
+//! Example plugin combining `Device` layer hooks and `Service("emulate.handler.nfc")` events:
 //! - Patches a single NFC command reply (`0x30` Get FW Version) via `device("nfc")?.on_reply(...)`
 //!   without bypassing built-in `nfc`, virtual card `State("card")`, or LED/card broadcasts.
 //! - Subscribes to `nfc.card.detected`, `nfc.led.changed`, and `device.nfc.command`.
