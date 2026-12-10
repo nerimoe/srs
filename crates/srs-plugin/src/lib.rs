@@ -143,7 +143,7 @@ impl Host {
         (version >> 24, version >> 16 & 0xFF, version & 0xFFFF)
     }
 
-    /// Unique ID of this plugin in load order (`builtin` is 0).
+    /// Unique ID of this plugin in startup order.
     pub fn id(&self) -> u32 {
         unsafe { (self.0.api().plugin_id)(self.0 .0) }
     }
@@ -195,20 +195,6 @@ impl Host {
         Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
-    /// Legacy: another plugin, to use its owner-scoped interfaces.
-    pub fn plugin(&self, name: &str) -> PluginRef {
-        PluginRef {
-            host: *self,
-            name: name.to_string(),
-        }
-    }
-
-    /// Legacy: offers an owner-scoped interface to other plugins.
-    pub fn export(&self, name: &str) -> Result<Export> {
-        let c_name = c_str(name);
-        let handle = unsafe { (self.0.api().export_interface)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("export '{name}'")).map(Export)
-    }
 
     /// A device the game talks to, such as `nfc`, or an unused port such as `com5`.
     pub fn device(&self, name: &str) -> Result<Device> {
@@ -350,11 +336,6 @@ impl Registrar<'_> {
         self
     }
 
-    pub fn requires(&mut self, plugin: impl AsRef<str>) -> &mut Self {
-        let s = c_str(plugin.as_ref());
-        unsafe { (self.0.require_plugin)(self.0.ctx, s.as_ptr()) };
-        self
-    }
 
     /// Declares a global service this plugin provides; open it inside `on_init` via `.open(&host)`.
     pub fn provides(&mut self, service: impl AsRef<str>) -> ProvideHandle {
@@ -550,28 +531,10 @@ impl Config {
     }
 }
 
-pub struct PluginRef {
-    host: Host,
-    name: String,
-}
-
-/// A typed service or interface wrapper. Plugin authors can publish one for their own service.
+/// A typed global service wrapper. Plugin authors can publish one for their own service.
 pub trait Import: Sized {
     const INTERFACE: &'static str;
     fn new(interface: Interface) -> Result<Self>;
-}
-
-impl PluginRef {
-    pub fn interface(&self, name: &str) -> Result<Interface> {
-        let (H(host), plugin, c_name) = (self.host.0, c_str(&self.name), c_str(name));
-        let import = self.host.0.api().import_interface;
-        let handle = unsafe { import(host, plugin.as_ptr(), c_name.as_ptr()) };
-        H::check(handle, format!("interface '{}.{name}'", self.name)).map(Interface)
-    }
-
-    pub fn import<T: Import>(&self) -> Result<T> {
-        T::new(self.interface(T::INTERFACE)?)
-    }
 }
 
 /// A service or interface offered by a plugin.

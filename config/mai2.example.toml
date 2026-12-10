@@ -38,14 +38,14 @@ enable = true
 enable = true
 
 # ---- Plugins: what the devices do ----
-# "builtin" comes with srs and does whatever no other plugin takes over. Put others, or a legacy
-# aimeio.dll / mai2io.dll, into the plugins folder next to srs.exe. Each has its own section:
+# Built-in hardware plugins (`io4`, `nfc`, `led15070`, `nusec`, ...) run on the same bus as
+# external DLLs. Put extra plugins, or a legacy aimeio.dll / mai2io.dll, into the `plugins` folder
+# next to srs.exe. Each plugin has its own section under `[plugin.<name>]`:
 #
 # [plugin.hinata]
 # enable = true
-# priority = 0    # If two plugins do the same thing, the higher one wins
 
-[plugin.builtin.io4.keyboard]
+[plugin.io4.keyboard]
 enable = true
 # Standard cabinet operator switches.
 # Keys: letters, digits, F1-F24, Numpad0-Numpad9, Enter, Space, ... or a code like "0x42".
@@ -55,7 +55,7 @@ service = "F2"
 coin = "F3"
 
 # Optional per-bit raw IO4 overrides (for custom / unsupported games, or overriding active_low):
-# [plugin.builtin.io4.switch]
+# [plugin.io4.switch]
 # 0.2.key = "W"
 # 0.2.active_low = true
 
@@ -81,14 +81,14 @@ p2_button7 = "Numpad4"
 p2_button8 = "Numpad7"
 p2_select = "NumpadMultiply"
 
-[plugin.builtin.nfc]
+[plugin.nfc]
 gen = 3
 mobile_felica = false
 # E-money: 2 or 3 depending on the game (useProxy in env.json)
 proxy_flag = 2
 authdata_path = 'DEVICE\authdata.bin'
 
-[plugin.builtin.nfc.card_file]
+[plugin.nfc.card_file]
 enable = true
 scan_key = "Enter"
 aime_path = 'DEVICE\aime.txt'
@@ -96,12 +96,12 @@ aime_path = 'DEVICE\aime.txt'
 aime_gen = true
 felica_path = 'DEVICE\felica.txt'
 
-[plugin.builtin.led15070]
+[plugin.led15070]
 board_number = "15070-04"
 fw_ver = 0x90
 fw_sum = 0xADF7
 
-[plugin.builtin.nusec]
+[plugin.nusec]
 billing_ca = 'DEVICE\ca.crt'
 billing_pub = 'DEVICE\billing.pub'
 billing_type = 1

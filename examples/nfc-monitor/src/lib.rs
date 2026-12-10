@@ -1,6 +1,6 @@
 //! Example plugin combining `Device` layer hooks and `Service("nfc")` events:
 //! - Patches a single NFC command reply (`0x30` Get FW Version) via `device("nfc")?.on_reply(...)`
-//!   without bypassing `builtin::nfc`, virtual card `State("card")`, or LED/card broadcasts.
+//!   without bypassing built-in `nfc`, virtual card `State("card")`, or LED/card broadcasts.
 //! - Subscribes to `nfc.card.detected`, `nfc.led.changed`, and `device.nfc.command`.
 //!
 //! Settings in `srs.toml`:
@@ -49,7 +49,7 @@ fn register(reg: &mut Registrar) {
         eprintln!("nfc_monitor: led rgb=({r}, {g}, {b})");
     })?;
 
-    // 2. Device-level reply hook: patch a single opcode while keeping builtin::nfc intact
+    // 2. Device-level reply hook: patch a single opcode while keeping built-in `nfc` intact
     let dev = host.device("nfc")?;
     if !fw_override.is_empty() {
         let reply_bytes = fw_override.into_bytes();

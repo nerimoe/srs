@@ -16,12 +16,12 @@
 
    There are two ways to take part:
 
-       srs_import      use what another plugin offers, e.g. builtin's card reader
-       srs_get_device  be the hardware: answer commands, or replace a whole device
+       srs_resolve_service  use a global service declared in `srs_plugin_register` (e.g. `nfc`, `io4`)
+       srs_get_device       be the hardware: answer commands, patch replies, or claim a raw device
 
-   `builtin` is loaded first, then the others by priority and file name, but always after the
-   plugins they require. Later ones are asked first when the game sends a command, and can import
-   from earlier ones.
+   Built-in plugins and external DLLs start in topological order (`provides -> uses / optional`).
+   At runtime, external plugins always outrank built-in plugins; among external plugins, later
+   files in `plugins/` (alphabetical) take precedence.
 
    Threads: the game waits for `init`, command handlers and raw devices, so keep them short.
    Subscribers and inputs run on a thread of the plugin's own. All functions may be called from
@@ -124,7 +124,6 @@ typedef struct srs_registrar {
     void (*set_version)(void *ctx, const char *version);
     void (*add_game)(void *ctx, const char *game_id);
     void (*set_min_srs)(void *ctx, const char *min_srs);
-    void (*require_plugin)(void *ctx, const char *plugin);
     uint32_t (*provide_service)(void *ctx, const char *name);
     uint32_t (*use_service)(void *ctx, const char *name);
     uint32_t (*optional_service)(void *ctx, const char *name);
@@ -144,12 +143,10 @@ struct srs_api {
     const char *(*game_id)(srs_host *);
     const char *(*plugin_name)(srs_host *);
 
-    srs_interface *(*import_interface)(srs_host *, const char *plugin, const char *name);
     srs_state *(*get_state)(srs_interface *, const char *name);
     HRESULT (*send)(srs_interface *, const char *input, const uint8_t *data, size_t len);
     HRESULT (*subscribe)(srs_interface *, const char *event, srs_data_fn, void *ctx);
 
-    srs_exported *(*export_interface)(srs_host *, const char *name);
     srs_state *(*add_state)(srs_exported *, const char *name);
     HRESULT (*on_input)(srs_exported *, const char *name, srs_data_fn, void *ctx);
     srs_event *(*add_event)(srs_exported *, const char *name);
@@ -211,7 +208,7 @@ static inline uint32_t srs_version(srs_host *host)
     return host->api->srs_version;
 }
 
-/* Unique ID of this plugin in load order (builtin is 0). */
+/* Unique ID of this plugin in startup order. */
 static inline uint32_t srs_plugin_id(srs_host *host)
 {
     return host->api->plugin_id(host);
@@ -236,11 +233,6 @@ static inline const char *srs_plugin_name(srs_host *host)
 
 /* ---- Use what another plugin offers ---- */
 
-/* NULL if the plugin is not loaded before this one, or has no such interface. */
-static inline srs_interface *srs_import(srs_host *host, const char *plugin, const char *name)
-{
-    return host->api->import_interface(host, plugin, name);
-}
 
 /* NULL if there is no such state. */
 static inline srs_state *srs_get_state(srs_interface *from, const char *name)
@@ -276,10 +268,6 @@ static inline HRESULT srs_subscribe(
 
 /* ---- Offer something to other plugins ---- */
 
-static inline srs_exported *srs_export(srs_host *host, const char *name)
-{
-    return host->api->export_interface(host, name);
-}
 
 /* Something others set and this plugin reads, with srs_state_for_each. */
 static inline srs_state *srs_add_state(srs_exported *exported, const char *name)

@@ -1,14 +1,14 @@
 //! Built-in game namespace plugins (`maimai`, `ongeki`, `chunithm`).
 //!
-//! Each game plugin exports a `controls` interface whose states are mapped directly onto
-//! `builtin/io4` hardware channels under the calling plugin's own ID, so game-level plugins and
+//! Each game plugin provides a global service (`maimai`, `ongeki`, `chunithm`) whose states are mapped directly onto
+//! `io4` hardware channels under the calling plugin's own ID, so game-level plugins and
 //! raw hardware plugins obey load-order priority cleanly with zero inversion.
 
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN};
 
 use srs_plugin::builtin::{Adc, Button, Io4};
-use srs_plugin::{Config, Host, Registrar, Result};
+use srs_plugin::{Config, Host, ProvideHandle, Registrar, Result};
 
 use crate::builtin::keys::Key;
 
@@ -87,11 +87,12 @@ fn active_low_mask(specs: &[ButtonSpec]) -> [u16; 2] {
 
 fn wire_buttons(
     host: Host,
+    svc: ProvideHandle,
     cfg: &Config,
     io4: &Io4,
     specs: &[ButtonSpec],
 ) -> Result<(srs_plugin::Export, Vec<(Key, Button)>)> {
-    let export = host.export("controls")?;
+    let export = svc.open(&host)?;
     let keyboard = cfg.plugin(host.name()).section("keyboard");
     let use_keyboard = keyboard.bool("enable", true);
 
@@ -159,6 +160,7 @@ fn mouse_position() -> i16 {
 
 fn register_maimai(reg: &mut Registrar<'_>) {
     reg.name("maimai").games(&["SDEZ", "SDGA", "SDGB"]);
+    let svc = reg.provides("maimai");
     let cfg = reg.uses_as::<Config>();
     let _emulate = reg.uses("emulate");
     let io4 = reg.optional_as::<Io4>();
@@ -167,12 +169,13 @@ fn register_maimai(reg: &mut Registrar<'_>) {
             return Ok(());
         };
         let cfg = cfg.get(&host)?;
-        init_maimai(host, &cfg, io4)
+        init_maimai(host, svc, &cfg, io4)
     });
 }
 
 fn register_ongeki(reg: &mut Registrar<'_>) {
     reg.name("ongeki").games(&["SDDT"]);
+    let svc = reg.provides("ongeki");
     let cfg = reg.uses_as::<Config>();
     let _emulate = reg.uses("emulate");
     let io4 = reg.optional_as::<Io4>();
@@ -181,12 +184,13 @@ fn register_ongeki(reg: &mut Registrar<'_>) {
             return Ok(());
         };
         let cfg = cfg.get(&host)?;
-        init_ongeki(host, &cfg, io4)
+        init_ongeki(host, svc, &cfg, io4)
     });
 }
 
 fn register_chunithm(reg: &mut Registrar<'_>) {
     reg.name("chunithm").games(&["SDHD", "SDGS", "SDBT"]);
+    let svc = reg.provides("chunithm");
     let cfg = reg.uses_as::<Config>();
     let _emulate = reg.uses("emulate");
     let io4 = reg.optional_as::<Io4>();
@@ -195,17 +199,17 @@ fn register_chunithm(reg: &mut Registrar<'_>) {
             return Ok(());
         };
         let cfg = cfg.get(&host)?;
-        init_chunithm(host, &cfg, io4)
+        init_chunithm(host, svc, &cfg, io4)
     });
 }
 
-fn init_maimai(host: Host, cfg: &Config, io4: Io4) -> Result<()> {
-    let (_, keys) = wire_buttons(host, cfg, &io4, MAIMAI_BUTTONS)?;
+fn init_maimai(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
+    let (_, keys) = wire_buttons(host, svc, cfg, &io4, MAIMAI_BUTTONS)?;
     spawn_keyboard_poll("maimai", keys, None)
 }
 
-fn init_ongeki(host: Host, cfg: &Config, io4: Io4) -> Result<()> {
-    let (export, keys) = wire_buttons(host, cfg, &io4, ONGEKI_BUTTONS)?;
+fn init_ongeki(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
+    let (export, keys) = wire_buttons(host, svc, cfg, &io4, ONGEKI_BUTTONS)?;
 
     let adc0 = io4.adc(0)?;
     export.map_state("lever", adc0.0, |data| {
@@ -226,8 +230,8 @@ fn init_ongeki(host: Host, cfg: &Config, io4: Io4) -> Result<()> {
     spawn_keyboard_poll("ongeki", keys, mouse_lever)
 }
 
-fn init_chunithm(host: Host, cfg: &Config, io4: Io4) -> Result<()> {
-    let (_, keys) = wire_buttons(host, cfg, &io4, CHUNITHM_BUTTONS)?;
+fn init_chunithm(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
+    let (_, keys) = wire_buttons(host, svc, cfg, &io4, CHUNITHM_BUTTONS)?;
     spawn_keyboard_poll("chunithm", keys, None)
 }
 
@@ -254,13 +258,13 @@ mod tests {
         let t = TestBus::new(game_id, &config);
         let board = devices::io4::Board::new(t.bus.add_device("io4", None, devices::io4::COMMANDS));
         crate::builtin::test::init_io4_for_test(&t);
-        let (_, game_host) = t.plugin_with(game_plugin.name, &[], &["config", "io4"]);
+        let (_, game_host) = t.plugin_with(game_plugin.name, &[game_plugin.name], &["config", "io4"]);
         let cfg = Config::new(game_host.resolve(ServiceHandle(1)).unwrap()).unwrap();
         let io4 = Io4::new(game_host.resolve(ServiceHandle(2)).unwrap()).unwrap();
         match game_plugin.name {
-            "maimai" => init_maimai(game_host, &cfg, io4).unwrap(),
-            "ongeki" => init_ongeki(game_host, &cfg, io4).unwrap(),
-            "chunithm" => init_chunithm(game_host, &cfg, io4).unwrap(),
+            "maimai" => init_maimai(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
+            "ongeki" => init_ongeki(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
+            "chunithm" => init_chunithm(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
             other => panic!("unknown game plugin {other}"),
         }
         (t, board)
@@ -287,8 +291,8 @@ mod tests {
     #[test]
     fn maimai_controls_map_active_low_ring_buttons() {
         let (t, board) = setup("SDEZ", &ALL[0], "");
-        let (_, user) = t.plugin("pad");
-        let maimai: Maimai = user.plugin("maimai").import().unwrap();
+        let (_, user) = t.plugin_with("pad", &[], &["maimai"]);
+        let maimai = <Maimai as srs_plugin::Import>::new(user.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D, 0xF80D]);
 
         let b1 = maimai.p1_button(1).unwrap();
@@ -305,13 +309,13 @@ mod tests {
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF);
 
         let (_, raw_plug) = t.plugin_with("raw_plug", &[], &["io4"]);
-        let (_, xbox_plug) = t.plugin("xbox_plug");
+        let (_, xbox_plug) = t.plugin_with("xbox_plug", &[], &["ongeki"]);
         let raw_adc0 =
             <Io4 as srs_plugin::Import>::new(raw_plug.resolve(srs_plugin::ServiceHandle(1)).unwrap())
                 .unwrap()
                 .adc(0)
                 .unwrap();
-        let lever = xbox_plug.plugin("ongeki").import::<Ongeki>().unwrap().lever().unwrap();
+        let lever = <Ongeki as srs_plugin::Import>::new(xbox_plug.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap().lever().unwrap();
 
         // Lower-priority raw_plug sets adc.0; higher-priority xbox_plug writes via ongeki.lever.
         // Mapped state keeps xbox_plug's higher plugin ID, so xbox_plug wins without inversion!
@@ -333,8 +337,8 @@ mod tests {
     #[test]
     fn chunithm_ir_beams_are_active_low() {
         let (t, board) = setup("SDHD", &ALL[2], "");
-        let (_, user) = t.plugin("slider");
-        let chuni: Chunithm = user.plugin("chunithm").import().unwrap();
+        let (_, user) = t.plugin_with("slider", &[], &["chunithm"]);
+        let chuni = <Chunithm as srs_plugin::Import>::new(user.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
         // No beam broken -> bits 11..=13 are 1 on both groups.
         assert_eq!(words(&board.poll().unwrap(), 29), [0x3800, 0x3800]);
         chuni.ir(1).unwrap().set(true);

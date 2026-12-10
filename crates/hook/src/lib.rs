@@ -49,7 +49,7 @@ extern "system" fn pre_startup() -> u32 {
     // 1. Arcade OS environment
     let hr = platform_hook_init(&PlatformConfig::load(&doc), &game_id, &platform_id, self_mod);
     check("platform", hr);
-    // 2. Devices: command parsers backed by srs.exe over IPC
+    // 2. Devices: pure raw Win32 I/O proxies backed by srs.exe over IPC
     match devices::init(&doc, &client) {
         Ok(Some(ov)) => {
             platform::netenv::set_override(ov.local_ip, ov.router_ip, ov.subnet, ov.broadcast, ov.mac);

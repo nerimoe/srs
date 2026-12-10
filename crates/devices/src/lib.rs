@@ -1,5 +1,5 @@
 //! The cabinet's hardware as the game sees it. Devices only decode commands and encode
-//! replies; what a command does is up to the plugins, starting with `builtin`.
+//! replies; what a command does is up to the plugins, starting with the built-in hardware plugins.
 
 mod device;
 pub mod hwmon;

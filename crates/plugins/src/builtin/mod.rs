@@ -58,7 +58,7 @@ fn handle_state<S: Send + 'static>(
     device.on_command(move |cmd| f(&mut state.lock().unwrap(), cmd))
 }
 
-/// Runs `builtin` behind the real command parsers.
+/// Runs built-in hardware plugins behind the real protocol codecs.
 #[cfg(test)]
 pub mod test {
     use std::sync::{Arc, Mutex};
@@ -74,7 +74,7 @@ pub mod test {
 
     pub struct Rig<D> {
         pub device: D,
-        /// A plugin next to `builtin`.
+        /// A test plugin running alongside the built-in plugin.
         pub plugin: Arc<Plugin>,
         pub host: Host,
         pub builtin: Arc<Plugin>,
@@ -100,9 +100,9 @@ pub mod test {
                     let cfg =
                         unsafe { std::mem::transmute::<u32, srs_plugin::TypedService<Config>>(1) };
                     init(h, dev, ProvideHandle(1), cfg).unwrap();
-                }
-                if first.is_none() {
-                    first = Some(p);
+                    if first.is_none() {
+                        first = Some(p);
+                    }
                 }
             }
             let (plugin, host) = t.plugin_with("test", &[], ALL_SERVICES);

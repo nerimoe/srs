@@ -2,7 +2,7 @@
 //!
 //! Devices decode what the game sends into commands and expose two device-level hooks (`command`
 //! and `reply`) plus a `device.<kind>.command` event. Plugins handle commands and offer global
-//! services (with states, inputs, events, and hooks) as well as legacy owner-scoped interfaces.
+//! global services (with states, inputs, events, and hooks).
 
 mod command;
 mod device;
@@ -31,7 +31,6 @@ pub type PortFactory = Box<dyn Fn(&Bus, u32) -> Option<Arc<Device>> + Send + Syn
 #[derive(Default)]
 pub struct Bus {
     plugins: RwLock<Vec<Arc<Plugin>>>,
-    interfaces: RwLock<Vec<Arc<Interface>>>,
     services: RwLock<BTreeMap<String, Arc<Interface>>>,
     kinds: RwLock<BTreeMap<String, Arc<Kind>>>,
     devices: RwLock<BTreeMap<String, Arc<Device>>>,
@@ -156,7 +155,6 @@ impl Bus {
 
     pub fn remove_plugin(&self, plugin: &Plugin) {
         plugin.kill();
-        self.interfaces.write().unwrap().retain(|i| i.owner.id != plugin.id);
         self.services.write().unwrap().retain(|_, i| i.owner.id != plugin.id);
     }
 
@@ -196,46 +194,6 @@ impl Bus {
         self.service(name).map(|i| i.owner.name.clone())
     }
 
-    // ---- Legacy Owner-Scoped Interfaces ----
-
-    pub fn export(&self, plugin: &Arc<Plugin>, name: &str) -> Option<Arc<Interface>> {
-        let mut interfaces = self.interfaces.write().unwrap();
-        if interfaces.iter().any(|i| i.owner.id == plugin.id && i.name == name) {
-            dprintf!("Plugins: {} exports '{name}' twice\n", plugin.file);
-            return None;
-        }
-        let interface = Arc::new(Interface::new(plugin, name));
-        interfaces.push(interface.clone());
-        Some(interface)
-    }
-
-    pub fn import(&self, plugin: &Plugin, from: &str, name: &str) -> Option<Arc<Interface>> {
-        let who = &plugin.file;
-        let plugins = self.plugins.read().unwrap();
-        let owner = plugins.iter().find(|p| p.alive() && p.name == from && p.id < plugin.id);
-        let Some(owner) = owner else {
-            // Fallback to global service if caller used import("builtin", name) for a migrated service
-            if from == "builtin" {
-                if let Some(svc) = self.service(name) {
-                    return Some(svc);
-                }
-            }
-            dprintf!("Plugins: {who} needs plugin '{from}', which is not running or was not listed in its `requires`\n");
-            return None;
-        };
-        let interfaces = self.interfaces.read().unwrap();
-        let found = interfaces.iter().find(|i| i.owner.id == owner.id && i.name == name);
-        if let Some(iface) = found {
-            return Some(iface.clone());
-        }
-        if from == "builtin" {
-            if let Some(svc) = self.service(name) {
-                return Some(svc);
-            }
-        }
-        dprintf!("Plugins: {who}: '{from}' has no interface '{name}' (is the device disabled?)\n");
-        None
-    }
 
     /// Logs who handles what, so users can see why two plugins don't mix.
     pub fn log_handlers(&self) {
@@ -433,17 +391,18 @@ mod tests {
     }
 
     #[test]
-    fn only_earlier_plugins_can_be_imported() {
+    fn services_are_unique_and_cleaned_up_on_remove() {
         let bus = Bus::default();
         let [a, b] = ["a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
         assert!(bus.add_plugin("a", "other.dll").is_none());
-        bus.export(&a, "i").unwrap();
-        bus.export(&b, "i").unwrap();
-        assert!(bus.export(&a, "i").is_none());
-        assert!(bus.import(&b, "a", "i").is_some());
-        assert!(bus.import(&b, "a", "j").is_none());
-        assert!(bus.import(&a, "b", "i").is_none());
-        assert!(bus.import(&a, "a", "i").is_none());
+        bus.provide_service(&a, "svc").unwrap();
+        assert!(bus.provide_service(&b, "svc").is_none());
+        assert!(bus.service("svc").is_some());
+        assert!(bus.service("missing").is_none());
+        assert_eq!(bus.service_provider("svc").as_deref(), Some("a"));
+        bus.remove_plugin(&a);
+        assert!(bus.service("svc").is_none());
+        assert!(bus.provide_service(&b, "svc").is_some());
     }
 
     #[test]

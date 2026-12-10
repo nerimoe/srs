@@ -1,5 +1,5 @@
 //! End-to-end integration tests running a fake game process through the real `srs.exe`,
-//! embedded `srs_hook.dll`, named-pipe IPC, `builtin` plugin, and `test_plugin.dll`.
+//! embedded `srs_hook.dll`, named-pipe IPC, built-in plugins, and `test_plugin.dll`.
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -166,7 +166,7 @@ fn fake_game_devices() {
     let r2 = poll_io4(&io4);
     assert_eq!(r2[33], 0x30);
 
-    // 2. NFC commands (get_fw_version passes through test_plugin to builtin; card_detect requires
+    // 2. NFC commands (get_fw_version passes through test_plugin to built-in `nfc`; card_detect requires
     //    start_polling first and then sees the card)
     let nfc = open_device(r"\\.\COM1");
     let (status, fw) = nfc_cmd(&nfc, 0x30, &[]);

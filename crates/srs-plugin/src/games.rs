@@ -1,19 +1,19 @@
 //! Typed wrappers for built-in game control plugins (`maimai`, `ongeki`, `chunithm`).
 //!
-//! Each game plugin exports a `controls` interface whose members are mapped directly onto
-//! `builtin/io4` hardware channels under the calling plugin's own priority.
+//! Each game plugin provides a global service (`maimai`, `ongeki`, `chunithm`) whose states are mapped directly onto
+//! `io4` hardware channels under the calling plugin's own priority.
 
 use crate::builtin::Button;
 use crate::{Import, Interface, Result, State};
 
-/// maimai DX (`SDEZ`, `SDGA`, `SDGB`) cabinet controls, exported by plugin `maimai`.
+/// maimai DX (`SDEZ`, `SDGA`, `SDGB`) cabinet controls (`Service("maimai")`).
 #[derive(Clone, Copy)]
 pub struct Maimai {
     pub interface: Interface,
 }
 
 impl Import for Maimai {
-    const INTERFACE: &'static str = "controls";
+    const INTERFACE: &'static str = "maimai";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }
@@ -59,14 +59,14 @@ impl Lever {
     }
 }
 
-/// O.N.G.E.K.I. (`SDDT`) cabinet controls, exported by plugin `ongeki`.
+/// O.N.G.E.K.I. (`SDDT`) cabinet controls (`Service("ongeki")`).
 #[derive(Clone, Copy)]
 pub struct Ongeki {
     pub interface: Interface,
 }
 
 impl Import for Ongeki {
-    const INTERFACE: &'static str = "controls";
+    const INTERFACE: &'static str = "ongeki";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }
@@ -84,14 +84,14 @@ impl Ongeki {
     }
 }
 
-/// CHUNITHM (`SDHD`, `SDGS`, `SDBT`) cabinet controls, exported by plugin `chunithm`.
+/// CHUNITHM (`SDHD`, `SDGS`, `SDBT`) cabinet controls (`Service("chunithm")`).
 #[derive(Clone, Copy)]
 pub struct Chunithm {
     pub interface: Interface,
 }
 
 impl Import for Chunithm {
-    const INTERFACE: &'static str = "controls";
+    const INTERFACE: &'static str = "chunithm";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }

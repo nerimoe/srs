@@ -1,4 +1,4 @@
-//! Interfaces and wire types of the `builtin` services (`nfc`, `io4`, `vfd`).
+//! Typed wrappers and wire types for built-in services (`nfc`, `io4`, `vfd`).
 
 use std::ops::Deref;
 
@@ -141,7 +141,7 @@ impl Card {
     }
 }
 
-/// A card reported by `nfc` along with the plugin ID that supplied it (`0` = `builtin`)
+/// A card reported by `nfc` along with the plugin ID that supplied it
 /// and the monotonic state revision (`rev`) returned by `set_card`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CardEvent {

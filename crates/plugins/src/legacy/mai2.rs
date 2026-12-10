@@ -37,6 +37,7 @@ pub fn attach(
     lib: &Library,
     host: Host,
     io4_handle: TypedService<Io4>,
+    maimai_handle: TypedService<Maimai>,
     led_handle: Option<OptionalHandle>,
 ) -> Result<bool> {
     macro_rules! sym {
@@ -48,7 +49,7 @@ pub fn attach(
         return Ok(false);
     };
     let io4 = io4_handle.get(&host)?;
-    let maimai: Maimai = host.plugin("maimai").import()?;
+    let maimai = maimai_handle.get(&host)?;
     let op = [io4.test()?, io4.service()?];
     let players = ["p1", "p2"].map(|p| buttons(&maimai, &BUTTONS.map(|b| format!("{p}_{b}"))));
     let [p1, p2] = players;

@@ -88,14 +88,15 @@ fn register(reg: &mut Registrar) {
     reg.name("network_card");
     let cfg = reg.uses_as::<Config>();
     let nfc = reg.uses_as::<Nfc>();
+    let cards = reg.provides("network_card");
 
     reg.on_init(move |host| {
         let config = cfg.get(&host)?.plugin(host.name());
         let listen = config.string("listen", "127.0.0.1:8765");
         let server = Server {
             nfc: nfc.get(&host)?,
-            // Others can listen with host.plugin("network_card").interface("cards")
-            scanned: host.export("cards")?.event("scanned")?,
+            // Others can listen by declaring reg.uses("network_card")
+            scanned: cards.open(&host)?.event("scanned")?,
             hold: Duration::from_millis(config.int("hold_ms", 1000).clamp(0, 60_000) as u64),
         };
         let listener = TcpListener::bind(&listen)?;

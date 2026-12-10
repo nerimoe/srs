@@ -96,11 +96,9 @@ static API: Api = Api {
     log,
     game_id,
     plugin_name,
-    import_interface,
     get_state,
     send,
     subscribe,
-    export_interface,
     add_state,
     on_input,
     add_event,
@@ -302,17 +300,6 @@ unsafe extern "C" fn service_provider(
     }
 }
 
-unsafe extern "C" fn import_interface(
-    host: *mut Handle,
-    plugin: *const c_char,
-    name: *const c_char,
-) -> *mut Handle {
-    let host = get::<HostObject>(host);
-    match host.inner.context.bus.import(&host.plugin, text(plugin), text(name)) {
-        Some(interface) => make(&host.plugin, interface),
-        None => std::ptr::null_mut(),
-    }
-}
 
 /// Logs what a plugin looked for in vain.
 fn missing(interface: &Object<InterfaceObject>, what: &str, name: &str) {
@@ -400,13 +387,6 @@ unsafe extern "C" fn event_has_subscribers(event: *mut Handle) -> i32 {
     get::<EventObject>(event).inner.has_subscribers() as i32
 }
 
-unsafe extern "C" fn export_interface(host: *mut Handle, name: *const c_char) -> *mut Handle {
-    let host = get::<HostObject>(host);
-    match host.inner.context.bus.export(&host.plugin, text(name)) {
-        Some(interface) => make(&host.plugin, interface),
-        None => std::ptr::null_mut(),
-    }
-}
 
 unsafe extern "C" fn add_state(export: *mut Handle, name: *const c_char) -> *mut Handle {
     let (export, state) = (get::<InterfaceObject>(export), StateObject::default());
@@ -777,19 +757,19 @@ mod tests {
     use srs_plugin::{Flow as SdkFlow, HookOutcome as SdkOutcome, Import};
 
     #[test]
-    fn plugins_offer_interfaces_to_each_other() {
+    fn plugins_offer_services_to_each_other() {
         let t = TestBus::new("", "");
-        let (phone, phone_host) = t.plugin("phone");
-        let (user, user_host) = t.plugin("user");
+        let (phone, phone_host) = t.plugin_with("phone", &["remote"], &[]);
+        let (user, user_host) = t.plugin_with("user", &[], &["remote"]);
         let log = Arc::new(Mutex::new(Vec::new()));
 
-        let export = phone_host.export("remote").unwrap();
+        let export = phone_host.open(srs_plugin::ProvideHandle(1)).unwrap();
         let seen = log.clone();
         export.input("vibrate", move |data| seen.lock().unwrap().push(data.to_vec())).unwrap();
         let connected = export.event("connected").unwrap();
         let mode = export.state("mode").unwrap();
 
-        let remote = user_host.plugin("phone").interface("remote").unwrap();
+        let remote = user_host.resolve(srs_plugin::ServiceHandle(1)).unwrap();
         let seen = log.clone();
         remote.subscribe("connected", move |data| seen.lock().unwrap().push(data.to_vec())).unwrap();
         remote.send("vibrate", &[1]).unwrap();
@@ -808,15 +788,15 @@ mod tests {
         mode.for_each_source(|src, r, data| sourced.push((src, r, data.to_vec())));
         assert_eq!(sourced, [(user_host.id(), rev, vec![7])]);
 
-        let (mid, mid_host) = t.plugin("mid");
-        let mid_export = mid_host.export("view").unwrap();
-        let target = mid_host.plugin("phone").interface("remote").unwrap().state("mode").unwrap();
+        let (mid, mid_host) = t.plugin_with("mid", &["view"], &["remote"]);
+        let mid_export = mid_host.open(srs_plugin::ProvideHandle(1)).unwrap();
+        let target = mid_host.resolve(srs_plugin::ServiceHandle(1)).unwrap().state("mode").unwrap();
         mid_export
             .map_state("doubled", target, |d| Some(vec![d.first().copied().unwrap_or(0) * 2]))
             .unwrap();
-        let (top, top_host) = t.plugin("top");
+        let (top, top_host) = t.plugin_with("top", &[], &["view"]);
         let _ = (mid, top);
-        let doubled = top_host.plugin("mid").interface("view").unwrap().state("doubled").unwrap();
+        let doubled = top_host.resolve(srs_plugin::ServiceHandle(1)).unwrap().state("doubled").unwrap();
         let rev2 = doubled.set(&[11]);
         let mut sourced = Vec::new();
         mode.for_each_source(|src, r, data| sourced.push((src, r, data.to_vec())));
@@ -829,7 +809,7 @@ mod tests {
         assert!(remote.send("connected", &[]).is_err());
         assert!(remote.subscribe("vibrate", |_| {}).is_err());
         assert!(remote.state("nope").is_err());
-        assert!(phone_host.plugin("user").interface("remote").is_err());
+        assert!(phone_host.resolve(srs_plugin::ServiceHandle(1)).is_err());
     }
 
     #[test]

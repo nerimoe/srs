@@ -1,5 +1,5 @@
 //! Plays with an Xbox controller. Shows how to feed buttons and levers through the game
-//! namespaces (`maimai`, `ongeki`) and `builtin/io4`.
+//! services (`maimai`, `ongeki`) and `io4`.
 //!
 //! Every button can be changed in srs.toml:
 //!
@@ -131,6 +131,8 @@ fn register(reg: &mut Registrar) {
     reg.name("xbox_controller").games(&["SDEZ", "SDGA", "SDGB", "SDDT"]);
     let cfg = reg.uses_as::<Config>();
     let io4 = reg.uses_as::<Io4>();
+    let maimai = reg.optional_as::<Maimai>();
+    let ongeki_svc = reg.optional_as::<Ongeki>();
 
     reg.on_init(move |host| {
         let config = cfg.get(&host)?.plugin(host.name());
@@ -140,7 +142,7 @@ fn register(reg: &mut Registrar) {
     let ongeki = host.game_id() == "SDDT";
     let (mut buttons, mut coin, lever) = (Vec::new(), 0, None);
     if ongeki {
-        let game: Ongeki = host.plugin("ongeki").import()?;
+        let game = ongeki_svc.get(&host).ok_or_else(|| Error("service 'ongeki' is not available".into()))?;
         for &(name, default) in ONGEKI {
             let setting = config.string(name, default);
             let bit = pad_bit(&setting)
@@ -161,7 +163,7 @@ fn register(reg: &mut Registrar) {
             }
         });
     } else {
-        let game: Maimai = host.plugin("maimai").import()?;
+        let game = maimai.get(&host).ok_or_else(|| Error("service 'maimai' is not available".into()))?;
         for &(name, default) in MAIMAI {
             let setting = config.string(name, default);
             let bit = pad_bit(&setting)

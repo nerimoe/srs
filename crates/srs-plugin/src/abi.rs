@@ -112,13 +112,11 @@ pub struct Api {
     pub game_id: unsafe extern "C" fn(host: H) -> Str,
     pub plugin_name: unsafe extern "C" fn(host: H) -> Str,
 
-    pub import_interface: unsafe extern "C" fn(host: H, plugin: Str, name: Str) -> H,
     pub get_state: unsafe extern "C" fn(interface: H, name: Str) -> H,
     pub send: unsafe extern "C" fn(interface: H, input: Str, data: *const u8, len: usize) -> HResult,
     pub subscribe:
         unsafe extern "C" fn(interface: H, event: Str, cb: Option<DataFn>, ctx: *mut c_void) -> HResult,
 
-    pub export_interface: unsafe extern "C" fn(host: H, name: Str) -> H,
     pub add_state: unsafe extern "C" fn(export: H, name: Str) -> H,
     pub on_input:
         unsafe extern "C" fn(export: H, name: Str, cb: Option<DataFn>, ctx: *mut c_void) -> HResult,
@@ -221,7 +219,6 @@ pub struct CRegistrar {
     pub set_version: unsafe extern "C" fn(ctx: *mut c_void, version: Str),
     pub add_game: unsafe extern "C" fn(ctx: *mut c_void, game_id: Str),
     pub set_min_srs: unsafe extern "C" fn(ctx: *mut c_void, min_srs: Str),
-    pub require_plugin: unsafe extern "C" fn(ctx: *mut c_void, plugin: Str),
     /// Declares a global service this plugin provides; returns a 1-based token for `open_service`.
     pub provide_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str) -> u32,
     /// Declares a required global service; returns a 1-based token for `resolve_service`.

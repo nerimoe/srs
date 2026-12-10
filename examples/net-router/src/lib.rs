@@ -1,7 +1,7 @@
 //! Example plugin for `Service("net")`:
 //! - Injects declarative DNS rules via `State("dns_rules")` (newline-separated `from=to` rules).
 //! - Attaches to `Hook("dns_resolve")` for dynamic suffix blocking/redirection without replacing
-//!   `builtin::net`.
+//!   built-in `net`.
 //! - Subscribes to `Event("net.dns.resolved")` to log DNS decisions.
 //!
 //! Settings in `srs.toml`:
@@ -50,7 +50,7 @@ fn register(reg: &mut Registrar) {
         net.state("dns_rules")?.set(formatted.as_bytes());
     }
 
-    // 2. Dynamic DNS hook ahead of builtin::net's default rule matcher
+    // 2. Dynamic DNS hook ahead of built-in `net`'s default rule matcher
     if !block_suffix.is_empty() {
         net.hook("dns_resolve")?.attach(move |h| {
             let Ok(name) = std::str::from_utf8(h.data()) else {

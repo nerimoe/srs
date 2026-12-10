@@ -65,7 +65,6 @@ struct Candidate<E> {
     name: String,
     version: String,
     games: Vec<String>,
-    requires: Vec<String>,
     provides: Vec<String>,
     uses: Vec<String>,
     optional: Vec<String>,
@@ -87,7 +86,6 @@ struct RegistrarState {
     name: String,
     version: String,
     games: Vec<String>,
-    requires: Vec<String>,
     provides: Vec<String>,
     uses: Vec<String>,
     optional: Vec<String>,
@@ -115,12 +113,6 @@ unsafe extern "C" fn reg_set_min_srs(ctx: *mut c_void, min_srs: Str) {
     (*(ctx as *mut RegistrarState)).min_srs = text(min_srs);
 }
 
-unsafe extern "C" fn reg_require_plugin(ctx: *mut c_void, plugin: Str) {
-    let p = text(plugin);
-    if !p.is_empty() {
-        (*(ctx as *mut RegistrarState)).requires.push(p);
-    }
-}
 
 unsafe extern "C" fn reg_provide_service(ctx: *mut c_void, name: Str) -> u32 {
     let state = &mut *(ctx as *mut RegistrarState);
@@ -168,7 +160,6 @@ fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
         set_version: reg_set_version,
         add_game: reg_add_game,
         set_min_srs: reg_set_min_srs,
-        require_plugin: reg_require_plugin,
         provide_service: reg_provide_service,
         use_service: reg_use_service,
         optional_service: reg_optional_service,
@@ -198,7 +189,6 @@ fn collect_registration(
         name: state.name,
         version: state.version,
         games: state.games,
-        requires: state.requires,
         provides: state.provides,
         uses: state.uses,
         optional: state.optional,
@@ -288,23 +278,18 @@ fn objection<E>(
 }
 
 /// Starts plugins in a single flat topological pass, respecting:
-/// - `requires` (legacy plugin-name dependencies)
 /// - `uses` (required global services)
 /// - `optional` (best-effort wait if a waiting plugin provides that service)
 /// - `provides` conflicts (higher-order plugin starts first to win `provide_service`; if it
 ///   fails, lower-order providers run as automatic fallback).
 fn start_in_order<E>(
-    running: &mut BTreeSet<String>,
     provided: &mut BTreeSet<String>,
     mut waiting: Vec<Candidate<E>>,
     mut start: impl FnMut(Candidate<E>) -> Option<Vec<Candidate<E>>>,
 ) -> Vec<(Candidate<E>, String)> {
     loop {
         waiting.sort_by_key(|p| p.order);
-        let base_ready = |p: &Candidate<E>| {
-            p.requires.iter().all(|r| running.contains(r))
-                && p.uses.iter().all(|s| provided.contains(s))
-        };
+        let base_ready = |p: &Candidate<E>| p.uses.iter().all(|s| provided.contains(s));
         let deferred_by_provider = |idx: usize| -> bool {
             let p = &waiting[idx];
             p.provides.iter().any(|svc| {
@@ -338,32 +323,23 @@ fn start_in_order<E>(
             break;
         };
         let plugin = waiting.remove(next);
-        let name = plugin.name.clone();
         let provides = plugin.provides.clone();
         if let Some(more) = start(plugin) {
-            running.insert(name);
             for svc in provides {
                 provided.insert(svc);
             }
             waiting.extend(more);
         }
     }
-    let names: Vec<String> = waiting.iter().map(|p| p.name.clone()).collect();
     let future_services: BTreeSet<String> =
         waiting.iter().flat_map(|p| p.provides.iter().cloned()).collect();
     let why = |plugin: &Candidate<E>| {
-        if let Some(missing) =
-            plugin.requires.iter().find(|r| !running.contains(*r) && !names.contains(r))
-        {
-            return format!("it requires {missing}, which is not running");
-        }
         if let Some(missing) =
             plugin.uses.iter().find(|s| !provided.contains(*s) && !future_services.contains(*s))
         {
             return format!("it uses service '{missing}', which no plugin provides");
         }
-        let mut deps = plugin.requires.clone();
-        deps.extend(plugin.uses.iter().map(|s| format!("service:{s}")));
+        let deps: Vec<_> = plugin.uses.iter().map(|s| format!("service:{s}")).collect();
         format!("it waits in vain for {}", deps.join(", "))
     };
     waiting
@@ -540,7 +516,7 @@ pub struct LoadedPlugins {
     pub idle: Vec<String>,
 }
 
-/// Loads all built-in plugins (`auto`, `config`, `devices`, `launch`, 7 hardware device plugins,
+/// Loads all built-in plugins (`auto`, `config`, `emulate`, `launch`, 7 hardware device plugins,
 /// game plugins, `legacy`) and all external plugins in a single flat topological pass.
 pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     let context: &'static Context = Box::leak(Box::new(Context::new(
@@ -587,9 +563,8 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     // Tier 3: `legacy` loader for old aimeio / mai2io DLLs
     plugins.push(collect_builtin(PluginOrder::builtin(3, 0), legacy::register));
 
-    let mut running = BTreeSet::new();
     let mut provided = BTreeSet::new();
-    for (plugin, why) in start_in_order(&mut running, &mut provided, plugins, |p| startup.start(p))
+    for (plugin, why) in start_in_order(&mut provided, plugins, |p| startup.start(p))
     {
         startup.reject(plugin, &why);
     }
@@ -626,14 +601,13 @@ mod tests {
         text.split_whitespace().map(String::from).collect()
     }
 
-    fn plugin(name: &str, requires: &str) -> Candidate<()> {
+    fn plugin(name: &str) -> Candidate<()> {
         Candidate {
             order: PluginOrder::external(0, 0),
             file: format!("{name}.dll"),
             name: name.to_string(),
             version: String::new(),
             games: Vec::new(),
-            requires: words(requires),
             provides: Vec::new(),
             uses: Vec::new(),
             optional: Vec::new(),
@@ -644,25 +618,32 @@ mod tests {
     }
 
     #[test]
-    fn plugins_start_after_those_they_require() {
-        let plugins = vec![
-            plugin("a", "c builtin"),
-            plugin("b", ""),
-            plugin("c", ""),
-            plugin("d", "gone"),
-            plugin("e", "f"),
-            plugin("f", "e"),
-            plugin("g", "broken"),
-            plugin("broken", ""),
-        ];
+    fn plugins_start_after_services_they_use() {
+        let mut a = plugin("a");
+        a.uses = words("svc_c core");
+        let b = plugin("b");
+        let mut c = plugin("c");
+        c.provides = words("svc_c");
+        let mut d = plugin("d");
+        d.uses = words("gone");
+        let mut e = plugin("e");
+        e.provides = words("svc_e");
+        e.uses = words("svc_f");
+        let mut f = plugin("f");
+        f.provides = words("svc_f");
+        f.uses = words("svc_e");
+        let mut g = plugin("g");
+        g.uses = words("svc_broken");
+        let mut broken = plugin("broken");
+        broken.provides = words("svc_broken");
+
         let mut started = Vec::new();
-        let mut base = BTreeSet::from(["builtin".to_string(), "legacy".to_string()]);
-        let mut provided = BTreeSet::new();
-        let failed = start_in_order(&mut base, &mut provided, plugins, |p| {
+        let mut provided = BTreeSet::from(["core".to_string()]);
+        let failed = start_in_order(&mut provided, vec![a, b, c, d, e, f, g, broken], |p| {
             started.push(p.name.clone());
             match p.name.as_str() {
                 "broken" => None,
-                "c" => Some(vec![plugin("script", "")]),
+                "c" => Some(vec![plugin("script")]),
                 _ => Some(Vec::new()),
             }
         });
@@ -671,41 +652,39 @@ mod tests {
         assert_eq!(
             failed,
             [
-                "d: it requires gone, which is not running",
-                "e: it waits in vain for f",
-                "f: it waits in vain for e",
-                "g: it requires broken, which is not running",
+                "d: it uses service 'gone', which no plugin provides",
+                "e: it waits in vain for service:svc_f",
+                "f: it waits in vain for service:svc_e",
+                "g: it uses service 'svc_broken', which no plugin provides",
             ]
         );
     }
 
     #[test]
     fn service_provides_uses_optional_and_priority_resolution() {
-        let mut consumer = plugin("ui", "");
+        let mut consumer = plugin("ui");
         consumer.uses = words("net");
         consumer.optional = words("hinata.remote");
 
-        let mut low_net = plugin("net_default", "");
+        let mut low_net = plugin("net_default");
         low_net.provides = words("net");
         low_net.order = PluginOrder::external(0, 0);
 
-        let mut high_net = plugin("net_custom", "");
+        let mut high_net = plugin("net_custom");
         high_net.provides = words("net");
         high_net.order = PluginOrder::external(0, 1);
 
-        let mut hinata = plugin("hinata", "");
+        let mut hinata = plugin("hinata");
         hinata.provides = words("hinata.remote");
         hinata.uses = words("nfc");
         hinata.order = PluginOrder::external(0, 2);
 
-        let mut orphan = plugin("orphan", "");
+        let mut orphan = plugin("orphan");
         orphan.uses = words("missing_svc");
 
         let mut started = Vec::new();
-        let mut running = BTreeSet::new();
         let mut base_services = BTreeSet::from(["nfc".to_string()]);
         let failed = start_in_order(
-            &mut running,
             &mut base_services,
             vec![consumer, low_net, high_net, hinata, orphan],
             |p| {
@@ -723,7 +702,7 @@ mod tests {
 
     #[test]
     fn plugins_say_where_they_belong_and_users_have_the_last_word() {
-        let mut p = plugin("a", "");
+        let mut p = plugin("a");
         p.games = words("SDEZ SDGA");
         let check = |p: &Candidate<()>, config: &str, game: &str| {
             objection(p, None, &TomlDoc::parse(config), game).is_none()
@@ -740,22 +719,21 @@ mod tests {
 
     #[test]
     fn external_provider_overrides_builtin_and_falls_back_on_failure() {
-        let mut builtin_nfc = plugin("nfc", "");
+        let mut builtin_nfc = plugin("nfc");
         builtin_nfc.provides = words("nfc");
         builtin_nfc.order = PluginOrder::builtin(1, 0);
 
-        let mut custom_nfc = plugin("custom_nfc", "");
+        let mut custom_nfc = plugin("custom_nfc");
         custom_nfc.provides = words("nfc");
         custom_nfc.order = PluginOrder::external(0, 0);
 
-        let mut consumer = plugin("consumer", "");
+        let mut consumer = plugin("consumer");
         consumer.uses = words("nfc");
         consumer.order = PluginOrder::external(0, 1);
 
         let mut started = Vec::new();
-        let (mut running, mut provided) = (BTreeSet::new(), BTreeSet::new());
+        let mut provided = BTreeSet::new();
         let failed = start_in_order(
-            &mut running,
             &mut provided,
             vec![builtin_nfc, custom_nfc, consumer],
             |p| {
@@ -766,20 +744,19 @@ mod tests {
         assert!(failed.is_empty());
         assert_eq!(started, ["custom_nfc", "nfc", "consumer"]);
 
-        let mut builtin_nfc = plugin("nfc", "");
+        let mut builtin_nfc = plugin("nfc");
         builtin_nfc.provides = words("nfc");
         builtin_nfc.order = PluginOrder::builtin(1, 0);
-        let mut broken_nfc = plugin("broken_nfc", "");
+        let mut broken_nfc = plugin("broken_nfc");
         broken_nfc.provides = words("nfc");
         broken_nfc.order = PluginOrder::external(0, 0);
-        let mut consumer = plugin("consumer", "");
+        let mut consumer = plugin("consumer");
         consumer.uses = words("nfc");
         consumer.order = PluginOrder::external(0, 1);
 
         let mut started = Vec::new();
-        let (mut running, mut provided) = (BTreeSet::new(), BTreeSet::new());
+        let mut provided = BTreeSet::new();
         let failed = start_in_order(
-            &mut running,
             &mut provided,
             vec![builtin_nfc, broken_nfc, consumer],
             |p| {
@@ -793,33 +770,32 @@ mod tests {
 
     #[test]
     fn single_flat_topology_orders_auto_config_devices_and_external_overrides() {
-        let mut b_auto = plugin("auto", "");
+        let mut b_auto = plugin("auto");
         b_auto.provides = words("auto");
         b_auto.order = PluginOrder::builtin(0, 0);
 
-        let mut b_config = plugin("config", "");
+        let mut b_config = plugin("config");
         b_config.provides = words("config");
         b_config.optional = words("auto");
         b_config.order = PluginOrder::builtin(0, 1);
 
-        let mut b_emulate = plugin("emulate", "");
+        let mut b_emulate = plugin("emulate");
         b_emulate.provides = words("emulate");
         b_emulate.uses = words("config");
         b_emulate.order = PluginOrder::builtin(0, 2);
 
-        let mut ext_config = plugin("ini_config", "");
+        let mut ext_config = plugin("ini_config");
         ext_config.provides = words("config");
         ext_config.optional = words("auto");
         ext_config.order = PluginOrder::external(0, 0);
 
-        let mut ext_user = plugin("pad", "");
+        let mut ext_user = plugin("pad");
         ext_user.uses = words("config emulate");
         ext_user.order = PluginOrder::external(0, 1);
 
         let mut started = Vec::new();
-        let (mut running, mut provided) = (BTreeSet::new(), BTreeSet::new());
+        let mut provided = BTreeSet::new();
         let failed = start_in_order(
-            &mut running,
             &mut provided,
             vec![b_auto, b_config, b_emulate, ext_config, ext_user],
             |p| {
