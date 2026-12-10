@@ -4,6 +4,7 @@
 
 pub mod auto;
 pub mod config;
+mod devices;
 mod emulate;
 mod exports;
 mod games;

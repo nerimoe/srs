@@ -12,49 +12,49 @@ game = 'Sinmai.exe -screen-fullscreen 0'
 # default: true. false starts the game without the hook DLL.
 game_hook = false
 
-# ---- Layer 1: Raw OS Transports (`emulate.transport`) ----
+# ---- Cabinet Devices (`devices`) ----
 # Declares which OS paths / COM ports exist for the cabinet.
 # Only transports claimed by a protocol plugin (or external plugin) are hooked;
 # unclaimed transports pass straight through to real Windows hardware.
 
-[plugin.emulate.transport.io4]
+[plugin.devices.io4]
 type = "hid"
 path = '$io4\vid_0ca3'
 
-[plugin.emulate.transport.nfc]
+[plugin.devices.nfc]
 type = "serial"
 port = 1
 baud = 115200
 
-[plugin.emulate.transport.led15070.0]
+[plugin.devices.led15070.0]
 type = "serial"
 port = 21
 baud = 115200
 throttle_async_read = true
 
-[plugin.emulate.transport.led15070.1]
+[plugin.devices.led15070.1]
 type = "serial"
 port = 23
 baud = 115200
 throttle_async_read = true
 
-[plugin.emulate.transport.vfd]
+[plugin.devices.vfd]
 type = "serial"
 port = 2
 baud = 115200
 
-[plugin.emulate.transport.nusec]
+[plugin.devices.nusec]
 type = "ioctl"
 path = '\??\FddDriver'
 
-[plugin.emulate.transport.hwmon]
+[plugin.devices.hwmon]
 type = "ioctl"
 path = '\\.\sghwmonitor'
 
-[plugin.emulate.transport.net]
+[plugin.devices.net]
 type = "net"
 
-# ---- Layer 2 & 3: Protocol (`emulate.protocol.*`) & Handler (`emulate.handler.*`) ----
+# ---- Built-in Emulation (`emulate.protocol.*` & `emulate.handler.*`) & Game Mappings (`game.*`) ----
 # Dot-separated namespaces cascade `enable`: setting `[plugin.emulate] enable = false`
 # disables the whole subtree unless a child re-enables itself.
 # External DLLs in the `plugins` folder run on the same bus and can override any service.

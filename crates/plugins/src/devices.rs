@@ -1,4 +1,4 @@
-//! Built-in `emulate.transport` plugin: reads declarative `[plugin.emulate.transport.<id>]`
+//! Built-in `devices` plugin: reads declarative `[plugin.devices.<id>]`
 //! entries from `srs.toml` and registers their raw OS transports on the bus.
 //!
 //! This layer has zero knowledge of arcade hardware protocols. A registered transport is only
@@ -12,11 +12,11 @@ use winhook::toml::TomlDoc;
 
 use crate::host::Context;
 
-const PREFIX: &str = "plugin.emulate.transport.";
+const PREFIX: &str = "plugin.devices.";
 
 pub fn register(reg: &mut Registrar<'_>, bus: &'static Bus, context: &'static Context) {
-    reg.name("emulate.transport");
-    let svc = reg.provides("emulate.transport");
+    reg.name("devices");
+    let svc = reg.provides("devices");
     let _cfg = reg.uses("config");
     reg.on_init(move |host| {
         let _svc = svc.open(&host)?;
@@ -26,7 +26,7 @@ pub fn register(reg: &mut Registrar<'_>, bus: &'static Bus, context: &'static Co
     });
 }
 
-/// Parses every `[plugin.emulate.transport.<id>]` table in `doc` and registers it on `bus`.
+/// Parses every `[plugin.devices.<id>]` table in `doc` and registers it on `bus`.
 pub fn register_from_doc(doc: &TomlDoc, bus: &Bus) {
     let mut used_ports = Vec::new();
     let type_keys: Vec<String> = doc
@@ -70,7 +70,7 @@ pub fn register_from_doc(doc: &TomlDoc, bus: &Bus) {
             }
             "net" => Transport::Net,
             other => {
-                dprintf!("Transport: unknown type '{other}' for '{id}'\n");
+                dprintf!("Devices: unknown type '{other}' for '{id}'\n");
                 continue;
             }
         };
@@ -81,7 +81,7 @@ pub fn register_from_doc(doc: &TomlDoc, bus: &Bus) {
 
     bus.set_port_factory(move |bus, port_no| {
         if used_ports.contains(&port_no) {
-            dprintf!("Ports: COM{port_no} belongs to a declared transport, use its name\n");
+            dprintf!("Ports: COM{port_no} belongs to a declared device, use its name\n");
             return None;
         }
         Some(bus.add_device_with_transport(

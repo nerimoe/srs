@@ -20,8 +20,8 @@ fn register_single(
 ) {
     let plugin_name = format!("emulate.protocol.{dev_name}");
     reg.name(&plugin_name);
-    let svc = reg.provides(&plugin_name);
-    let _transport = reg.uses("emulate.transport");
+    let svc = reg.provides(&format!("protocol.{dev_name}"));
+    let _devices = reg.uses("devices");
     reg.on_init(move |host| {
         let _svc = svc.open(&host)?;
         let Some(owner) = bus.find_plugin(&plugin_name) else {
@@ -46,8 +46,8 @@ fn register_multi(
 ) {
     let plugin_name = format!("emulate.protocol.{kind_name}");
     reg.name(&plugin_name);
-    let svc = reg.provides(&plugin_name);
-    let _transport = reg.uses("emulate.transport");
+    let svc = reg.provides(&format!("protocol.{kind_name}"));
+    let _devices = reg.uses("devices");
     reg.on_init(move |host| {
         let _svc = svc.open(&host)?;
         let Some(owner) = bus.find_plugin(&plugin_name) else {

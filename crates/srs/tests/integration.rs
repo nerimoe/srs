@@ -368,11 +368,11 @@ platform_id = "ACA1"
 [vfs]
 enable = false
 
-[plugin.emulate.transport.io4]
+[plugin.devices.io4]
 type = "hid"
 path = "$io4\\vid_0ca3"
 
-[plugin.emulate.transport.nfc]
+[plugin.devices.nfc]
 type = "serial"
 port = 1
 baud = 38400

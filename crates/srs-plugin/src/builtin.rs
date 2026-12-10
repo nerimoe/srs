@@ -267,7 +267,7 @@ impl Deref for Nfc {
 }
 
 impl Import for Nfc {
-    const INTERFACE: &'static str = "emulate.handler.nfc";
+    const INTERFACE: &'static str = "nfc";
     fn new(interface: Interface) -> Result<Self> {
         let card = interface.state("card")?;
         Ok(Self { interface, card })
@@ -349,7 +349,7 @@ impl Deref for Io4 {
 }
 
 impl Import for Io4 {
-    const INTERFACE: &'static str = "emulate.handler.io4";
+    const INTERFACE: &'static str = "io4";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }

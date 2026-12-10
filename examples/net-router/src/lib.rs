@@ -1,4 +1,4 @@
-//! Example plugin for `Service("emulate.handler.net")`:
+//! Example plugin for `Service("net")`:
 //! - Injects declarative DNS rules via `State("dns_rules")` (newline-separated `from=to` rules).
 //! - Attaches to `Hook("dns_resolve")` for dynamic suffix blocking/redirection without replacing
 //!   built-in `net`.
@@ -34,7 +34,7 @@ fn format_rules(raw: &str) -> String {
 fn register(reg: &mut Registrar) {
     reg.name("net_router");
     let cfg = reg.uses_as::<Config>();
-    let net = reg.uses("emulate.handler.net");
+    let net = reg.uses("net");
 
     reg.on_init(move |host| {
         let cfg = cfg.get(&host)?.plugin(host.name());

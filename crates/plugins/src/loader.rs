@@ -18,7 +18,7 @@ use winhook::toml::TomlDoc;
 
 use crate::exports::{inspect, Dll};
 use crate::host::{make_host, Context, Ctx, Loader, Version, SRS_VERSION};
-use crate::{auto, config, emulate, games, launch, legacy};
+use crate::{auto, config, devices, emulate, games, launch, legacy};
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
 pub struct Library(HMODULE);
@@ -548,7 +548,7 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     }));
 
     plugins.push(collect_builtin(PluginOrder::builtin(0, 2), move |reg| {
-        emulate::transport::register(reg, bus, context);
+        devices::register(reg, bus, context);
     }));
 
     plugins.push(collect_builtin(PluginOrder::builtin(0, 3), launch::register));

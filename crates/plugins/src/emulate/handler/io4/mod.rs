@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn coins_add_up_and_reports_reach_subscribers() {
         let (rig, io4) = rig("SDEZ", "");
-        let log = rig.record("emulate.handler.io4", &["io4.gpio.changed"]);
+        let log = rig.record("io4", &["io4.gpio.changed"]);
         io4.insert_coin(0, 1).unwrap();
         io4.insert_coin(0, 2).unwrap();
         rig.builtin.flush();

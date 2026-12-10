@@ -13,7 +13,7 @@
 srs.exe 总线 (bus)
   ├─► RawDevice 认领层 (claim)
   │     ├─ 外部插件 claim（PluginOrder 更高，直接接管原始字节流 / IOCTL）
-  │     ├─ 声明层 emulate.transport：从 [plugin.emulate.transport.*] 注册裸 OS 传输
+  │     ├─ 设备表 devices：从 [plugin.devices.*] 声明机台设备与 OS 通道映射
   │     ├─ 协议层 emulate.protocol.*：默认 claim 裸设备并编解码协议帧 (nfc / led15070 / vfd / io4)
   │     └─ 执行层 emulate.handler.*：命令默认实现与业务抽象 (io4 / nfc / led15070 / vfd / nusec / hwmon / net)
   │           │  decode -> device.dispatch(opcode, cmd) -> encode
@@ -82,15 +82,15 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 | :--- | :--- | :--- |
 | **`auto`** | `provides = ["auto"]` | 检测游戏目录并生成/无损补全 `srs.toml`；通过 `Hook("record_default")` / `Hook("flush_defaults")` 收集所有插件在 `Service("config")` 中未命中的非隐藏默认值并写回配置 |
 | **`config`** | `provides = ["config"]`, `optional = ["auto"]` | 读取 `srs.toml` 并通过 `Service("config")` 的 `Hook("get")` 提供键值查询；外部插件可挂 `Hook("get")` 覆盖单项或整体替换配置源 |
-| **`emulate.transport`** | `provides = ["emulate.transport"]`, `uses = ["config"]` | 按 `[plugin.emulate.transport.*]` 注册裸 OS 传输（`serial` / `hid` / `ioctl` / `net`）；仅被 claim 或挂命令钩子的设备才通知 `hook` 拦截，其余直通真实硬件 |
-| **`emulate.protocol.*`** | `provides = ["emulate.protocol.<dev>"]`, `uses = ["emulate.transport"]` | 4 个独立协议插件（`io4`、`nfc`、`led15070`、`vfd`），各自 `claim` 裸传输并将字节流/HID 报告编解码为同步 Command-Reply |
+| **`devices`** | `provides = ["devices"]`, `uses = ["config"]` | 按 `[plugin.devices.*]` 声明机台设备与 OS 通道映射（`serial` / `hid` / `ioctl` / `net`）；仅被 claim 或挂命令钩子的设备才通知 `hook` 拦截，其余直通真实硬件 |
+| **`emulate.protocol.*`** | `provides = ["protocol.<dev>"]`, `uses = ["devices"]` | 4 个独立协议插件（`io4`、`nfc`、`led15070`、`vfd`），各自 `claim` 裸传输并将字节流/HID 报告编解码为同步 Command-Reply |
 | **`launch`** | `provides = ["launch"]`, `uses = ["config"]` | 只读生命周期事件服务，广播 `launch.config.resolved`、`launch.process.started`、`launch.process.exited` |
-| **`emulate.handler.*`（7 个）** | 帧设备 `uses = ["emulate.protocol.<dev>"]`；直通设备 `uses = ["emulate.transport"]` | 独立的 `io4`、`nfc`、`net`、`led15070`、`vfd`、`nusec`、`hwmon` 执行层，各自管理 `[plugin.emulate.handler.<dev>.*]` 配置并提供全局服务 |
-| **`game.*`（4 个）** | `uses = ["config", "emulate.handler.io4"]` | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`，提供机种按键/摇杆语义映射与默认键位 |
+| **`emulate.handler.*`（7 个）** | `provides = ["<dev>"]`；帧设备 `uses = ["protocol.<dev>"]`，直通设备 `uses = ["devices"]` | 独立的 `io4`、`nfc`、`net`、`led15070`、`vfd`、`nusec`、`hwmon` 执行层，各自管理 `[plugin.emulate.handler.<dev>.*]` 配置并提供扁平服务 |
+| **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["config", "io4"]` | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`，提供机种按键/摇杆语义映射与默认键位 |
 | **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载传统 `aimeio.dll` / `mai2io.dll` 的 `legacy` 插件 |
 
 ### 配置命名空间与默认捕获
-- 顶层保留平台与启动段，所有内置与外部插件统一使用 `[plugin.<name>]`（如 `[plugin.auto]`、`[plugin.emulate.transport.*]`、`[plugin.emulate.protocol.*]`、`[plugin.emulate.handler.*]`、`[plugin.game.*]`），支持点号命名空间 `enable` 级联覆盖。
+- 顶层保留平台与启动段，所有内置与外部插件统一使用 `[plugin.<name>]`（如 `[plugin.auto]`、`[plugin.devices.*]`、`[plugin.emulate.protocol.*]`、`[plugin.emulate.handler.*]`、`[plugin.game.*]`），支持点号命名空间 `enable` 级联覆盖。
 - 插件通过 `Service("config")` 读取配置时，未命中的默认值会自动上报给 `auto` 并在启动收尾阶段无损补写进 `srs.toml`；不希望写入文件的内部/兼容键由插件调用 `Config::hidden()` 跳过捕获。
 
 ## 6. 全项目事件命名规范与性能红线

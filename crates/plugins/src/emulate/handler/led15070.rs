@@ -213,7 +213,7 @@ mod tests {
                 Board::new(bus.add_device("led15070", Some(i), crate::emulate::protocol::led15070::COMMANDS))
             })
         });
-        let log = rig.record("emulate.handler.led15070", &["led15070.fet.updated", "led15070.gs.updated"]);
+        let log = rig.record("led15070", &["led15070.fet.updated", "led15070.gs.updated"]);
         rig.device[1].process(&mut request(0x39, &[10, 20, 30]));
         rig.device[1].process(&mut request(0x31, &[0, 1, 2, 3]));
         rig.device[1].process(&mut request(0x33, &[0, 1, 0, 7, 8, 9, 5]));

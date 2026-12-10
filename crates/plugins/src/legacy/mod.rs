@@ -14,11 +14,11 @@ use crate::loader::Library;
 pub fn register(reg: &mut Registrar<'_>) {
     reg.name("legacy");
     let _cfg = reg.uses("config");
-    let _emulate = reg.uses("emulate.transport");
-    let _nfc = reg.optional("emulate.handler.nfc");
-    let _io4 = reg.optional("emulate.handler.io4");
-    let _vfd = reg.optional("emulate.handler.vfd");
-    let _led = reg.optional("emulate.handler.led15070");
+    let _emulate = reg.uses("devices");
+    let _nfc = reg.optional("nfc");
+    let _io4 = reg.optional("io4");
+    let _vfd = reg.optional("vfd");
+    let _led = reg.optional("led15070");
     reg.on_init(|host| {
         host.add_loader(|file, reg| {
             let has_aime = file.has_export("aime_io_nfc_poll");
@@ -28,10 +28,10 @@ pub fn register(reg: &mut Registrar<'_>) {
             }
             reg.name(file.stem());
             let nfc = has_aime.then(|| reg.uses_as::<Nfc>());
-            let vfd = has_aime.then(|| reg.optional("emulate.handler.vfd"));
+            let vfd = has_aime.then(|| reg.optional("vfd"));
             let io4 = has_mai2.then(|| reg.uses_as::<Io4>());
             let mai2_svc = has_mai2.then(|| reg.uses_as::<Mai2>());
-            let led = has_mai2.then(|| reg.optional("emulate.handler.led15070"));
+            let led = has_mai2.then(|| reg.optional("led15070"));
             let path = file.path().to_path_buf();
             reg.on_init(move |host| {
                 let lib = Library::load(&path).map_err(Error)?;

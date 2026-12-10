@@ -53,7 +53,7 @@ impl RawDevice for EchoPort {
 fn register(reg: &mut Registrar) {
     reg.name("test_plugin");
     let cfg = reg.uses_as::<Config>();
-    let _transport = reg.uses("emulate.transport");
+    let _devices = reg.uses("devices");
     let nfc = reg.uses_as::<Nfc>();
 
     reg.on_init(move |host| {
