@@ -167,7 +167,7 @@ impl Boards {
 }
 
 pub fn init(host: Host, device: Device) -> Result<()> {
-    let config = host.config().section("led15070");
+    let config = host.config();
     let export = host.provide("led15070")?;
     handle_state(
         device,

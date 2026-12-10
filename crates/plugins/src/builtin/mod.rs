@@ -24,12 +24,21 @@ pub(crate) const MODULES: [(&str, fn(Host, Device) -> Result<()>); 7] = [
     ("vfd", vfd::init),
 ];
 
+/// Runs one hardware module if its matching device is enabled on the bus.
+pub(crate) fn run_module(
+    host: Host,
+    name: &'static str,
+    init: fn(Host, Device) -> Result<()>,
+) -> Result<()> {
+    match host.device(name) {
+        Ok(device) => init(host, device),
+        Err(_) => Ok(()),
+    }
+}
+
 pub fn init(host: Host) -> Result<()> {
-    // A device that is disabled in the config does not exist, and its interface neither.
     for (name, init) in MODULES {
-        if let Ok(device) = host.device(name) {
-            init(host, device)?;
-        }
+        run_module(host, name, init)?;
     }
     Ok(())
 }
@@ -68,16 +77,22 @@ pub mod test {
         pub fn new(config: &str, game_id: &str, device: impl FnOnce(&Bus) -> D) -> Self {
             let t = TestBus::new(game_id, config);
             let device = device(t.bus);
-            let (builtin, host) = t.plugin("builtin");
-            super::init(host).unwrap();
+            let mut first = None;
+            for (name, init) in super::MODULES {
+                let (p, h) = t.plugin(name);
+                super::run_module(h, name, init).unwrap();
+                if first.is_none() {
+                    first = Some(p);
+                }
+            }
             let (plugin, host) = t.plugin("test");
-            Self { device, plugin, host, builtin }
+            Self { device, plugin, host, builtin: first.unwrap() }
         }
 
         /// Records events of an interface.
         pub fn record(&self, interface: &str, events: &[&str]) -> Log {
             let log = Log::default();
-            let interface = self.host.plugin("builtin").interface(interface).unwrap();
+            let interface = self.host.service(interface).unwrap();
             for event in events {
                 let (log, name) = (log.clone(), event.to_string());
                 let push = move |data: &[u8]| log.lock().unwrap().push((name.clone(), data.to_vec()));

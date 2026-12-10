@@ -103,8 +103,8 @@ impl Bus {
             }
         }
         let Some(device) = device else {
-            // `builtin` just tries everything it knows.
-            if plugin.name != "builtin" {
+            // Built-in device modules probe their matching device silently when disabled.
+            if plugin.order.external {
                 dprintf!("Plugins: {}: there is no device '{name}', or it is disabled\n", plugin.file);
             }
             return None;
@@ -257,20 +257,20 @@ impl Bus {
                 dprintf!("Plugins: WARNING: {} also wants dev.{}, but {} has priority\n", other.file, device.id, winner.file);
             }
             for other in device.kind.hooks_chain(DeviceHook::Command) {
-                if other.name != "builtin" {
+                if other.order.external {
                     dprintf!("Plugins: WARNING: {} gets no commands of dev.{}, because {} replaced the device\n", other.file, device.id, winner.file);
                 }
             }
         }
         for kind in self.kinds.read().unwrap().values() {
             let chain = kind.hooks_chain(DeviceHook::Command);
-            let external = chain.iter().filter(|p| p.name != "builtin").count();
+            let external = chain.iter().filter(|p| p.order.external).count();
             if external > 0 {
                 let files: Vec<_> = chain.iter().map(|p| p.file.clone()).collect();
                 dprintf!("Plugins: dev.{}.command -> {}\n", kind.name, files.join(" -> "));
             }
             if external > 1 {
-                dprintf!("Plugins: WARNING: several plugins hook commands of '{}'. {} runs first and takes over if it returns Stop. To change order, set priority in [plugin.<name>]\n", kind.name, chain[0].file);
+                dprintf!("Plugins: WARNING: several plugins hook commands of '{}'. {} runs first and takes over if it returns Stop\n", kind.name, chain[0].file);
             }
             let replies = kind.hooks_chain(DeviceHook::Reply);
             if !replies.is_empty() {

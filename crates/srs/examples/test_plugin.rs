@@ -63,7 +63,7 @@ fn init(host: Host) -> Result<()> {
     com7.claim(EchoPort { buf: Mutex::default() })?;
 
     if present_card {
-        let nfc: Nfc = host.plugin("builtin").import()?;
+        let nfc: Nfc = host.service_as()?;
         nfc.set_card(Some(Card::aime([0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x23, 0x45, 0x67, 0x89])));
     }
 

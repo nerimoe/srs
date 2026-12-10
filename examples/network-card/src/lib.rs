@@ -91,7 +91,7 @@ fn init(host: Host) -> Result<()> {
     let config = host.config();
     let listen = config.string("listen", "127.0.0.1:8765");
     let server = Server {
-        nfc: host.plugin("builtin").import()?,
+        nfc: host.service_as()?,
         // Others can listen with host.plugin("network_card").interface("cards")
         scanned: host.export("cards")?.event("scanned")?,
         hold: Duration::from_millis(config.int("hold_ms", 1000).clamp(0, 60_000) as u64),

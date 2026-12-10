@@ -387,13 +387,13 @@ enable = false
 [device.hwmon]
 enable = false
 
-[plugin.builtin.io4.keyboard]
+[plugin.io4.keyboard]
 enable = false
 
 [plugin.maimai.keyboard]
 enable = false
 
-[plugin.builtin.nfc.card_file]
+[plugin.nfc.card_file]
 enable = false
 "#;
 

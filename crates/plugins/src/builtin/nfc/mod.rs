@@ -374,7 +374,7 @@ impl SoftCardProvider {
 }
 
 pub fn init(host: Host, device: Device) -> Result<()> {
-    let config = host.config().section("nfc");
+    let config = host.config();
     let svc = host.provide("nfc")?;
     let cards = svc.state("card")?;
     let detect = svc.hook("detect")?;
@@ -449,7 +449,7 @@ mod tests {
     type NfcRig = Rig<devices::nfc::Reader>;
 
     fn rig() -> (NfcRig, Nfc) {
-        let config = "[plugin.builtin.nfc.card_file]\nenable = false";
+        let config = "[plugin.nfc.card_file]\nenable = false";
         let rig = Rig::new(config, "SDEZ", |bus| {
             devices::nfc::Reader::new(bus.add_device("nfc", None, devices::nfc::COMMANDS))
         });

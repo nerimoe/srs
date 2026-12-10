@@ -1,7 +1,7 @@
-//! Independent built-in `auto` plugin (`uses = ["launch"]`, config section `[plugin.auto]`).
+//! Independent built-in `auto` plugin (`provides = ["auto"]`, config section `[plugin.auto]`).
 //!
-//! Attaches a default handler to `Service("launch")`'s `pre_launch` hook. Completely self-managed:
-//! it reads the current directory and `SRS_CONFIG` (or `srs.toml`) on its own:
+//! Runs ahead of `config` (`config` declares `optional = ["auto"]`) in the single flat startup
+//! topology. Completely self-managed:
 //! - If `srs.toml` does not exist and the directory looks like a supported SEGA arcade title, it
 //!   generates and writes a ready-to-run `srs.toml` (importing key settings from `segatools.ini`
 //!   if present).
@@ -9,13 +9,13 @@
 //!   core sections (`[platform]`, `[launch]`, core `[device.*]`) are missing and non-destructively
 //!   appends only the missing sections without overwriting any user-edited keys.
 //!
-//! Because it uses `attach`, any other plugin attaching to `pre_launch` runs ahead of
-//! `auto` and can return `Flow::Stop` (empty buffer) to bypass it cleanly.
+//! Any external plugin declaring `provides = ["auto"]` starts ahead of built-in `auto` and
+//! replaces it cleanly.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use srs_plugin::{Flow, Host, Result};
+use srs_plugin::{Host, Result};
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
 
@@ -104,22 +104,20 @@ pub enum AutoAction {
     Completed,
 }
 
-/// Independent built-in plugin entry point (`name = "auto"`, `uses = ["launch"]`).
+/// Independent built-in plugin entry point (`name = "auto"`, `provides = ["auto"]`).
 pub fn init(host: Host) -> Result<()> {
-    let cfg = host.config();
-    // Touch known keys so `[plugin.auto]` never triggers unused-config warnings.
-    let _write_file = cfg.bool("write_file", true);
-
-    let launch = host.service("launch")?;
-    let hook = launch.hook("pre_launch")?;
-    hook.attach(|_h| {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let config_path = std::env::var_os("SRS_CONFIG")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("srs.toml"));
-        let _ = ensure_config(&cwd, &config_path);
-        Flow::Continue
-    })?;
+    let _svc = host.provide("auto")?;
+    let env_auto = std::env::var("SRS_AUTO")
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+    if !env_auto {
+        return Ok(());
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let config_path = std::env::var_os("SRS_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("srs.toml"));
+    let _ = ensure_config(&cwd, &config_path);
     Ok(())
 }
 
@@ -345,32 +343,32 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
     out.push_str("[device.hwmon]\nenable = true\n\n");
 
     out.push_str(
-        "[plugin.builtin.io4.keyboard]\nenable = true\ntest = \"F1\"\nservice = \"F2\"\ncoin = \"0x42\"\n\n",
+        "[plugin.io4.keyboard]\nenable = true\ntest = \"F1\"\nservice = \"F2\"\ncoin = \"0x42\"\n\n",
     );
     out.push_str(&format!(
         "[plugin.{}.keyboard]\nenable = true\n\n",
         profile.game_plugin
     ));
 
-    out.push_str("[plugin.builtin.nfc]\ngen = 3\nmobile_felica = false\nproxy_flag = 2\n");
+    out.push_str("[plugin.nfc]\ngen = 3\nmobile_felica = false\nproxy_flag = 2\n");
     if dir.join("DEVICE").join("authdata.bin").exists() {
         out.push_str("authdata_path = 'DEVICE\\authdata.bin'\n");
     }
     out.push('\n');
 
     out.push_str(
-        "[plugin.builtin.nfc.card_file]\nenable = true\nscan_key = \"Enter\"\naime_path = 'DEVICE\\aime.txt'\naime_gen = true\nfelica_path = 'DEVICE\\felica.txt'\n\n",
+        "[plugin.nfc.card_file]\nenable = true\nscan_key = \"Enter\"\naime_path = 'DEVICE\\aime.txt'\naime_gen = true\nfelica_path = 'DEVICE\\felica.txt'\n\n",
     );
 
     if !profile.led_ports.is_empty() {
         out.push_str(&format!(
-            "[plugin.builtin.led15070]\nboard_number = \"{}\"\nfw_ver = 0x{:02X}\nfw_sum = 0x{:04X}\n\n",
+            "[plugin.led15070]\nboard_number = \"{}\"\nfw_ver = 0x{:02X}\nfw_sum = 0x{:04X}\n\n",
             profile.led_board, profile.led_fw_ver, profile.led_fw_sum
         ));
     }
 
     if dir.join("DEVICE").join("ca.crt").exists() || dir.join("DEVICE").join("billing.pub").exists() {
-        out.push_str("[plugin.builtin.nusec]\n");
+        out.push_str("[plugin.nusec]\n");
         if dir.join("DEVICE").join("ca.crt").exists() {
             out.push_str("billing_ca = 'DEVICE\\ca.crt'\n");
         }
@@ -493,11 +491,7 @@ fn escape_literal(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch;
-    use crate::TestBus;
-    use srs_plugin::Flow;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use winhook::toml::TomlDoc;
 
     static TMP_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -539,7 +533,7 @@ mod tests {
         assert!(doc.get_str("launch.game", "").starts_with("Sinmai.exe"));
         assert!(!doc.get_bool("launch.game_hook", true));
         assert_eq!(doc.get_u32("launch.game_delay_ms", 0), 5000);
-        assert_eq!(doc.get_str("plugin.builtin.nusec.billing_ca", ""), r"DEVICE\ca.crt");
+        assert_eq!(doc.get_str("plugin.nusec.billing_ca", ""), r"DEVICE\ca.crt");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -584,52 +578,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn pre_launch_hook_runs_with_empty_payload_and_can_bypass_or_abort() {
-        let tb = TestBus::new("", "");
-        let (_p1, h1) = tb.plugin("launch");
-        launch::init(h1).unwrap();
 
-        let default_ran = Arc::new(AtomicBool::new(false));
-        let flag = default_ran.clone();
-        let (_p2, h2) = tb.plugin("default_prep");
-        h2.service("launch")
-            .unwrap()
-            .hook("pre_launch")
-            .unwrap()
-            .attach(move |h| {
-                assert!(h.data().is_empty(), "pre_launch carries empty payload");
-                flag.store(true, Ordering::SeqCst);
-                Flow::Continue
-            })
-            .unwrap();
-
-        // External plugin returns empty Flow::Stop -> bypasses default_prep without aborting.
-        let (_p3, h3) = tb.plugin("override_prep");
-        h3.service("launch")
-            .unwrap()
-            .hook("pre_launch")
-            .unwrap()
-            .attach(|_| Flow::Stop)
-            .unwrap();
-
-        launch::run_pre_launch(tb.bus).unwrap();
-        assert!(!default_ran.load(Ordering::SeqCst));
-
-        // Another plugin writes an abort reason + Flow::Stop -> aborts launch.
-        let (_p4, h4) = tb.plugin("abort_prep");
-        h4.service("launch")
-            .unwrap()
-            .hook("pre_launch")
-            .unwrap()
-            .attach(|h| {
-                h.set(b"runtime check failed");
-                Flow::Stop
-            })
-            .unwrap();
-
-        let err = launch::run_pre_launch(tb.bus).unwrap_err();
-        assert_eq!(err, "runtime check failed");
-    }
 
 }

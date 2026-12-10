@@ -134,7 +134,7 @@ impl Controller {
 fn init(host: Host) -> Result<()> {
     let config = host.config();
     let pad_index = config.int("pad", 0) as u32;
-    let io4: Io4 = host.plugin("builtin").import()?;
+    let io4: Io4 = host.service_as()?;
 
     let ongeki = host.game_id() == "SDDT";
     let (mut buttons, mut coin, lever) = (Vec::new(), 0, None);

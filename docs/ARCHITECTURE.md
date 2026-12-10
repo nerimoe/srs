@@ -28,7 +28,7 @@
 
 ### 钩子排序规则
 - **无手写数字优先级**：插件代码不能自报优先级数字，避免互相攀比。
-- 同一条 `Hook` 链内：普通插件排在前，按 `srs.toml` 的 `[plugin.<name>] priority` 与加载顺序确定次序（后加载 / 更高配置优先级者先执行）（内置模块最先加载，天然排在链尾兜底）。
+- 同一条 `Hook` 链内：严格按 `PluginOrder` 倒序执行——外部插件永远排在所有内置插件之前（多个外部插件按 `plugins/` 目录文件顺序，后加载者先执行），内置插件天然排在链尾兜底，且不受拓扑启动顺序影响。
 - 启动时总线打印完整链条日志（如 `hook.nfc.detect -> hinata_srs.dll -> builtin`），让用户一眼看清执行顺序。
 
 ## 3. 两层边界：`Device` 层与 `Service` 层
@@ -108,9 +108,12 @@ Service 层 (全局能力服务：nfc / io4 / 未来的 net)
 2. 所有广播点在构造载荷前先检查 `has_subscribers()`（原子计数，无锁），0 订阅者时零分配跳过。
 3. 跨语言 C ABI (`include/srs_plugin.h`) 与 Rust SDK (`crates/srs-plugin`) 同步暴露全部原语与载荷布局，保证 C/C++/Zig/Rust 平权。
 
-## 6. 内置插件命名空间与启动阶段（`launch` 与 `auto`）
+## 6. 单轮平铺拓扑与全插件化启动（`auto` / `config` / `devices` / 独立内置插件）
 
-- **`builtin` 仅保留给历史硬件设备模拟模块**（`io4`、`nfc`、`led15070`、`vfd`、`nusec`、`hwmon`、`net`），用于兼容旧版 `requires = "builtin"` 与 `[plugin.builtin.*]` 配置。
-- **新的功能型内置插件必须是独立的一等插件**（与 `legacy`、`maimai`、`chunithm`、`ongeki` 及外部 DLL 平权），不使用 `builtin` 命名空间：
-  - **`launch`**（`provides = ["launch"]`）：纯生命周期管道，提供 `Service("launch")`，无条件触发 `Hook("pre_launch")`（读配置前，空载荷；不提供运行时暗改启动参数的钩子，保证 `srs.toml` 为唯一真相），并广播 `launch.config.resolved` / `launch.process.started` / `launch.process.exited`。
-  - **`auto`**（`uses = ["launch"]`，配置节 `[plugin.auto]`）：挂载到 `launch` 的 `pre_launch` 钩子，完全自治：自行读取当前目录与 `srs.toml`，文件缺失时自动检测游戏目录（`Sinmai.exe`、`ChusanApp.exe`、`mu3.exe`、`amdaemon.exe`、`DEVICE/`、`segatools.ini`）并生成默认配置；文件存在但核心配置段缺失时无损补全；完整或被禁用时直接 `Flow::Continue` 放行。
+所有内置模块与外部 DLL 全部平铺在同一轮 `start_in_order` 拓扑中，不存在两阶段启动特判或 `builtin` 共享总句柄：
+
+- **`auto`**（`provides = ["auto"]`，配置节 `[plugin.auto]`）：负责在 `config` 加载前检测游戏目录并生成/无损补全 `srs.toml`；外部插件声明 `provides = ["auto"]` 可完整替换。
+- **`config`**（`provides = ["config"]`，`optional = ["auto"]`）：默认读取 `srs.toml` 并通过 `Service("config")` 的 `Hook("get")` 提供配置查询；外部插件可挂 `Hook("get")` 覆盖单个配置项，或声明 `provides = ["config"]` 完整替换配置解析器/来源（如 INI/JSON/远端配置）。
+- **`devices`**（`provides = ["devices"]`，`uses = ["config"]`）：按配置向总线注册启用的硬件 `Device`。
+- **`launch`**（`provides = ["launch"]`，`uses = ["config"]`）：纯只读生命周期事件服务，广播 `launch.config.resolved` / `launch.process.started` / `launch.process.exited`。
+- **7 个独立内置硬件插件**（`io4`、`nfc`、`net`、`led15070`、`vfd`、`nusec`、`hwmon`，`uses = ["config", "devices"]`，配置节扁平化为 `[plugin.io4.*]`、`[plugin.nfc.*]` 等）、游戏插件（`maimai`、`ongeki`、`chunithm`）、`legacy` 及所有外部插件全部平权参与同一拓扑；任一插件初始化失败均独立 `remove_plugin` 回滚。

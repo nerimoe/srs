@@ -42,7 +42,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
     let Some(poll) = sym!("poll", InitFn) else {
         return Ok(false);
     };
-    let io4: Io4 = host.plugin("builtin").import()?;
+    let io4: Io4 = host.service_as()?;
     let maimai: Maimai = host.plugin("maimai").import()?;
     let op = [io4.test()?, io4.service()?];
     let players = ["p1", "p2"].map(|p| buttons(&maimai, &BUTTONS.map(|b| format!("{p}_{b}"))));
@@ -99,7 +99,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
         ("led15070.gs.updated", sym!("led_gs_update", LedFn)),
     ];
     if leds_ok && leds.iter().any(|(_, f)| f.is_some()) {
-        if let Ok(boards) = host.plugin("builtin").interface("led15070") {
+        if let Ok(boards) = host.service("led15070") {
             for (event, f) in leds {
                 if let Some(f) = f {
                     boards.subscribe(event, move |data| unsafe { f(data[0], data[1..].as_ptr()) })?;

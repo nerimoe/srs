@@ -5,6 +5,7 @@
 
 pub mod auto;
 mod builtin;
+pub mod config;
 mod exports;
 mod games;
 mod host;
@@ -14,4 +15,4 @@ mod loader;
 
 pub use builtin::init as builtin_init;
 pub use host::test::TestBus;
-pub use loader::{bootstrap_launch, load_plugins, LaunchSession};
+pub use loader::{load_plugins, LoadedPlugins};

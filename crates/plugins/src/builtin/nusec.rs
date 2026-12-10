@@ -149,7 +149,7 @@ impl Keychip {
 }
 
 pub fn init(host: Host, device: Device) -> Result<()> {
-    let config = host.config().section("nusec");
+    let config = host.config();
     let export = host.provide("nusec")?;
     handle_state(
         device,

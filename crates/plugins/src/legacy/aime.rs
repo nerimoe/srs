@@ -33,7 +33,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
     let Some(poll) = sym!("nfc_poll", UnitFn) else {
         return Ok(false);
     };
-    let nfc: Nfc = host.plugin("builtin").import()?;
+    let nfc: Nfc = host.service_as()?;
 
     // Always asked first: some DLLs set up their logging in here.
     if let Some(version) = sym!("get_api_version", unsafe extern "C" fn() -> u16) {
@@ -150,7 +150,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<bool> {
     }
     let (set_text, set_state) = (sym!("vfd_set_text", VfdTextFn), sym!("vfd_set_state", VfdStateFn));
     if set_text.is_some() || set_state.is_some() {
-        if let Ok(vfd) = host.plugin("builtin").interface("vfd") {
+        if let Ok(vfd) = host.service("vfd") {
             vfd.subscribe("vfd.text.written", move |data| {
                 if let (Some((state, text)), Some(f)) = (VfdState::split_from(data), set_text) {
                     unsafe { f(text.as_ptr(), text.len(), &state) }

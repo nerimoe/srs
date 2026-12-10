@@ -27,7 +27,7 @@ Everything in `srs` is built from **3 orthogonal primitives** shared across both
 - `provides`: Global services this plugin registers (`host.provide("nfc")`). An external plugin providing a built-in service runs ahead of `builtin`'s module and overrides it; if `init` fails, `builtin` runs as automatic fallback.
 - `uses`: Required global services — this plugin starts only after a provider is running.
 - `optional`: Soft service dependencies — waits if a provider exists, starts anyway if not.
-- `priority` in `srs.toml` (`[plugin.<name>]`): Higher priority wins `provides` conflicts and runs earlier in `Hook` chains / `State` resolution.
+- Precedence (`PluginOrder`): External plugins always outrank all built-in plugins regardless of topological startup order; among external plugins, later files in `plugins/` (alphabetical) take precedence.
 
 Only a service's provider may create slots on it. Consumers fail fast during `init()` if a required slot does not exist (with a log message naming the active provider and how to disable it in `srs.toml` if `builtin` is needed).
 
@@ -84,5 +84,8 @@ Include `include/srs_plugin.h` and export `srs_plugin_info`:
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
-| `launch` | `Hook`: `pre_launch` (empty payload, before config load; `auto` attaches here) | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
+| `auto` | *(replaceable via `provides = "auto"`)* | — |
+| `config` | `Hook`: `get` (key -> typed value) | — |
+| `devices` | *(registers enabled `Device`s; replaceable via `provides = "devices"`)* | — |
+| `launch` | — | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
 | *(all devices)* | `Device`: `on_command`, `on_reply`, `claim` | `device.<kind>.command` |

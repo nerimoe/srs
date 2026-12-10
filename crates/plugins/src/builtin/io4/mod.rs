@@ -37,11 +37,11 @@ struct Panel {
     switches: State,
     /// Cabinet active-low switch masks (`[u16; 2]` LE), merged by bitwise OR and XOR'd last.
     active_low: State,
-    /// Per-bit active-low overrides explicitly set to `true` in `[plugin.builtin.io4.switch]`.
+    /// Per-bit active-low overrides explicitly set to `true` in `[plugin.io4.switch]`.
     force_active_low: [u16; 2],
-    /// Per-bit active-low overrides explicitly set to `false` in `[plugin.builtin.io4.switch]`.
+    /// Per-bit active-low overrides explicitly set to `false` in `[plugin.io4.switch]`.
     force_active_high: [u16; 2],
-    /// Optional per-bit keyboard bindings from `[plugin.builtin.io4.switch]`.
+    /// Optional per-bit keyboard bindings from `[plugin.io4.switch]`.
     switch_keys: Vec<(usize, u8, Key)>,
     adcs: [State; 8],
     spinners: [State; 4],
@@ -186,7 +186,7 @@ fn reply_utf16(cmd: &mut Request, text: &str) {
 }
 
 pub fn init(host: Host, device: Device) -> Result<()> {
-    let io4_cfg = host.config().section("io4");
+    let io4_cfg = host.config();
     let keyboard = io4_cfg.section("keyboard");
     let use_keyboard = keyboard.bool("enable", true);
     let key = |name: &str, default: &str| match Key::load(host, &keyboard, name, default) {
@@ -304,11 +304,11 @@ mod tests {
     use crate::builtin::test::Rig;
 
     fn rig(game_id: &str, config: &str) -> (Rig<devices::io4::Board>, Io4) {
-        let config = format!("[plugin.builtin.io4.keyboard]\nenable = false\n{config}");
+        let config = format!("[plugin.io4.keyboard]\nenable = false\n{config}");
         let rig = Rig::new(&config, game_id, |bus| {
             devices::io4::Board::new(bus.add_device("io4", None, devices::io4::COMMANDS))
         });
-        let io4 = rig.host.plugin("builtin").import().unwrap();
+        let io4 = rig.host.service_as().unwrap();
         (rig, io4)
     }
 
@@ -455,7 +455,7 @@ mod tests {
     fn switch_config_overrides_active_low_per_bit() {
         let (rig, io4) = rig(
             "SDEZ",
-            "[plugin.builtin.io4.switch]\n\
+            "[plugin.io4.switch]\n\
              0.1.active_low = true\n\
              0.2.active_low = false\n\
              0.2.key = \"W\"\n\

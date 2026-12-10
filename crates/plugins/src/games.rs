@@ -157,13 +157,13 @@ fn mouse_position() -> i16 {
 }
 
 fn init_maimai(host: Host) -> Result<()> {
-    let io4: Io4 = host.plugin("builtin").import()?;
+    let io4: Io4 = host.service_as()?;
     let (_, keys) = wire_buttons(host, &io4, MAIMAI_BUTTONS)?;
     spawn_keyboard_poll("maimai", keys, None)
 }
 
 fn init_ongeki(host: Host) -> Result<()> {
-    let io4: Io4 = host.plugin("builtin").import()?;
+    let io4: Io4 = host.service_as()?;
     let (export, keys) = wire_buttons(host, &io4, ONGEKI_BUTTONS)?;
 
     let adc0 = io4.adc(0)?;
@@ -186,7 +186,7 @@ fn init_ongeki(host: Host) -> Result<()> {
 }
 
 fn init_chunithm(host: Host) -> Result<()> {
-    let io4: Io4 = host.plugin("builtin").import()?;
+    let io4: Io4 = host.service_as()?;
     let (_, keys) = wire_buttons(host, &io4, CHUNITHM_BUTTONS)?;
     spawn_keyboard_poll("chunithm", keys, None)
 }
@@ -205,14 +205,14 @@ mod tests {
 
     fn setup(game_id: &str, game_plugin: &GamePlugin, extra: &str) -> (TestBus, devices::io4::Board) {
         let config = format!(
-            "[plugin.builtin.io4.keyboard]\nenable = false\n\
+            "[plugin.io4.keyboard]\nenable = false\n\
              [plugin.{}.keyboard]\nenable = false\n{extra}",
             game_plugin.name
         );
         let t = TestBus::new(game_id, &config);
         let board = devices::io4::Board::new(t.bus.add_device("io4", None, devices::io4::COMMANDS));
-        let (_, builtin_host) = t.plugin("builtin");
-        crate::builtin::init(builtin_host).unwrap();
+        let (_, io4_host) = t.plugin("io4");
+        crate::builtin::init(io4_host).unwrap();
         let (_, game_host) = t.plugin(game_plugin.name);
         (game_plugin.init)(game_host).unwrap();
         (t, board)
@@ -258,7 +258,7 @@ mod tests {
 
         let (_, raw_plug) = t.plugin("raw_plug");
         let (_, xbox_plug) = t.plugin("xbox_plug");
-        let raw_adc0 = raw_plug.plugin("builtin").import::<Io4>().unwrap().adc(0).unwrap();
+        let raw_adc0 = raw_plug.service_as::<Io4>().unwrap().adc(0).unwrap();
         let lever = xbox_plug.plugin("ongeki").import::<Ongeki>().unwrap().lever().unwrap();
 
         // Lower-priority raw_plug sets adc.0; higher-priority xbox_plug writes via ongeki.lever.

@@ -1,7 +1,7 @@
 //! Host side of the plugin interface: turns C calls into bus calls.
 
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_INVALIDARG, S_FALSE, S_OK};
@@ -45,9 +45,40 @@ const fn version_code((major, minor, patch): Version) -> u32 {
 /// What all plugins share.
 pub struct Context {
     pub bus: &'static Bus,
-    pub doc: &'static TomlDoc,
-    pub game_id: CString,
+    pub doc: RwLock<Arc<TomlDoc>>,
+    pub game_id: RwLock<&'static CStr>,
     pub loaders: Mutex<Vec<Loader>>,
+}
+
+impl Context {
+    pub fn new(bus: &'static Bus, doc: Arc<TomlDoc>, game_id: &str) -> Self {
+        let c_game: &'static CStr =
+            Box::leak(CString::new(game_id).unwrap_or_default().into_boxed_c_str());
+        Self {
+            bus,
+            doc: RwLock::new(doc),
+            game_id: RwLock::new(c_game),
+            loaders: Mutex::default(),
+        }
+    }
+
+    pub fn doc(&self) -> Arc<TomlDoc> {
+        self.doc.read().unwrap().clone()
+    }
+
+    pub fn set_doc(&self, doc: Arc<TomlDoc>) {
+        *self.doc.write().unwrap() = doc;
+    }
+
+    pub fn game_id_str(&self) -> String {
+        self.game_id.read().unwrap().to_string_lossy().into_owned()
+    }
+
+    pub fn set_game_id(&self, game_id: &str) {
+        let c_game: &'static CStr =
+            Box::leak(CString::new(game_id).unwrap_or_default().into_boxed_c_str());
+        *self.game_id.write().unwrap() = c_game;
+    }
 }
 
 /// Turns files into plugins, see `add_loader`.
@@ -210,7 +241,7 @@ unsafe extern "C" fn plugin_id(host: *mut Handle) -> u32 {
 }
 
 unsafe extern "C" fn game_id(host: *mut Handle) -> *const c_char {
-    get::<HostObject>(host).inner.game_id.as_ptr()
+    get::<HostObject>(host).inner.game_id.read().unwrap().as_ptr()
 }
 
 unsafe fn config<T>(
@@ -218,11 +249,19 @@ unsafe fn config<T>(
     key: *const c_char,
     default: T,
     expected: &str,
+    from_svc: impl FnOnce(crate::config::ConfigValue) -> Option<T>,
     convert: impl FnOnce(&TomlValue) -> Option<T>,
 ) -> T {
     let host = get::<HostObject>(host);
     let key = format!("plugin.{}.{}", host.plugin.name, text(key));
-    let Some(value) = host.inner.doc.get(&key) else {
+    if let Some(svc_val) = crate::config::query(host.inner.bus, &key) {
+        return from_svc(svc_val).unwrap_or_else(|| {
+            dprintf!("Config: {key} should be {expected}, using the default\n");
+            default
+        });
+    }
+    let doc = host.inner.doc();
+    let Some(value) = doc.get(&key) else {
         return default;
     };
     convert(value).unwrap_or_else(|| {
@@ -232,17 +271,37 @@ unsafe fn config<T>(
 }
 
 unsafe extern "C" fn config_bool(host: *mut Handle, key: *const c_char, default: i32) -> i32 {
-    config(host, key, default, "true or false", |v| match v {
-        TomlValue::Bool(b) => Some(*b as i32),
-        _ => None,
-    })
+    config(
+        host,
+        key,
+        default,
+        "true or false",
+        |v| match v {
+            crate::config::ConfigValue::Bool(b) => Some(b as i32),
+            _ => None,
+        },
+        |v| match v {
+            TomlValue::Bool(b) => Some(*b as i32),
+            _ => None,
+        },
+    )
 }
 
 unsafe extern "C" fn config_int(host: *mut Handle, key: *const c_char, default: i64) -> i64 {
-    config(host, key, default, "a number", |v| match v {
-        TomlValue::Int(n) => Some(*n),
-        _ => None,
-    })
+    config(
+        host,
+        key,
+        default,
+        "a number",
+        |v| match v {
+            crate::config::ConfigValue::Int(n) => Some(n),
+            _ => None,
+        },
+        |v| match v {
+            TomlValue::Int(n) => Some(*n),
+            _ => None,
+        },
+    )
 }
 
 unsafe extern "C" fn config_string(
@@ -252,10 +311,20 @@ unsafe extern "C" fn config_string(
     out: *mut c_char,
     cap: usize,
 ) -> usize {
-    let value = config(host, key, text(default).to_string(), "a \"string\"", |v| match v {
-        TomlValue::Str(s) => Some(s.clone()),
-        _ => None,
-    });
+    let value = config(
+        host,
+        key,
+        text(default).to_string(),
+        "a \"string\"",
+        |v| match v {
+            crate::config::ConfigValue::Str(s) => Some(s),
+            _ => None,
+        },
+        |v| match v {
+            TomlValue::Str(s) => Some(s.clone()),
+            _ => None,
+        },
+    );
     write_c_string(&value, out, cap)
 }
 
@@ -303,7 +372,7 @@ unsafe extern "C" fn import_interface(
 /// Logs what a plugin looked for in vain.
 fn missing(interface: &Object<InterfaceObject>, what: &str, name: &str) {
     let (who, from) = (&interface.plugin.file, &interface.inner);
-    if from.owner.name != "builtin" {
+    if from.owner.order.external {
         dprintf!(
             "Plugins: {who}: service '{}' (provided by '{}') has no {what} '{name}' — if you need builtin, disable '{}' in srs.toml\n",
             from.name, from.owner.name, from.owner.name
@@ -721,12 +790,11 @@ pub mod test {
     impl TestBus {
         pub fn new(game_id: &str, config: &str) -> Self {
             let bus: &'static Bus = Box::leak(Box::default());
-            let context = Box::leak(Box::new(Context {
+            let context = Box::leak(Box::new(Context::new(
                 bus,
-                doc: Box::leak(Box::new(TomlDoc::parse(config))),
-                game_id: CString::new(game_id).unwrap(),
-                loaders: Mutex::default(),
-            }));
+                Arc::new(TomlDoc::parse(config)),
+                game_id,
+            )));
             Self { bus, context }
         }
 
@@ -935,6 +1003,6 @@ mod tests {
         assert_eq!(cfg.string("name", "茅"), "茅");
         assert!(!cfg.bool("led", false));
         assert_eq!(cfg.section("sub").int("n", 0), 5);
-        assert_eq!(t.context.doc.unused_keys(), ["plugin.b.x"]);
+        assert_eq!(t.context.doc().unused_keys(), ["plugin.b.x"]);
     }
 }

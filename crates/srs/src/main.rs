@@ -444,10 +444,10 @@ fn warn_unused(doc: &TomlDoc, idle: &[String], host_only: bool) {
         }
         let mut parts = key.split('.');
         let unread = match (parts.next(), parts.next(), parts.next()) {
-            (Some("plugin"), Some("builtin"), Some(device)) => {
-                !doc.get_bool(&format!("device.{device}.enable"), true)
+            (Some("plugin"), Some(name), _) => {
+                idle.iter().any(|i| i == name)
+                    || !doc.get_bool(&format!("device.{name}.enable"), true)
             }
-            (Some("plugin"), Some(name), _) => idle.iter().any(|i| i == name),
             _ => false,
         };
         if !unread {
@@ -518,19 +518,18 @@ fn main() {
     let config_path = std::env::var_os("SRS_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("srs.toml"));
-    let (doc, launch_session) =
-        plugins::bootstrap_launch(bus, &config_path).unwrap_or_else(|reason| {
-            eprintln!("srs: launch aborted by plugin: {reason}");
-            std::process::exit(1);
-        });
-    let doc: &'static TomlDoc = Box::leak(Box::new(doc));
+    let loaded = plugins::load_plugins(bus, &config_path);
+    let doc: &'static TomlDoc = Box::leak(Box::new(loaded.doc));
+    let game_id = loaded.game_id;
+    let idle: &'static [String] = Box::leak(loaded.idle.into_boxed_slice());
 
     // Always read [launch] so valid keys never trigger unused-setting warnings in CLI mode.
-    let cfg_daemon = doc.get_str("launch.daemon", "");
-    let cfg_game = doc.get_str("launch.game", "");
-    let cfg_game_hook = doc.get_bool("launch.game_hook", true);
+    let cfg_daemon = plugins::config::query_str(bus, doc, "launch.daemon", "");
+    let cfg_game = plugins::config::query_str(bus, doc, "launch.game", "");
+    let cfg_game_hook = plugins::config::query_bool(bus, doc, "launch.game_hook", true);
     let cfg_game_delay_ms = doc.get_u32("launch.game_delay_ms", 0) as u64;
-    let cfg_game_new_console = doc.get_bool("launch.game_new_console", false);
+    let cfg_game_new_console =
+        plugins::config::query_bool(bus, doc, "launch.game_new_console", false);
 
     let plan = if idx < args.len() {
         let cmdline = args[idx..].iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
@@ -555,11 +554,6 @@ fn main() {
             }
         }
     };
-
-    let game_id = doc.get_str("platform.game_id", "SDEZ");
-    devices::register(doc, bus);
-    let idle: &'static [String] =
-        Box::leak(plugins::load_plugins(launch_session, doc, &game_id).into_boxed_slice());
 
     let warned = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
