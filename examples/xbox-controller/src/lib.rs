@@ -1,5 +1,5 @@
 //! Plays with an Xbox controller. Shows how to feed buttons and levers through the game
-//! services (`maimai`, `ongeki`) and `io4`.
+//! services (`mai2`, `mu3`) and `io4`.
 //!
 //! Every button can be changed in srs.toml:
 //!
@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use srs_plugin::builtin::{Button, Io4};
-use srs_plugin::games::{Lever, Maimai, Ongeki};
+use srs_plugin::games::{Lever, Mai2, Mu3};
 use srs_plugin::{Config, Error, Host, Registrar};
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
@@ -41,7 +41,7 @@ const PAD: [(&str, u32); 16] = [
 ];
 
 /// The ring from top to bottom: right hand on 1 to 4, left hand on 8 to 5.
-const MAIMAI: &[(&str, &str)] = &[
+const MAI2: &[(&str, &str)] = &[
     ("p1_button1", "RB"),
     ("p1_button2", "Y"),
     ("p1_button3", "B"),
@@ -54,7 +54,7 @@ const MAIMAI: &[(&str, &str)] = &[
     ("coin", "Back"),
 ];
 
-const ONGEKI: &[(&str, &str)] = &[
+const MU3: &[(&str, &str)] = &[
     ("left1", "Left"),
     ("left2", "Up"),
     ("left3", "Right"),
@@ -131,19 +131,19 @@ fn register(reg: &mut Registrar) {
     reg.name("xbox_controller").games(&["SDEZ", "SDGA", "SDGB", "SDDT"]);
     let cfg = reg.uses_as::<Config>();
     let io4 = reg.uses_as::<Io4>();
-    let maimai = reg.optional_as::<Maimai>();
-    let ongeki_svc = reg.optional_as::<Ongeki>();
+    let mai2 = reg.optional_as::<Mai2>();
+    let mu3 = reg.optional_as::<Mu3>();
 
     reg.on_init(move |host| {
         let config = cfg.get(&host)?.plugin(host.name());
         let pad_index = config.int("pad", 0) as u32;
         let io4 = io4.get(&host)?;
 
-    let ongeki = host.game_id() == "SDDT";
+    let is_mu3 = host.game_id() == "SDDT";
     let (mut buttons, mut coin, lever) = (Vec::new(), 0, None);
-    if ongeki {
-        let game = ongeki_svc.get(&host).ok_or_else(|| Error("service 'ongeki' is not available".into()))?;
-        for &(name, default) in ONGEKI {
+    if is_mu3 {
+        let game = mu3.get(&host).ok_or_else(|| Error("service 'mu3' is not available".into()))?;
+        for &(name, default) in MU3 {
             let setting = config.string(name, default);
             let bit = pad_bit(&setting)
                 .ok_or_else(|| Error(format!("{name}: there is no pad button '{setting}'")))?;
@@ -163,8 +163,8 @@ fn register(reg: &mut Registrar) {
             }
         });
     } else {
-        let game = maimai.get(&host).ok_or_else(|| Error("service 'maimai' is not available".into()))?;
-        for &(name, default) in MAIMAI {
+        let game = mai2.get(&host).ok_or_else(|| Error("service 'mai2' is not available".into()))?;
+        for &(name, default) in MAI2 {
             let setting = config.string(name, default);
             let bit = pad_bit(&setting)
                 .ok_or_else(|| Error(format!("{name}: there is no pad button '{setting}'")))?;
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn mappings_use_existing_pad_buttons_once() {
-        for mapping in [MAIMAI, ONGEKI] {
+        for mapping in [MAI2, MU3] {
             let mut seen = 0;
             for (name, pad) in mapping {
                 let bit = pad_bit(pad).unwrap();

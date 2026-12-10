@@ -59,7 +59,7 @@ coin = "F3"
 # 0.2.key = "W"
 # 0.2.active_low = true
 
-[plugin.maimai.keyboard]
+[plugin.mai2.keyboard]
 enable = true
 # Buttons that are not listed keep their defaults.
 p1_button1 = "W"

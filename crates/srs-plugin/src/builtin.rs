@@ -335,7 +335,7 @@ impl Nfc {
 }
 
 /// Raw IO4 I/O control board channels. Game-specific controls live in game plugins (e.g.
-/// `maimai`, `ongeki`, `chunithm`).
+/// `mai2`, `mu3`, `chusan`, `chuni`).
 #[derive(Clone, Copy)]
 pub struct Io4 {
     pub interface: Interface,

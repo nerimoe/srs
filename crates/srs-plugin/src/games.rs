@@ -1,25 +1,25 @@
-//! Typed wrappers for built-in game control plugins (`maimai`, `ongeki`, `chunithm`).
+//! Typed wrappers for built-in game control plugins (`mai2`, `mu3`, `chusan`, `chuni`).
 //!
-//! Each game plugin provides a global service (`maimai`, `ongeki`, `chunithm`) whose states are mapped directly onto
-//! `io4` hardware channels under the calling plugin's own priority.
+//! Each game plugin provides a global service (`mai2`, `mu3`, `chusan`, `chuni`) whose states are
+//! mapped directly onto `io4` hardware channels under the calling plugin's own priority.
 
 use crate::builtin::Button;
 use crate::{Import, Interface, Result, State};
 
-/// maimai DX (`SDEZ`, `SDGA`, `SDGB`) cabinet controls (`Service("maimai")`).
+/// maimai DX (`SDEZ`, `SDGA`, `SDGB`) cabinet controls (`Service("mai2")`).
 #[derive(Clone, Copy)]
-pub struct Maimai {
+pub struct Mai2 {
     pub interface: Interface,
 }
 
-impl Import for Maimai {
-    const INTERFACE: &'static str = "maimai";
+impl Import for Mai2 {
+    const INTERFACE: &'static str = "mai2";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }
 }
 
-impl Maimai {
+impl Mai2 {
     /// Named control: `p1_button1`..`p1_button8`, `p1_select`, `p2_button1`..`p2_button8`,
     /// `p2_select`.
     pub fn button(&self, name: &str) -> Result<Button> {
@@ -59,20 +59,20 @@ impl Lever {
     }
 }
 
-/// O.N.G.E.K.I. (`SDDT`) cabinet controls (`Service("ongeki")`).
+/// O.N.G.E.K.I. (`SDDT`) cabinet controls (`Service("mu3")`).
 #[derive(Clone, Copy)]
-pub struct Ongeki {
+pub struct Mu3 {
     pub interface: Interface,
 }
 
-impl Import for Ongeki {
-    const INTERFACE: &'static str = "ongeki";
+impl Import for Mu3 {
+    const INTERFACE: &'static str = "mu3";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }
 }
 
-impl Ongeki {
+impl Mu3 {
     /// Named button: `left1`..`left3`, `right1`..`right3`, `left_side`, `right_side`,
     /// `left_menu`, `right_menu`.
     pub fn button(&self, name: &str) -> Result<Button> {
@@ -84,20 +84,40 @@ impl Ongeki {
     }
 }
 
-/// CHUNITHM (`SDHD`, `SDGS`, `SDBT`) cabinet controls (`Service("chunithm")`).
+/// CHUNITHM NEW+ (`SDHD`, `SDGS`) cabinet controls (`Service("chusan")`).
 #[derive(Clone, Copy)]
-pub struct Chunithm {
+pub struct Chusan {
     pub interface: Interface,
 }
 
-impl Import for Chunithm {
-    const INTERFACE: &'static str = "chunithm";
+impl Import for Chusan {
+    const INTERFACE: &'static str = "chusan";
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self { interface })
     }
 }
 
-impl Chunithm {
+impl Chusan {
+    /// AIR IR beam sensor `1..=6` (`ir1`..`ir6`).
+    pub fn ir(&self, index: u8) -> Result<Button> {
+        self.interface.state(&format!("ir{index}")).map(Button)
+    }
+}
+
+/// Legacy CHUNITHM (`SDBT`) cabinet controls (`Service("chuni")`).
+#[derive(Clone, Copy)]
+pub struct Chuni {
+    pub interface: Interface,
+}
+
+impl Import for Chuni {
+    const INTERFACE: &'static str = "chuni";
+    fn new(interface: Interface) -> Result<Self> {
+        Ok(Self { interface })
+    }
+}
+
+impl Chuni {
     /// AIR IR beam sensor `1..=6` (`ir1`..`ir6`).
     pub fn ir(&self, index: u8) -> Result<Button> {
         self.interface.state(&format!("ir{index}")).map(Button)

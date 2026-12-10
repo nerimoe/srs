@@ -601,7 +601,7 @@ mod tests {
         // external plugin, followed by a built-in plugin (largest id).
         let ext_high = bus.add_plugin_ordered("ext_high", "ext_high.dll", PluginOrder::external(10, 0)).unwrap();
         let ext_low = bus.add_plugin_ordered("ext_low", "ext_low.dll", PluginOrder::external(0, 1)).unwrap();
-        let builtin_late = bus.add_plugin_ordered("maimai", "maimai", PluginOrder::builtin(1, 0)).unwrap();
+        let builtin_late = bus.add_plugin_ordered("mai2", "mai2", PluginOrder::builtin(1, 0)).unwrap();
         assert!(ext_high.id < ext_low.id && ext_low.id < builtin_late.id);
 
         // State ordering: ext_high > ext_low > builtin_late

@@ -6,7 +6,7 @@ mod mai2;
 
 use srs_plugin::abi::HResult;
 use srs_plugin::builtin::{Io4, Nfc};
-use srs_plugin::games::Maimai;
+use srs_plugin::games::Mai2;
 use srs_plugin::{Error, Host, OptionalHandle, Registrar, Result, TypedService};
 
 use crate::loader::Library;
@@ -30,12 +30,12 @@ pub fn register(reg: &mut Registrar<'_>) {
             let nfc = has_aime.then(|| reg.uses_as::<Nfc>());
             let vfd = has_aime.then(|| reg.optional("vfd"));
             let io4 = has_mai2.then(|| reg.uses_as::<Io4>());
-            let maimai = has_mai2.then(|| reg.uses_as::<Maimai>());
+            let mai2_svc = has_mai2.then(|| reg.uses_as::<Mai2>());
             let led = has_mai2.then(|| reg.optional("led15070"));
             let path = file.path().to_path_buf();
             reg.on_init(move |host| {
                 let lib = Library::load(&path).map_err(Error)?;
-                attach(lib, host, nfc, vfd, io4, maimai, led).map(|_| ())
+                attach(lib, host, nfc, vfd, io4, mai2_svc, led).map(|_| ())
             });
             true
         })
@@ -48,7 +48,7 @@ fn attach(
     nfc: Option<TypedService<Nfc>>,
     vfd: Option<OptionalHandle>,
     io4: Option<TypedService<Io4>>,
-    maimai: Option<TypedService<Maimai>>,
+    mai2_svc: Option<TypedService<Mai2>>,
     led: Option<OptionalHandle>,
 ) -> Result<bool> {
     // A DLL may implement both, and only one of them may work here.
@@ -56,8 +56,8 @@ fn attach(
         Some(nfc) => aime::attach(&lib, host, nfc, vfd),
         None => Ok(false),
     };
-    let mai2 = match (io4, maimai) {
-        (Some(io4), Some(maimai)) => mai2::attach(&lib, host, io4, maimai, led),
+    let mai2 = match (io4, mai2_svc) {
+        (Some(io4), Some(mai2_svc)) => mai2::attach(&lib, host, io4, mai2_svc, led),
         _ => Ok(false),
     };
     match (aime, mai2) {

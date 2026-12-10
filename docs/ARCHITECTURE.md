@@ -83,7 +83,7 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 | **`emulate`** | `provides = ["emulate"]`, `uses = ["config"]` | 按 `[plugin.emulate.*]` 注册启用的虚拟 `Device`，并以内置 `RawDevice` 身份 `claim` 设备，在 `srs.exe` 内运行 `nfc` / `led15070` / `vfd` / `io4` 协议帧编解码 |
 | **`launch`** | `provides = ["launch"]`, `uses = ["config"]` | 只读生命周期事件服务，广播 `launch.config.resolved`、`launch.process.started`、`launch.process.exited` |
 | **硬件插件（7 个）** | `uses = ["config", "emulate"]` | 独立的 `io4`、`nfc`、`net`、`led15070`、`vfd`、`nusec`、`hwmon`，各自管理 `[plugin.<name>.*]` 配置并提供对应全局服务 |
-| **游戏与兼容插件** | 按需声明 | `maimai`、`ongeki`、`chunithm` 等游戏适配插件，以及加载传统 `aimeio.dll` / `mai2io.dll` 的 `legacy` 插件 |
+| **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载传统 `aimeio.dll` / `mai2io.dll` 的 `legacy` 插件 |
 
 ### 配置命名空间与默认捕获
 - 顶层保留平台与启动段，所有内置与外部插件统一使用 `[plugin.<name>]`（如 `[plugin.auto]`、`[plugin.emulate.*]`、`[plugin.io4.*]`、`[plugin.nfc.*]`）。

@@ -1,5 +1,5 @@
 //! Plugins: how they are loaded, and the built-in plugins (`auto`, `config`, `emulate`, `launch`,
-//! hardware device plugins, game plugins `maimai`/`ongeki`/`chunithm`, and `legacy` for old IO
+//! hardware device plugins, game plugins `mai2`/`mu3`/`chusan`/`chuni`, and `legacy` for old IO
 //! DLLs). They all use the same ABI v4 plugin interface.
 
 pub mod auto;

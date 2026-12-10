@@ -555,7 +555,7 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
         plugins.push(collect_builtin(PluginOrder::builtin(1, idx), register));
     }
 
-    // Tier 2: built-in game plugins (`maimai`, `ongeki`, `chunithm`)
+    // Tier 2: built-in game plugins (`mai2`, `mu3`, `chusan`, `chuni`)
     for (idx, game) in games::ALL.iter().enumerate() {
         plugins.push(collect_builtin(PluginOrder::builtin(2, idx), game.register));
     }

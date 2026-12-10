@@ -1,6 +1,6 @@
-//! Built-in game namespace plugins (`maimai`, `ongeki`, `chunithm`).
+//! Built-in game namespace plugins (`mai2`, `mu3`, `chusan`, `chuni`).
 //!
-//! Each game plugin provides a global service (`maimai`, `ongeki`, `chunithm`) whose states are mapped directly onto
+//! Each game plugin provides a global service (`mai2`, `mu3`, `chusan`, `chuni`) whose states are mapped directly onto
 //! `io4` hardware channels under the calling plugin's own ID, so game-level plugins and
 //! raw hardware plugins obey load-order priority cleanly with zero inversion.
 
@@ -19,9 +19,10 @@ pub struct GamePlugin {
 }
 
 pub const ALL: &[GamePlugin] = &[
-    GamePlugin { name: "maimai", register: register_maimai },
-    GamePlugin { name: "ongeki", register: register_ongeki },
-    GamePlugin { name: "chunithm", register: register_chunithm },
+    GamePlugin { name: "mai2", register: register_mai2 },
+    GamePlugin { name: "mu3", register: register_mu3 },
+    GamePlugin { name: "chusan", register: register_chusan },
+    GamePlugin { name: "chuni", register: register_chuni },
 ];
 
 struct ButtonSpec {
@@ -32,7 +33,7 @@ struct ButtonSpec {
     default_key: &'static str,
 }
 
-const MAIMAI_BUTTONS: &[ButtonSpec] = &[
+const MAI2_BUTTONS: &[ButtonSpec] = &[
     ButtonSpec { name: "p1_button1", group: 0, bit: 2, active_low: true, default_key: "W" },
     ButtonSpec { name: "p1_button2", group: 0, bit: 3, active_low: true, default_key: "E" },
     ButtonSpec { name: "p1_button3", group: 0, bit: 0, active_low: true, default_key: "D" },
@@ -53,7 +54,7 @@ const MAIMAI_BUTTONS: &[ButtonSpec] = &[
     ButtonSpec { name: "p2_select", group: 1, bit: 4, active_low: false, default_key: "NumpadMultiply" },
 ];
 
-const ONGEKI_BUTTONS: &[ButtonSpec] = &[
+const MU3_BUTTONS: &[ButtonSpec] = &[
     ButtonSpec { name: "left1", group: 0, bit: 0, active_low: false, default_key: "A" },
     ButtonSpec { name: "left2", group: 0, bit: 5, active_low: false, default_key: "S" },
     ButtonSpec { name: "left3", group: 0, bit: 4, active_low: false, default_key: "D" },
@@ -66,7 +67,7 @@ const ONGEKI_BUTTONS: &[ButtonSpec] = &[
     ButtonSpec { name: "right_menu", group: 0, bit: 13, active_low: false, default_key: "O" },
 ];
 
-const CHUNITHM_BUTTONS: &[ButtonSpec] = &[
+const CHUNI_IR_BUTTONS: &[ButtonSpec] = &[
     ButtonSpec { name: "ir1", group: 0, bit: 13, active_low: true, default_key: "1" },
     ButtonSpec { name: "ir2", group: 1, bit: 13, active_low: true, default_key: "2" },
     ButtonSpec { name: "ir3", group: 0, bit: 12, active_low: true, default_key: "3" },
@@ -158,9 +159,9 @@ fn mouse_position() -> i16 {
     (x * u16::MAX as i64 / width as i64 + i16::MIN as i64) as i16
 }
 
-fn register_maimai(reg: &mut Registrar<'_>) {
-    reg.name("maimai").games(&["SDEZ", "SDGA", "SDGB"]);
-    let svc = reg.provides("maimai");
+fn register_mai2(reg: &mut Registrar<'_>) {
+    reg.name("mai2").games(&["SDEZ", "SDGA", "SDGB"]);
+    let svc = reg.provides("mai2");
     let cfg = reg.uses_as::<Config>();
     let _emulate = reg.uses("emulate");
     let io4 = reg.optional_as::<Io4>();
@@ -169,13 +170,13 @@ fn register_maimai(reg: &mut Registrar<'_>) {
             return Ok(());
         };
         let cfg = cfg.get(&host)?;
-        init_maimai(host, svc, &cfg, io4)
+        init_mai2(host, svc, &cfg, io4)
     });
 }
 
-fn register_ongeki(reg: &mut Registrar<'_>) {
-    reg.name("ongeki").games(&["SDDT"]);
-    let svc = reg.provides("ongeki");
+fn register_mu3(reg: &mut Registrar<'_>) {
+    reg.name("mu3").games(&["SDDT"]);
+    let svc = reg.provides("mu3");
     let cfg = reg.uses_as::<Config>();
     let _emulate = reg.uses("emulate");
     let io4 = reg.optional_as::<Io4>();
@@ -184,13 +185,13 @@ fn register_ongeki(reg: &mut Registrar<'_>) {
             return Ok(());
         };
         let cfg = cfg.get(&host)?;
-        init_ongeki(host, svc, &cfg, io4)
+        init_mu3(host, svc, &cfg, io4)
     });
 }
 
-fn register_chunithm(reg: &mut Registrar<'_>) {
-    reg.name("chunithm").games(&["SDHD", "SDGS", "SDBT"]);
-    let svc = reg.provides("chunithm");
+fn register_chusan(reg: &mut Registrar<'_>) {
+    reg.name("chusan").games(&["SDHD", "SDGS"]);
+    let svc = reg.provides("chusan");
     let cfg = reg.uses_as::<Config>();
     let _emulate = reg.uses("emulate");
     let io4 = reg.optional_as::<Io4>();
@@ -199,17 +200,17 @@ fn register_chunithm(reg: &mut Registrar<'_>) {
             return Ok(());
         };
         let cfg = cfg.get(&host)?;
-        init_chunithm(host, svc, &cfg, io4)
+        init_chuni_ir(host, "chusan", svc, &cfg, io4)
     });
 }
 
-fn init_maimai(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
-    let (_, keys) = wire_buttons(host, svc, cfg, &io4, MAIMAI_BUTTONS)?;
-    spawn_keyboard_poll("maimai", keys, None)
+fn init_mai2(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
+    let (_, keys) = wire_buttons(host, svc, cfg, &io4, MAI2_BUTTONS)?;
+    spawn_keyboard_poll("mai2", keys, None)
 }
 
-fn init_ongeki(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
-    let (export, keys) = wire_buttons(host, svc, cfg, &io4, ONGEKI_BUTTONS)?;
+fn init_mu3(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
+    let (export, keys) = wire_buttons(host, svc, cfg, &io4, MU3_BUTTONS)?;
 
     let adc0 = io4.adc(0)?;
     export.map_state("lever", adc0.0, |data| {
@@ -219,7 +220,7 @@ fn init_ongeki(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result
         Some(lever_to_adc(i16::from_le_bytes([a, b])).to_le_bytes().to_vec())
     })?;
 
-    // Center fallback under ongeki's own low plugin ID; any user plugin writing `ongeki.lever`
+    // Center fallback under mu3's own low plugin ID; any user plugin writing `mu3.lever`
     // or `io4.adc.0` overrides it automatically and falls back cleanly on `release()`.
     adc0.set(lever_to_adc(0));
 
@@ -227,18 +228,33 @@ fn init_ongeki(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result
     let use_keyboard = keyboard.bool("enable", true);
     let lever_src = keyboard.string("lever", "Mouse");
     let mouse_lever = (use_keyboard && lever_src.eq_ignore_ascii_case("mouse")).then_some(adc0);
-    spawn_keyboard_poll("ongeki", keys, mouse_lever)
+    spawn_keyboard_poll("mu3", keys, mouse_lever)
 }
 
-fn init_chunithm(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
-    let (_, keys) = wire_buttons(host, svc, cfg, &io4, CHUNITHM_BUTTONS)?;
-    spawn_keyboard_poll("chunithm", keys, None)
+fn register_chuni(reg: &mut Registrar<'_>) {
+    reg.name("chuni").games(&["SDBT"]);
+    let svc = reg.provides("chuni");
+    let cfg = reg.uses_as::<Config>();
+    let _emulate = reg.uses("emulate");
+    let io4 = reg.optional_as::<Io4>();
+    reg.on_init(move |host| {
+        let Some(io4) = io4.get(&host) else {
+            return Ok(());
+        };
+        let cfg = cfg.get(&host)?;
+        init_chuni_ir(host, "chuni", svc, &cfg, io4)
+    });
+}
+
+fn init_chuni_ir(host: Host, name: &str, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
+    let (_, keys) = wire_buttons(host, svc, cfg, &io4, CHUNI_IR_BUTTONS)?;
+    spawn_keyboard_poll(name, keys, None)
 }
 
 #[cfg(test)]
 mod tests {
     use srs_plugin::builtin::Io4;
-    use srs_plugin::games::{Chunithm, Maimai, Ongeki};
+    use srs_plugin::games::{Chuni, Chusan, Mai2, Mu3};
 
     use super::*;
     use crate::host::test::TestBus;
@@ -262,9 +278,10 @@ mod tests {
         let cfg = Config::new(game_host.resolve(ServiceHandle(1)).unwrap()).unwrap();
         let io4 = Io4::new(game_host.resolve(ServiceHandle(2)).unwrap()).unwrap();
         match game_plugin.name {
-            "maimai" => init_maimai(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
-            "ongeki" => init_ongeki(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
-            "chunithm" => init_chunithm(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
+            "mai2" => init_mai2(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
+            "mu3" => init_mu3(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
+            "chusan" => init_chuni_ir(game_host, "chusan", ProvideHandle(1), &cfg, io4).unwrap(),
+            "chuni" => init_chuni_ir(game_host, "chuni", ProvideHandle(1), &cfg, io4).unwrap(),
             other => panic!("unknown game plugin {other}"),
         }
         (t, board)
@@ -273,9 +290,9 @@ mod tests {
     #[test]
     fn game_tables_have_valid_unique_keys_and_bits() {
         for (name, specs) in [
-            ("maimai", MAIMAI_BUTTONS),
-            ("ongeki", ONGEKI_BUTTONS),
-            ("chunithm", CHUNITHM_BUTTONS),
+            ("mai2", MAI2_BUTTONS),
+            ("mu3", MU3_BUTTONS),
+            ("chusan", CHUNI_IR_BUTTONS),
         ] {
             for (i, a) in specs.iter().enumerate() {
                 assert!(Key::parse(a.default_key).is_some(), "{name}.{}: bad key", a.name);
@@ -289,13 +306,13 @@ mod tests {
     }
 
     #[test]
-    fn maimai_controls_map_active_low_ring_buttons() {
+    fn mai2_controls_map_active_low_ring_buttons() {
         let (t, board) = setup("SDEZ", &ALL[0], "");
-        let (_, user) = t.plugin_with("pad", &[], &["maimai"]);
-        let maimai = <Maimai as srs_plugin::Import>::new(user.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
+        let (_, user) = t.plugin_with("pad", &[], &["mai2"]);
+        let mai2 = <Mai2 as srs_plugin::Import>::new(user.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D, 0xF80D]);
 
-        let b1 = maimai.p1_button(1).unwrap();
+        let b1 = mai2.p1_button(1).unwrap();
         b1.set(true);
         assert_eq!(words(&board.poll().unwrap(), 29)[0], 0xF809);
         b1.set(false);
@@ -303,21 +320,21 @@ mod tests {
     }
 
     #[test]
-    fn ongeki_lever_preserves_caller_priority_over_raw_adc0_and_releases_to_center() {
+    fn mu3_lever_preserves_caller_priority_over_raw_adc0_and_releases_to_center() {
         let (t, board) = setup("SDDT", &ALL[1], "");
-        // Default center value (0x7FFF) from ongeki plugin.
+        // Default center value (0x7FFF) from mu3 plugin.
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF);
 
         let (_, raw_plug) = t.plugin_with("raw_plug", &[], &["io4"]);
-        let (_, xbox_plug) = t.plugin_with("xbox_plug", &[], &["ongeki"]);
+        let (_, xbox_plug) = t.plugin_with("xbox_plug", &[], &["mu3"]);
         let raw_adc0 =
             <Io4 as srs_plugin::Import>::new(raw_plug.resolve(srs_plugin::ServiceHandle(1)).unwrap())
                 .unwrap()
                 .adc(0)
                 .unwrap();
-        let lever = <Ongeki as srs_plugin::Import>::new(xbox_plug.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap().lever().unwrap();
+        let lever = <Mu3 as srs_plugin::Import>::new(xbox_plug.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap().lever().unwrap();
 
-        // Lower-priority raw_plug sets adc.0; higher-priority xbox_plug writes via ongeki.lever.
+        // Lower-priority raw_plug sets adc.0; higher-priority xbox_plug writes via mu3.lever.
         // Mapped state keeps xbox_plug's higher plugin ID, so xbox_plug wins without inversion!
         raw_adc0.set(0x1111);
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x1111);
@@ -335,14 +352,19 @@ mod tests {
     }
 
     #[test]
-    fn chunithm_ir_beams_are_active_low() {
+    fn chusan_and_chuni_ir_beams_are_active_low() {
         let (t, board) = setup("SDHD", &ALL[2], "");
-        let (_, user) = t.plugin_with("slider", &[], &["chunithm"]);
-        let chuni = <Chunithm as srs_plugin::Import>::new(user.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
+        let (_, user) = t.plugin_with("slider", &[], &["chusan"]);
+        let chuni = <Chusan as srs_plugin::Import>::new(user.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
         // No beam broken -> bits 11..=13 are 1 on both groups.
         assert_eq!(words(&board.poll().unwrap(), 29), [0x3800, 0x3800]);
         chuni.ir(1).unwrap().set(true);
         chuni.ir(2).unwrap().set(true);
         assert_eq!(words(&board.poll().unwrap(), 29), [0x1800, 0x1800]);
+        let (t2, board2) = setup("SDBT", &ALL[3], "");
+        let (_, user2) = t2.plugin_with("slider", &[], &["chuni"]);
+        let chuni_old = <Chuni as srs_plugin::Import>::new(user2.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
+        chuni_old.ir(1).unwrap().set(true);
+        assert_eq!(words(&board2.poll().unwrap(), 29), [0x1800, 0x3800]);
     }
 }

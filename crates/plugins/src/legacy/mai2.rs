@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use srs_plugin::abi::HResult;
 use srs_plugin::builtin::{Button, Io4};
-use srs_plugin::games::Maimai;
+use srs_plugin::games::Mai2;
 use srs_plugin::{Host, OptionalHandle, Result, TypedService};
 
 use crate::loader::Library;
@@ -23,8 +23,8 @@ const BUTTONS: [&str; 9] = [
 ];
 
 /// Buttons of one mask, from bit 0 up.
-fn buttons(maimai: &Maimai, names: &[String]) -> Result<Vec<Button>> {
-    names.iter().map(|name| maimai.button(name)).collect()
+fn buttons(mai2: &Mai2, names: &[String]) -> Result<Vec<Button>> {
+    names.iter().map(|name| mai2.button(name)).collect()
 }
 
 fn set_buttons(buttons: &[Button], mask: u16) {
@@ -37,7 +37,7 @@ pub fn attach(
     lib: &Library,
     host: Host,
     io4_handle: TypedService<Io4>,
-    maimai_handle: TypedService<Maimai>,
+    mai2_handle: TypedService<Mai2>,
     led_handle: Option<OptionalHandle>,
 ) -> Result<bool> {
     macro_rules! sym {
@@ -49,9 +49,9 @@ pub fn attach(
         return Ok(false);
     };
     let io4 = io4_handle.get(&host)?;
-    let maimai = maimai_handle.get(&host)?;
+    let mai2 = mai2_handle.get(&host)?;
     let op = [io4.test()?, io4.service()?];
-    let players = ["p1", "p2"].map(|p| buttons(&maimai, &BUTTONS.map(|b| format!("{p}_{b}"))));
+    let players = ["p1", "p2"].map(|p| buttons(&mai2, &BUTTONS.map(|b| format!("{p}_{b}"))));
     let [p1, p2] = players;
     let (p1, p2) = (p1?, p2?);
 

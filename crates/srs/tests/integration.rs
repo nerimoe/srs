@@ -390,7 +390,7 @@ enable = false
 [plugin.io4.keyboard]
 enable = false
 
-[plugin.maimai.keyboard]
+[plugin.mai2.keyboard]
 enable = false
 
 [plugin.nfc.card_file]
