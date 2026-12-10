@@ -1,9 +1,9 @@
-# Writing srs Plugins (ABI v3)
+# Writing srs Plugins (ABI v4)
 
-Plugins are 64-bit DLLs placed in `plugins/` (or the directory in `SRS_PLUGINS`) that export `srs_plugin_info`.
+Plugins are 64-bit DLLs placed in `plugins/` (or the directory in `SRS_PLUGINS`) that export `srs_plugin_register`.
 They run inside `srs.exe` (separate from the game process), communicate with emulated devices and other plugins over the `bus`, and can be written in Rust (`srs-plugin` crate) or C/C++ (`include/srs_plugin.h`).
 
-For the full design rationale, see [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md).
+For the current runtime architecture, see [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md). For design history, see [`docs/HISTORY.md`](./HISTORY.md).
 
 ## Core Concepts
 
@@ -12,66 +12,71 @@ Everything in `srs` is built from **3 orthogonal primitives** shared across both
 | Primitive | Semantics |
 |---|---|
 | **`State`** | Multi-source slot (each plugin sets/releases its own value; merged by OR for buttons, or highest-priority / last-loaded wins for exclusive values like cards or analog axes). |
-| **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending load/priority order (built-in modules load first, so they naturally sit at the tail). |
+| **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending `PluginOrder` (built-in plugins naturally sit at the tail). |
 | **`Event`** | Read-only broadcast with lock-free `has_subscribers()` fast path and three-segment names (`<domain>.<object>.<past_verb>`). |
 
 ### Two Layers, One Model
 
-- **`Service` layer (semantic)**: Global capabilities (`io4`, `nfc`, `net`, `led15070`, `vfd`, `nusec`, `hwmon`, plus custom plugin services). Provided by `builtin` by default, or completely replaced by any plugin declaring `provides: ["<name>"]`.
-- **`Device` layer (wire protocol)**: Every device exposes two hooks (`on_command` and `on_reply`, using the same `Flow::{Continue, Stop}`) and one broadcast (`command_event()` -> `device.<kind>.command`), plus `claim(raw)` for full Win32 handle/port takeover.
+- **`Service` layer (semantic)**: Global capabilities (`io4`, `nfc`, `net`, `led15070`, `vfd`, `nusec`, `hwmon`, `auto`, `config`, `emulate`, `launch`, plus custom plugin services). Provided by built-in plugins by default, or completely replaced by any plugin declaring `provide("<name>")`.
+- **`Device` layer (wire protocol)**: Every device exposes two hooks (`on_command` and `on_reply`, using `Flow::{Continue, Stop}`), one broadcast (`command_event()` -> `device.<kind>.command`), and `claim(raw)` for full raw Win32 I/O takeover (built-in `emulate` uses `claim` to run the default protocol codecs inside `srs.exe`).
 
-## Startup, Dependencies & Overrides
+## Two-Phase Lifecycle: `register` + Token-Only `on_init`
 
-`srs` scans **all** candidate plugins (built-in modules + external DLLs) before starting any of them, then starts them in topological order:
+`srs` scans **all** candidate plugins (built-in + external DLLs + loader-hosted plugins) by calling `srs_plugin_register` before running any `on_init`, then starts them in topological order:
 
-- `provides`: Global services this plugin registers (`host.provide("nfc")`). An external plugin providing a built-in service runs ahead of `builtin`'s module and overrides it; if `init` fails, `builtin` runs as automatic fallback.
-- `uses`: Required global services — this plugin starts only after a provider is running.
-- `optional`: Soft service dependencies — waits if a provider exists, starts anyway if not.
-- Precedence (`PluginOrder`): External plugins always outrank all built-in plugins regardless of topological startup order; among external plugins, later files in `plugins/` (alphabetical) take precedence.
-
-Only a service's provider may create slots on it. Consumers fail fast during `init()` if a required slot does not exist (with a log message naming the active provider and how to disable it in `srs.toml` if `builtin` is needed).
+1. **Registration phase (`register(reg)`)**: Declare metadata (`name`, `version`, `game`, `min_srs`) and service dependencies:
+   - `provide("name")`: Declare a global service this plugin will provide; returns a `ProvideHandle` (or `uint32_t` token in C). An external provider overrides the built-in provider; if `on_init` fails or never opens the promised service, it rolls back and the built-in provider runs as fallback.
+   - `uses("name")` / `uses_as::<T>()`: Required global service; returns a `ServiceHandle` / `TypedService<T>`. Starts only after a provider is running.
+   - `optional("name")` / `optional_as::<T>()`: Soft dependency; waits if a provider exists, starts anyway if not.
+   - `on_init(|host| ...)`: Register the initialization callback capturing the issued handles.
+2. **Initialization phase (`on_init(host)`)**:
+   - String-based service registration and lookup are **disallowed** during `on_init`. Services can only be opened or resolved using handles/tokens obtained during `register`.
+   - Precedence (`PluginOrder`): External plugins always outrank all built-in plugins regardless of topological startup order; among external plugins, later files in `plugins/` (alphabetical) take precedence.
+   - Only a service's provider may create slots on it. Consumers fail fast during `on_init` if a required slot does not exist (with a log message naming the active provider and how to disable it in `srs.toml`).
 
 ## Rust Example
 
 ```rust
-use srs_plugin::{builtin::Nfc, plugin, Flow, Host, Result};
+use srs_plugin::{builtin::Nfc, Flow, Registrar};
 
-plugin! {
-    name: "my-plugin",
-    uses: ["nfc", "net"],
-    init: init,
-}
+srs_plugin::export!(register);
 
-fn init(host: Host) -> Result<()> {
-    // 1. Simple State & Event on a Service
-    let nfc = host.service_as::<Nfc>()?;
-    nfc.on_led_changed(|r, g, b| println!("LED: {r},{g},{b}"))?;
+fn register(reg: &mut Registrar) {
+    reg.name("my-plugin");
+    let nfc = reg.uses_as::<Nfc>();
+    let net = reg.uses("net");
 
-    // 2. Service Hook (override or transform without replacing builtin)
-    let net = host.service("net")?;
-    net.state("dns_rules")?.set(b"naominet.jp=192.168.1.50\n");
+    reg.on_init(move |host| {
+        // 1. Simple State & Event on a typed Service
+        let nfc = nfc.get(&host)?;
+        nfc.on_led_changed(|r, g, b| println!("LED: {r},{g},{b}"))?;
 
-    // 3. Device reply hook (patch one opcode without breaking builtin or broadcasts)
-    host.device("nfc")?.on_reply(|cmd| {
-        if cmd.opcode == 0x30 {
-            cmd.clear_reply();
-            cmd.reply(b"CUSTOM-FW");
-        }
-        Flow::Continue
-    })?;
+        // 2. Service State / Hook (override or transform without replacing built-in net)
+        let net = net.get(&host)?;
+        net.state("dns_rules")?.set(b"naominet.jp=192.168.1.50\n");
 
-    Ok(())
+        // 3. Device reply hook (patch one opcode without breaking built-in logic or broadcasts)
+        host.device("nfc")?.on_reply(|cmd| {
+            if cmd.opcode == 0x30 {
+                cmd.clear_reply();
+                cmd.reply(b"CUSTOM-FW");
+            }
+            Flow::Continue
+        })?;
+
+        Ok(())
+    });
 }
 ```
 
 ## C / C++ Plugins
 
-Include `include/srs_plugin.h` and export `srs_plugin_info`:
+Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)`:
 
-- Service lookup: `srs_provide_service`, `srs_get_service`
-- Primitives: `srs_state_*`, `srs_hook_attach` / `srs_hook_run`, `srs_subscribe` / `srs_event_has_subscribers`
-- Device hooks: `srs_on_command`, `srs_on_reply`, `srs_device_hook`, `srs_device_event`
-- See `examples/lights-c/lights.c` for a working C example.
+- Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_optional_service`, `srs_reg_on_init`
+- Token-based service access in `init`: `srs_open_service(host, token)`, `srs_resolve_service(host, token)`
+- Primitives: `srs_state_*`, `srs_add_hook` / `srs_get_hook` / `srs_hook_attach`, `srs_subscribe` / `srs_event_has_subscribers`
+- Device hooks & takeover: `srs_get_device`, `srs_on_command`, `srs_on_reply`, `srs_device_hook`, `srs_device_event`, `srs_claim_device`
 
 ## Built-in Services & Events
 
@@ -84,8 +89,8 @@ Include `include/srs_plugin.h` and export `srs_plugin_info`:
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
-| `auto` | *(replaceable via `provides = "auto"`)* | — |
-| `config` | `Hook`: `get` (key -> typed value), `default` (missing-key default capture) | — |
-| `emulate` | *(registers enabled `Device`s from `[plugin.emulate.*]`; replaceable via `provides = "emulate"`)* | — |
+| `auto` | `Hook`: `record_default`, `flush_defaults` *(replaceable via `provide("auto")`)* | — |
+| `config` | `Hook`: `get` *(replaceable via `provide("config")`)* | — |
+| `emulate` | *(registers enabled `Device`s from `[plugin.emulate.*]` and claims them for protocol framing; replaceable via `provide("emulate")`)* | — |
 | `launch` | — | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
 | *(all devices)* | `Device`: `on_command`, `on_reply`, `claim` | `device.<kind>.command` |
