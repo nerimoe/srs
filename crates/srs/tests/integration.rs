@@ -377,13 +377,13 @@ type = "serial"
 port = 1
 baud = 38400
 
-[plugin.emulate.handler.io4.keyboard]
+[plugin.emulate.io4.keyboard]
 enable = false
 
 [plugin.game.mai2.keyboard]
 enable = false
 
-[plugin.emulate.handler.nfc.card_file]
+[plugin.emulate.nfc.card_file]
 enable = false
 "#;
 

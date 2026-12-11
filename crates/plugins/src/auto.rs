@@ -421,7 +421,7 @@ fn build_missing_core_sections(root_dir: &Path, found: &FoundGame, doc: &TomlDoc
     if doc.get("plugin.devices.io4.type").is_none() {
         patch.push_str("[plugin.devices.io4]\ntype = \"hid\"\npath = '$io4\\vid_0ca3'\n\n");
         if am.io4_enable == Some(false) {
-            patch.push_str("[plugin.emulate.protocol.io4]\nenable = false\n\n");
+            patch.push_str("[plugin.emulate.io4]\nenable = false\n\n");
         }
     }
     if doc.get("plugin.devices.nfc.type").is_none() {
@@ -431,7 +431,7 @@ fn build_missing_core_sections(root_dir: &Path, found: &FoundGame, doc: &TomlDoc
             "[plugin.devices.nfc]\ntype = \"serial\"\nport = {nfc_port}\nbaud = {nfc_baud}\n\n"
         ));
         if am.nfc_enable == Some(false) {
-            patch.push_str("[plugin.emulate.protocol.nfc]\nenable = false\n\n");
+            patch.push_str("[plugin.emulate.nfc]\nenable = false\n\n");
         }
     }
     if !profile.led_ports.is_empty() && doc.get("plugin.devices.led15070.0.type").is_none() {
@@ -531,10 +531,10 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
     out.push_str("[plugin.devices.hwmon]\ntype = \"ioctl\"\npath = '\\\\.\\sghwmonitor'\n\n");
     out.push_str("[plugin.devices.net]\ntype = \"net\"\n\n");
     if !io4_enable {
-        out.push_str("[plugin.emulate.protocol.io4]\nenable = false\n\n");
+        out.push_str("[plugin.emulate.io4]\nenable = false\n\n");
     }
     if !nfc_enable {
-        out.push_str("[plugin.emulate.protocol.nfc]\nenable = false\n\n");
+        out.push_str("[plugin.emulate.nfc]\nenable = false\n\n");
     }
 
     out.push_str(
@@ -899,8 +899,8 @@ mod tests {
         let doc = TomlDoc::parse(&toml);
         assert_eq!(doc.get_str("platform.game_id", ""), "SDGA");
         assert_eq!(doc.get_str("platform.platform_id", ""), "ACA1");
-        assert!(!doc.get_bool("plugin.emulate.protocol.io4.enable", true));
-        assert!(doc.get_bool("plugin.emulate.protocol.nfc.enable", true));
+        assert!(!doc.get_bool("plugin.emulate.io4.enable", true));
+        assert!(doc.get_bool("plugin.emulate.nfc.enable", true));
         assert_eq!(doc.get_u32("plugin.devices.nfc.port", 0), 3);
         assert_eq!(doc.get_u32("plugin.devices.nfc.baud", 0), 38400);
         assert_eq!(doc.get_u32("plugin.devices.vfd.port", 0), 7);

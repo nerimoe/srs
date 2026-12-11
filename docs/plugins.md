@@ -17,8 +17,8 @@ Everything in `srs` is built from **3 orthogonal primitives** shared across both
 
 ### Two Layers, One Model
 
-- **`Service` layer (semantic)**: Global capabilities (`devices`, `protocol.*`, `io4`, `nfc`, `net`, `led15070`, `vfd`, `nusec`, `hwmon`, `mai2`, `mu3`, `chusan`, `chuni`, `auto`, `config`, `launch`, plus custom plugin services). Plugin names carry namespaces (e.g. `emulate.handler.nfc`) for TOML config and cascading `enable`, while service names stay flat contracts. Provided by built-in plugins by default, or completely replaced by any plugin declaring `provide("<name>")`.
-- **`Device` layer (wire protocol)**: Every device exposes two hooks (`on_command` and `on_reply`, using `Flow::{Continue, Stop}`), one broadcast (`command_event()` -> `device.<kind>.command`), and `claim(raw)` for full raw Win32 I/O takeover (built-in `emulate.protocol.*` plugins use `claim` to run the default protocol codecs inside `srs.exe`).
+- **`Service` layer (semantic + protocol)**: Global capabilities (`devices`, `io4`, `nfc`, `net`, `led15070`, `vfd`, `nusec`, `hwmon`, `mai2`, `mu3`, `chusan`, `chuni`, `auto`, `config`, `launch`, plus custom plugin services). Plugin names carry namespaces (e.g. `emulate.nfc`) for TOML config and cascading `enable`, while service names stay flat contracts carrying both high-level `State`/`Hook`/`Event` slots and their `CommandChannel("commands")`. Provided by built-in plugins by default, or completely replaced by any plugin declaring `provide("<name>")`.
+- **`Device` layer (pure raw transport)**: Every registered device in `devices` exposes `claim(raw)` for full raw Win32 I/O takeover (built-in `emulate.*` plugins use `claim` to run their wire codecs and dispatch decoded commands into their own service's `CommandChannel("commands")`).
 
 ## Two-Phase Lifecycle: `register` + Token-Only `on_init`
 
@@ -55,8 +55,8 @@ fn register(reg: &mut Registrar) {
         let net = net.get(&host)?;
         net.state("dns_rules")?.set(b"naominet.jp=192.168.1.50\n");
 
-        // 3. Device reply hook (patch one opcode without breaking built-in logic or broadcasts)
-        host.device("nfc")?.on_reply(|cmd| {
+        // 3. Protocol reply hook (patch one opcode without breaking built-in logic or broadcasts)
+        srs_plugin::Protocol::new(nfc.interface)?.on_reply(|cmd| {
             if cmd.opcode == 0x30 {
                 cmd.clear_reply();
                 cmd.reply(b"CUSTOM-FW");
@@ -92,7 +92,6 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `auto` | `Hook`: `record_default`, `flush_defaults` *(replaceable via `provide("auto")`)* | — |
 | `config` | `Hook`: `get` *(replaceable via `provide("config")`)* | — |
 | `devices` | `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
-| `protocol.<dev>` | `CommandChannel`: `commands` (`Protocol::new(iface)` exposes `on_command`, `on_reply`, `command_event`, `dispatch_into` for `io4`, `nfc`, `led15070`, `vfd`) | `cmd.<dev>.<op>` |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
 | `launch` | — | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
-| *(raw devices)* | `Device`: `claim` (pure raw OS transport; command channels live on `protocol.<dev>` or direct device services) | — |
+| *(raw devices)* | `Device`: `claim` (pure raw OS transport; each `emulate.*` service exports `CommandChannel("commands")` via `Protocol::new(iface)`) | — |

@@ -448,14 +448,14 @@ mod tests {
     use srs_plugin::builtin::Nfc;
 
     use super::*;
-    use crate::emulate::handler::test::Rig;
+    use crate::emulate::test::Rig;
 
-    type NfcRig = Rig<crate::emulate::protocol::nfc::Reader>;
+    type NfcRig = Rig<crate::emulate::wire::nfc::Reader>;
 
     fn rig() -> (NfcRig, Nfc) {
-        let config = "[plugin.emulate.handler.nfc.card_file]\nenable = false";
+        let config = "[plugin.emulate.nfc.card_file]\nenable = false";
         let rig = Rig::new("nfc", config, "SDEZ", |ch| {
-            crate::emulate::protocol::nfc::Reader::new(ch)
+            crate::emulate::wire::nfc::Reader::new(ch)
         });
         let nfc = rig.service_as::<Nfc>();
         (rig, nfc)

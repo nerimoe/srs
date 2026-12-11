@@ -37,11 +37,11 @@ struct Panel {
     switches: State,
     /// Cabinet active-low switch masks (`[u16; 2]` LE), merged by bitwise OR and XOR'd last.
     active_low: State,
-    /// Per-bit active-low overrides explicitly set to `true` in `[plugin.emulate.handler.io4.switch]`.
+    /// Per-bit active-low overrides explicitly set to `true` in `[plugin.emulate.io4.switch]`.
     force_active_low: [u16; 2],
-    /// Per-bit active-low overrides explicitly set to `false` in `[plugin.emulate.handler.io4.switch]`.
+    /// Per-bit active-low overrides explicitly set to `false` in `[plugin.emulate.io4.switch]`.
     force_active_high: [u16; 2],
-    /// Optional per-bit keyboard bindings from `[plugin.emulate.handler.io4.switch]`.
+    /// Optional per-bit keyboard bindings from `[plugin.emulate.io4.switch]`.
     switch_keys: Vec<(usize, u8, Key)>,
     adcs: [State; 8],
     spinners: [State; 4],
@@ -305,12 +305,12 @@ mod tests {
     use srs_plugin::builtin::Io4;
 
     use super::*;
-    use crate::emulate::handler::test::Rig;
+    use crate::emulate::test::Rig;
 
-    fn rig(game_id: &str, config: &str) -> (Rig<crate::emulate::protocol::io4::Board>, Io4) {
-        let config = format!("[plugin.emulate.handler.io4.keyboard]\nenable = false\n{config}");
+    fn rig(game_id: &str, config: &str) -> (Rig<crate::emulate::wire::io4::Board>, Io4) {
+        let config = format!("[plugin.emulate.io4.keyboard]\nenable = false\n{config}");
         let rig = Rig::new("io4", &config, game_id, |ch| {
-            crate::emulate::protocol::io4::Board::new(ch)
+            crate::emulate::wire::io4::Board::new(ch)
         });
         let io4 = rig.service_as();
         (rig, io4)
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn a_plugin_can_replace_poll() {
         let (rig, _) = rig("SDEZ", "");
-        let device = srs_plugin::Protocol::new(rig.service("protocol.io4")).unwrap();
+        let device = srs_plugin::Protocol::new(rig.service("io4")).unwrap();
         device
             .on_command(|cmd| match cmd.opcode {
                 OP_POLL => {
@@ -459,7 +459,7 @@ mod tests {
     fn switch_config_overrides_active_low_per_bit() {
         let (rig, io4) = rig(
             "SDEZ",
-            "[plugin.emulate.handler.io4.switch]\n\
+            "[plugin.emulate.io4.switch]\n\
              0.1.active_low = true\n\
              0.2.active_low = false\n\
              0.2.key = \"W\"\n\

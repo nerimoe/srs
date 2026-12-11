@@ -190,10 +190,10 @@ pub fn init(
 
 #[cfg(test)]
 mod tests {
-    use crate::emulate::protocol::led15070::{request, Board};
+    use crate::emulate::wire::led15070::{request, Board};
 
     use super::*;
-    use crate::emulate::handler::test::Rig;
+    use crate::emulate::test::Rig;
 
     #[test]
     fn ranges_match_the_board() {

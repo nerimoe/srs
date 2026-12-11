@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics
 use srs_plugin::builtin::{Adc, Button, Io4};
 use srs_plugin::{Config, Host, ProvideHandle, Registrar, Result};
 
-use crate::emulate::handler::keys::Key;
+use crate::emulate::keys::Key;
 
 pub struct GamePlugin {
     #[cfg_attr(not(test), allow(dead_code))]
@@ -259,17 +259,17 @@ mod tests {
         [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
     }
 
-    fn setup(game_id: &str, game_plugin: &GamePlugin, extra: &str) -> (TestBus, crate::emulate::protocol::io4::Board) {
+    fn setup(game_id: &str, game_plugin: &GamePlugin, extra: &str) -> (TestBus, crate::emulate::wire::io4::Board) {
         use srs_plugin::{Import, ServiceHandle};
 
         let config = format!(
-            "[plugin.emulate.handler.io4.keyboard]\nenable = false\n\
+            "[plugin.emulate.io4.keyboard]\nenable = false\n\
              [plugin.{}.keyboard]\nenable = false\n{extra}",
             game_plugin.name
         );
         let t = TestBus::new(game_id, &config);
-        let ch = crate::emulate::handler::test::init_io4_for_test(&t);
-        let board = crate::emulate::protocol::io4::Board::new(ch);
+        let ch = crate::emulate::test::init_io4_for_test(&t);
+        let board = crate::emulate::wire::io4::Board::new(ch);
         let svc_name = game_plugin.name.strip_prefix("game.").unwrap();
         let (_, game_host) = t.plugin_with(game_plugin.name, &[svc_name], &["config", "io4"]);
         let cfg = Config::new(game_host.resolve(ServiceHandle(1)).unwrap()).unwrap();

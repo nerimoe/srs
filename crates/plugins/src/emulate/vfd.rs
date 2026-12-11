@@ -121,12 +121,12 @@ pub fn init(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::emulate::handler::test::Rig;
+    use crate::emulate::test::Rig;
 
     #[test]
     fn text_event_carries_the_state() {
         let rig = Rig::new("vfd", "", "SDEZ", |ch| {
-            crate::emulate::protocol::vfd::Display::new(ch)
+            crate::emulate::wire::vfd::Display::new(ch)
         });
         let log = rig.record("vfd", &["vfd.text.written"]);
         let reply = rig.device.process(&mut b"\x1B\x41\x09\x1B\x50\x02hi\x1B\x5B\x01".to_vec());

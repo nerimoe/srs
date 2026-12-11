@@ -157,7 +157,7 @@ mod tests {
     use srs_plugin::Flow;
     use winhook::dns::DnsDecision;
 
-    use crate::emulate::handler::test::Rig;
+    use crate::emulate::test::Rig;
 
     #[test]
     fn dns_rules_state_hook_and_broadcasts_compose_cleanly() {

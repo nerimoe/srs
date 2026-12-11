@@ -54,7 +54,7 @@ path = '\\.\sghwmonitor'
 [plugin.devices.net]
 type = "net"
 
-# ---- Built-in Emulation (`emulate.protocol.*` & `emulate.handler.*`) & Game Mappings (`game.*`) ----
+# ---- Built-in Emulation (`emulate.*`) & Game Mappings (`game.*`) ----
 # Dot-separated namespaces cascade `enable`: setting `[plugin.emulate] enable = false`
 # disables the whole subtree unless a child re-enables itself.
 # External DLLs in the `plugins` folder run on the same bus and can override any service.
@@ -62,7 +62,7 @@ type = "net"
 # [plugin.hinata]
 # enable = true
 
-[plugin.emulate.handler.io4.keyboard]
+[plugin.emulate.io4.keyboard]
 enable = true
 # Standard cabinet operator switches.
 # Keys: letters, digits, F1-F24, Numpad0-Numpad9, Enter, Space, ... or a code like "0x42".
@@ -72,7 +72,7 @@ service = "F2"
 coin = "F3"
 
 # Optional per-bit raw IO4 overrides (for custom / unsupported games, or overriding active_low):
-# [plugin.emulate.handler.io4.switch]
+# [plugin.emulate.io4.switch]
 # 0.2.key = "W"
 # 0.2.active_low = true
 
@@ -98,14 +98,14 @@ p2_button7 = "Numpad4"
 p2_button8 = "Numpad7"
 p2_select = "NumpadMultiply"
 
-[plugin.emulate.handler.nfc]
+[plugin.emulate.nfc]
 gen = 3
 mobile_felica = false
 # E-money: 2 or 3 depending on the game (useProxy in env.json)
 proxy_flag = 2
 authdata_path = 'DEVICE\authdata.bin'
 
-[plugin.emulate.handler.nfc.card_file]
+[plugin.emulate.nfc.card_file]
 enable = true
 scan_key = "Enter"
 aime_path = 'DEVICE\aime.txt'
@@ -113,12 +113,12 @@ aime_path = 'DEVICE\aime.txt'
 aime_gen = true
 felica_path = 'DEVICE\felica.txt'
 
-[plugin.emulate.handler.led15070]
+[plugin.emulate.led15070]
 board_number = "15070-04"
 fw_ver = 0x90
 fw_sum = 0xADF7
 
-[plugin.emulate.handler.nusec]
+[plugin.emulate.nusec]
 billing_ca = 'DEVICE\ca.crt'
 billing_pub = 'DEVICE\billing.pub'
 billing_type = 1

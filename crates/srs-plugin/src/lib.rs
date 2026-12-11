@@ -9,7 +9,6 @@
 //!     reg.name("example");
 //!     let cfg = reg.uses_as::<Config>();
 //!     let nfc = reg.uses_as::<Nfc>();
-//!     let nfc_proto = reg.uses("protocol.nfc");
 //!
 //!     reg.on_init(move |host| {
 //!         // [plugin.example] in srs.toml via Service("config")
@@ -24,8 +23,8 @@
 //!             nfc.set_card(None);
 //!         });
 //!
-//!         // Device hook: patch or intercept device commands using Flow::Continue / Flow::Stop
-//!         srs_plugin::Protocol::new(nfc_proto.get(&host)?)?.on_reply(|cmd| {
+//!         // Protocol hook: patch or intercept commands using Flow::Continue / Flow::Stop
+//!         srs_plugin::Protocol::new(nfc.interface)?.on_reply(|cmd| {
 //!             if cmd.opcode == 0x032 {
 //!                 cmd.reply(b"837-15396");
 //!             }
@@ -1096,7 +1095,7 @@ pub struct DispatchResult {
     pub out_len: usize,
 }
 
-/// First-class command/reply pipeline exposed on a service (e.g. `protocol.nfc`'s `"commands"`).
+/// First-class command/reply pipeline exposed on a service (e.g. `nfc`'s `"commands"`).
 #[derive(Clone, Copy)]
 pub struct CommandChannel(H);
 
@@ -1190,7 +1189,7 @@ impl CommandChannel {
     }
 }
 
-/// Handle to a `protocol.<dev>` service wrapping its `"commands"` [`CommandChannel`].
+/// Handle to a service wrapping its `"commands"` [`CommandChannel`].
 #[derive(Clone, Copy)]
 pub struct Protocol {
     iface: Interface,

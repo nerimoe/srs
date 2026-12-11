@@ -54,7 +54,6 @@ fn register(reg: &mut Registrar) {
     reg.name("test_plugin");
     let cfg = reg.uses_as::<Config>();
     let devices = reg.uses_as::<Devices>();
-    let nfc_proto = reg.uses("protocol.nfc");
     let nfc = reg.uses_as::<Nfc>();
 
     reg.on_init(move |host| {
@@ -66,13 +65,13 @@ fn register(reg: &mut Registrar) {
         let com7 = devices.get(&host)?.get("com7")?;
         com7.claim(EchoPort { buf: Mutex::default() })?;
 
+        let nfc = nfc.get(&host)?;
         if present_card {
-            let nfc = nfc.get(&host)?;
             nfc.set_card(Some(Card::aime([0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x23, 0x45, 0x67, 0x89])));
         }
 
         if stall_ms > 0 {
-            let nfc_dev = Protocol::new(nfc_proto.get(&host)?)?;
+            let nfc_dev = Protocol::new(nfc.interface)?;
             nfc_dev.on_command(move |cmd| match cmd.opcode {
                 0x030 => {
                     std::thread::sleep(Duration::from_millis(stall_ms));

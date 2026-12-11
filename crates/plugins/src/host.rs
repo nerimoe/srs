@@ -640,7 +640,7 @@ unsafe extern "C" fn register_transport(
 unsafe extern "C" fn add_command_channel(export: *mut Handle, name: *const c_char) -> *mut Handle {
     let export = get::<InterfaceObject>(export);
     let member_name = text(name);
-    let svc_short = export.inner.name.strip_prefix("protocol.").unwrap_or(&export.inner.name);
+    let svc_short = &export.inner.name;
     let ch_name = if member_name == "commands" {
         svc_short.to_string()
     } else {

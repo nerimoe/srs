@@ -553,23 +553,18 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
 
     plugins.push(collect_builtin(PluginOrder::builtin(0, 3), launch::register));
 
-    // Tier 1: `emulate.protocol.*` wire-protocol codecs (`io4`, `nfc`, `led15070`, `vfd`)
-    for (idx, &register) in emulate::protocol::REGISTERS.iter().enumerate() {
+    // Tier 1: `emulate.*` built-in device & subsystem emulators
+    for (idx, register) in emulate::register_all().into_iter().enumerate() {
         plugins.push(collect_builtin(PluginOrder::builtin(1, idx), register));
     }
 
-    // Tier 2: `emulate.handler.*` default command executors & simple abstractions
-    for (idx, register) in emulate::handler::register_all().into_iter().enumerate() {
-        plugins.push(collect_builtin(PluginOrder::builtin(2, idx), register));
-    }
-
-    // Tier 3: `game.*` cabinet control plugins (`game.mai2`, `game.mu3`, `game.chusan`, `game.chuni`)
+    // Tier 2: `game.*` cabinet control plugins (`game.mai2`, `game.mu3`, `game.chusan`, `game.chuni`)
     for (idx, game) in games::ALL.iter().enumerate() {
-        plugins.push(collect_builtin(PluginOrder::builtin(3, idx), game.register));
+        plugins.push(collect_builtin(PluginOrder::builtin(2, idx), game.register));
     }
 
-    // Tier 4: `legacy` loader for old aimeio / mai2io DLLs
-    plugins.push(collect_builtin(PluginOrder::builtin(4, 0), legacy::register));
+    // Tier 3: `legacy` loader for old aimeio / mai2io DLLs
+    plugins.push(collect_builtin(PluginOrder::builtin(3, 0), legacy::register));
 
     let mut provided = BTreeSet::new();
     for (plugin, why) in start_in_order(&mut provided, plugins, |p| startup.start(p))
@@ -822,25 +817,27 @@ mod tests {
     #[test]
     fn namespace_enable_cascades_and_allows_child_override() {
         let check = |p: &Candidate<()>, cfg: &str, game: &str| objection(p, None, &TomlDoc::parse(cfg), game).is_none();
-        let p_proto = plugin("emulate.protocol.nfc");
-        let p_handler = plugin("emulate.handler.nfc");
+        let p_nfc = plugin("emulate.nfc");
+        let p_io4 = plugin("emulate.io4");
+        let p_nested = plugin("emulate.ext.nfc");
         let p_other = plugin("game.mai2");
 
         // Disabled at parent namespace cascades to all descendants.
         let cfg = "[plugin.emulate]\nenable = false\n";
-        assert!(!check(&p_proto, cfg, "SDEZ"));
-        assert!(!check(&p_handler, cfg, "SDEZ"));
+        assert!(!check(&p_nfc, cfg, "SDEZ"));
+        assert!(!check(&p_io4, cfg, "SDEZ"));
+        assert!(!check(&p_nested, cfg, "SDEZ"));
         assert!(check(&p_other, cfg, "SDEZ"));
 
         // Child re-enable overrides parent disable; sibling remains disabled.
-        let cfg = "[plugin.emulate]\nenable = false\n[plugin.emulate.protocol.nfc]\nenable = true\n";
-        assert!(check(&p_proto, cfg, "SDEZ"));
-        assert!(!check(&p_handler, cfg, "SDEZ"));
+        let cfg = "[plugin.emulate]\nenable = false\n[plugin.emulate.nfc]\nenable = true\n";
+        assert!(check(&p_nfc, cfg, "SDEZ"));
+        assert!(!check(&p_io4, cfg, "SDEZ"));
 
         // Intermediate namespace disable cascades to its subtree only.
-        let cfg = "[plugin.emulate.protocol]\nenable = false\n";
-        assert!(!check(&p_proto, cfg, "SDEZ"));
-        assert!(check(&p_handler, cfg, "SDEZ"));
+        let cfg = "[plugin.emulate.ext]\nenable = false\n";
+        assert!(!check(&p_nested, cfg, "SDEZ"));
+        assert!(check(&p_nfc, cfg, "SDEZ"));
 
         // Invalid dotted names are rejected.
         assert!(!check(&plugin(".leading"), "", "SDEZ"));
