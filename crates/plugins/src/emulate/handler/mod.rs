@@ -14,7 +14,10 @@ mod vfd;
 use std::sync::Mutex;
 
 use bus::{Bus, CommandNames};
-use srs_plugin::{Config, Device, Flow, Host, ProvideHandle, Registrar, Request, Result, TypedService};
+use srs_plugin::{
+    Config, Device, Devices, Flow, Host, Protocol, ProvideHandle, Registrar, Request, Result,
+    TypedService,
+};
 
 type ModuleInit = fn(Host, Device, ProvideHandle, TypedService<Config>) -> Result<()>;
 
@@ -29,22 +32,25 @@ const MODULES: [(&str, &str, ModuleInit); 7] = [
     ("vfd", "vfd", vfd::init),
 ];
 
-/// Registers a handler for a framed device: requires `protocol.<dev>`.
+/// Registers a handler for a framed device: obtains the command channel from `protocol.<dev>`.
 fn register_framed(reg: &mut Registrar<'_>, dev_name: &'static str, init: ModuleInit) {
     let plugin_name = format!("emulate.handler.{dev_name}");
     let proto_name = format!("protocol.{dev_name}");
     reg.name(&plugin_name);
     let prov = reg.provides(dev_name);
     let cfg = reg.uses_as::<Config>();
-    let _proto = reg.uses(&proto_name);
-    reg.on_init(move |host| match host.device(dev_name) {
-        Ok(device) => init(host, device, prov, cfg),
-        Err(_) => Ok(()),
+    let proto = reg.uses(&proto_name);
+    reg.on_init(move |host| {
+        let proto = Protocol::new(proto.get(&host)?)?;
+        match proto.device() {
+            Ok(device) => init(host, device, prov, cfg),
+            Err(_) => Ok(()),
+        }
     });
 }
 
-/// Registers a handler for a direct-command device (`nusec`, `hwmon`, `net`): requires
-/// `devices` and attaches its command names directly.
+/// Registers a handler for a direct-command device (`nusec`, `hwmon`, `net`): obtains the device
+/// directly from `devices` and attaches its command names.
 fn register_direct(
     reg: &mut Registrar<'_>,
     bus: &'static Bus,
@@ -56,12 +62,12 @@ fn register_direct(
     reg.name(&plugin_name);
     let prov = reg.provides(dev_name);
     let cfg = reg.uses_as::<Config>();
-    let _devices = reg.uses("devices");
+    let devices = reg.uses_as::<Devices>();
     reg.on_init(move |host| {
         if let Some(raw_dev) = bus.find_device(dev_name) {
             raw_dev.set_command_names(commands);
         }
-        match host.device(dev_name) {
+        match devices.get(&host)?.get(dev_name) {
             Ok(device) => init(host, device, prov, cfg),
             Err(_) => Ok(()),
         }
@@ -94,12 +100,13 @@ pub mod test {
     use std::sync::{Arc, Mutex};
 
     use bus::{Bus, Plugin};
-    use srs_plugin::{Config, Host, Import, Interface, ProvideHandle, ServiceHandle};
+    use srs_plugin::{Config, Devices, Host, Import, Interface, ProvideHandle, ServiceHandle};
 
     use crate::host::test::TestBus;
 
     const ALL_SERVICES: &[&str] = &[
         "config",
+        "devices",
         "hwmon",
         "io4",
         "led15070",
@@ -118,9 +125,18 @@ pub mod test {
 
     pub type Log = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
+    fn ensure_devices_service(t: &TestBus) {
+        if t.bus.service("devices").is_none() {
+            let (_, dh) = t.plugin_with("devices", &["devices"], &[]);
+            let _ = dh.open(ProvideHandle(1)).unwrap();
+        }
+    }
+
     pub(crate) fn init_io4_for_test(t: &TestBus) {
-        let (_, h) = t.plugin_with("emulate.handler.io4", &["io4"], &["config"]);
-        let dev = h.device("io4").unwrap();
+        ensure_devices_service(t);
+        let (_, h) = t.plugin_with("emulate.handler.io4", &["io4"], &["config", "devices"]);
+        let devs = Devices::new(h.resolve(ServiceHandle(2)).unwrap()).unwrap();
+        let dev = devs.get("io4").unwrap();
         let cfg = unsafe { std::mem::transmute::<u32, srs_plugin::TypedService<Config>>(1) };
         super::io4::init(h, dev, ProvideHandle(1), cfg).unwrap();
     }
@@ -129,11 +145,13 @@ pub mod test {
         pub fn new(config: &str, game_id: &str, device: impl FnOnce(&Bus) -> D) -> Self {
             let t = TestBus::new(game_id, config);
             let device = device(t.bus);
+            ensure_devices_service(&t);
             let mut first = None;
             for (dev_name, svc_name, init) in super::MODULES {
                 let plugin_name = format!("emulate.handler.{dev_name}");
-                let (p, h) = t.plugin_with(&plugin_name, &[svc_name], &["config"]);
-                if let Ok(dev) = h.device(dev_name) {
+                let (p, h) = t.plugin_with(&plugin_name, &[svc_name], &["config", "devices"]);
+                let devs = Devices::new(h.resolve(ServiceHandle(2)).unwrap()).unwrap();
+                if let Ok(dev) = devs.get(dev_name) {
                     let cfg =
                         unsafe { std::mem::transmute::<u32, srs_plugin::TypedService<Config>>(1) };
                     init(h, dev, ProvideHandle(1), cfg).unwrap();

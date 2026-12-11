@@ -1,12 +1,11 @@
 //! Built-in `devices` plugin: reads declarative `[plugin.devices.<id>]`
 //! entries from `srs.toml` and registers their raw OS transports on the bus.
 //!
-//! This layer has zero knowledge of arcade hardware protocols. A registered transport is only
-//! hooked in the game process if at least one plugin claims it or attaches a command hook;
-//! unclaimed transports pass straight through to real Windows hardware.
+//! Exposes the `devices` service (`Hook("resolve")`), which resolves device names, allows
+//! external plugins to alias/redirect names, and creates unused `com<N>` serial ports on demand.
 
 use bus::{Bus, Transport};
-use srs_plugin::Registrar;
+use srs_plugin::{Flow, Registrar};
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
 
@@ -19,15 +18,42 @@ pub fn register(reg: &mut Registrar<'_>, bus: &'static Bus, context: &'static Co
     let svc = reg.provides("devices");
     let _cfg = reg.uses("config");
     reg.on_init(move |host| {
-        let _svc = svc.open(&host)?;
+        let svc = svc.open(&host)?;
         let doc = context.doc();
-        register_from_doc(&doc, bus);
+        let used_ports = register_from_doc(&doc, bus);
+        svc.hook("resolve")?.attach(move |h| {
+            let Ok(name) = std::str::from_utf8(h.data()) else {
+                return Flow::Stop;
+            };
+            if bus.find_device(name).is_none() {
+                if let Some(port_no) = name.strip_prefix("com").and_then(|n| n.parse::<u32>().ok()) {
+                    if port_no > 0 {
+                        if used_ports.contains(&port_no) {
+                            dprintf!(
+                                "Ports: COM{port_no} belongs to a declared device, use its name\n"
+                            );
+                        } else {
+                            bus.add_device_with_transport(
+                                &format!("com{port_no}"),
+                                None,
+                                &[],
+                                Transport::Serial {
+                                    port: port_no,
+                                    baud_rate: 115200,
+                                    throttle_async_read: false,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            Flow::Stop
+        })?;
         Ok(())
     });
 }
 
-/// Parses every `[plugin.devices.<id>]` table in `doc` and registers it on `bus`.
-pub fn register_from_doc(doc: &TomlDoc, bus: &Bus) {
+pub fn register_from_doc(doc: &TomlDoc, bus: &Bus) -> Vec<u32> {
     let mut used_ports = Vec::new();
     let type_keys: Vec<String> = doc
         .keys_with_prefix(PREFIX)
@@ -50,7 +76,8 @@ pub fn register_from_doc(doc: &TomlDoc, bus: &Bus) {
                     continue;
                 }
                 let baud_rate = doc.get_u32(&format!("{base}.baud"), 115200);
-                let throttle_async_read = doc.get_bool(&format!("{base}.throttle_async_read"), false);
+                let throttle_async_read =
+                    doc.get_bool(&format!("{base}.throttle_async_read"), false);
                 used_ports.push(port);
                 Transport::Serial { port, baud_rate, throttle_async_read }
             }
@@ -79,18 +106,7 @@ pub fn register_from_doc(doc: &TomlDoc, bus: &Bus) {
         bus.add_device_with_transport(kind, unit, &[], transport);
     }
 
-    bus.set_port_factory(move |bus, port_no| {
-        if used_ports.contains(&port_no) {
-            dprintf!("Ports: COM{port_no} belongs to a declared device, use its name\n");
-            return None;
-        }
-        Some(bus.add_device_with_transport(
-            &format!("com{port_no}"),
-            None,
-            &[],
-            Transport::Serial { port: port_no, baud_rate: 115200, throttle_async_read: false },
-        ))
-    });
+    used_ports
 }
 
 fn split_kind_unit(id: &str) -> (&str, Option<u32>) {

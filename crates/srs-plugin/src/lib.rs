@@ -9,6 +9,7 @@
 //!     reg.name("example");
 //!     let cfg = reg.uses_as::<Config>();
 //!     let nfc = reg.uses_as::<Nfc>();
+//!     let nfc_proto = reg.uses("protocol.nfc");
 //!
 //!     reg.on_init(move |host| {
 //!         // [plugin.example] in srs.toml via Service("config")
@@ -24,7 +25,7 @@
 //!         });
 //!
 //!         // Device hook: patch or intercept device commands using Flow::Continue / Flow::Stop
-//!         host.device("nfc")?.on_reply(|cmd| {
+//!         srs_plugin::Protocol::new(nfc_proto.get(&host)?)?.on_reply(|cmd| {
 //!             if cmd.opcode == 0x032 {
 //!                 cmd.reply(b"837-15396");
 //!             }
@@ -181,7 +182,7 @@ impl Host {
     /// Returns the name of the plugin providing global service `name`, if any.
     pub fn service_provider(&self, name: &str) -> Option<String> {
         let H(host) = self.0;
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let get = |out: *mut c_char, cap| unsafe {
             (self.0.api().service_provider)(host, c_name.as_ptr(), out, cap)
         };
@@ -198,7 +199,7 @@ impl Host {
 
     /// A device the game talks to, such as `nfc`, or an unused port such as `com5`.
     pub fn device(&self, name: &str) -> Result<Device> {
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let handle = unsafe { (self.0.api().get_device)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("device '{name}'")).map(Device)
     }
@@ -543,14 +544,14 @@ pub struct Interface(H);
 
 impl Interface {
     pub fn state(&self, name: &str) -> Result<State> {
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let handle = unsafe { (self.0.api().get_state)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("state '{name}'")).map(State)
     }
 
     /// Gets a handle to a named hook defined by this service.
     pub fn hook(&self, name: &str) -> Result<Hook> {
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let handle = unsafe { (self.0.api().get_hook)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("hook '{name}'")).map(Hook)
     }
@@ -565,7 +566,7 @@ impl Interface {
 
     /// Gets a handle to an event, allowing both publishing and subscribing.
     pub fn event(&self, name: &str) -> Result<Event> {
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let handle = unsafe { (self.0.api().get_event)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("event '{name}'")).map(Event)
     }
@@ -598,7 +599,7 @@ pub struct Export(H);
 impl Export {
     /// Something others set and this plugin reads.
     pub fn state(&self, name: &str) -> Result<State> {
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let handle = unsafe { (self.0.api().add_state)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("state '{name}'")).map(State)
     }
@@ -606,7 +607,7 @@ impl Export {
     /// Exports a direct alias onto `target`. Writes and releases apply on `target` under the
     /// calling plugin's own ID.
     pub fn alias_state(&self, name: &str, target: State) -> Result<State> {
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let handle = unsafe {
             (self.0.api().add_mapped_state)(
                 self.0 .0,
@@ -643,7 +644,7 @@ impl Export {
                 None => 0,
             }
         }
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let handle = unsafe {
             (self.0.api().add_mapped_state)(
                 self.0 .0,
@@ -658,7 +659,7 @@ impl Export {
 
     /// Messages others send to this plugin.
     pub fn input<F: Fn(&[u8]) + Send + Sync + 'static>(&self, name: &str, f: F) -> Result<()> {
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let on_input = self.0.api().on_input;
         match unsafe { on_input(self.0 .0, c_name.as_ptr(), Some(call_data::<F>), leak(f)) } {
             hr if hr < 0 => err(format!("input '{name}' is already taken")),
@@ -668,14 +669,14 @@ impl Export {
 
     /// Open broadcast channel that both the owner and other plugins can publish to / subscribe to.
     pub fn event(&self, name: &str) -> Result<Event> {
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let handle = unsafe { (self.0.api().add_event)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("event '{name}'")).map(Event)
     }
 
     /// Defines a named single-chain extension hook on this service.
     pub fn hook(&self, name: &str) -> Result<Hook> {
-        let c_name = c_str(name);
+        let c_name = c_str(&name);
         let handle = unsafe { (self.0.api().add_hook)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("hook '{name}'")).map(Hook)
     }
@@ -993,6 +994,112 @@ pub trait RawDevice: Send + Sync + 'static {
 }
 
 #[derive(Clone, Copy)]
+/// Handle to the `devices` service (cabinet device registry & alias resolver).
+///
+/// Plugins that need raw OS devices (for `claim` or direct-command IOCTLs) declare
+/// `reg.uses_as::<Devices>()` and look up devices through [`Devices::get`].
+pub struct Devices {
+    iface: Interface,
+    resolve: Option<Hook>,
+}
+
+impl Import for Devices {
+    const INTERFACE: &'static str = "devices";
+
+    fn new(iface: Interface) -> Result<Self> {
+        let resolve = iface.hook("resolve").ok();
+        Ok(Self { iface, resolve })
+    }
+}
+
+impl Devices {
+    /// Looks up a cabinet device (e.g. `"nfc"`, `"io4"`, `"nusec"`, or an unused `"com7"`).
+    /// Runs `devices`'s `Hook("resolve")` first so plugins can alias names or create ports on demand.
+    pub fn get(&self, name: &str) -> Result<Device> {
+        let resolved = match &self.resolve {
+            Some(hook) => {
+                let (_outcome, out) = hook.run(name.as_bytes());
+                match std::str::from_utf8(&out) {
+                    Ok(s) if !s.is_empty() => s.to_string(),
+                    _ => name.to_string(),
+                }
+            }
+            None => name.to_string(),
+        };
+        let c_name = c_str(&resolved);
+        let handle = unsafe { (self.iface.0.api().get_device)(self.iface.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("device '{name}'")).map(Device)
+    }
+
+    /// Attaches a custom device-name resolver ahead of built-in `devices`.
+    pub fn on_resolve<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
+    {
+        self.iface.hook("resolve")?.attach(f)
+    }
+
+    /// Raw [`Interface`] handle for the `devices` service.
+    pub fn interface(&self) -> &Interface {
+        &self.iface
+    }
+}
+
+/// Handle to a `protocol.<dev>` service (e.g. `protocol.nfc`, `protocol.io4`, `protocol.led15070`, `protocol.vfd`).
+///
+/// Exposes the decoded command channel (`on_command`, `on_reply`, `command_event`) without
+/// requiring consumers to touch the raw `devices` registry.
+pub struct Protocol {
+    iface: Interface,
+}
+
+impl Protocol {
+    pub fn new(iface: Interface) -> Result<Self> {
+        Ok(Self { iface })
+    }
+
+    /// Underlying [`Device`] command endpoint published by this protocol plugin.
+    pub fn device(&self) -> Result<Device> {
+        let mut name = String::new();
+        self.iface.state("device")?.for_each(|bytes| {
+            if name.is_empty() {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    name = s.trim().to_string();
+                }
+            }
+        });
+        if name.is_empty() {
+            return err("protocol service did not publish a device name");
+        }
+        let c_name = c_str(&name);
+        let handle = unsafe { (self.iface.0.api().get_device)(self.iface.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("protocol device '{name}'")).map(Device)
+    }
+
+    pub fn on_command<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
+    {
+        self.device()?.on_command(f)
+    }
+
+    pub fn on_reply<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
+    {
+        self.device()?.on_reply(f)
+    }
+
+    pub fn command_event(&self) -> Result<Event> {
+        self.device()?.command_event()
+    }
+
+    /// Raw [`Interface`] handle for this `protocol.<dev>` service.
+    pub fn interface(&self) -> &Interface {
+        &self.iface
+    }
+}
+
 pub struct Device(H);
 
 impl Device {

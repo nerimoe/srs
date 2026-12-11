@@ -11,7 +11,7 @@ pub mod ipc;
 mod plugin;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use winhook::dprintf;
 
@@ -25,16 +25,12 @@ pub use plugin::{Plugin, PluginOrder};
 
 use device::Kind;
 
-/// Creates a device for a COM port nothing else emulates.
-pub type PortFactory = Box<dyn Fn(&Bus, u32) -> Option<Arc<Device>> + Send + Sync>;
-
 #[derive(Default)]
 pub struct Bus {
     plugins: RwLock<Vec<Arc<Plugin>>>,
     services: RwLock<BTreeMap<String, Arc<Interface>>>,
     kinds: RwLock<BTreeMap<String, Arc<Kind>>>,
     devices: RwLock<BTreeMap<String, Arc<Device>>>,
-    port_factory: OnceLock<PortFactory>,
 }
 
 /// A device as plugins see it.
@@ -74,13 +70,6 @@ impl Bus {
         device
     }
 
-    pub fn set_port_factory(
-        &self,
-        factory: impl Fn(&Bus, u32) -> Option<Arc<Device>> + Send + Sync + 'static,
-    ) {
-        let _ = self.port_factory.set(Box::new(factory));
-    }
-
     pub fn find_device(&self, id: &str) -> Option<Arc<Device>> {
         self.devices.read().unwrap().get(id).cloned()
     }
@@ -111,14 +100,11 @@ impl Bus {
 
     /// Finds `nfc`, `led15070` (all boards), `led15070.0`, or any unused port like `com5`.
     pub fn device(&self, plugin: &Plugin, name: &str) -> Option<DeviceRef> {
-        let mut device = self.devices.read().unwrap().get(name).cloned();
+        let device = self.devices.read().unwrap().get(name).cloned();
         if device.is_none() {
             if let Some(kind) = self.kinds.read().unwrap().get(name).cloned() {
                 return Some(DeviceRef { kind, device: None });
             }
-            let port = name.strip_prefix("com").and_then(|n| n.parse().ok());
-            device = port.and_then(|port| self.port_factory.get()?(self, port));
-
         }
         let Some(device) = device else {
             // Built-in device modules probe their matching device silently when disabled.

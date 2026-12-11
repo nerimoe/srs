@@ -12,7 +12,7 @@
 //! ```
 
 use srs_plugin::builtin::Nfc;
-use srs_plugin::{Config, Flow, Registrar};
+use srs_plugin::{Config, Flow, Protocol, Registrar};
 
 const CMD_GET_FW_VERSION: u32 = 0x30;
 
@@ -31,6 +31,7 @@ fn register(reg: &mut Registrar) {
     reg.name("nfc_monitor");
     let cfg = reg.uses_as::<Config>();
     let nfc = reg.uses_as::<Nfc>();
+    let nfc_proto = reg.uses("protocol.nfc");
 
     reg.on_init(move |host| {
         let cfg = cfg.get(&host)?.plugin(host.name());
@@ -50,7 +51,7 @@ fn register(reg: &mut Registrar) {
     })?;
 
     // 2. Device-level reply hook: patch a single opcode while keeping built-in `nfc` intact
-    let dev = host.device("nfc")?;
+    let dev = Protocol::new(nfc_proto.get(&host)?)?;
     if !fw_override.is_empty() {
         let reply_bytes = fw_override.into_bytes();
         dev.on_reply(move |cmd| {

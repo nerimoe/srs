@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{Config, RawDevice, Registrar};
+use srs_plugin::{Config, Devices, Protocol, RawDevice, Registrar};
 
 const TEST_IOCTL: u32 = 0x8000_2000;
 
@@ -53,7 +53,8 @@ impl RawDevice for EchoPort {
 fn register(reg: &mut Registrar) {
     reg.name("test_plugin");
     let cfg = reg.uses_as::<Config>();
-    let _devices = reg.uses("devices");
+    let devices = reg.uses_as::<Devices>();
+    let nfc_proto = reg.uses("protocol.nfc");
     let nfc = reg.uses_as::<Nfc>();
 
     reg.on_init(move |host| {
@@ -62,7 +63,7 @@ fn register(reg: &mut Registrar) {
         let present_card = cfg.bool("present_card", false);
 
         // Claim an otherwise unused COM port.
-        let com7 = host.device("com7")?;
+        let com7 = devices.get(&host)?.get("com7")?;
         com7.claim(EchoPort { buf: Mutex::default() })?;
 
         if present_card {
@@ -71,7 +72,7 @@ fn register(reg: &mut Registrar) {
         }
 
         if stall_ms > 0 {
-            let nfc_dev = host.device("nfc")?;
+            let nfc_dev = Protocol::new(nfc_proto.get(&host)?)?;
             nfc_dev.on_command(move |cmd| match cmd.opcode {
                 0x030 => {
                     std::thread::sleep(Duration::from_millis(stall_ms));

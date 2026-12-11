@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn a_plugin_can_replace_poll() {
         let (rig, _) = rig("SDEZ", "");
-        let device = rig.host.device("io4").unwrap();
+        let device = rig.service_as::<srs_plugin::Devices>().get("io4").unwrap();
         device
             .on_command(|cmd| match cmd.opcode {
                 OP_POLL => {

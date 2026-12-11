@@ -169,7 +169,19 @@ pub fn make_host(
 }
 
 type HostObject = HostState;
-type InterfaceObject = Arc<Interface>;
+struct InterfaceState {
+    interface: Arc<Interface>,
+    bus: &'static Bus,
+}
+
+impl std::ops::Deref for InterfaceState {
+    type Target = Arc<Interface>;
+    fn deref(&self) -> &Self::Target {
+        &self.interface
+    }
+}
+
+type InterfaceObject = InterfaceState;
 type StateObject = Arc<State>;
 type EventObject = Arc<Event>;
 type HookObject = Arc<Hook>;
@@ -267,7 +279,7 @@ unsafe extern "C" fn open_service(host: *mut Handle, token: u32) -> *mut Handle 
         return std::ptr::null_mut();
     };
     match host.inner.context.bus.provide_service(&host.plugin, name) {
-        Some(interface) => make(&host.plugin, interface),
+        Some(interface) => make(&host.plugin, InterfaceState { interface, bus: host.inner.context.bus }),
         None => std::ptr::null_mut(),
     }
 }
@@ -282,7 +294,7 @@ unsafe extern "C" fn resolve_service(host: *mut Handle, token: u32) -> *mut Hand
         return std::ptr::null_mut();
     };
     match host.inner.context.bus.service(name) {
-        Some(interface) => make(&host.plugin, interface),
+        Some(interface) => make(&host.plugin, InterfaceState { interface, bus: host.inner.context.bus }),
         None => std::ptr::null_mut(),
     }
 }
@@ -578,10 +590,10 @@ unsafe extern "C" fn publish(event: *mut Handle, data: *const u8, len: usize) {
     ev.inner.publish_from(ev.plugin.id as u32, bytes(data, len));
 }
 
-unsafe extern "C" fn get_device(host: *mut Handle, name: *const c_char) -> *mut Handle {
-    let host = get::<HostObject>(host);
-    match host.inner.context.bus.device(&host.plugin, text(name)) {
-        Some(device) => make(&host.plugin, device),
+unsafe extern "C" fn get_device(iface: *mut Handle, name: *const c_char) -> *mut Handle {
+    let iface = get::<InterfaceObject>(iface);
+    match iface.inner.bus.device(&iface.plugin, text(name)) {
+        Some(device) => make(&iface.plugin, device),
         None => std::ptr::null_mut(),
     }
 }
@@ -884,9 +896,12 @@ mod tests {
     fn requests_go_through_the_c_interface() {
         let t = TestBus::new("", "");
         let device = t.bus.add_device("x", None, &[(1, "echo"), (2, "base")]);
-        let (_, base_host) = t.plugin("base");
-        base_host
-            .device("x")
+        let (_, dev_host) = t.plugin_with("devices", &["devices"], &[]);
+        let _dev_svc = dev_host.open(srs_plugin::ProvideHandle(1)).unwrap();
+        let (_, base_host) = t.plugin_with("base", &[], &["devices"]);
+        srs_plugin::Devices::new(base_host.resolve(srs_plugin::ServiceHandle(1)).unwrap())
+            .unwrap()
+            .get("x")
             .unwrap()
             .on_command(|cmd| match cmd.opcode {
                 1 => {
@@ -901,8 +916,11 @@ mod tests {
             })
             .unwrap();
 
-        let (_, host) = t.plugin("a");
-        let x = host.device("x").unwrap();
+        let (_, host) = t.plugin_with("a", &[], &["devices"]);
+        let x = srs_plugin::Devices::new(host.resolve(srs_plugin::ServiceHandle(1)).unwrap())
+            .unwrap()
+            .get("x")
+            .unwrap();
         x.on_command(|cmd| match cmd.opcode {
             1 if cmd.data.is_empty() => srs_plugin::Flow::Continue,
             1 => {

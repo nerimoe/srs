@@ -156,7 +156,7 @@ struct srs_api {
     void (*state_for_each)(srs_state *, srs_data_fn, void *ctx);
     void (*publish)(srs_event *, const uint8_t *data, size_t len);
 
-    srs_device *(*get_device)(srs_host *, const char *name);
+    srs_device *(*get_device)(srs_interface *, const char *name);
     HRESULT (*device_hook)(srs_device *, uint8_t which, srs_command_fn, void *ctx);
     HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
 
@@ -329,9 +329,9 @@ static inline HRESULT srs_add_loader(srs_host *host, srs_loader_fn callback, voi
 
 /* "nfc", "io4", "led15070" (all boards), "led15070.0", ..., or an unused port like "com5".
    NULL if there is no such device or it is disabled. */
-static inline srs_device *srs_get_device(srs_host *host, const char *name)
+static inline srs_device *srs_get_device(srs_interface *service, const char *name)
 {
-    return host->api->get_device(host, name);
+    return service->api->get_device(service, name);
 }
 
 /* Attaches a handler to a device hook (SRS_DEV_HOOK_COMMAND or SRS_DEV_HOOK_REPLY).

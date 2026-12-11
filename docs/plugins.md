@@ -91,8 +91,8 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `hwmon` | `State`: `cpu_temp` | — |
 | `auto` | `Hook`: `record_default`, `flush_defaults` *(replaceable via `provide("auto")`)* | — |
 | `config` | `Hook`: `get` *(replaceable via `provide("config")`)* | — |
-| `devices` | *(declares cabinet devices from `[plugin.devices.*]`; replaceable via `provide("devices")`)* | — |
-| `protocol.<dev>` | *(4 codecs: `io4`, `nfc`, `led15070`, `vfd`; each claims raw transport(s) and decodes frames into commands)* | — |
+| `devices` | `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
+| `protocol.<dev>` | `State`: `device` (`Protocol::new(iface)` exposes `on_command`, `on_reply`, `command_event` for `io4`, `nfc`, `led15070`, `vfd`) | `device.<dev>.command` |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
 | `launch` | — | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
 | *(all devices)* | `Device`: `on_command`, `on_reply`, `claim` | `device.<kind>.command` |
