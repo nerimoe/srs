@@ -8,7 +8,7 @@
 
 ## 1. 写起来是什么样
 
-以下为设计时的写法，细节以 [plugins.md](../plugins.md) 为准：`Ctx` 最终沿用了原名 `Host`。
+以下为设计时的写法，细节以 [plugins.md](../plugins.md) 为准。
 
 ### 普通插件：刷卡
 
@@ -31,7 +31,7 @@ impl Plugin for NetworkCard {
     type Config = Settings;
     type Uses = Nfc;
 
-    fn start(ctx: &Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
+    fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
         let scanned = ctx.provide("network_card")?.event("scanned")?;
         let listener = TcpListener::bind(&config.listen)?;
         listener.set_nonblocking(true)?;
@@ -53,7 +53,7 @@ impl Plugin for NetworkCard {
 ### 依赖随时出现或消失：手柄
 
 ```rust
-fn start(ctx: &Ctx, config: Settings, (): ()) -> Result<Self> {
+fn start(ctx: Ctx, config: Settings, (): ()) -> Result<Self> {
     let (pad, keys) = (config.pad, parse(&config)?);
     ctx.when(move |ctx, (game, io4): (Mai2, Io4)| watch(ctx, pad, buttons(&game, &keys)?, None, io4));
     ctx.when(move |ctx, (game, io4): (Mu3, Io4)| watch(ctx, pad, vec![], Some(game.lever()?), io4));
@@ -75,7 +75,7 @@ impl Plugin for Hinata {
     type Config = Settings;
     type Uses = ();
 
-    fn start(ctx: &Ctx, config: Settings, (): ()) -> Result<Self> {
+    fn start(ctx: Ctx, config: Settings, (): ()) -> Result<Self> {
         backend::init();
         let reader = Arc::new(Mutex::new(SegaReader::new(&config)));
         ctx.when(|ctx, vfd: Vfd| vfd.on_text(backend::vfd_text));
@@ -166,7 +166,7 @@ enable = false
 - `config!` 生成结构说明：键、类型、默认值、文档注释。宿主据此检查类型、指出拼错的键，`auto` 据此写入带注释的默认值，不再靠运行时偷记。
 - 监视 `srs.toml`：只有配置真正改变的实例会收到 `update`。返回 `Applied` 表示已就地生效，默认实现返回 `Restart`。文件写到一半或语法有误时保留旧配置并报告。
 - `[launch]`、`[platform]`、`[vfs]` 等在游戏进程启动时已经用掉，改动后提示需要重启游戏。
-- **替换配置来源**仍然可行：插件提供 `config_source` 服务，交出整份设置，之后可以随时推送新版本。宿主先启动它，再据此建立其余实例。它自己的设置只能来自 `srs.toml` 或环境变量，以免循环。
+- 配置来源不可替换，只有 `srs.toml`。
 
 ## 5. 热更新与游戏的关系
 
@@ -213,7 +213,7 @@ enable = false
 
 与草案不同之处：
 
-- `config_source` 补充并覆盖 `srs.toml`，而不是取代它；没有 `srs.toml` 时效果相同。
+- 一度实现过可补充配置的 `config_source` 服务，因没有实际需要而移除。
 - 与插件同名的服务随实例改名，例如第二份 `network_card` 提供的是 `second`。否则第二份永远只能候补。第 6 节的通用改名仍未实现。
 - 服务按名字取得，只要登记过；令牌全部取消。
 

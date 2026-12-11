@@ -18,7 +18,7 @@ use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::exports::{inspect, Dll};
 use crate::config::Setting;
-use crate::host::{Context, Ctx, Loader, Version};
+use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::{auto, config, devices, emulate, games, launch, legacy};
 
@@ -83,42 +83,42 @@ struct RegistrarState {
     resident: bool,
     settings: Vec<Setting>,
     min_srs: String,
-    init: Option<(InitFn, Ctx)>,
+    init: Option<(InitFn, UserData)>,
 }
 
-unsafe extern "C" fn reg_set_name(ctx: *mut c_void, name: Str) {
-    (*(ctx as *mut RegistrarState)).name = text(name);
+unsafe extern "C" fn reg_set_name(user_data: *mut c_void, name: Str) {
+    (*(user_data as *mut RegistrarState)).name = text(name);
 }
 
-unsafe extern "C" fn reg_set_version(ctx: *mut c_void, version: Str) {
-    (*(ctx as *mut RegistrarState)).version = text(version);
+unsafe extern "C" fn reg_set_version(user_data: *mut c_void, version: Str) {
+    (*(user_data as *mut RegistrarState)).version = text(version);
 }
 
-unsafe extern "C" fn reg_add_game(ctx: *mut c_void, game_id: Str) {
+unsafe extern "C" fn reg_add_game(user_data: *mut c_void, game_id: Str) {
     let g = text(game_id);
     if !g.is_empty() {
-        (*(ctx as *mut RegistrarState)).games.push(g);
+        (*(user_data as *mut RegistrarState)).games.push(g);
     }
 }
 
-unsafe extern "C" fn reg_set_min_srs(ctx: *mut c_void, min_srs: Str) {
-    (*(ctx as *mut RegistrarState)).min_srs = text(min_srs);
+unsafe extern "C" fn reg_set_min_srs(user_data: *mut c_void, min_srs: Str) {
+    (*(user_data as *mut RegistrarState)).min_srs = text(min_srs);
 }
 
 
-unsafe extern "C" fn reg_provide_service(ctx: *mut c_void, name: Str) {
-    (*(ctx as *mut RegistrarState)).provides.push(text(name));
+unsafe extern "C" fn reg_provide_service(user_data: *mut c_void, name: Str) {
+    (*(user_data as *mut RegistrarState)).provides.push(text(name));
 }
 
-unsafe extern "C" fn reg_use_service(ctx: *mut c_void, name: Str) {
-    (*(ctx as *mut RegistrarState)).uses.push(text(name));
+unsafe extern "C" fn reg_use_service(user_data: *mut c_void, name: Str) {
+    (*(user_data as *mut RegistrarState)).uses.push(text(name));
 }
 
-unsafe extern "C" fn reg_add_setting(ctx: *mut c_void, setting: *const CSetting) {
+unsafe extern "C" fn reg_add_setting(user_data: *mut c_void, setting: *const CSetting) {
     let Some(setting) = setting.as_ref() else { return };
     let default = (!setting.default_value.is_null())
         .then(|| std::slice::from_raw_parts(setting.default_value, setting.default_len));
-    (*(ctx as *mut RegistrarState)).settings.push(Setting {
+    (*(user_data as *mut RegistrarState)).settings.push(Setting {
         key: text(setting.key),
         doc: text(setting.doc),
         kind: setting.kind as u8,
@@ -128,20 +128,20 @@ unsafe extern "C" fn reg_add_setting(ctx: *mut c_void, setting: *const CSetting)
     });
 }
 
-unsafe extern "C" fn reg_set_resident(ctx: *mut c_void) {
-    (*(ctx as *mut RegistrarState)).resident = true;
+unsafe extern "C" fn reg_set_resident(user_data: *mut c_void) {
+    (*(user_data as *mut RegistrarState)).resident = true;
 }
 
-unsafe extern "C" fn reg_set_init(ctx: *mut c_void, init: Option<InitFn>, init_ctx: *mut c_void) {
-    let state = &mut *(ctx as *mut RegistrarState);
-    state.init = init.map(|init| (init, Ctx(init_ctx)));
+unsafe extern "C" fn reg_set_init(user_data: *mut c_void, init: Option<InitFn>, init_data: *mut c_void) {
+    let state = &mut *(user_data as *mut RegistrarState);
+    state.init = init.map(|init| (init, UserData(init_data)));
 }
 
 fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
     CRegistrar {
         struct_size: std::mem::size_of::<CRegistrar>() as u32,
         abi_version: ABI_VERSION,
-        ctx: (state as *mut RegistrarState).cast(),
+        opaque: (state as *mut RegistrarState).cast(),
         set_name: reg_set_name,
         set_version: reg_set_version,
         add_game: reg_add_game,
@@ -168,7 +168,7 @@ fn collect_registration(
     if hr != S_OK {
         return Err(format!("register returned 0x{:08x}", hr as u32));
     }
-    let (init, init_ctx) = state.init.ok_or("it has no init")?;
+    let (init, init_data) = state.init.ok_or("it has no init")?;
     let file = if file.is_empty() { state.name.clone() } else { file };
     Ok(Spec {
         order,
@@ -183,7 +183,7 @@ fn collect_registration(
         uses: state.uses,
         resident: state.resident,
         init,
-        init_ctx,
+        init_data,
     })
 }
 
@@ -251,7 +251,7 @@ pub fn load_hosted(loader: &Loader, file: &Unknown) -> Option<Spec> {
         export_count: exports.len(),
     };
     collect_registration(file.order, file_name(&file.path), |c_reg| unsafe {
-        (loader.callback)(loader.ctx.get(), &c_file, c_reg)
+        (loader.callback)(loader.user_data.get(), &c_file, c_reg)
     })
     .ok()
 }
@@ -369,7 +369,7 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     let context: &'static Context =
         Box::leak(Box::new(Context::new(bus, Arc::new(TomlDoc::default()), "")));
     let read = || {
-        let doc = config::load(bus, config_path).unwrap_or_default();
+        let doc = config::load(config_path).unwrap_or_default();
         context.set_game_id(&doc.get_str("platform.game_id", "SDEZ"));
         context.set_doc(Arc::new(doc));
     };
@@ -386,17 +386,14 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     }
     plugins.push(collect_builtin(PluginOrder::builtin(3, 0), legacy::register));
 
-    // Some plugins have a say in what the settings are, so they go first: `auto` may write the
-    // file, and others may have settings of their own.
-    let early = |spec: &Spec| {
-        spec.uses.is_empty() && spec.provides.iter().any(|s| s == "auto" || s == config::SOURCE)
-    };
+    // This may write the file, so it goes first. It has settings of its own, though.
+    let early = |spec: &Spec| spec.uses.is_empty() && spec.provides.iter().any(|s| s == "auto");
     let (first, rest): (Vec<Spec>, Vec<Spec>) = plugins.into_iter().partition(early);
     read();
     context.instances.add(first);
     context.instances.settle(context);
     read();
-    if !config_path.exists() && bus.service(config::SOURCE).is_none() {
+    if !config_path.exists() {
         dprintf!("Config: there is no {}, using defaults\n", config_path.display());
     }
 

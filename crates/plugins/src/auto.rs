@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use bus::{Bus, Member};
-use srs_plugin::{config, Flow, Host, Plugin, Result, Update};
+use srs_plugin::{config, Ctx, Flow, Plugin, Result, Update};
 use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
@@ -101,23 +101,23 @@ impl Plugin for Auto {
     type Config = Settings;
     type Uses = ();
 
-    fn start(host: &Host, _: Settings, (): ()) -> Result<Self> {
+    fn start(ctx: Ctx, _: Settings, (): ()) -> Result<Self> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let config_path = std::env::var_os("SRS_CONFIG")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("srs.toml"));
-        start(host, cwd, config_path)?;
+        start(ctx, cwd, config_path)?;
         Ok(Self)
     }
 
     /// It only does something when srs starts.
-    fn update(&mut self, _: &Host, _: Settings) -> Result<Update> {
+    fn update(&mut self, _: Ctx, _: Settings) -> Result<Update> {
         Ok(Update::Applied)
     }
 }
 
-fn start(host: &Host, cwd: PathBuf, config_path: PathBuf) -> Result<()> {
-    let svc = host.provide("auto")?;
+fn start(ctx: Ctx, cwd: PathBuf, config_path: PathBuf) -> Result<()> {
+    let svc = ctx.provide("auto")?;
     let env_auto = std::env::var("SRS_AUTO")
         .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);

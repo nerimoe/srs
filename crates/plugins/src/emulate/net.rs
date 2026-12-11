@@ -1,7 +1,7 @@
 //! Built-in `net` service: lets plugins inject/override DNS rules, hook dynamic DNS resolution,
 //! customize virtual LAN parameters, or replace the entire `net` service via `provides: ["net"]`.
 
-use srs_plugin::{CommandChannel, Event, Export, Flow, Hook, Host, Result, State};
+use srs_plugin::{CommandChannel, Ctx, Event, Export, Flow, Hook, Result, State};
 
 use super::{net_wire, Emulator, IoctlChannelRaw};
 
@@ -69,13 +69,13 @@ impl Emulator for Net {
         IoctlChannelRaw(commands)
     }
 
-    fn init(host: Host, commands: CommandChannel, svc: Export, config: ()) -> Result<()> {
-        init(host, commands, svc, config)
+    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: ()) -> Result<()> {
+        init(ctx, commands, svc, config)
     }
 }
 
 fn init(
-    _host: Host,
+    _ctx: Ctx,
     device: CommandChannel,
     svc: Export,
     (): (),

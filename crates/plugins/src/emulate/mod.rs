@@ -22,7 +22,7 @@ use srs_plugin::abi::HResult;
 use srs_plugin::plugin::register;
 use srs_plugin::settings::Config;
 use srs_plugin::{
-    CommandChannel, Devices, Export, Flow, Host, Plugin, RawDevice, Registrar, Request, Result,
+    CommandChannel, Devices, Export, Flow, Ctx, Plugin, RawDevice, Registrar, Request, Result,
 };
 
 /// A device of the cabinet. Becomes a plugin as [`Emulate`].
@@ -41,7 +41,7 @@ pub trait Emulator: 'static {
     fn raw(commands: CommandChannel, unit: u32) -> Self::Raw;
 
     /// Handles the commands, and offers the rest of the service.
-    fn init(host: Host, commands: CommandChannel, svc: Export, config: Self::Config) -> Result<()>;
+    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: Self::Config) -> Result<()>;
 }
 
 pub struct Emulate<E>(PhantomData<fn() -> E>);
@@ -52,11 +52,11 @@ impl<E: Emulator> Plugin for Emulate<E> {
     type Config = E::Config;
     type Uses = Devices;
 
-    fn start(host: &Host, config: E::Config, devices: Devices) -> Result<Self> {
-        let svc = host.provide(E::NAME)?;
+    fn start(ctx: Ctx, config: E::Config, devices: Devices) -> Result<Self> {
+        let svc = ctx.provide(E::NAME)?;
         let commands = svc.command_channel("commands")?;
         commands.set_command_names(E::COMMANDS);
-        E::init(*host, commands, svc, config)?;
+        E::init(ctx, commands, svc, config)?;
         let names = match E::UNITS {
             true => (0..8).map(|unit| format!("{}.{unit}", E::NAME)).collect(),
             false => vec![E::NAME.to_string()],
@@ -124,7 +124,7 @@ pub mod test {
 
     use bus::Plugin;
     use srs_plugin::settings::Config;
-    use srs_plugin::{CommandChannel, Host, Import, Interface, Result};
+    use srs_plugin::{CommandChannel, Ctx, Import, Interface, Result};
 
     use super::Emulator;
     use crate::host::test::TestBus;
@@ -136,7 +136,7 @@ pub mod test {
     pub struct Rig<D> {
         pub device: D,
         pub plugin: Arc<Plugin>,
-        pub host: Host,
+        pub ctx: Ctx,
         pub builtin: Arc<Plugin>,
     }
 
@@ -144,10 +144,10 @@ pub mod test {
 
     /// Starts a device without a game that has it.
     fn init<E: Emulator>(t: &TestBus) -> Result<(Arc<Plugin>, CommandChannel)> {
-        let (plugin, host) = t.plugin_with(E::PLUGIN, &[E::NAME], &[]);
-        let svc = host.provide(E::NAME)?;
+        let (plugin, ctx) = t.plugin_with(E::PLUGIN, &[E::NAME], &[]);
+        let svc = ctx.provide(E::NAME)?;
         let commands = svc.command_channel("commands")?;
-        E::init(host, commands, svc, E::Config::read(&host.settings()))?;
+        E::init(ctx, commands, svc, E::Config::read(&ctx.settings()))?;
         Ok((plugin, commands))
     }
 
@@ -174,12 +174,12 @@ pub mod test {
             let (builtin, commands) = init(&t).unwrap();
             let device = make_device(commands);
 
-            let (plugin, host) = t.plugin_with("test", &[], ALL_SERVICES);
-            Self { device, plugin, host, builtin }
+            let (plugin, ctx) = t.plugin_with("test", &[], ALL_SERVICES);
+            Self { device, plugin, ctx, builtin }
         }
 
         pub fn service(&self, name: &str) -> Interface {
-            self.host.service(name).unwrap()
+            self.ctx.service(name).unwrap()
         }
 
         pub fn service_as<T: Import>(&self) -> T {

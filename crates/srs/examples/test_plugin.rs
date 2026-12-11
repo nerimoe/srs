@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{config, export, Devices, Host, Plugin, Protocol, RawDevice, Result};
+use srs_plugin::{config, export, Ctx, Devices, Plugin, Protocol, RawDevice, Result};
 
 const TEST_IOCTL: u32 = 0x8000_2000;
 
@@ -65,9 +65,7 @@ impl Plugin for TestPlugin {
     type Config = Settings;
     type Uses = (Devices, Nfc);
 
-    fn start(host: &Host, config: Settings, (devices, nfc): (Devices, Nfc)) -> Result<Self> {
-        let host = *host;
-
+    fn start(ctx: Ctx, config: Settings, (devices, nfc): (Devices, Nfc)) -> Result<Self> {
         // Claim an otherwise unused COM port.
         let com7 = devices.get("com7")?;
         com7.claim(EchoPort { buf: Mutex::default() })?;
@@ -89,7 +87,7 @@ impl Plugin for TestPlugin {
             })?;
         }
 
-        host.on_stop(move || host.log("cleaned up"));
+        ctx.on_stop(move || ctx.log("cleaned up"));
 
         match config.panic_in.as_str() {
             "init" => panic!("oops in init"),

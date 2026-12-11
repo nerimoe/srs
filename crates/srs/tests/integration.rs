@@ -252,25 +252,6 @@ fn fake_game_live_config() {
 
 #[test]
 #[ignore]
-fn fake_game_live_source() {
-    let nfc = open_device(r"\\.\COM1");
-    assert_eq!(nfc_cmd(&nfc, 0x30, &[]).1, b"\x94");
-    let text = std::fs::read_to_string("settings.txt").unwrap();
-    std::fs::write("settings.txt", text.replace("nfc.gen 3", "nfc.gen 1")).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        // A reply may get lost while the plugin starts again.
-        write_bytes(&nfc, &sg_encode(0, 1, 0x30, &[]));
-        let reply = read_bytes(&nfc, 256);
-        if !reply.is_empty() && sg_decode(&reply).1 == b"TN32MSEC003S F/W Ver1.2" {
-            break;
-        }
-        assert!(Instant::now() < deadline, "nothing has changed");
-    }
-}
-
-#[test]
-#[ignore]
 fn fake_game_stuck_nfc() {
     let nfc_thread = std::thread::spawn(|| {
         let nfc = open_device(r"\\.\COM1");
@@ -404,12 +385,8 @@ impl TestDir {
     }
 
     fn install_test_plugin(&self) {
-        self.install("test_plugin");
-    }
-
-    fn install(&self, example: &str) {
-        let dll = example_dll(example);
-        std::fs::copy(&dll, self.0.join("plugins").join(format!("{example}.dll")))
+        let dll = example_dll("test_plugin");
+        std::fs::copy(&dll, self.0.join("plugins").join("test_plugin.dll"))
             .unwrap_or_else(|e| panic!("copy {} failed: {e}", dll.display()));
     }
 
@@ -526,42 +503,6 @@ fn io4_nfc_and_claimed_com_port_work_over_ipc() {
     assert!(stderr.contains("test_plugin: cleaned up"), "stderr:\n{stderr}");
     assert!(!stderr.contains("does not stop"), "stderr:\n{stderr}");
     assert!(!stderr.contains("Config: WARNING"), "unexpected unused config warning:\n{stderr}");
-}
-
-#[test]
-fn a_plugin_can_bring_all_settings_and_change_them() {
-    let dir = TestDir::new("own_config");
-    dir.install_test_plugin();
-    dir.install("config_plugin");
-    // There is no srs.toml at all. SDGA rather than SDEZ, as that is the default.
-    let settings = r"platform.game_id 'SDGA'
-platform.platform_id 'ACA1'
-vfs.enable false
-plugin.devices.io4.type 'hid'
-plugin.devices.io4.path '$io4\vid_0ca3'
-plugin.devices.nfc.type 'serial'
-plugin.devices.nfc.port 1
-plugin.emulate.io4.keyboard.enable false
-plugin.game.mai2.keyboard.enable false
-plugin.emulate.nfc.card_file.enable false
-plugin.test_plugin.present_card true
-plugin.test_plugin.typo 1
-vfs.typo 1
-";
-    std::fs::write(dir.0.join("settings.txt"), settings).unwrap();
-
-    let log = dir.run("fake_game_devices");
-    assert!(log.contains("srs hook startup (game=SDGA, platform=ACA1)"), "{log}");
-    assert!(log.contains("game.mu3 is not used: it is only for SDDT"), "{log}");
-    assert_eq!(log.matches("Config: WARNING").count(), 2, "{log}");
-    assert!(log.contains("nothing uses 'vfs.typo'"), "{log}");
-    assert!(log.contains("nothing uses 'plugin.test_plugin.typo'"), "{log}");
-    assert!(!dir.0.join("srs.toml").exists());
-
-    // Same as in `settings_take_effect_while_the_game_runs`, from another file
-    let settings = settings.replace("present_card true", "present_card false");
-    std::fs::write(dir.0.join("settings.txt"), settings + "plugin.emulate.nfc.gen 3\n").unwrap();
-    dir.run("fake_game_live_source");
 }
 
 #[test]

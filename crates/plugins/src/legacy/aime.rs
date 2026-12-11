@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::builtin::{Card, Nfc, VfdState};
-use srs_plugin::{Error, Host, Result};
+use srs_plugin::{Ctx, Error, Result};
 
 use crate::loader::Library;
 
@@ -24,7 +24,7 @@ fn get_bytes<const N: usize>(f: Option<GetBytesFn>) -> Option<[u8; N]> {
     (unsafe { f?(UNIT, buf.as_mut_ptr(), N) } == S_OK).then_some(buf)
 }
 
-pub fn attach(lib: &Library, host: Host) -> Result<()> {
+pub fn attach(lib: &Library, ctx: Ctx) -> Result<()> {
     macro_rules! sym {
         ($name:literal, $ty:ty) => {
             unsafe { lib.symbol::<$ty>(concat!("aime_io_", $name)) }
@@ -58,8 +58,8 @@ pub fn attach(lib: &Library, host: Host) -> Result<()> {
         CardRead,
     }
 
-    host.when(move |host, nfc: Nfc| {
-    let my_id = host.id();
+    ctx.when(move |ctx, nfc: Nfc| {
+    let my_id = ctx.id();
     let (tx, rx) = mpsc::channel();
     let tx_poll = tx.clone();
     nfc.on_polling_changed(move |polling| {
@@ -76,7 +76,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<()> {
     // Runs on a worker thread: polls immediately on START_POLLING (within the ~300ms window
     // before CARD_DETECT), retries while polling with no card so cards tapped later are noticed,
     // and re-polls after CARD_DETECT reads our card so one-shot/removed cards clear cleanly.
-    host.spawn("poll", move |stop| {
+    ctx.spawn("poll", move |stop| {
             let poll_once = || {
                 let _guard = lock.lock().unwrap();
                 if unsafe { poll(UNIT) } < 0 {
@@ -151,7 +151,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<()> {
     })?;
     let (set_text, set_state) = (sym!("vfd_set_text", VfdTextFn), sym!("vfd_set_state", VfdStateFn));
     if set_text.is_some() || set_state.is_some() {
-        host.when_service("vfd", move |_, vfd| {
+        ctx.when_service("vfd", move |_, vfd| {
             vfd.subscribe("vfd.text.written", move |data| {
                 if let (Some((state, text)), Some(f)) = (VfdState::split_from(data), set_text) {
                     unsafe { f(text.as_ptr(), text.len(), &state) }
@@ -165,6 +165,6 @@ pub fn attach(lib: &Library, host: Host) -> Result<()> {
         })?;
     }
 
-    host.log("attached as aimeio");
+    ctx.log("attached as aimeio");
     Ok(())
 }

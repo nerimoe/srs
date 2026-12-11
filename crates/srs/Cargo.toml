@@ -13,11 +13,6 @@ name = "test_plugin"
 path = "examples/test_plugin.rs"
 crate-type = ["cdylib"]
 
-[[example]]
-name = "config_plugin"
-path = "examples/config_plugin.rs"
-crate-type = ["cdylib"]
-
 [dependencies]
 windows-sys.workspace = true
 winhook.workspace = true

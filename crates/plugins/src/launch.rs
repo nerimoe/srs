@@ -6,7 +6,7 @@
 //! - `Event("launch.process.exited")`
 
 use bus::Bus;
-use srs_plugin::{Host, Plugin, Result};
+use srs_plugin::{Ctx, Plugin, Result};
 
 pub struct Launch;
 
@@ -16,8 +16,8 @@ impl Plugin for Launch {
     type Config = ();
     type Uses = ();
 
-    fn start(host: &Host, (): (), (): ()) -> Result<Self> {
-        let svc = host.provide("launch")?;
+    fn start(ctx: Ctx, (): (), (): ()) -> Result<Self> {
+        let svc = ctx.provide("launch")?;
         svc.event("launch.config.resolved")?;
         svc.event("launch.process.started")?;
         svc.event("launch.process.exited")?;

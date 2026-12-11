@@ -15,7 +15,7 @@ use std::time::Duration;
 use srs_plugin::builtin::{Button, Io4};
 use srs_plugin::games::{Lever, Mai2, Mu3};
 use srs_plugin::settings::{Config, Setting, Settings};
-use srs_plugin::{export, Host, Plugin, Result};
+use srs_plugin::{export, Ctx, Plugin, Result};
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
 };
@@ -183,29 +183,29 @@ impl Plugin for XboxController {
     type Config = Mapping;
     type Uses = ();
 
-    fn start(host: &Host, config: Mapping, (): ()) -> Result<Self> {
+    fn start(ctx: Ctx, config: Mapping, (): ()) -> Result<Self> {
         let Mapping { pad, mai2, mu3 } = config;
         // Only one of these games is there.
-        host.when(move |host, (game, io4): (Mai2, Io4)| {
+        ctx.when(move |ctx, (game, io4): (Mai2, Io4)| {
             let controller = Controller::new(io4, &mai2, None, |name| game.button(name))?;
-            spawn_worker(host, pad, controller)
+            spawn_worker(ctx, pad, controller)
         })?;
-        host.when(move |host, (game, io4): (Mu3, Io4)| {
+        ctx.when(move |ctx, (game, io4): (Mu3, Io4)| {
             let lever = Some(game.lever()?);
             let controller = Controller::new(io4, &mu3, lever, |name| game.button(name))?;
-            spawn_worker(host, pad, controller)
+            spawn_worker(ctx, pad, controller)
         })?;
         Ok(Self)
     }
 }
 
 fn spawn_worker(
-    host: Host,
+    ctx: Ctx,
     pad_index: u32,
     mut controller: Controller,
 ) -> Result<()> {
     // init has to return quickly, so watch the controller on a thread.
-    host.spawn("pad", move |stop| {
+    ctx.spawn("pad", move |stop| {
         let mut connected = false;
         let mut pause = Duration::ZERO;
         while stop.sleep(pause) {
@@ -213,7 +213,7 @@ fn spawn_worker(
             let found = unsafe { XInputGetState(pad_index, &mut state) } == 0;
             if found != connected {
                 connected = found;
-                host.log(if found { "controller connected" } else { "controller disconnected" });
+                ctx.log(if found { "controller connected" } else { "controller disconnected" });
             }
             match found {
                 true => controller.update(&state.Gamepad),

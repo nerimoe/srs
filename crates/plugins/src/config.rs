@@ -1,21 +1,14 @@
-//! Where settings come from, and which of them belong to which plugin.
-//!
-//! The config is `srs.toml`. A plugin that provides the service `config_source` can add to it and
-//! override it, with TOML in the state `document` of that service.
+//! Which settings in `srs.toml` belong to which plugin, and whether they make sense.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use bus::{Bus, Member};
 use srs_plugin::abi;
 use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::host::Context;
-
-/// Service of plugins that bring settings along.
-pub const SOURCE: &str = "config_source";
 
 /// Settings that say how to run a plugin, rather than being its own.
 const RESERVED: [&str; 3] = ["enable", "use", "games"];
@@ -137,41 +130,18 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// What the provider of `config_source` has to say.
-fn source_document(bus: &Bus) -> Option<Arc<[u8]>> {
-    match bus.service(SOURCE)?.member("document")? {
-        Member::State(state) => state.values().into_iter().next(),
-        _ => None,
-    }
-}
-
-/// Something that changes whenever [`load`] would return something else.
-pub fn stamp(bus: &Bus, path: &Path) -> impl PartialEq {
-    let file = std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()));
-    (file, source_document(bus))
-}
-
 /// Reads all settings. `None` if the file exists, but cannot be read right now.
-pub fn load(bus: &Bus, path: &Path) -> Option<TomlDoc> {
-    let file = match path.exists() {
-        true => TomlDoc::load_file(path)?,
-        false => TomlDoc::default(),
-    };
-    let Some(source) = source_document(bus) else {
-        return Some(file);
-    };
-    let source = TomlDoc::parse(&String::from_utf8_lossy(&source));
-    let entries = [&file, &source].into_iter().flat_map(|doc| {
-        let keys = doc.keys_with_prefix("").into_iter();
-        keys.map(|key| (key.to_string(), doc.peek(key).expect("it is in the list").clone()))
-    });
-    Some(TomlDoc::from_entries(entries))
+pub fn load(path: &Path) -> Option<TomlDoc> {
+    match path.exists() {
+        true => TomlDoc::load_file(path),
+        false => Some(TomlDoc::default()),
+    }
 }
 
 /// Reads the settings again while plugins run. False if nothing has changed.
 pub fn reload(context: &Context, path: &Path) -> bool {
     let old = context.doc();
-    let Some(new) = load(context.bus, path) else {
+    let Some(new) = load(path) else {
         return false;
     };
     let keys: BTreeSet<&str> =

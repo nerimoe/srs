@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use srs_plugin::builtin::Card;
-use srs_plugin::{config, Host};
+use srs_plugin::{config, Ctx};
 
 use crate::emulate::keys::Key;
 
@@ -21,13 +21,13 @@ config! {
 }
 
 pub struct CardFile {
-    host: Host,
+    ctx: Ctx,
     config: Settings,
 }
 
 impl CardFile {
-    pub fn new(host: Host, config: Settings) -> Self {
-        Self { host, config }
+    pub fn new(ctx: Ctx, config: Settings) -> Self {
+        Self { ctx, config }
     }
 
     pub fn read(&self) -> Option<Card> {
@@ -55,10 +55,10 @@ impl CardFile {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Err(e) = std::fs::write(path, &id) {
-            self.host.log(format!("cannot write '{path}': {e}"));
+            self.ctx.log(format!("cannot write '{path}': {e}"));
             return None;
         }
-        self.host.log(format!("generated a random Aime ID in '{path}'"));
+        self.ctx.log(format!("generated a random Aime ID in '{path}'"));
         parse_id(&id)
     }
 }

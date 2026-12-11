@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::settings::Config;
-use crate::{Host, Registrar, Result, Uses};
+use crate::{Ctx, Registrar, Result, Uses};
 
 /// A plugin. Export it with [`export!`](crate::export).
 ///
@@ -17,24 +17,24 @@ pub trait Plugin: Sized + Send + 'static {
     /// IDs of the games it is for, such as `SDEZ`. Empty for all.
     const GAMES: &'static [&'static str] = &[];
     const MIN_SRS: &'static str = "";
-    /// Services it offers to others, see [`Host::provide`].
+    /// Services it offers to others, see [`Ctx::provide`].
     const PROVIDES: &'static [&'static str] = &[];
     /// It cannot be stopped before srs ends, because it cannot start over, e.g. as it has global
-    /// state. Then it cannot use services except in [`Host::when`].
+    /// state. Then it cannot use services except in [`Ctx::when`].
     const RESIDENT: bool = false;
 
     /// See [`config!`](crate::config). `()` for none.
     type Config: Config;
     /// Services it needs, such as `Nfc` or `(Nfc, Io4)`. It only runs while they are there, and
-    /// starts again if one changes. `()` for none. See also [`Host::when`].
+    /// starts again if one changes. `()` for none. See also [`Ctx::when`].
     type Uses: Uses;
 
     /// The game may be waiting, so be quick.
-    fn start(host: &Host, config: Self::Config, uses: Self::Uses) -> Result<Self>;
+    fn start(ctx: Ctx, config: Self::Config, uses: Self::Uses) -> Result<Self>;
 
     /// The user has changed the settings. Unless you can deal with that on the fly, the plugin
     /// starts again.
-    fn update(&mut self, _host: &Host, _config: Self::Config) -> Result<Update> {
+    fn update(&mut self, _ctx: Ctx, _config: Self::Config) -> Result<Update> {
         Ok(Update::Restart)
     }
 }
@@ -68,15 +68,15 @@ pub fn register<P: Plugin>(reg: &mut Registrar<'_>) {
     for setting in P::Config::describe() {
         reg.setting(&setting);
     }
-    reg.on_init(|host| {
+    reg.on_init(|ctx| {
         let running: Arc<Mutex<Option<P>>> = Arc::default();
         // The first one added runs last.
         let last = running.clone();
-        host.on_stop(move || drop(last.lock().unwrap().take()));
-        let plugin = P::start(&host, P::Config::read(&host.settings()), P::Uses::get(&host)?)?;
+        ctx.on_stop(move || drop(last.lock().unwrap().take()));
+        let plugin = P::start(ctx, P::Config::read(&ctx.settings()), P::Uses::get(ctx)?)?;
         *running.lock().unwrap() = Some(plugin);
-        host.on_update(move || match running.lock().unwrap().as_mut() {
-            Some(plugin) => plugin.update(&host, P::Config::read(&host.settings())),
+        ctx.on_update(move || match running.lock().unwrap().as_mut() {
+            Some(plugin) => plugin.update(ctx, P::Config::read(&ctx.settings())),
             None => Ok(Update::Restart),
         })
     });

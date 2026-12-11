@@ -5,7 +5,7 @@
 //! - Subscribes to `Event("net.dns.resolved")` to log DNS decisions.
 
 use srs_plugin::builtin::Net;
-use srs_plugin::{config, export, Flow, Host, Plugin, Result};
+use srs_plugin::{config, export, Ctx, Flow, Plugin, Result};
 
 const STATUS_OK: u8 = 0;
 
@@ -39,8 +39,7 @@ impl Plugin for NetRouter {
     type Config = Settings;
     type Uses = Net;
 
-    fn start(host: &Host, config: Settings, net: Net) -> Result<Self> {
-        let host = *host;
+    fn start(ctx: Ctx, config: Settings, net: Net) -> Result<Self> {
         let block_suffix = config.block_suffix.to_ascii_lowercase();
 
         // 1. Declarative DNS rules via State("dns_rules")
@@ -74,7 +73,7 @@ impl Plugin for NetRouter {
                     if let Some(sep) = rest.iter().position(|&b| b == 0) {
                         let name = String::from_utf8_lossy(&rest[..sep]);
                         let target = String::from_utf8_lossy(&rest[sep + 1..]);
-                        host.log(format!("dns status={status} {name} -> {target}"));
+                        ctx.log(format!("dns status={status} {name} -> {target}"));
                     }
                 }
             })?;

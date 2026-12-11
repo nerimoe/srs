@@ -1,6 +1,6 @@
 const COMMANDS: &[(u32, &str)] = &[((0x8000 << 16) | (1 << 14) | (0x800 << 2), "get_cpu_temp")];
 
-use srs_plugin::{CommandChannel, Export, Flow, Host, Result};
+use srs_plugin::{CommandChannel, Ctx, Export, Flow, Result};
 
 use super::{Emulator, IoctlChannelRaw};
 
@@ -20,13 +20,13 @@ impl Emulator for Hwmon {
         IoctlChannelRaw(commands)
     }
 
-    fn init(host: Host, commands: CommandChannel, svc: Export, config: ()) -> Result<()> {
-        init(host, commands, svc, config)
+    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: ()) -> Result<()> {
+        init(ctx, commands, svc, config)
     }
 }
 
 fn init(
-    _host: Host,
+    _ctx: Ctx,
     device: CommandChannel,
     svc: Export,
     (): (),

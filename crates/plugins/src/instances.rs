@@ -19,7 +19,7 @@ use winhook::dprintf;
 use winhook::toml::TomlValue;
 
 use crate::config::{self, Setting};
-use crate::host::{make_host, Context, Ctx, Live};
+use crate::host::{make_ctx, Context, Live, UserData};
 use crate::loader::{self, Unknown};
 
 /// What a plugin has said about itself, and how to start it, as often as needed.
@@ -40,7 +40,7 @@ pub struct Spec {
     /// Cannot be stopped before srs ends.
     pub resident: bool,
     pub init: InitFn,
-    pub init_ctx: Ctx,
+    pub init_data: UserData,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,8 +343,8 @@ impl Instances {
                 None => return self.with(id, |u| u.state = State::Failed),
             },
         };
-        let host = make_host(&plugin, context, live.clone(), &spec);
-        let hr = unsafe { (spec.init)(spec.init_ctx.get(), host) };
+        let ctx = make_ctx(&plugin, context, live.clone(), &spec);
+        let hr = unsafe { (spec.init)(spec.init_data.get(), ctx) };
         let ok = if hr < 0 || hr == S_FALSE {
             match scope {
                 true => dprintf!(
@@ -662,20 +662,25 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(300);
 
 /// Follows changes of the config, on a thread of its own, as long as srs runs.
 pub fn watch(context: &'static Context, path: PathBuf) {
-    let mut last = config::stamp(context.bus, &path);
+    let file = path.clone();
+    let stamp = move || {
+        let meta = std::fs::metadata(&file).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    };
+    let mut last = stamp();
     std::thread::spawn(move || loop {
         std::thread::sleep(WATCH_INTERVAL);
         // Plugins may call `when` at any time.
         if context.instances.has_new_scopes() {
             context.instances.settle(context);
         }
-        let now = config::stamp(context.bus, &path);
+        let now = stamp();
         if now == last {
             continue;
         }
         // Editors may write in several steps.
         std::thread::sleep(Duration::from_millis(100));
-        if config::stamp(context.bus, &path) != now {
+        if stamp() != now {
             continue;
         }
         last = now;
@@ -690,7 +695,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use srs_plugin::{config, Flow, Host, Interface, Registrar, Result, Transport, Update};
+    use srs_plugin::{config, Flow, Ctx, Interface, Registrar, Result, Transport, Update};
 
     use super::*;
     use crate::host::test::TestBus;
@@ -754,12 +759,12 @@ mod tests {
             let (provides, uses) = (list(provides), list(uses));
             provides.iter().for_each(|s| _ = reg.provides(s));
             uses.iter().for_each(|s| _ = reg.uses(s));
-            reg.on_init(move |host| {
+            reg.on_init(move |ctx| {
                 for svc in &provides {
-                    host.provide(svc)?;
+                    ctx.provide(svc)?;
                 }
                 for svc in &uses {
-                    host.service(svc)?;
+                    ctx.service(svc)?;
                 }
                 Ok(())
             });
@@ -811,9 +816,9 @@ mod tests {
         let seen = log.clone();
         add(c, None, |reg| {
             reg.name("base").provides("svc");
-            reg.on_init(move |host| {
+            reg.on_init(move |ctx| {
                 let seen = seen.clone();
-                host.provide("svc")?.hook("bye")?.attach(move |h| {
+                ctx.provide("svc")?.hook("bye")?.attach(move |h| {
                     seen.lock().unwrap().push(String::from_utf8_lossy(h.data()).into_owned());
                     Flow::Stop
                 })
@@ -822,10 +827,10 @@ mod tests {
         for (name, uses) in [("middle", "svc"), ("top", "middle"), ("other", "svc")] {
             add(c, None, |reg| {
                 reg.name(name).provides(name).uses("svc").uses(uses);
-                reg.on_init(move |host| {
-                    host.provide(name)?;
-                    let bye = host.service("svc")?.hook("bye")?;
-                    host.on_stop(move || _ = bye.run(name.as_bytes()));
+                reg.on_init(move |ctx| {
+                    ctx.provide(name)?;
+                    let bye = ctx.service("svc")?.hook("bye")?;
+                    ctx.on_stop(move || _ = bye.run(name.as_bytes()));
                     Ok(())
                 });
             });
@@ -856,9 +861,9 @@ mod tests {
         add_simple(c, "late", Some(2), "late", "");
         add(c, None, |reg| {
             reg.name("user").uses("nfc");
-            reg.on_init(move |host| {
+            reg.on_init(move |ctx| {
                 count.fetch_add(1, Ordering::Relaxed);
-                host.service("nfc").map(|_| ())
+                ctx.service("nfc").map(|_| ())
             });
         });
         let provider = || c.bus.service_provider("nfc").unwrap();
@@ -902,9 +907,9 @@ mod tests {
         let count = tries.clone();
         add(c, Some(2), |reg| {
             reg.name("broken").provides("vfd").uses("reader");
-            reg.on_init(move |host| {
-                host.provide("vfd")?;
-                host.service("reader")?;
+            reg.on_init(move |ctx| {
+                ctx.provide("vfd")?;
+                ctx.service("reader")?;
                 count.fetch_add(1, Ordering::Relaxed);
                 Err(srs_plugin::Error("no".into()))
             });
@@ -937,30 +942,30 @@ mod tests {
         for name in ["one", "two"] {
             add(c, None, |reg| {
                 reg.name(name).provides(name);
-                reg.on_init(move |host| host.provide(name)?.event("event").map(|_| ()));
+                reg.on_init(move |ctx| ctx.provide(name)?.event("event").map(|_| ()));
             });
         }
         let events = log.clone();
         add(c, None, |reg| {
             reg.name("user").resident();
-            reg.on_init(move |host| {
+            reg.on_init(move |ctx| {
                 let part = |what: &'static str| {
                     let events = events.clone();
-                    move |host: Host, svc: Interface| -> Result<()> {
-                        assert_eq!(host.name(), "user");
+                    move |ctx: Ctx, svc: Interface| -> Result<()> {
+                        assert_eq!(ctx.name(), "user");
                         events.lock().unwrap().push(format!("+{what}"));
                         let gone = events.clone();
-                        host.on_stop(move || gone.lock().unwrap().push(format!("-{what}")));
+                        ctx.on_stop(move || gone.lock().unwrap().push(format!("-{what}")));
                         svc.subscribe("event", |_| {})
                     }
                 };
                 let (one, two, inner) = (part("one"), part("two"), part("inner"));
                 let inner = Arc::new(inner);
-                host.when_service("one", one)?;
-                host.when_service("two", move |host, svc| {
-                    two(host, svc)?;
+                ctx.when_service("one", one)?;
+                ctx.when_service("two", move |ctx, svc| {
+                    two(ctx, svc)?;
                     let inner = inner.clone();
-                    host.when_service("one", move |host, svc| inner(host, svc))
+                    ctx.when_service("one", move |ctx, svc| inner(ctx, svc))
                 })
             });
         });
@@ -995,7 +1000,7 @@ mod tests {
         let tx = Mutex::new(tx);
         add(c, None, |reg| {
             reg.name("base").provides("svc");
-            reg.on_init(move |host| Ok(tx.lock().unwrap().send(host.provide("svc")?)?));
+            reg.on_init(move |ctx| Ok(tx.lock().unwrap().send(ctx.provide("svc")?)?));
         });
         c.instances.settle(c);
         let svc = rx.recv().unwrap();
@@ -1019,7 +1024,7 @@ mod tests {
         add(c, None, |reg| {
             reg.name("restless").uses("svc");
             let (sentinel, calls) = (sentinel.clone(), calls.clone());
-            reg.on_init(move |host| {
+            reg.on_init(move |ctx| {
                 let count = |i: usize| {
                     let (held, calls) = (sentinel.clone(), calls.clone());
                     move || {
@@ -1027,7 +1032,7 @@ mod tests {
                         calls[i].fetch_add(1, Ordering::Relaxed);
                     }
                 };
-                let svc = host.service("svc")?;
+                let svc = ctx.service("svc")?;
                 let (called, seen, answered, ran) = (count(0), count(1), count(2), count(3));
                 let state = svc.state("state")?;
                 svc.on_hook("hook", move |h| {
@@ -1042,8 +1047,8 @@ mod tests {
                     cmd.reply(&[4]);
                     Flow::Stop
                 })?;
-                host.register_transport("dev", &Transport::Net)?.claim(Echo(sentinel.clone()))?;
-                host.spawn("busy", move |stop| {
+                ctx.register_transport("dev", &Transport::Net)?.claim(Echo(sentinel.clone()))?;
+                ctx.spawn("busy", move |stop| {
                     while !stop.is_set() {
                         ran();
                         state.set(&[5]);
@@ -1115,8 +1120,8 @@ mod tests {
         let (_, base) = t.plugin_with("base", &["svc"], &[]);
         let svc = base.provide("svc").unwrap();
         let own = (svc.state("state").unwrap(), svc.hook("hook").unwrap());
-        let (plugin, host) = t.plugin_with("gone", &["own"], &["svc"]);
-        let svc = host.service("svc").unwrap();
+        let (plugin, ctx) = t.plugin_with("gone", &["own"], &["svc"]);
+        let svc = ctx.service("svc").unwrap();
         let (state, hook) = (svc.state("state").unwrap(), svc.hook("hook").unwrap());
         assert!(state.set(&[1]) > 0);
         assert!(t.bus.remove_plugin(&plugin));
@@ -1128,13 +1133,13 @@ mod tests {
         assert!(hook.attach(|_| Flow::Stop).is_err() && own.1.is_empty());
         assert_eq!(hook.run(&[1]).0.stopped_by, None);
         assert!(svc.state("state").is_err() && svc.send("x", &[]).is_err() && !svc.has("state"));
-        assert!(host.service("svc").is_err());
-        assert!(host.provide("own").is_err());
-        assert_eq!((host.name(), host.game_id()), ("gone", ""));
+        assert!(ctx.service("svc").is_err());
+        assert!(ctx.provide("own").is_err());
+        assert_eq!((ctx.name(), ctx.game_id()), ("gone", ""));
         let (tx, rx) = std::sync::mpsc::channel();
-        host.on_stop(move || tx.send(()).unwrap());
+        ctx.on_stop(move || tx.send(()).unwrap());
         assert!(rx.try_recv().is_ok(), "there is nothing to wait for any more");
-        host.spawn("late", |stop| while stop.sleep(Duration::from_secs(1)) {}).unwrap();
+        ctx.spawn("late", |stop| while stop.sleep(Duration::from_secs(1)) {}).unwrap();
     }
 
     config! {
@@ -1169,17 +1174,17 @@ mod tests {
         type Config = Settings;
         type Uses = ();
 
-        fn start(host: &Host, c: Settings, (): ()) -> Result<Self> {
-            host.provide("tunable")?;
+        fn start(ctx: Ctx, c: Settings, (): ()) -> Result<Self> {
+            ctx.provide("tunable")?;
             let line = format!(
                 "{} {} {} {} {} {:?}",
-                host.name(), c.level, c.port, c.tags.join("+"), c.secret, c.note
+                ctx.name(), c.level, c.port, c.tags.join("+"), c.secret, c.note
             );
             LOG.lock().unwrap().push(line);
-            Ok(Self { name: host.name(), port: c.port })
+            Ok(Self { name: ctx.name(), port: c.port })
         }
 
-        fn update(&mut self, _: &Host, c: Settings) -> Result<Update> {
+        fn update(&mut self, _: Ctx, c: Settings) -> Result<Update> {
             if c.port != self.port {
                 return Ok(Update::Restart);
             }

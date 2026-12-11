@@ -1,5 +1,5 @@
 use srs_plugin::builtin::VfdState;
-use srs_plugin::{CommandChannel, Event, Export, Flow, Host, Request, Result};
+use srs_plugin::{CommandChannel, Ctx, Event, Export, Flow, Request, Result};
 
 use super::{handle_state, wire, Emulator};
 
@@ -113,13 +113,13 @@ impl Emulator for Vfd {
         wire::vfd::Display::new(commands)
     }
 
-    fn init(host: Host, commands: CommandChannel, svc: Export, config: ()) -> Result<()> {
-        init(host, commands, svc, config)
+    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: ()) -> Result<()> {
+        init(ctx, commands, svc, config)
     }
 }
 
 fn init(
-    _host: Host,
+    _ctx: Ctx,
     device: CommandChannel,
     iface: Export,
     (): (),

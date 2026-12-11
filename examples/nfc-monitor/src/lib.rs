@@ -4,7 +4,7 @@
 //! - Subscribes to `nfc.card.detected`, `nfc.led.changed`, and the raw command stream.
 
 use srs_plugin::builtin::Nfc;
-use srs_plugin::{config, export, CommandRecord, Flow, Host, Plugin, Protocol, Result};
+use srs_plugin::{config, export, CommandRecord, Ctx, Flow, Plugin, Protocol, Result};
 
 const CMD_GET_FW_VERSION: u32 = 0x30;
 
@@ -25,14 +25,12 @@ impl Plugin for NfcMonitor {
     type Config = Settings;
     type Uses = Nfc;
 
-    fn start(host: &Host, config: Settings, nfc: Nfc) -> Result<Self> {
-        let host = *host;
-
+    fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
         // 1. Events of the service, no matter who answers the game
         nfc.on_card_detected(move |ev| {
-            host.log(format!("card detected: {:?} from plugin {}", ev.card, ev.source));
+            ctx.log(format!("card detected: {:?} from plugin {}", ev.card, ev.source));
         })?;
-        nfc.on_led_changed(move |r, g, b| host.log(format!("light ({r}, {g}, {b})")))?;
+        nfc.on_led_changed(move |r, g, b| ctx.log(format!("light ({r}, {g}, {b})")))?;
 
         // 2. Patch a single reply, and leave everything else to the built-in reader
         let commands = Protocol::new(nfc.interface)?;
@@ -50,7 +48,7 @@ impl Plugin for NfcMonitor {
         if config.log_commands {
             commands.command_event()?.subscribe(move |data| {
                 if let Some(cmd) = CommandRecord::from_bytes(data) {
-                    host.log(format!(
+                    ctx.log(format!(
                         "cmd=0x{:02X} status={} {:02X?} -> {:02X?}",
                         cmd.opcode, cmd.status, cmd.request, cmd.reply
                     ));

@@ -30,7 +30,7 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
   └─► Event : 三段式只读业务广播
 ```
 
-内置模块与第三方插件在总线上完全平权：全部通过统一 ABI（`Host::register_transport`、`Devices::get`、`CommandChannel`、`State`、`Hook`、`Event`）协作，并受同样的启动检查约束。配置由内核解析，不属于任何插件。
+内置模块与第三方插件在总线上完全平权：全部通过统一 ABI（`Ctx::register_transport`、`Devices::get`、`CommandChannel`、`State`、`Hook`、`Event`）协作，并受同样的启动检查约束。配置由内核解析，不属于任何插件。
 
 ## 2. 总线核心原语
 
@@ -61,7 +61,7 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 ### 登记与启动
 
 1. **登记（`srs_plugin_register`）**：内置插件、外部 DLL 与加载器插件产出的插件都经 `CRegistrar` 说明自己：名称、版本、支持的游戏、提供与使用的服务、设置项（键、类型、默认值、注释）、是否常驻。Rust 插件只需实现 `Plugin` trait，SDK 据此登记。
-2. **启动**：插件在它 `Uses` 的服务全部就绪时启动，缺少任何一个就等待，日志说明缺哪个。宿主把检查过的设置和服务直接传入 `start`。可有可无的服务写在 `Host::when` 里。
+2. **启动**：插件在它 `Uses` 的服务全部就绪时启动，缺少任何一个就等待，日志说明缺哪个。宿主把检查过的设置和服务直接传入 `start`。可有可无的服务写在 `Ctx::when` 里。
    - 只能打开或取得登记过的服务，否则报错。声明提供却没有打开的，视为启动失败。
    - **只有服务提供方可以创建 `state` / `hook` / `event` 槽位**；消费方查找不存在的槽位立即返回错误。
 
@@ -70,14 +70,14 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 - SDK 在每个回调边界捕获 panic：`start` 中的 panic 等同于初始化失败并回滚；其余回调记录一次日志后按 `Flow::Continue` 处理，裸设备回调则返回错误。C 插件的崩溃无法隔离。
 
 ### 停止与副作用归属
-- 插件经句柄留下的一切（服务、`State` 值、`Hook`、订阅、设备接管、裸传输、加载器）都记在它名下。停止时依次：先停依赖它的插件 → 拒绝新的调用并撤销全部注册 → 等正在执行的回调返回（最多 5 秒）→ 按相反顺序执行 `on_stop`、结束 `Host::spawn` 的线程并释放回调 → 句柄失效。
+- 插件经句柄留下的一切（服务、`State` 值、`Hook`、订阅、设备接管、裸传输、加载器）都记在它名下。停止时依次：先停依赖它的插件 → 拒绝新的调用并撤销全部注册 → 等正在执行的回调返回（最多 5 秒）→ 按相反顺序执行 `on_stop`、结束 `Ctx::spawn` 的线程并释放回调 → 句柄失效。
 - 初始化失败与 `srs` 退出走同一条路径。实现见 `bus::Plugin::stop` 与 `plugins::instances`。
 - 游戏打开的设备通道与插件无关：每次请求现查当前接管者。
 - 热更新等后续计划见 [插件生命周期草案](./design/plugin-lifecycle.md)。
 
 ### 响应式依赖
 由 `plugins::instances` 决定谁该运行：每当有变化，就重复"挑一个该启动或该让位的"直到稳定。
-- 服务消失或换了提供者，使用它的插件随之停止，条件恢复后重新启动；`Host::when` 里的部分只影响它自己。
+- 服务消失或换了提供者，使用它的插件随之停止，条件恢复后重新启动；`Ctx::when` 里的部分只影响它自己。
 - 同一服务有多个提供者时，`PluginOrder` 最高的运行，其余候补；它停止或失败时自动接手。开机时低优先级的先等高优先级的出结果，避免来回切换。
 - 替换自己所依赖的服务、相互等待等情况不会反复切换，只会停在等待状态。
 - 设备换手期间，写入与 IOCTL 最多等 500 毫秒；新的接管者会补收到一次 `on_open`。
@@ -93,14 +93,14 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 | 插件 / 服务 | 依赖 | 职责 |
 | :--- | :--- | :--- |
 | **`auto`** | `provides = ["auto"]` | 在读取配置之前检测游戏目录并生成/无损补全 `srs.toml`；经 `Hook("write_defaults")` 写回缺少的默认值及其注释 |
-| **`devices`** | `provides = ["devices"]` | 按 `[plugin.devices.*]` 声明机台设备与 OS 通道映射（`serial` / `hid` / `ioctl` / `net`）；通过 `Host::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
+| **`devices`** | `provides = ["devices"]` | 按 `[plugin.devices.*]` 声明机台设备与 OS 通道映射（`serial` / `hid` / `ioctl` / `net`）；通过 `Ctx::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`launch`** | `provides = ["launch"]` | 只读生命周期事件服务，广播 `launch.config.resolved`、`launch.process.started`、`launch.process.exited` |
 | **`emulate.*`（7 个）** | `provides = ["<dev>"]`, `uses = ["devices"]` | 独立的 `io4`、`nfc`、`net`、`led15070`、`vfd`、`nusec`、`hwmon` 模拟插件，各自 `claim` 裸传输、在自身服务导出 `"commands"` `CommandChannel`、管理 `[plugin.emulate.<dev>.*]` 配置并提供业务抽象 |
 | **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]` | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`，提供机种按键/摇杆语义映射与默认键位 |
 | **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载传统 `aimeio.dll` / `mai2io.dll` 的 `legacy` 插件 |
 
 ### 配置
-- 来源是 `srs.toml`，可由提供 `config_source` 服务的插件补充或覆盖（状态 `document`，内容为 TOML）。这类插件与 `auto` 先于其他插件启动。
+- 来源只有 `srs.toml`，由内核读取，不可替换。`auto` 先于其他插件启动，因为它可能生成这个文件。
 - 每个 `[plugin.<name>]` 对应插件的一个实例；`use = "<插件>"` 为同一插件再开一份。与插件同名的服务随实例改名，其他服务仍只有一份，后来者候补。
 - `plugins::config` 按插件登记的设置项检查配置：类型或范围不符时用默认值并指出该键，拼错的键给出最接近的候选。
 - 配置变化时，受影响的实例先收到 `update`，不能就地应用才重新启动。补写默认值不算变化。

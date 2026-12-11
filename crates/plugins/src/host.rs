@@ -89,7 +89,7 @@ impl Context {
 /// What an instance of a plugin and the host exchange while it runs.
 pub struct Live {
     values: RwLock<Arc<Values>>,
-    update: Mutex<Option<(UpdateFn, Ctx)>>,
+    update: Mutex<Option<(UpdateFn, UserData)>>,
 }
 
 impl Live {
@@ -108,7 +108,7 @@ impl Live {
     /// Tells the plugin that there are new values. False if it has to start again.
     pub fn update(&self) -> bool {
         let update = *self.update.lock().unwrap();
-        update.is_some_and(|(cb, ctx)| unsafe { cb(ctx.get()) } == S_OK)
+        update.is_some_and(|(cb, user_data)| unsafe { cb(user_data.get()) } == S_OK)
     }
 }
 
@@ -117,7 +117,7 @@ impl Live {
 pub struct Loader {
     pub plugin: Arc<Plugin>,
     pub callback: LoaderFn,
-    pub ctx: Ctx,
+    pub user_data: UserData,
 }
 
 static API: Api = Api {
@@ -246,7 +246,7 @@ macro_rules! live {
 }
 
 #[derive(Clone)]
-pub struct HostState {
+pub struct CtxState {
     pub context: &'static Context,
     pub live: Arc<Live>,
     /// Services it has declared.
@@ -256,13 +256,13 @@ pub struct HostState {
     pub copy_of: Option<Arc<str>>,
 }
 
-pub fn make_host(
+pub fn make_ctx(
     plugin: &Arc<Plugin>,
     context: &'static Context,
     live: Arc<Live>,
     spec: &Spec,
 ) -> *mut Handle {
-    let state = HostState {
+    let state = CtxState {
         context,
         live,
         provides: spec.provides.clone().into(),
@@ -272,7 +272,7 @@ pub fn make_host(
     make(plugin, state)
 }
 
-type HostObject = HostState;
+type CtxObject = CtxState;
 #[derive(Clone)]
 struct InterfaceState {
     interface: Arc<Interface>,
@@ -309,28 +309,28 @@ unsafe fn bytes<'a>(data: *const u8, len: usize) -> &'a [u8] {
 
 /// Plugin context pointer. Plugins promise that callbacks may run on any thread.
 #[derive(Clone, Copy)]
-pub struct Ctx(pub *mut c_void);
-unsafe impl Send for Ctx {}
-unsafe impl Sync for Ctx {}
+pub struct UserData(pub *mut c_void);
+unsafe impl Send for UserData {}
+unsafe impl Sync for UserData {}
 
-impl Ctx {
+impl UserData {
     pub fn get(self) -> *mut c_void {
         self.0
     }
 }
 
-fn data_callback(cb: DataFn, ctx: *mut c_void) -> bus::DataFn {
-    let ctx = Ctx(ctx);
-    Arc::new(move |data| unsafe { cb(ctx.get(), data.as_ptr(), data.len()) })
+fn data_callback(cb: DataFn, user_data: *mut c_void) -> bus::DataFn {
+    let user_data = UserData(user_data);
+    Arc::new(move |data| unsafe { cb(user_data.get(), data.as_ptr(), data.len()) })
 }
 
-fn sourced_data_callback(cb: SourcedDataFn, ctx: *mut c_void) -> bus::SourcedDataFn {
-    let ctx = Ctx(ctx);
-    Arc::new(move |sender, data| unsafe { cb(ctx.get(), sender, data.as_ptr(), data.len()) })
+fn sourced_data_callback(cb: SourcedDataFn, user_data: *mut c_void) -> bus::SourcedDataFn {
+    let user_data = UserData(user_data);
+    Arc::new(move |sender, data| unsafe { cb(user_data.get(), sender, data.as_ptr(), data.len()) })
 }
 
-unsafe extern "C" fn host_write_hook_buf(ctx: *mut c_void, data: *const u8, len: usize) {
-    let buf = &mut *(ctx as *mut HookBuf<'_>);
+unsafe extern "C" fn host_write_hook_buf(user_data: *mut c_void, data: *const u8, len: usize) {
+    let buf = &mut *(user_data as *mut HookBuf<'_>);
     buf.set(bytes(data, len));
 }
 
@@ -364,59 +364,59 @@ unsafe extern "C" fn log(handle: *mut Handle, message: *const c_char) {
     }
 }
 
-unsafe extern "C" fn plugin_id(host: *mut Handle) -> u32 {
-    (&*host.cast::<Owner>()).plugin.id as u32
+unsafe extern "C" fn plugin_id(ctx: *mut Handle) -> u32 {
+    (&*ctx.cast::<Owner>()).plugin.id as u32
 }
 
-unsafe extern "C" fn plugin_name(host: *mut Handle) -> *const c_char {
-    (&*host.cast::<Owner>()).plugin.c_name.as_ptr()
+unsafe extern "C" fn plugin_name(ctx: *mut Handle) -> *const c_char {
+    (&*ctx.cast::<Owner>()).plugin.c_name.as_ptr()
 }
 
-unsafe extern "C" fn game_id(host: *mut Handle) -> *const c_char {
-    match get::<HostObject>(host) {
-        Some(host) => host.inner.context.game_id.read().unwrap().as_ptr(),
+unsafe extern "C" fn game_id(ctx: *mut Handle) -> *const c_char {
+    match get::<CtxObject>(ctx) {
+        Some(ctx) => ctx.inner.context.game_id.read().unwrap().as_ptr(),
         None => c"".as_ptr(),
     }
 }
 
-unsafe extern "C" fn open_service(host: *mut Handle, name: *const c_char) -> *mut Handle {
-    let host = live!(HostObject, host);
+unsafe extern "C" fn open_service(ctx: *mut Handle, name: *const c_char) -> *mut Handle {
+    let ctx = live!(CtxObject, ctx);
     let mut name = text(name);
     // The plugin does not know that it is another instance, so it uses its own name.
-    if host.inner.copy_of.as_deref() == Some(name) {
-        name = &host.plugin.name;
+    if ctx.inner.copy_of.as_deref() == Some(name) {
+        name = &ctx.plugin.name;
     }
-    if !host.inner.provides.iter().any(|s| s == name) {
-        dprintf!("Plugins: {} has not declared to provide '{name}'\n", host.plugin.file);
+    if !ctx.inner.provides.iter().any(|s| s == name) {
+        dprintf!("Plugins: {} has not declared to provide '{name}'\n", ctx.plugin.file);
         return std::ptr::null_mut();
     }
-    match host.inner.context.bus.provide_service(&host.plugin, name) {
-        Some(interface) => make(&host.plugin, InterfaceState { interface, bus: host.inner.context.bus }),
+    match ctx.inner.context.bus.provide_service(&ctx.plugin, name) {
+        Some(interface) => make(&ctx.plugin, InterfaceState { interface, bus: ctx.inner.context.bus }),
         None => std::ptr::null_mut(),
     }
 }
 
-unsafe extern "C" fn resolve_service(host: *mut Handle, name: *const c_char) -> *mut Handle {
-    let host = live!(HostObject, host);
+unsafe extern "C" fn resolve_service(ctx: *mut Handle, name: *const c_char) -> *mut Handle {
+    let ctx = live!(CtxObject, ctx);
     let name = text(name);
-    if !host.inner.imports.iter().any(|s| s == name) {
-        dprintf!("Plugins: {} has not declared to use '{name}'\n", host.plugin.file);
+    if !ctx.inner.imports.iter().any(|s| s == name) {
+        dprintf!("Plugins: {} has not declared to use '{name}'\n", ctx.plugin.file);
         return std::ptr::null_mut();
     }
-    match host.inner.context.bus.service(name) {
-        Some(interface) => make(&host.plugin, InterfaceState { interface, bus: host.inner.context.bus }),
+    match ctx.inner.context.bus.service(name) {
+        Some(interface) => make(&ctx.plugin, InterfaceState { interface, bus: ctx.inner.context.bus }),
         None => std::ptr::null_mut(),
     }
 }
 
 unsafe extern "C" fn service_provider(
-    host: *mut Handle,
+    ctx: *mut Handle,
     name: *const c_char,
     out: *mut c_char,
     cap: usize,
 ) -> usize {
-    let host = live!(HostObject, host);
-    match host.inner.context.bus.service_provider(text(name)) {
+    let ctx = live!(CtxObject, ctx);
+    match ctx.inner.context.bus.service_provider(text(name)) {
         Some(provider) => write_c_string(&provider, out, cap),
         None => 0,
     }
@@ -488,27 +488,27 @@ unsafe extern "C" fn subscribe(
     interface: *mut Handle,
     event: *const c_char,
     cb: Option<DataFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) -> HRESULT {
     let (interface, name) = (live!(InterfaceObject, interface, E_HANDLE), text(event));
     let (Some(Member::Event(event)), Some(cb)) = (interface.inner.member(name), cb) else {
         missing(&interface, "event", name);
         return E_INVALIDARG;
     };
-    event.subscribe(&interface.plugin, data_callback(cb, ctx));
+    event.subscribe(&interface.plugin, data_callback(cb, user_data));
     S_OK
 }
 
 unsafe extern "C" fn event_subscribe_sourced(
     event: *mut Handle,
     cb: Option<SourcedDataFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) -> HRESULT {
     let Some(cb) = cb else {
         return E_INVALIDARG;
     };
     let ev = live!(EventObject, event, E_HANDLE);
-    ev.inner.subscribe_sourced(&ev.plugin, sourced_data_callback(cb, ctx));
+    ev.inner.subscribe_sourced(&ev.plugin, sourced_data_callback(cb, user_data));
     S_OK
 }
 
@@ -550,19 +550,19 @@ fn encode_outcome(outcome: HookOutcome, out_provider: *mut u32) -> i32 {
 unsafe extern "C" fn hook_attach(
     hook: *mut Handle,
     cb: Option<HookFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) -> HRESULT {
     let Some(cb) = cb else {
         return E_INVALIDARG;
     };
     let hook = live!(HookObject, hook, E_HANDLE);
-    let ctx = Ctx(ctx);
+    let user_data = UserData(user_data);
     let handler: bus::HookFn = Arc::new(move |buf: &mut HookBuf<'_>| {
         let slice = buf.as_slice();
         let (ptr, len) = (slice.as_ptr(), slice.len());
         let code = unsafe {
             cb(
-                ctx.get(),
+                user_data.get(),
                 ptr,
                 len,
                 host_write_hook_buf,
@@ -585,14 +585,14 @@ unsafe extern "C" fn hook_run(
     input_len: usize,
     out_provider: *mut u32,
     write_out: WriteBytesFn,
-    write_ctx: *mut c_void,
+    write_data: *mut c_void,
 ) -> i32 {
     let hook = live!(HookObject, hook);
     let mut buf = HookBuf::small(bytes(input, input_len));
     let outcome = hook.inner.run_buf(&mut buf);
     if outcome.modified || outcome.stopped_by.is_some() {
         let out = buf.as_slice();
-        write_out(write_ctx, out.as_ptr(), out.len());
+        write_out(write_data, out.as_ptr(), out.len());
     }
     encode_outcome(outcome, out_provider)
 }
@@ -603,12 +603,12 @@ unsafe extern "C" fn hook_call_provider(
     input: *const u8,
     input_len: usize,
     write_out: WriteBytesFn,
-    write_ctx: *mut c_void,
+    write_data: *mut c_void,
 ) -> i32 {
     let hook = live!(HookObject, hook);
     let (outcome, out) = hook.inner.call_provider(provider, bytes(input, input_len));
     if outcome.modified || outcome.stopped_by.is_some() {
-        write_out(write_ctx, out.as_ptr(), out.len());
+        write_out(write_data, out.as_ptr(), out.len());
     }
     encode_outcome(outcome, std::ptr::null_mut())
 }
@@ -617,12 +617,12 @@ unsafe extern "C" fn on_input(
     export: *mut Handle,
     name: *const c_char,
     cb: Option<DataFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) -> HRESULT {
     let Some(cb) = cb else {
         return E_INVALIDARG;
     };
-    let member = Member::Input(data_callback(cb, ctx));
+    let member = Member::Input(data_callback(cb, user_data));
     result(live!(InterfaceObject, export, E_HANDLE).inner.add(text(name), member))
 }
 
@@ -639,7 +639,7 @@ unsafe extern "C" fn add_mapped_state(
     name: *const c_char,
     target: *mut Handle,
     cb: Option<MapStateFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) -> *mut Handle {
     if target.is_null() {
         return std::ptr::null_mut();
@@ -647,13 +647,13 @@ unsafe extern "C" fn add_mapped_state(
     let export = live!(InterfaceObject, export);
     let target = live!(StateObject, target).inner.clone();
     let map: Option<MapFn> = cb.map(|cb| {
-        let ctx = Ctx(ctx);
+        let user_data = UserData(user_data);
         Arc::new(move |data: &[u8]| {
             let cap = data.len().max(256);
             let mut out = vec![0u8; cap];
             let mut out_len = 0usize;
             let ok = unsafe {
-                cb(ctx.get(), data.as_ptr(), data.len(), out.as_mut_ptr(), cap, &mut out_len)
+                cb(user_data.get(), data.as_ptr(), data.len(), out.as_mut_ptr(), cap, &mut out_len)
             };
             if ok == 0 {
                 return None;
@@ -685,21 +685,21 @@ unsafe extern "C" fn state_release(state: *mut Handle) {
     state.inner.release(&state.plugin);
 }
 
-unsafe extern "C" fn state_for_each(state: *mut Handle, cb: Option<DataFn>, ctx: *mut c_void) {
+unsafe extern "C" fn state_for_each(state: *mut Handle, cb: Option<DataFn>, user_data: *mut c_void) {
     if let Some(cb) = cb {
-        live!(StateObject, state).inner.for_each(|_, _, value| cb(ctx, value.as_ptr(), value.len()));
+        live!(StateObject, state).inner.for_each(|_, _, value| cb(user_data, value.as_ptr(), value.len()));
     }
 }
 
 unsafe extern "C" fn state_for_each_source(
     state: *mut Handle,
     cb: Option<SourceDataFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) {
     if let Some(cb) = cb {
         live!(StateObject, state)
             .inner
-            .for_each(|source, rev, value| cb(ctx, source, rev, value.as_ptr(), value.len()));
+            .for_each(|source, rev, value| cb(user_data, source, rev, value.as_ptr(), value.len()));
     }
 }
 
@@ -724,7 +724,7 @@ unsafe extern "C" fn get_device(iface: *mut Handle, name: *const c_char) -> *mut
 }
 
 unsafe extern "C" fn register_transport(
-    host: *mut Handle,
+    ctx: *mut Handle,
     id: *const c_char,
     kind: u32,
     path: *const c_char,
@@ -732,7 +732,7 @@ unsafe extern "C" fn register_transport(
     baud: u32,
     flags: u32,
 ) -> *mut Handle {
-    let host = live!(HostObject, host);
+    let ctx = live!(CtxObject, ctx);
     let id = text(id);
     if id.is_empty() {
         return std::ptr::null_mut();
@@ -749,9 +749,9 @@ unsafe extern "C" fn register_transport(
         TRANSPORT_NET => Transport::Net,
         _ => return std::ptr::null_mut(),
     };
-    host.inner.context.bus.register_device_of(&host.plugin, id, transport);
-    match host.inner.context.bus.device(&host.plugin, id) {
-        Some(device) => make(&host.plugin, device),
+    ctx.inner.context.bus.register_device_of(&ctx.plugin, id, transport);
+    match ctx.inner.context.bus.device(&ctx.plugin, id) {
+        Some(device) => make(&ctx.plugin, device),
         None => std::ptr::null_mut(),
     }
 }
@@ -796,9 +796,9 @@ unsafe extern "C" fn channel_hook(
     channel: *mut Handle,
     which: u8,
     cb: Option<CommandFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) -> HRESULT {
-    let (ch, ctx) = (live!(CommandChannelObject, channel, E_HANDLE), Ctx(ctx));
+    let (ch, user_data) = (live!(CommandChannelObject, channel, E_HANDLE), UserData(user_data));
     let Some(cb) = cb else {
         return E_INVALIDARG;
     };
@@ -807,7 +807,7 @@ unsafe extern "C" fn channel_hook(
         DEV_HOOK_REPLY => DeviceHook::Reply,
         _ => return E_INVALIDARG,
     };
-    let handler = move |cmd: &mut Command| unsafe { call_command(cb, ctx.get(), cmd) };
+    let handler = move |cmd: &mut Command| unsafe { call_command(cb, user_data.get(), cmd) };
     ch.inner.attach_hook(kind, &ch.plugin, Arc::new(handler));
     S_OK
 }
@@ -854,7 +854,7 @@ unsafe extern "C" fn channel_dispatch(channel: *mut Handle, c_cmd: *mut CCommand
     });
     handled as i32
 }
-unsafe fn call_command(cb: CommandFn, ctx: *mut c_void, cmd: &mut Command) -> HookFlow {
+unsafe fn call_command(cb: CommandFn, user_data: *mut c_void, cmd: &mut Command) -> HookFlow {
     let out_len = cmd.out.len();
     cmd.out.resize(cmd.out_cap, 0);
     let mut c = CCommand {
@@ -870,7 +870,7 @@ unsafe fn call_command(cb: CommandFn, ctx: *mut c_void, cmd: &mut Command) -> Ho
         out_cap: cmd.out_cap,
         out_len,
     };
-    let flow = cb(ctx, &mut c);
+    let flow = cb(user_data, &mut c);
     cmd.out.truncate(c.out_len.min(cmd.out_cap));
     cmd.status = c.status;
     cmd.reply = c.reply != 0;
@@ -886,18 +886,18 @@ unsafe extern "C" fn claim_device(device: *mut Handle, raw: *const CRawDevice) -
 }
 
 unsafe extern "C" fn add_loader(
-    host: *mut Handle,
+    ctx: *mut Handle,
     cb: Option<LoaderFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) -> HRESULT {
-    let host = live!(HostObject, host, E_HANDLE);
+    let ctx = live!(CtxObject, ctx, E_HANDLE);
     let Some(callback) = cb else {
         return E_INVALIDARG;
     };
-    let (plugin, ctx) = (host.plugin.clone(), Ctx(ctx));
-    let context = host.inner.context;
+    let (plugin, user_data) = (ctx.plugin.clone(), UserData(user_data));
+    let context = ctx.inner.context;
     let owner = plugin.clone();
-    context.loaders.lock().unwrap().push(Loader { plugin, callback, ctx });
+    context.loaders.lock().unwrap().push(Loader { plugin, callback, user_data });
     owner.clone().own(move || {
         context.loaders.lock().unwrap().retain(|loader| !Arc::ptr_eq(&loader.plugin, &owner));
     });
@@ -907,26 +907,26 @@ unsafe extern "C" fn add_loader(
 unsafe extern "C" fn on_stop(
     handle: *mut Handle,
     cb: Option<StopFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) -> HRESULT {
     let (Some(owner), Some(cb)) = (handle.cast::<Owner>().as_ref(), cb) else {
         return E_INVALIDARG;
     };
-    let ctx = Ctx(ctx);
-    match owner.plugin.on_stop(move || unsafe { cb(ctx.get()) } >= 0) {
+    let user_data = UserData(user_data);
+    match owner.plugin.on_stop(move || unsafe { cb(user_data.get()) } >= 0) {
         true => S_OK,
         false => E_HANDLE,
     }
 }
 
 unsafe extern "C" fn when(
-    host: *mut Handle,
+    ctx: *mut Handle,
     services: *const *const c_char,
     count: usize,
     init: Option<InitFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) -> HRESULT {
-    let host = live!(HostObject, host, E_HANDLE);
+    let ctx = live!(CtxObject, ctx, E_HANDLE);
     let Some(init) = init else {
         return E_INVALIDARG;
     };
@@ -935,9 +935,9 @@ unsafe extern "C" fn when(
     }
     let services = std::slice::from_raw_parts(services, count);
     let spec = Spec {
-        order: host.plugin.order,
-        file: host.plugin.file.clone(),
-        name: host.plugin.name.clone(),
+        order: ctx.plugin.order,
+        file: ctx.plugin.file.clone(),
+        name: ctx.plugin.name.clone(),
         copy_of: None,
         settings: Arc::new([]),
         version: String::new(),
@@ -947,45 +947,45 @@ unsafe extern "C" fn when(
         uses: services.iter().map(|s| text(*s).to_string()).collect(),
         resident: false,
         init,
-        init_ctx: Ctx(ctx),
+        init_data: UserData(user_data),
     };
-    host.inner.context.instances.when(host.plugin, spec);
+    ctx.inner.context.instances.when(ctx.plugin, spec);
     S_OK
 }
 
 unsafe extern "C" fn get_setting(
-    host: *mut Handle,
+    ctx: *mut Handle,
     key: *const c_char,
     write_out: WriteBytesFn,
-    write_ctx: *mut c_void,
+    write_data: *mut c_void,
 ) -> i32 {
-    let host = live!(HostObject, host);
-    let values = host.inner.live.values.read().unwrap().clone();
+    let ctx = live!(CtxObject, ctx);
+    let values = ctx.inner.live.values.read().unwrap().clone();
     let Some(value) = values.get(text(key)).map(|value| value.encode()) else {
         return 0;
     };
-    write_out(write_ctx, value.as_ptr(), value.len());
+    write_out(write_data, value.as_ptr(), value.len());
     1
 }
 
 unsafe extern "C" fn setting_keys(
-    host: *mut Handle,
+    ctx: *mut Handle,
     write_out: WriteBytesFn,
-    write_ctx: *mut c_void,
+    write_data: *mut c_void,
 ) {
-    let host = live!(HostObject, host);
-    let values = host.inner.live.values.read().unwrap().clone();
+    let ctx = live!(CtxObject, ctx);
+    let values = ctx.inner.live.values.read().unwrap().clone();
     let keys = values.keys().map(String::as_str).collect::<Vec<_>>().join("\n");
-    write_out(write_ctx, keys.as_ptr(), keys.len());
+    write_out(write_data, keys.as_ptr(), keys.len());
 }
 
 unsafe extern "C" fn on_update(
-    host: *mut Handle,
+    ctx: *mut Handle,
     cb: Option<UpdateFn>,
-    ctx: *mut c_void,
+    user_data: *mut c_void,
 ) -> HRESULT {
-    let host = live!(HostObject, host, E_HANDLE);
-    *host.inner.live.update.lock().unwrap() = cb.map(|cb| (cb, Ctx(ctx)));
+    let ctx = live!(CtxObject, ctx, E_HANDLE);
+    *ctx.inner.live.update.lock().unwrap() = cb.map(|cb| (cb, UserData(user_data)));
     S_OK
 }
 
@@ -1001,18 +1001,18 @@ unsafe impl Sync for Raw {}
 
 impl RawDevice for Raw {
     fn on_open(&self) -> HRESULT {
-        self.0.on_open.map_or(S_OK, |f| unsafe { f(self.0.ctx) })
+        self.0.on_open.map_or(S_OK, |f| unsafe { f(self.0.user_data) })
     }
 
     fn on_close(&self) {
         if let Some(f) = self.0.on_close {
-            unsafe { f(self.0.ctx) }
+            unsafe { f(self.0.user_data) }
         }
     }
 
     fn on_write(&self, data: &[u8]) -> HRESULT {
-        let ctx = self.0.ctx;
-        self.0.on_write.map_or(S_OK, |f| unsafe { f(ctx, data.as_ptr(), data.len()) })
+        let user_data = self.0.user_data;
+        self.0.on_write.map_or(S_OK, |f| unsafe { f(user_data, data.as_ptr(), data.len()) })
     }
 
     fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -1020,7 +1020,7 @@ impl RawDevice for Raw {
             return Ok(0);
         };
         let mut n = 0;
-        match unsafe { f(self.0.ctx, out.as_mut_ptr(), out.len(), &mut n) } {
+        match unsafe { f(self.0.user_data, out.as_mut_ptr(), out.len(), &mut n) } {
             hr if hr < 0 => Err(hr),
             _ => Ok(n.min(out.len())),
         }
@@ -1032,7 +1032,7 @@ impl RawDevice for Raw {
         };
         let (cap, mut n) = (out.len(), 0);
         let (din, dout) = (data.as_ptr(), out.as_mut_ptr());
-        match unsafe { f(self.0.ctx, code, din, data.len(), dout, cap, &mut n) } {
+        match unsafe { f(self.0.user_data, code, din, data.len(), dout, cap, &mut n) } {
             hr if hr < 0 || hr == S_FALSE => Err(hr),
             _ => Ok(n.min(cap)),
         }
@@ -1043,7 +1043,7 @@ impl RawDevice for Raw {
 pub mod test {
     use super::*;
     use crate::config::{self, Setting};
-    use srs_plugin::Host;
+    use srs_plugin::Ctx;
 
     pub struct TestBus {
         pub bus: &'static Bus,
@@ -1058,7 +1058,7 @@ pub mod test {
             Self { bus, context }
         }
 
-        pub fn plugin(&self, name: &str) -> (Arc<Plugin>, Host) {
+        pub fn plugin(&self, name: &str) -> (Arc<Plugin>, Ctx) {
             self.plugin_with(name, &[], &[])
         }
 
@@ -1067,9 +1067,9 @@ pub mod test {
             name: &str,
             provides: &[&str],
             imports: &[&str],
-        ) -> (Arc<Plugin>, Host) {
+        ) -> (Arc<Plugin>, Ctx) {
             let plugin = self.bus.add_plugin(name, name).unwrap();
-            let host = unsafe {
+            let ctx = unsafe {
                 // Whatever is in its section, as it has not described its settings.
                 let any = Setting {
                     key: "*".into(),
@@ -1084,14 +1084,14 @@ pub mod test {
                 let mut spec = crate::loader::builtin_spec(|reg| reg.on_init(|_| Ok(())));
                 spec.provides = provides.iter().map(|s| s.to_string()).collect();
                 spec.uses = imports.iter().map(|s| s.to_string()).collect();
-                Host::from_raw(make_host(
+                Ctx::from_raw(make_ctx(
                     &plugin,
                     self.context,
                     Arc::new(Live::new(values)),
                     &spec,
                 ))
             };
-            (plugin, host)
+            (plugin, ctx)
         }
     }
 }
@@ -1105,17 +1105,17 @@ mod tests {
     #[test]
     fn plugins_offer_services_to_each_other() {
         let t = TestBus::new("", "");
-        let (phone, phone_host) = t.plugin_with("phone", &["remote"], &[]);
-        let (user, user_host) = t.plugin_with("user", &[], &["remote"]);
+        let (phone, phone_ctx) = t.plugin_with("phone", &["remote"], &[]);
+        let (user, user_ctx) = t.plugin_with("user", &[], &["remote"]);
         let log = Arc::new(Mutex::new(Vec::new()));
 
-        let export = phone_host.provide("remote").unwrap();
+        let export = phone_ctx.provide("remote").unwrap();
         let seen = log.clone();
         export.input("vibrate", move |data| seen.lock().unwrap().push(data.to_vec())).unwrap();
         let connected = export.event("connected").unwrap();
         let mode = export.state("mode").unwrap();
 
-        let remote = user_host.service("remote").unwrap();
+        let remote = user_ctx.service("remote").unwrap();
         let seen = log.clone();
         remote.subscribe("connected", move |data| seen.lock().unwrap().push(data.to_vec())).unwrap();
         remote.send("vibrate", &[1]).unwrap();
@@ -1132,45 +1132,45 @@ mod tests {
 
         let mut sourced = Vec::new();
         mode.for_each_source(|src, r, data| sourced.push((src, r, data.to_vec())));
-        assert_eq!(sourced, [(user_host.id(), rev, vec![7])]);
+        assert_eq!(sourced, [(user_ctx.id(), rev, vec![7])]);
 
-        let (mid, mid_host) = t.plugin_with("mid", &["view"], &["remote"]);
-        let mid_export = mid_host.provide("view").unwrap();
-        let target = mid_host.service("remote").unwrap().state("mode").unwrap();
+        let (mid, mid_ctx) = t.plugin_with("mid", &["view"], &["remote"]);
+        let mid_export = mid_ctx.provide("view").unwrap();
+        let target = mid_ctx.service("remote").unwrap().state("mode").unwrap();
         mid_export
             .map_state("doubled", target, |d| Some(vec![d.first().copied().unwrap_or(0) * 2]))
             .unwrap();
-        let (top, top_host) = t.plugin_with("top", &[], &["view"]);
+        let (top, top_ctx) = t.plugin_with("top", &[], &["view"]);
         let _ = (mid, top);
-        let doubled = top_host.service("view").unwrap().state("doubled").unwrap();
+        let doubled = top_ctx.service("view").unwrap().state("doubled").unwrap();
         let rev2 = doubled.set(&[11]);
         let mut sourced = Vec::new();
         mode.for_each_source(|src, r, data| sourced.push((src, r, data.to_vec())));
-        assert_eq!(sourced, [(top_host.id(), rev2, vec![22]), (user_host.id(), rev, vec![7])]);
+        assert_eq!(sourced, [(top_ctx.id(), rev2, vec![22]), (user_ctx.id(), rev, vec![7])]);
         doubled.release();
         let mut sourced = Vec::new();
         mode.for_each_source(|src, r, data| sourced.push((src, r, data.to_vec())));
-        assert_eq!(sourced, [(user_host.id(), rev, vec![7])]);
+        assert_eq!(sourced, [(user_ctx.id(), rev, vec![7])]);
 
         assert!(remote.send("connected", &[]).is_err());
         assert!(remote.subscribe("vibrate", |_| {}).is_err());
         assert!(remote.state("nope").is_err());
-        assert!(phone_host.service("nothing").is_err());
+        assert!(phone_ctx.service("nothing").is_err());
     }
 
     #[test]
     fn services_hooks_and_open_events_work_across_c_abi() {
         let t = TestBus::new("", "");
-        let (owner, owner_host) = t.plugin_with("shell", &["demo"], &[]);
-        let (p1, p1_host) = t.plugin_with("p1", &["demo"], &["demo"]);
-        let (p2, p2_host) = t.plugin_with("p2", &[], &["demo"]);
+        let (owner, owner_ctx) = t.plugin_with("shell", &["demo"], &[]);
+        let (p1, p1_ctx) = t.plugin_with("p1", &["demo"], &["demo"]);
+        let (p2, p2_ctx) = t.plugin_with("p2", &[], &["demo"]);
 
-        let svc = owner_host.provide("demo").unwrap();
+        let svc = owner_ctx.provide("demo").unwrap();
         // Undeclared token 2 fails, and duplicate provide by p1 fails.
-        assert!(owner_host.provide("other").is_err());
-        assert!(p1_host.provide("demo").is_err());
-        assert!(owner_host.service("demo").is_err());
-        assert_eq!(p1_host.service_provider("demo").as_deref(), Some("shell"));
+        assert!(owner_ctx.provide("other").is_err());
+        assert!(p1_ctx.provide("demo").is_err());
+        assert!(owner_ctx.service("demo").is_err());
+        assert_eq!(p1_ctx.service_provider("demo").as_deref(), Some("shell"));
 
         let work = svc.hook("work").unwrap();
         assert!(work.is_empty());
@@ -1184,10 +1184,10 @@ mod tests {
         })
         .unwrap();
 
-        let p1_svc = p1_host.service("demo").unwrap();
+        let p1_svc = p1_ctx.service("demo").unwrap();
         p1_svc.event("broadcast").unwrap().publish(b"from-p1");
         owner.flush();
-        assert_eq!(*seen.lock().unwrap(), vec![(p1_host.id(), b"from-p1".to_vec())]);
+        assert_eq!(*seen.lock().unwrap(), vec![(p1_ctx.id(), b"from-p1".to_vec())]);
 
         // Single-chain hook across C ABI (p2 -> p1 -> default) with call_provider.
         work.attach(|h| {
@@ -1204,7 +1204,7 @@ mod tests {
                 SdkFlow::Continue
             })
             .unwrap();
-        p2_host.service("demo")
+        p2_ctx.service("demo")
             .unwrap()
             .on_hook("work", |h| {
                 let out: Vec<u8> = h.data().iter().map(|b| b * 2).collect();
@@ -1216,11 +1216,11 @@ mod tests {
         // p2 runs first (*2: [2,4,6]) -> p1 (+1: [3,5,7]) -> default (+10 & Stop: [13,15,17])
         assert_eq!(
             work.run(&[1, 2, 3]),
-            (SdkOutcome { stopped_by: Some(owner_host.id()), modified: true }, vec![13, 15, 17])
+            (SdkOutcome { stopped_by: Some(owner_ctx.id()), modified: true }, vec![13, 15, 17])
         );
         assert_eq!(
-            work.call_provider(owner_host.id(), &[9, 9]),
-            (SdkOutcome { stopped_by: Some(owner_host.id()), modified: true }, vec![19, 19])
+            work.call_provider(owner_ctx.id(), &[9, 9]),
+            (SdkOutcome { stopped_by: Some(owner_ctx.id()), modified: true }, vec![19, 19])
         );
         let _ = (p1, p2);
     }
@@ -1228,13 +1228,13 @@ mod tests {
     #[test]
     fn requests_go_through_the_c_interface() {
         let t = TestBus::new("", "");
-        let (_, proto_host) = t.plugin_with("proto", &["protocol.x"], &[]);
-        let proto_svc = proto_host.provide("protocol.x").unwrap();
+        let (_, proto_ctx) = t.plugin_with("proto", &["protocol.x"], &[]);
+        let proto_svc = proto_ctx.provide("protocol.x").unwrap();
         let ch = proto_svc.command_channel("commands").unwrap();
         ch.set_command_names(&[(1, "echo"), (2, "base")]);
 
-        let (_, base_host) = t.plugin_with("base", &[], &["protocol.x"]);
-        srs_plugin::Protocol::new(base_host.service("protocol.x").unwrap())
+        let (_, base_ctx) = t.plugin_with("base", &[], &["protocol.x"]);
+        srs_plugin::Protocol::new(base_ctx.service("protocol.x").unwrap())
             .unwrap()
             .on_command(|cmd| match cmd.opcode {
                 1 => {
@@ -1249,8 +1249,8 @@ mod tests {
             })
             .unwrap();
 
-        let (_, host) = t.plugin_with("a", &[], &["protocol.x"]);
-        let x = srs_plugin::Protocol::new(host.service("protocol.x").unwrap())
+        let (_, ctx) = t.plugin_with("a", &[], &["protocol.x"]);
+        let x = srs_plugin::Protocol::new(ctx.service("protocol.x").unwrap())
             .unwrap();
         x.on_command(|cmd| match cmd.opcode {
             1 if cmd.data.is_empty() => srs_plugin::Flow::Continue,
@@ -1305,10 +1305,10 @@ mod tests {
     fn plugins_read_their_own_section() {
         let config = "[plugin.a]\nport = 'COM3'\nled = 1\n[plugin.a.sub]\nn = 5\n[plugin.b]\nx = 1";
         let t = TestBus::new("SDEZ", config);
-        let (_, host) = t.plugin_with("a", &[], &[]);
-        let settings = host.settings();
-        assert_eq!((host.name(), host.game_id()), ("a", "SDEZ"));
-        assert_eq!(host.version(), SRS_VERSION);
+        let (_, ctx) = t.plugin_with("a", &[], &[]);
+        let settings = ctx.settings();
+        assert_eq!((ctx.name(), ctx.game_id()), ("a", "SDEZ"));
+        assert_eq!(ctx.version(), SRS_VERSION);
         assert_eq!(settings.get("port"), Some("COM3".to_string()));
         assert_eq!(settings.get::<String>("name"), None);
         assert_eq!((settings.get::<bool>("led"), settings.get("led")), (None, Some(1u8)));

@@ -1,7 +1,7 @@
 //! Write srs plugins in Rust. A plugin is a `cdylib`:
 //!
 //! ```no_run
-//! use srs_plugin::{builtin::Nfc, config, export, Flow, Host, Plugin, Protocol, Result};
+//! use srs_plugin::{builtin::Nfc, config, export, Flow, Ctx, Plugin, Protocol, Result};
 //!
 //! config! {
 //!     /// What is in [plugin.example] of srs.toml
@@ -19,9 +19,9 @@
 //!     type Config = Settings;
 //!     type Uses = Nfc;
 //!
-//!     fn start(host: &Host, config: Settings, nfc: Nfc) -> Result<Self> {
+//!     fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
 //!         nfc.on_led_changed(|r, g, b| println!("{r} {g} {b}"))?;
-//!         host.spawn("reader", move |stop| {
+//!         ctx.spawn("reader", move |stop| {
 //!             println!("waiting for cards on {}", config.port);
 //!             while stop.sleep(std::time::Duration::from_millis(50)) {
 //!                 nfc.set_card(None);
@@ -42,8 +42,8 @@
 //! ```
 //!
 //! What a plugin registers is undone when it stops, so it can be stopped and started at any time.
-//! Threads have to be started with [`Host::spawn`] for that; everything else goes into the `Drop`
-//! of the plugin, or into [`Host::on_stop`].
+//! Threads have to be started with [`Ctx::spawn`] for that; everything else goes into the `Drop`
+//! of the plugin, or into [`Ctx::on_stop`].
 //!
 //! The game waits for `start` and for command handlers, so keep them short. Subscribers and
 //! inputs run on a thread of the plugin's own.
@@ -89,7 +89,7 @@ fn c_str(text: &str) -> CString {
     CString::new(text.replace('\0', "")).unwrap_or_default()
 }
 
-/// Something the host gave us.
+/// Something srs gave us.
 #[derive(Clone, Copy)]
 struct H(*mut Handle);
 unsafe impl Send for H {}
@@ -130,23 +130,23 @@ struct Callback<F> {
 /// Registered callbacks live until the plugin has stopped.
 fn leak<F>(owner: H, f: F) -> *mut c_void {
     let callback = Callback { f, owner, panicked: AtomicBool::new(false) };
-    let ctx = Box::into_raw(Box::new(callback));
-    unsafe extern "C" fn free<F>(ctx: *mut c_void) -> HResult {
-        let callback = Box::from_raw(ctx as *mut Callback<F>);
+    let user_data = Box::into_raw(Box::new(callback));
+    unsafe extern "C" fn free<F>(user_data: *mut c_void) -> HResult {
+        let callback = Box::from_raw(user_data as *mut Callback<F>);
         // Whatever it has captured may panic on drop.
         match catch_unwind(AssertUnwindSafe(|| drop(callback))) {
             Ok(()) => abi::S_OK,
             Err(_) => abi::E_FAIL,
         }
     }
-    unsafe { (owner.api().on_stop)(owner.0, Some(free::<F>), ctx.cast()) };
-    ctx.cast()
+    unsafe { (owner.api().on_stop)(owner.0, Some(free::<F>), user_data.cast()) };
+    user_data.cast()
 }
 
 /// Runs a callback made by [`leak`]. A panic must not get into srs, as it would end srs and the
 /// game. It is logged (once per callback) and `fallback` returned instead.
-unsafe fn guard<F, R>(ctx: *mut c_void, fallback: R, run: impl FnOnce(&F) -> R) -> R {
-    let callback = &*(ctx as *const Callback<F>);
+unsafe fn guard<F, R>(user_data: *mut c_void, fallback: R, run: impl FnOnce(&F) -> R) -> R {
+    let callback = &*(user_data as *const Callback<F>);
     match catch_unwind(AssertUnwindSafe(|| run(&callback.f))) {
         Ok(result) => result,
         Err(panic) => {
@@ -187,34 +187,34 @@ impl<F> Visitor<F> {
     }
 }
 
-unsafe extern "C" fn call_data<F: Fn(&[u8])>(ctx: *mut c_void, data: *const u8, len: usize) {
-    guard(ctx, (), |f: &F| f(slice(data, len)))
+unsafe extern "C" fn call_data<F: Fn(&[u8])>(user_data: *mut c_void, data: *const u8, len: usize) {
+    guard(user_data, (), |f: &F| f(slice(data, len)))
 }
 
 unsafe extern "C" fn call_sourced_data<F: Fn(u32, &[u8])>(
-    ctx: *mut c_void,
+    user_data: *mut c_void,
     sender: u32,
     data: *const u8,
     len: usize,
 ) {
-    guard(ctx, (), |f: &F| f(sender, slice(data, len)))
+    guard(user_data, (), |f: &F| f(sender, slice(data, len)))
 }
 
-unsafe extern "C" fn write_to_vec(ctx: *mut c_void, data: *const u8, len: usize) {
-    let out = &mut *(ctx as *mut Vec<u8>);
+unsafe extern "C" fn write_to_vec(user_data: *mut c_void, data: *const u8, len: usize) {
+    let out = &mut *(user_data as *mut Vec<u8>);
     out.clear();
     out.extend_from_slice(slice(data, len));
 }
 
 /// The plugin's view of srs.
 #[derive(Clone, Copy)]
-pub struct Host(H);
+pub struct Ctx(H);
 
-impl Host {
+impl Ctx {
     /// # Safety
-    /// `host` must be what the `init` callback was called with.
-    pub unsafe fn from_raw(host: *mut Handle) -> Self {
-        Self(H(host))
+    /// `ctx` must be what the `init` callback was called with.
+    pub unsafe fn from_raw(ctx: *mut Handle) -> Self {
+        Self(H(ctx))
     }
 
     pub fn log(&self, message: impl Display) {
@@ -232,8 +232,8 @@ impl Host {
 
     fn on_stop_checked<F: FnOnce() -> bool + Send + 'static>(&self, f: F) {
         struct Cleanup<F>(F, H);
-        unsafe extern "C" fn run<F: FnOnce() -> bool>(ctx: *mut c_void) -> HResult {
-            let Cleanup(f, owner) = *Box::from_raw(ctx as *mut Cleanup<F>);
+        unsafe extern "C" fn run<F: FnOnce() -> bool>(user_data: *mut c_void) -> HResult {
+            let Cleanup(f, owner) = *Box::from_raw(user_data as *mut Cleanup<F>);
             match catch_unwind(AssertUnwindSafe(f)) {
                 Ok(true) => abi::S_OK,
                 Ok(false) => abi::E_FAIL,
@@ -243,11 +243,11 @@ impl Host {
                 }
             }
         }
-        let ctx = Box::into_raw(Box::new(Cleanup(f, self.0)));
-        let added = unsafe { (self.0.api().on_stop)(self.0 .0, Some(run::<F>), ctx.cast()) };
+        let user_data = Box::into_raw(Box::new(Cleanup(f, self.0)));
+        let added = unsafe { (self.0.api().on_stop)(self.0 .0, Some(run::<F>), user_data.cast()) };
         if added < 0 {
             // Too late, so there is nothing to wait for.
-            unsafe { run::<F>(ctx.cast()) };
+            unsafe { run::<F>(user_data.cast()) };
         }
     }
 
@@ -255,39 +255,39 @@ impl Host {
     /// of them goes away, everything `f` has registered is undone, and it runs again once they are
     /// back.
     ///
-    /// `f` gets a [`Host`] and services of its own. Use these rather than those from outside, or what
+    /// `f` gets a [`Ctx`] and services of its own. Use these rather than those from outside, or what
     /// you register stays.
     ///
     /// ```ignore
-    /// host.when(|_, nfc: Nfc| nfc.on_led_changed(show))?;
-    /// host.when(|host, (mai2, io4): (Mai2, Io4)| watch(host, mai2, io4))?;
+    /// ctx.when(|_, nfc: Nfc| nfc.on_led_changed(show))?;
+    /// ctx.when(|ctx, (mai2, io4): (Mai2, Io4)| watch(ctx, mai2, io4))?;
     /// ```
     pub fn when<U: Uses>(
         &self,
-        f: impl Fn(Host, U) -> Result<()> + Send + Sync + 'static,
+        f: impl Fn(Ctx, U) -> Result<()> + Send + Sync + 'static,
     ) -> Result<()> {
-        self.when_names(&U::names(), move |host| f(host, U::get(&host)?))
+        self.when_names(&U::names(), move |ctx| f(ctx, U::get(ctx)?))
     }
 
     /// Same as [`Self::when`], for a service without a type of its own.
     pub fn when_service(
         &self,
         name: &str,
-        f: impl Fn(Host, Interface) -> Result<()> + Send + Sync + 'static,
+        f: impl Fn(Ctx, Interface) -> Result<()> + Send + Sync + 'static,
     ) -> Result<()> {
         let service = name.to_string();
-        self.when_names(&[name], move |host| f(host, host.service(&service)?))
+        self.when_names(&[name], move |ctx| f(ctx, ctx.service(&service)?))
     }
 
     fn when_names<F>(&self, names: &[&str], f: F) -> Result<()>
     where
-        F: Fn(Host) -> Result<()> + Send + Sync + 'static,
+        F: Fn(Ctx) -> Result<()> + Send + Sync + 'static,
     {
-        unsafe extern "C" fn start<F: Fn(Host) -> Result<()>>(
-            ctx: *mut c_void,
-            host: *mut Handle,
+        unsafe extern "C" fn start<F: Fn(Ctx) -> Result<()>>(
+            user_data: *mut c_void,
+            ctx: *mut Handle,
         ) -> HResult {
-            run_init(host, &(*(ctx as *const Callback<F>)).f)
+            run_init(ctx, &(*(user_data as *const Callback<F>)).f)
         }
         let names: Vec<CString> = names.iter().map(|name| c_str(name)).collect();
         let names: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
@@ -305,20 +305,20 @@ impl Host {
     /// `std::thread::spawn`.
     ///
     /// ```ignore
-    /// host.spawn("poll", move |stop| {
+    /// ctx.spawn("poll", move |stop| {
     ///     while stop.sleep(Duration::from_millis(2)) {
     ///         button.set(read());
     ///     }
     /// })?;
     /// ```
     pub fn spawn(&self, name: &str, f: impl FnOnce(Stop) + Send + 'static) -> Result<()> {
-        let (host, name) = (*self, name.to_string());
+        let (ctx, name) = (*self, name.to_string());
         let stop = Stop(Arc::default());
         let signal = stop.clone();
         let label = format!("{}-{name}", self.name());
         let thread = std::thread::Builder::new().name(label).spawn(move || {
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| f(stop))) {
-                host.log(format!("a thread panicked: {}", panic_message(&*panic)));
+                ctx.log(format!("a thread panicked: {}", panic_message(&*panic)));
             }
         })?;
         self.on_stop_checked(move || {
@@ -326,7 +326,7 @@ impl Host {
             let deadline = Instant::now() + THREAD_TIMEOUT;
             while !thread.is_finished() {
                 if Instant::now() > deadline {
-                    host.log(format!("thread '{name}' does not stop"));
+                    ctx.log(format!("thread '{name}' does not stop"));
                     return false;
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -381,7 +381,7 @@ impl Host {
 
     /// What is in the plugin's section of the config. [`Plugin::start`] gets it as a struct.
     pub fn settings(&self) -> Settings {
-        Settings::of(self)
+        Settings::of(*self)
     }
 
     /// Runs `f` when the settings have changed. Without this, the plugin starts again.
@@ -389,12 +389,12 @@ impl Host {
         &self,
         f: impl Fn() -> Result<Update> + Send + Sync + 'static,
     ) -> Result<()> {
-        unsafe extern "C" fn call<F: Fn() -> Result<Update>>(ctx: *mut c_void) -> HResult {
-            match guard(ctx, Ok(Update::Restart), |f: &F| f()) {
+        unsafe extern "C" fn call<F: Fn() -> Result<Update>>(user_data: *mut c_void) -> HResult {
+            match guard(user_data, Ok(Update::Restart), |f: &F| f()) {
                 Ok(Update::Applied) => abi::S_OK,
                 Ok(Update::Restart) => abi::S_FALSE,
                 Err(Error(why)) => {
-                    (*(ctx as *const Callback<F>)).owner.log(format!("new settings: {why}"));
+                    (*(user_data as *const Callback<F>)).owner.log(format!("new settings: {why}"));
                     abi::S_FALSE
                 }
             }
@@ -411,10 +411,10 @@ impl Host {
 
     /// Returns the name of the plugin providing global service `name`, if any.
     pub fn service_provider(&self, name: &str) -> Option<String> {
-        let H(host) = self.0;
+        let H(ctx) = self.0;
         let c_name = c_str(&name);
         let get = |out: *mut c_char, cap| unsafe {
-            (self.0.api().service_provider)(host, c_name.as_ptr(), out, cap)
+            (self.0.api().service_provider)(ctx, c_name.as_ptr(), out, cap)
         };
         let len = get(std::ptr::null_mut(), 0);
         if len == 0 {
@@ -460,12 +460,12 @@ impl Host {
         F: Fn(&File, &mut Registrar<'_>) -> bool + Send + Sync + 'static,
     {
         unsafe extern "C" fn call<F: Fn(&File, &mut Registrar<'_>) -> bool>(
-            ctx: *mut c_void,
+            user_data: *mut c_void,
             file: *const CFile,
             reg: *mut CRegistrar,
         ) -> HResult {
             let mut registrar = Registrar(&mut *reg);
-            match guard(ctx, false, |f: &F| f(&File(&*file), &mut registrar)) {
+            match guard(user_data, false, |f: &F| f(&File(&*file), &mut registrar)) {
                 true => abi::S_OK,
                 false => abi::S_FALSE,
             }
@@ -480,7 +480,7 @@ impl Host {
 /// How long a thread may take to notice that it has to stop.
 const THREAD_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Tells a thread of [`Host::spawn`] when to return.
+/// Tells a thread of [`Ctx::spawn`] when to return.
 #[derive(Clone)]
 pub struct Stop(Arc<(Mutex<bool>, Condvar)>);
 
@@ -501,34 +501,34 @@ impl Stop {
     }
 }
 
-type Init = Box<dyn Fn(Host) -> Result<()> + Send + Sync>;
+type Init = Box<dyn Fn(Ctx) -> Result<()> + Send + Sync>;
 
 /// Describes a plugin to srs. [`Plugin`] does this for you; you need this for loaders, see
-/// [`Host::add_loader`].
+/// [`Ctx::add_loader`].
 pub struct Registrar<'a>(&'a mut CRegistrar);
 
 impl Registrar<'_> {
     /// # Safety
-    /// `raw` must point to a valid host-owned [`CRegistrar`] for the duration of `'a`.
+    /// `raw` must point to a valid [`CRegistrar`] for the duration of `'a`.
     pub unsafe fn from_raw<'a>(raw: &'a mut CRegistrar) -> Registrar<'a> {
         Registrar(raw)
     }
 
     pub fn name(&mut self, name: impl AsRef<str>) -> &mut Self {
         let s = c_str(name.as_ref());
-        unsafe { (self.0.set_name)(self.0.ctx, s.as_ptr()) };
+        unsafe { (self.0.set_name)(self.0.opaque, s.as_ptr()) };
         self
     }
 
     pub fn version(&mut self, version: impl AsRef<str>) -> &mut Self {
         let s = c_str(version.as_ref());
-        unsafe { (self.0.set_version)(self.0.ctx, s.as_ptr()) };
+        unsafe { (self.0.set_version)(self.0.opaque, s.as_ptr()) };
         self
     }
 
     pub fn game(&mut self, game_id: impl AsRef<str>) -> &mut Self {
         let s = c_str(game_id.as_ref());
-        unsafe { (self.0.add_game)(self.0.ctx, s.as_ptr()) };
+        unsafe { (self.0.add_game)(self.0.opaque, s.as_ptr()) };
         self
     }
 
@@ -541,22 +541,22 @@ impl Registrar<'_> {
 
     pub fn min_srs(&mut self, min_srs: impl AsRef<str>) -> &mut Self {
         let s = c_str(min_srs.as_ref());
-        unsafe { (self.0.set_min_srs)(self.0.ctx, s.as_ptr()) };
+        unsafe { (self.0.set_min_srs)(self.0.opaque, s.as_ptr()) };
         self
     }
 
 
-    /// Declares a service this plugin provides, see [`Host::provide`].
+    /// Declares a service this plugin provides, see [`Ctx::provide`].
     pub fn provides(&mut self, service: impl AsRef<str>) -> &mut Self {
         let s = c_str(service.as_ref());
-        unsafe { (self.0.provide_service)(self.0.ctx, s.as_ptr()) };
+        unsafe { (self.0.provide_service)(self.0.opaque, s.as_ptr()) };
         self
     }
 
-    /// Declares a service it needs, see [`Host::service`].
+    /// Declares a service it needs, see [`Ctx::service`].
     pub fn uses(&mut self, service: impl AsRef<str>) -> &mut Self {
         let s = c_str(service.as_ref());
-        unsafe { (self.0.use_service)(self.0.ctx, s.as_ptr()) };
+        unsafe { (self.0.use_service)(self.0.opaque, s.as_ptr()) };
         self
     }
 
@@ -575,14 +575,14 @@ impl Registrar<'_> {
             min: setting.range.0,
             max: setting.range.1,
         };
-        unsafe { (self.0.add_setting)(self.0.ctx, &c_setting) };
+        unsafe { (self.0.add_setting)(self.0.opaque, &c_setting) };
         self
     }
 
     /// Declares that the plugin cannot be stopped before srs ends, because it cannot start over,
-    /// e.g. as it has global state. Such a plugin cannot use services except in [`Host::when`].
+    /// e.g. as it has global state. Such a plugin cannot use services except in [`Ctx::when`].
     pub fn resident(&mut self) -> &mut Self {
-        unsafe { (self.0.set_resident)(self.0.ctx) };
+        unsafe { (self.0.set_resident)(self.0.opaque) };
         self
     }
 
@@ -590,13 +590,13 @@ impl Registrar<'_> {
     /// again if the plugin is started again after it was stopped.
     pub fn on_init<F>(&mut self, init: F)
     where
-        F: Fn(Host) -> Result<()> + Send + Sync + 'static,
+        F: Fn(Ctx) -> Result<()> + Send + Sync + 'static,
     {
-        unsafe extern "C" fn start(ctx: *mut c_void, host: *mut Handle) -> HResult {
-            run_init(host, &*(ctx as *const Init))
+        unsafe extern "C" fn start(user_data: *mut c_void, ctx: *mut Handle) -> HResult {
+            run_init(ctx, &*(user_data as *const Init))
         }
         let boxed: Init = Box::new(init);
-        unsafe { (self.0.set_init)(self.0.ctx, Some(start), Box::into_raw(Box::new(boxed)).cast()) };
+        unsafe { (self.0.set_init)(self.0.opaque, Some(start), Box::into_raw(Box::new(boxed)).cast()) };
     }
 }
 
@@ -659,11 +659,11 @@ macro_rules! service {
     )+};
 }
 
-/// One or more services, as [`Plugin::Uses`] and [`Host::when`] take them.
+/// One or more services, as [`Plugin::Uses`] and [`Ctx::when`] take them.
 pub trait Uses: Sized {
     fn names() -> Vec<&'static str>;
     #[doc(hidden)]
-    fn get(host: &Host) -> Result<Self>;
+    fn get(ctx: Ctx) -> Result<Self>;
 }
 
 /// No services
@@ -671,7 +671,7 @@ impl Uses for () {
     fn names() -> Vec<&'static str> {
         Vec::new()
     }
-    fn get(_: &Host) -> Result<()> {
+    fn get(_: Ctx) -> Result<()> {
         Ok(())
     }
 }
@@ -680,8 +680,8 @@ impl<T: Import> Uses for T {
     fn names() -> Vec<&'static str> {
         vec![T::INTERFACE]
     }
-    fn get(host: &Host) -> Result<Self> {
-        host.service_as()
+    fn get(ctx: Ctx) -> Result<Self> {
+        ctx.service_as()
     }
 }
 
@@ -691,8 +691,8 @@ macro_rules! uses_tuple {
             fn names() -> Vec<&'static str> {
                 vec![$($t::INTERFACE),+]
             }
-            fn get(host: &Host) -> Result<Self> {
-                Ok(($(host.service_as::<$t>()?,)+))
+            fn get(ctx: Ctx) -> Result<Self> {
+                Ok(($(ctx.service_as::<$t>()?,)+))
             }
         }
     };
@@ -803,14 +803,14 @@ impl Export {
         F: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
     {
         unsafe extern "C" fn call<F: Fn(&[u8]) -> Option<Vec<u8>>>(
-            ctx: *mut c_void,
+            user_data: *mut c_void,
             data: *const u8,
             len: usize,
             out: *mut u8,
             out_cap: usize,
             out_len: *mut usize,
         ) -> i32 {
-            match guard(ctx, None, |f: &F| f(slice(data, len))) {
+            match guard(user_data, None, |f: &F| f(slice(data, len))) {
                 Some(mapped) => {
                     let n = mapped.len().min(out_cap);
                     std::ptr::copy_nonoverlapping(mapped.as_ptr(), out, n);
@@ -882,37 +882,37 @@ impl State {
 
     /// What all plugins have set, the one loaded last first.
     pub fn for_each(&self, f: impl FnMut(&[u8])) {
-        unsafe extern "C" fn call<F: FnMut(&[u8])>(ctx: *mut c_void, data: *const u8, len: usize) {
-            (*(ctx as *mut Visitor<F>)).visit(|f| f(slice(data, len)))
+        unsafe extern "C" fn call<F: FnMut(&[u8])>(user_data: *mut c_void, data: *const u8, len: usize) {
+            (*(user_data as *mut Visitor<F>)).visit(|f| f(slice(data, len)))
         }
         fn thunk<F: FnMut(&[u8])>(_: &Visitor<F>) -> abi::DataFn {
             call::<F>
         }
         let mut visitor = Visitor::new(f);
         let cb = thunk(&visitor);
-        let ctx = &mut visitor as *mut _ as *mut c_void;
-        unsafe { (self.0.api().state_for_each)(self.0 .0, Some(cb), ctx) }
+        let user_data = &mut visitor as *mut _ as *mut c_void;
+        unsafe { (self.0.api().state_for_each)(self.0 .0, Some(cb), user_data) }
         visitor.finish();
     }
 
     /// What all plugins have set, with `(plugin_id, rev, data)`, the one loaded last first.
     pub fn for_each_source(&self, f: impl FnMut(u32, u64, &[u8])) {
         unsafe extern "C" fn call<F: FnMut(u32, u64, &[u8])>(
-            ctx: *mut c_void,
+            user_data: *mut c_void,
             source: u32,
             rev: u64,
             data: *const u8,
             len: usize,
         ) {
-            (*(ctx as *mut Visitor<F>)).visit(|f| f(source, rev, slice(data, len)))
+            (*(user_data as *mut Visitor<F>)).visit(|f| f(source, rev, slice(data, len)))
         }
         fn thunk<F: FnMut(u32, u64, &[u8])>(_: &Visitor<F>) -> abi::SourceDataFn {
             call::<F>
         }
         let mut visitor = Visitor::new(f);
         let cb = thunk(&visitor);
-        let ctx = &mut visitor as *mut _ as *mut c_void;
-        unsafe { (self.0.api().state_for_each_source)(self.0 .0, Some(cb), ctx) }
+        let user_data = &mut visitor as *mut _ as *mut c_void;
+        unsafe { (self.0.api().state_for_each_source)(self.0 .0, Some(cb), user_data) }
         visitor.finish();
     }
 }
@@ -957,7 +957,7 @@ pub enum Flow {
 pub struct HookCtx<'a> {
     input: &'a [u8],
     write_out: abi::WriteBytesFn,
-    write_ctx: *mut c_void,
+    write_data: *mut c_void,
 }
 
 impl<'a> HookCtx<'a> {
@@ -968,7 +968,7 @@ impl<'a> HookCtx<'a> {
 
     /// Replaces the payload bytes flowing out of this handler.
     pub fn set(&mut self, bytes: &[u8]) {
-        unsafe { (self.write_out)(self.write_ctx, bytes.as_ptr(), bytes.len()) };
+        unsafe { (self.write_out)(self.write_data, bytes.as_ptr(), bytes.len()) };
     }
 }
 
@@ -986,8 +986,8 @@ struct FixedSink<'a> {
     len: &'a mut usize,
 }
 
-unsafe extern "C" fn write_to_fixed(ctx: *mut c_void, data: *const u8, len: usize) {
-    let sink = &mut *(ctx as *mut FixedSink<'_>);
+unsafe extern "C" fn write_to_fixed(user_data: *mut c_void, data: *const u8, len: usize) {
+    let sink = &mut *(user_data as *mut FixedSink<'_>);
     let n = len.min(sink.buf.len());
     std::ptr::copy_nonoverlapping(data, sink.buf.as_mut_ptr(), n);
     *sink.len = n;
@@ -1004,18 +1004,18 @@ impl Hook {
         F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
     {
         unsafe extern "C" fn call<F: Fn(&mut HookCtx<'_>) -> Flow>(
-            ctx: *mut c_void,
+            user_data: *mut c_void,
             input: *const u8,
             input_len: usize,
             write_out: abi::WriteBytesFn,
-            write_ctx: *mut c_void,
+            write_data: *mut c_void,
         ) -> i32 {
             let mut hctx = HookCtx {
                 input: slice(input, input_len),
                 write_out,
-                write_ctx,
+                write_data,
             };
-            guard(ctx, Flow::Continue, |f: &F| f(&mut hctx)) as i32
+            guard(user_data, Flow::Continue, |f: &F| f(&mut hctx)) as i32
         }
         let attach = self.0.api().hook_attach;
         match unsafe { attach(self.0 .0, Some(call::<F>), leak(self.0, f)) } {
@@ -1221,7 +1221,7 @@ impl Devices {
     }
 }
 
-/// Raw OS transport description passed to [`Host::register_transport`].
+/// Raw OS transport description passed to [`Ctx::register_transport`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport {
     Virtual,
@@ -1261,7 +1261,7 @@ impl CommandChannel {
         F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
     {
         unsafe extern "C" fn call<F: Fn(&mut Request<'_>) -> Flow>(
-            ctx: *mut c_void,
+            user_data: *mut c_void,
             cmd: *mut CCommand,
         ) -> i32 {
             let raw = &mut *cmd;
@@ -1271,7 +1271,7 @@ impl CommandChannel {
                 data: slice(raw.data, raw.len),
                 raw,
             };
-            guard(ctx, Flow::Continue, |f: &F| f(&mut request)) as i32
+            guard(user_data, Flow::Continue, |f: &F| f(&mut request)) as i32
         }
         let channel_hook = self.0.api().channel_hook;
         match unsafe { channel_hook(self.0 .0, which, Some(call::<F>), leak(self.0, f)) } {
@@ -1413,18 +1413,18 @@ pub struct Device(H);
 impl Device {
     /// Takes over the whole device. Of several plugins, the one loaded last gets it.
     pub fn claim<R: RawDevice>(&self, raw: R) -> Result<()> {
-        unsafe extern "C" fn open<R: RawDevice>(ctx: *mut c_void) -> HResult {
-            guard(ctx, abi::E_FAIL, |raw: &R| raw.on_open())
+        unsafe extern "C" fn open<R: RawDevice>(user_data: *mut c_void) -> HResult {
+            guard(user_data, abi::E_FAIL, |raw: &R| raw.on_open())
         }
-        unsafe extern "C" fn close<R: RawDevice>(ctx: *mut c_void) {
-            guard(ctx, (), |raw: &R| raw.on_close())
+        unsafe extern "C" fn close<R: RawDevice>(user_data: *mut c_void) {
+            guard(user_data, (), |raw: &R| raw.on_close())
         }
         unsafe extern "C" fn write<R: RawDevice>(
-            ctx: *mut c_void,
+            user_data: *mut c_void,
             data: *const u8,
             len: usize,
         ) -> HResult {
-            guard(ctx, abi::E_FAIL, |raw: &R| raw.on_write(slice(data, len)))
+            guard(user_data, abi::E_FAIL, |raw: &R| raw.on_write(slice(data, len)))
         }
         unsafe fn finish(
             result: std::result::Result<usize, HResult>,
@@ -1446,15 +1446,15 @@ impl Device {
             }
         }
         unsafe extern "C" fn read<R: RawDevice>(
-            ctx: *mut c_void,
+            user_data: *mut c_void,
             out: *mut u8,
             cap: usize,
             out_len: *mut usize,
         ) -> HResult {
-            finish(guard(ctx, Err(abi::E_FAIL), |raw: &R| raw.on_read(out_slice(out, cap))), out_len)
+            finish(guard(user_data, Err(abi::E_FAIL), |raw: &R| raw.on_read(out_slice(out, cap))), out_len)
         }
         unsafe extern "C" fn ioctl<R: RawDevice>(
-            ctx: *mut c_void,
+            user_data: *mut c_void,
             code: u32,
             data: *const u8,
             len: usize,
@@ -1462,7 +1462,7 @@ impl Device {
             cap: usize,
             out_len: *mut usize,
         ) -> HResult {
-            match guard(ctx, Some(Err(abi::E_FAIL)), |raw: &R| {
+            match guard(user_data, Some(Err(abi::E_FAIL)), |raw: &R| {
                 raw.on_ioctl(code, slice(data, len), out_slice(out, cap))
             }) {
                 Some(result) => finish(result, out_len),
@@ -1471,7 +1471,7 @@ impl Device {
         }
         let raw = CRawDevice {
             struct_size: std::mem::size_of::<CRawDevice>() as u32,
-            ctx: leak(self.0, raw),
+            user_data: leak(self.0, raw),
             on_open: Some(open::<R>),
             on_close: Some(close::<R>),
             on_write: Some(write::<R>),
@@ -1488,21 +1488,21 @@ impl Device {
 /// Runs a plugin's `init` and logs why it failed.
 ///
 /// # Safety
-/// `host` must be what the `init` callback was called with.
-pub unsafe fn run_init(host: *mut Handle, init: impl FnOnce(Host) -> Result<()>) -> HResult {
-    let host = Host::from_raw(host);
-    let result = catch_unwind(AssertUnwindSafe(|| init(host)))
+/// `ctx` must be what the `init` callback was called with.
+pub unsafe fn run_init(ctx: *mut Handle, init: impl FnOnce(Ctx) -> Result<()>) -> HResult {
+    let ctx = Ctx::from_raw(ctx);
+    let result = catch_unwind(AssertUnwindSafe(|| init(ctx)))
         .unwrap_or_else(|panic| err(format!("it panicked: {}", panic_message(&*panic))));
     match result {
         Ok(()) => abi::S_OK,
         Err(Error(why)) => {
-            host.log(format!("cannot start: {why}"));
+            ctx.log(format!("cannot start: {why}"));
             abi::E_FAIL
         }
     }
 }
 
-/// Runs a plugin's `register` callback against the host-provided [`CRegistrar`].
+/// Runs a plugin's `register` callback against the [`CRegistrar`].
 ///
 /// # Safety
 /// `reg` must be the valid pointer passed to `srs_plugin_register`.

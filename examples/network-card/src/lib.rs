@@ -10,7 +10,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{config, export, Event, Host, Plugin, Result, Stop};
+use srs_plugin::{config, export, Ctx, Event, Plugin, Result, Stop};
 
 config! {
     struct Settings {
@@ -95,14 +95,14 @@ impl Plugin for NetworkCard {
     type Config = Settings;
     type Uses = Nfc;
 
-    fn start(host: &Host, config: Settings, nfc: Nfc) -> Result<Self> {
-        let scanned = host.provide("network_card")?.event("scanned")?;
+    fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
+        let scanned = ctx.provide("network_card")?.event("scanned")?;
         let hold = Duration::from_millis(config.hold_ms);
         let listener = TcpListener::bind(&config.listen)?;
         // Waiting for a connection could not be interrupted when the plugin has to stop.
         listener.set_nonblocking(true)?;
-        host.log(format!("listening on {}", config.listen));
-        host.spawn("http", move |stop| {
+        ctx.log(format!("listening on {}", config.listen));
+        ctx.spawn("http", move |stop| {
             let server = Server { nfc, scanned, hold, stop: stop.clone() };
             while stop.sleep(Duration::from_millis(20)) {
                 while let Ok((stream, _)) = listener.accept() {

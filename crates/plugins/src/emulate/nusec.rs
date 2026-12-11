@@ -27,7 +27,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
 };
 
-use srs_plugin::{config, CommandChannel, Event, Export, Flow, Host, Request, Result};
+use srs_plugin::{config, CommandChannel, Ctx, Event, Export, Flow, Request, Result};
 
 use super::{handle_state, Emulator, IoctlChannelRaw};
 
@@ -59,7 +59,7 @@ const IOCTL_PUT_NEARFULL: u32 = ioctl(0x884, FILE_RW);
 const IOCTL_GET_NVRAM_GEOMETRY: u32 = ioctl(0x893, FILE_RW);
 
 struct Keychip {
-    host: Host,
+    ctx: Ctx,
     billing_ca: String,
     billing_pub: String,
     play_count: u32,
@@ -80,11 +80,11 @@ fn reply_u32(cmd: &mut Request, value: u32) {
 }
 
 /// Replies with as much of the file as the caller has room for.
-fn reply_file(host: Host, path: &str, cmd: &mut Request) {
+fn reply_file(ctx: Ctx, path: &str, cmd: &mut Request) {
     match std::fs::read(path) {
         Ok(bytes) => cmd.reply(&bytes),
         Err(e) => {
-            host.log(format!("cannot read billing file '{path}': {e}"));
+            ctx.log(format!("cannot read billing file '{path}': {e}"));
             cmd.set_status(ERROR_FILE_NOT_FOUND);
         }
     }
@@ -153,8 +153,8 @@ impl Keychip {
                 reply_u32(cmd, 10);
                 reply_u32(cmd, 4096);
             }
-            IOCTL_GET_BILLING_CA_CERT => reply_file(self.host, &self.billing_ca, cmd),
-            IOCTL_GET_BILLING_PUBKEY => reply_file(self.host, &self.billing_pub, cmd),
+            IOCTL_GET_BILLING_CA_CERT => reply_file(self.ctx, &self.billing_ca, cmd),
+            IOCTL_GET_BILLING_PUBKEY => reply_file(self.ctx, &self.billing_pub, cmd),
             IOCTL_GET_PLAY_LIMIT => reply_u32(cmd, self.play_limit),
             IOCTL_PUT_PLAY_LIMIT => match le32(cmd.data, 0) {
                 Some(value) => self.play_limit = value,
@@ -192,13 +192,13 @@ impl Emulator for Nusec {
         IoctlChannelRaw(commands)
     }
 
-    fn init(host: Host, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
-        init(host, commands, svc, config)
+    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+        init(ctx, commands, svc, config)
     }
 }
 
 fn init(
-    host: Host,
+    ctx: Ctx,
     device: CommandChannel,
     iface: Export,
     config: Settings,
@@ -206,7 +206,7 @@ fn init(
     handle_state(
         device,
         Keychip {
-            host,
+            ctx,
             billing_ca: config.billing_ca,
             billing_pub: config.billing_pub,
             play_count: 0,

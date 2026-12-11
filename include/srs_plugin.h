@@ -79,7 +79,7 @@
 
 typedef struct srs_api srs_api;
 
-typedef struct srs_host { const srs_api *api; } srs_host;
+typedef struct srs_ctx { const srs_api *api; } srs_ctx;
 typedef struct srs_interface { const srs_api *api; } srs_interface;
 typedef struct srs_exported { const srs_api *api; } srs_exported;
 typedef struct srs_state { const srs_api *api; } srs_state;
@@ -107,33 +107,33 @@ struct srs_command {
 /* Raw access to a device, below its command parser. Unused callbacks may be NULL. */
 typedef struct srs_raw_device {
     uint32_t struct_size;
-    void *ctx;
-    HRESULT (*on_open)(void *ctx);
-    void (*on_close)(void *ctx);
+    void *user_data;
+    HRESULT (*on_open)(void *user_data);
+    void (*on_close)(void *user_data);
     /* Bytes the game wrote (io4: one OUT report) */
-    HRESULT (*on_write)(void *ctx, const uint8_t *data, size_t len);
+    HRESULT (*on_write)(void *user_data, const uint8_t *data, size_t len);
     /* Bytes for the game (io4: one IN report). Must not block; set *out_len to 0 if there is
        nothing yet and it will be called again. */
-    HRESULT (*on_read)(void *ctx, uint8_t *out, size_t out_cap, size_t *out_len);
+    HRESULT (*on_read)(void *user_data, uint8_t *out, size_t out_cap, size_t *out_len);
     /* Return S_FALSE for the usual behavior. */
-    HRESULT (*on_ioctl)(void *ctx, uint32_t code, const uint8_t *data, size_t len,
+    HRESULT (*on_ioctl)(void *user_data, uint32_t code, const uint8_t *data, size_t len,
                         uint8_t *out, size_t out_cap, size_t *out_len);
 } srs_raw_device;
 
 /* `data` is only valid during the call. */
-typedef void (*srs_data_fn)(void *ctx, const uint8_t *data, size_t len);
+typedef void (*srs_data_fn)(void *user_data, const uint8_t *data, size_t len);
 typedef void (*srs_source_data_fn)(
-        void *ctx, uint32_t source, uint64_t rev, const uint8_t *data, size_t len);
+        void *user_data, uint32_t source, uint64_t rev, const uint8_t *data, size_t len);
 /* Transforms a write on a mapped state. Return nonzero if accepted, 0 to ignore. */
 typedef int32_t (*srs_map_state_fn)(
-        void *ctx, const uint8_t *data, size_t len, uint8_t *out, size_t out_cap, size_t *out_len);
-typedef int32_t (*srs_command_fn)(void *ctx, srs_command *cmd);
-typedef void (*srs_sourced_data_fn)(void *ctx, uint32_t sender, const uint8_t *data, size_t len);
-typedef void (*srs_write_bytes_fn)(void *ctx, const uint8_t *data, size_t len);
-typedef int32_t (*srs_hook_fn)(void *ctx, const uint8_t *input, size_t input_len, srs_write_bytes_fn write_out, void *write_ctx);
+        void *user_data, const uint8_t *data, size_t len, uint8_t *out, size_t out_cap, size_t *out_len);
+typedef int32_t (*srs_command_fn)(void *user_data, srs_command *cmd);
+typedef void (*srs_sourced_data_fn)(void *user_data, uint32_t sender, const uint8_t *data, size_t len);
+typedef void (*srs_write_bytes_fn)(void *user_data, const uint8_t *data, size_t len);
+typedef int32_t (*srs_hook_fn)(void *user_data, const uint8_t *input, size_t input_len, srs_write_bytes_fn write_out, void *write_data);
 
 /* Cleans up. Returns a failure if parts of the plugin are still running. */
-typedef HRESULT (*srs_stop_fn)(void *ctx);
+typedef HRESULT (*srs_stop_fn)(void *user_data);
 
 /* A file in the plugins folder. Only valid during the call. */
 typedef struct srs_file {
@@ -143,7 +143,7 @@ typedef struct srs_file {
     size_t export_count;
 } srs_file;
 
-typedef HRESULT (*srs_init_fn)(void *ctx, srs_host *host);
+typedef HRESULT (*srs_init_fn)(void *user_data, srs_ctx *ctx);
 
 /* Describes a setting in [plugin.<name>]. Only has to be valid during the call. */
 typedef struct srs_setting {
@@ -159,26 +159,26 @@ typedef struct srs_setting {
 } srs_setting;
 
 /* The settings have changed. S_OK if the plugin has applied them, S_FALSE to start it again. */
-typedef HRESULT (*srs_update_fn)(void *ctx);
+typedef HRESULT (*srs_update_fn)(void *user_data);
 
 /* Registration-phase vtable passed to `srs_plugin_register` and `srs_loader_fn`. */
 typedef struct srs_registrar {
     uint32_t struct_size;
     uint32_t abi_version;
-    void *ctx;
-    void (*set_name)(void *ctx, const char *name);
-    void (*set_version)(void *ctx, const char *version);
-    void (*add_game)(void *ctx, const char *game_id);
-    void (*set_min_srs)(void *ctx, const char *min_srs);
-    void (*provide_service)(void *ctx, const char *name);
-    void (*use_service)(void *ctx, const char *name);
-    void (*add_setting)(void *ctx, const srs_setting *setting);
-    void (*set_resident)(void *ctx);
-    void (*set_init)(void *ctx, srs_init_fn init, void *init_ctx);
+    void *opaque; /* For the functions below */
+    void (*set_name)(void *opaque, const char *name);
+    void (*set_version)(void *opaque, const char *version);
+    void (*add_game)(void *opaque, const char *game_id);
+    void (*set_min_srs)(void *opaque, const char *min_srs);
+    void (*provide_service)(void *opaque, const char *name);
+    void (*use_service)(void *opaque, const char *name);
+    void (*add_setting)(void *opaque, const srs_setting *setting);
+    void (*set_resident)(void *opaque);
+    void (*set_init)(void *opaque, srs_init_fn init, void *init_data);
 } srs_registrar;
 
 /* Return S_OK after registering a plugin in `reg`, or S_FALSE if you don't know this file. */
-typedef HRESULT (*srs_loader_fn)(void *ctx, const srs_file *file, srs_registrar *reg);
+typedef HRESULT (*srs_loader_fn)(void *user_data, const srs_file *file, srs_registrar *reg);
 
 /* Use the functions below instead of this table. */
 struct srs_api {
@@ -187,131 +187,131 @@ struct srs_api {
     uint32_t srs_version;
 
     void (*log)(void *handle, const char *message); /* Any handle */
-    const char *(*game_id)(srs_host *);
-    const char *(*plugin_name)(srs_host *);
+    const char *(*game_id)(srs_ctx *);
+    const char *(*plugin_name)(srs_ctx *);
 
     srs_state *(*get_state)(srs_interface *, const char *name);
     HRESULT (*send)(srs_interface *, const char *input, const uint8_t *data, size_t len);
-    HRESULT (*subscribe)(srs_interface *, const char *event, srs_data_fn, void *ctx);
+    HRESULT (*subscribe)(srs_interface *, const char *event, srs_data_fn, void *user_data);
 
     srs_state *(*add_state)(srs_exported *, const char *name);
-    HRESULT (*on_input)(srs_exported *, const char *name, srs_data_fn, void *ctx);
+    HRESULT (*on_input)(srs_exported *, const char *name, srs_data_fn, void *user_data);
     srs_event *(*add_event)(srs_exported *, const char *name);
 
     void (*state_set)(srs_state *, const uint8_t *data, size_t len);
     void (*state_release)(srs_state *);
-    void (*state_for_each)(srs_state *, srs_data_fn, void *ctx);
+    void (*state_for_each)(srs_state *, srs_data_fn, void *user_data);
     void (*publish)(srs_event *, const uint8_t *data, size_t len);
 
     srs_device *(*get_device)(srs_interface *, const char *name);
     HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
 
-    HRESULT (*add_loader)(srs_host *, srs_loader_fn, void *ctx);
+    HRESULT (*add_loader)(srs_ctx *, srs_loader_fn, void *user_data);
 
-    uint32_t (*plugin_id)(srs_host *);
+    uint32_t (*plugin_id)(srs_ctx *);
     uint64_t (*state_set_rev)(srs_state *, const uint8_t *data, size_t len);
-    void (*state_for_each_source)(srs_state *, srs_source_data_fn, void *ctx);
+    void (*state_for_each_source)(srs_state *, srs_source_data_fn, void *user_data);
     srs_state *(*add_mapped_state)(
-            srs_exported *, const char *name, srs_state *target, srs_map_state_fn, void *ctx);
+            srs_exported *, const char *name, srs_state *target, srs_map_state_fn, void *user_data);
 
     /* Global Services, Single-Chain Hooks, Device Replies, and Open Events */
-    srs_exported *(*open_service)(srs_host *, const char *name);
-    srs_interface *(*resolve_service)(srs_host *, const char *name);
-    size_t (*service_provider)(srs_host *, const char *name, char *out, size_t cap);
+    srs_exported *(*open_service)(srs_ctx *, const char *name);
+    srs_interface *(*resolve_service)(srs_ctx *, const char *name);
+    size_t (*service_provider)(srs_ctx *, const char *name, char *out, size_t cap);
 
     srs_hook *(*add_hook)(srs_exported *, const char *name);
     srs_hook *(*get_hook)(srs_interface *, const char *name);
-    HRESULT (*hook_attach)(srs_hook *, srs_hook_fn, void *ctx);
+    HRESULT (*hook_attach)(srs_hook *, srs_hook_fn, void *user_data);
     int32_t (*hook_is_empty)(srs_hook *);
     int32_t (*hook_run)(
             srs_hook *, const uint8_t *input, size_t input_len, uint32_t *out_provider,
-            srs_write_bytes_fn write_out, void *write_ctx);
+            srs_write_bytes_fn write_out, void *write_data);
     int32_t (*hook_call_provider)(
             srs_hook *, uint32_t provider, const uint8_t *input, size_t input_len,
-            srs_write_bytes_fn write_out, void *write_ctx);
+            srs_write_bytes_fn write_out, void *write_data);
 
     srs_event *(*get_event)(srs_interface *, const char *name);
-    HRESULT (*event_subscribe_sourced)(srs_event *, srs_sourced_data_fn, void *ctx);
+    HRESULT (*event_subscribe_sourced)(srs_event *, srs_sourced_data_fn, void *user_data);
     int32_t (*event_has_subscribers)(srs_event *);
 
     srs_device *(*register_transport)(
-            srs_host *, const char *id, uint32_t kind, const char *path,
+            srs_ctx *, const char *id, uint32_t kind, const char *path,
             uint32_t port, uint32_t baud, uint32_t flags);
 
     srs_command_channel *(*add_command_channel)(srs_exported *, const char *name);
     srs_command_channel *(*get_command_channel)(srs_interface *, const char *name);
     void (*set_command_name)(srs_command_channel *, uint32_t opcode, const char *name);
-    HRESULT (*channel_hook)(srs_command_channel *, uint8_t which, srs_command_fn, void *ctx);
+    HRESULT (*channel_hook)(srs_command_channel *, uint8_t which, srs_command_fn, void *user_data);
     srs_event *(*channel_event)(srs_command_channel *);
     int32_t (*channel_dispatch)(srs_command_channel *, srs_command *cmd);
 
     int32_t (*has_member)(srs_interface *, const char *name);
 
-    HRESULT (*on_stop)(void *handle, srs_stop_fn, void *ctx); /* Any handle */
+    HRESULT (*on_stop)(void *handle, srs_stop_fn, void *user_data); /* Any handle */
     int32_t (*is_stopping)(void *handle);                     /* Any handle */
     HRESULT (*when)(
-            srs_host *, const char *const *services, size_t count, srs_init_fn init, void *ctx);
+            srs_ctx *, const char *const *services, size_t count, srs_init_fn init, void *user_data);
 
     int32_t (*get_setting)(
-            srs_host *, const char *key, srs_write_bytes_fn write_out, void *write_ctx);
-    void (*setting_keys)(srs_host *, srs_write_bytes_fn write_out, void *write_ctx);
-    HRESULT (*on_update)(srs_host *, srs_update_fn, void *ctx);
+            srs_ctx *, const char *key, srs_write_bytes_fn write_out, void *write_data);
+    void (*setting_keys)(srs_ctx *, srs_write_bytes_fn write_out, void *write_data);
+    HRESULT (*on_update)(srs_ctx *, srs_update_fn, void *user_data);
 };
 
 /* ---- Basics ---- */
 
-static inline void srs_log(srs_host *host, const char *message)
+static inline void srs_log(srs_ctx *ctx, const char *message)
 {
-    host->api->log(host, message);
+    ctx->api->log(ctx, message);
 }
 
-/* Version of srs, to work around its bugs: srs_version(host) >= SRS_VERSION(0, 3, 0)
+/* Version of srs, to work around its bugs: srs_version(ctx) >= SRS_VERSION(0, 3, 0)
    To find out whether a feature exists, just try to use it. */
 #define SRS_VERSION(major, minor, patch) \
     ((uint32_t) (major) << 24 | (uint32_t) (minor) << 16 | (uint32_t) (patch))
 
-static inline uint32_t srs_version(srs_host *host)
+static inline uint32_t srs_version(srs_ctx *ctx)
 {
-    return host->api->srs_version;
+    return ctx->api->srs_version;
 }
 
 /* Unique ID of this plugin in startup order. */
-static inline uint32_t srs_plugin_id(srs_host *host)
+static inline uint32_t srs_plugin_id(srs_ctx *ctx)
 {
-    return host->api->plugin_id(host);
+    return ctx->api->plugin_id(ctx);
 }
 
 /* `platform.game_id` from the config, e.g. "SDEZ" */
-static inline const char *srs_game_id(srs_host *host)
+static inline const char *srs_game_id(srs_ctx *ctx)
 {
-    return host->api->game_id(host);
+    return ctx->api->game_id(ctx);
 }
 
 /* Runs `callback` when the plugin stops, once nothing calls into it any more. The last one added
    runs first. End your threads here, and wait for them. */
-static inline HRESULT srs_on_stop(srs_host *host, srs_stop_fn callback, void *ctx)
+static inline HRESULT srs_on_stop(srs_ctx *ctx, srs_stop_fn callback, void *user_data)
 {
-    return host->api->on_stop(host, callback, ctx);
+    return ctx->api->on_stop(ctx, callback, user_data);
 }
 
 /* Whether it is time for threads to end. */
-static inline int srs_is_stopping(srs_host *host)
+static inline int srs_is_stopping(srs_ctx *ctx)
 {
-    return host->api->is_stopping(host) != 0;
+    return ctx->api->is_stopping(ctx) != 0;
 }
 
 /* Runs `init` whenever all `services` are there, for services the plugin can do without. `init` gets
-   a host of its own. What it registers through that host is undone when one of the services goes away. */
+   a ctx of its own. What it registers through that is undone when one of the services goes away. */
 static inline HRESULT srs_when(
-        srs_host *host, const char *const *services, size_t count, srs_init_fn init, void *ctx)
+        srs_ctx *ctx, const char *const *services, size_t count, srs_init_fn init, void *user_data)
 {
-    return host->api->when(host, services, count, init, ctx);
+    return ctx->api->when(ctx, services, count, init, user_data);
 }
 
 /* This plugin's registered name. */
-static inline const char *srs_plugin_name(srs_host *host)
+static inline const char *srs_plugin_name(srs_ctx *ctx)
 {
-    return host->api->plugin_name(host);
+    return ctx->api->plugin_name(ctx);
 }
 
 /* ---- Use what another plugin offers ---- */
@@ -349,9 +349,9 @@ static inline HRESULT srs_send(srs_interface *to, const char *input, const void 
 
 /* Listens to an event. This cannot affect the game or other plugins. */
 static inline HRESULT srs_subscribe(
-        srs_interface *to, const char *event, srs_data_fn callback, void *ctx)
+        srs_interface *to, const char *event, srs_data_fn callback, void *user_data)
 {
-    return to->api->subscribe(to, event, callback, ctx);
+    return to->api->subscribe(to, event, callback, user_data);
 }
 
 /* ---- Offer something to other plugins ---- */
@@ -370,29 +370,29 @@ static inline srs_state *srs_add_mapped_state(
         const char *name,
         srs_state *target,
         srs_map_state_fn map,
-        void *ctx)
+        void *user_data)
 {
-    return exported->api->add_mapped_state(exported, name, target, map, ctx);
+    return exported->api->add_mapped_state(exported, name, target, map, user_data);
 }
 
 /* Calls back with what each plugin has set, the one loaded last first, before it returns. */
-static inline void srs_state_for_each(srs_state *state, srs_data_fn callback, void *ctx)
+static inline void srs_state_for_each(srs_state *state, srs_data_fn callback, void *user_data)
 {
-    state->api->state_for_each(state, callback, ctx);
+    state->api->state_for_each(state, callback, user_data);
 }
 
 /* Same as srs_state_for_each, also passing the writing plugin's ID and revision. */
 static inline void srs_state_for_each_source(
-        srs_state *state, srs_source_data_fn callback, void *ctx)
+        srs_state *state, srs_source_data_fn callback, void *user_data)
 {
-    state->api->state_for_each_source(state, callback, ctx);
+    state->api->state_for_each_source(state, callback, user_data);
 }
 
 /* Messages others send to this plugin. */
 static inline HRESULT srs_on_input(
-        srs_exported *exported, const char *name, srs_data_fn callback, void *ctx)
+        srs_exported *exported, const char *name, srs_data_fn callback, void *user_data)
 {
-    return exported->api->on_input(exported, name, callback, ctx);
+    return exported->api->on_input(exported, name, callback, user_data);
 }
 
 /* Messages this plugin sends to whoever subscribes, with srs_publish. */
@@ -408,9 +408,9 @@ static inline void srs_publish(srs_event *event, const void *data, size_t len)
 
 /* Teaches srs to load another kind of plugin, such as scripts. The callback is asked about every
    file in the plugins folder that is not a plugin itself. Call this in init. */
-static inline HRESULT srs_add_loader(srs_host *host, srs_loader_fn callback, void *ctx)
+static inline HRESULT srs_add_loader(srs_ctx *ctx, srs_loader_fn callback, void *user_data)
 {
-    return host->api->add_loader(host, callback, ctx);
+    return ctx->api->add_loader(ctx, callback, user_data);
 }
 
 /* ---- Be the hardware ---- */
@@ -423,10 +423,10 @@ static inline srs_device *srs_get_device(srs_interface *devices, const char *nam
 }
 
 static inline srs_device *srs_register_transport(
-        srs_host *host, const char *id, uint32_t kind, const char *path,
+        srs_ctx *ctx, const char *id, uint32_t kind, const char *path,
         uint32_t port, uint32_t baud, uint32_t flags)
 {
-    return host->api->register_transport(host, id, kind, path, port, baud, flags);
+    return ctx->api->register_transport(ctx, id, kind, path, port, baud, flags);
 }
 
 static inline srs_command_channel *srs_add_command_channel(srs_exported *exported, const char *name)
@@ -445,24 +445,24 @@ static inline void srs_set_command_name(srs_command_channel *ch, uint32_t opcode
 }
 
 static inline HRESULT srs_channel_hook(
-        srs_command_channel *ch, uint8_t which, srs_command_fn callback, void *ctx)
+        srs_command_channel *ch, uint8_t which, srs_command_fn callback, void *user_data)
 {
-    return ch->api->channel_hook(ch, which, callback, ctx);
+    return ch->api->channel_hook(ch, which, callback, user_data);
 }
 
 /* Answers commands instead of the plugins that come later. SRS_HOOK_CONTINUE means the command is
    not yours: anything written to the reply so far is thrown away. */
 static inline HRESULT srs_on_command(
-        srs_command_channel *ch, srs_command_fn callback, void *ctx)
+        srs_command_channel *ch, srs_command_fn callback, void *user_data)
 {
-    return ch->api->channel_hook(ch, SRS_DEV_HOOK_COMMAND, callback, ctx);
+    return ch->api->channel_hook(ch, SRS_DEV_HOOK_COMMAND, callback, user_data);
 }
 
 /* Changes replies once they are complete. The changes stay, whatever is returned. */
 static inline HRESULT srs_on_reply(
-        srs_command_channel *ch, srs_command_fn callback, void *ctx)
+        srs_command_channel *ch, srs_command_fn callback, void *user_data)
 {
-    return ch->api->channel_hook(ch, SRS_DEV_HOOK_REPLY, callback, ctx);
+    return ch->api->channel_hook(ch, SRS_DEV_HOOK_REPLY, callback, user_data);
 }
 
 /* Every command along with its reply: opcode, unit, status (u32 each), handled (u8), request length
@@ -511,54 +511,54 @@ static inline void srs_reply(srs_command *cmd, const void *data, size_t len)
 
 static inline void srs_reg_name(srs_registrar *reg, const char *name)
 {
-    reg->set_name(reg->ctx, name);
+    reg->set_name(reg->opaque, name);
 }
 
 static inline void srs_reg_version(srs_registrar *reg, const char *version)
 {
-    reg->set_version(reg->ctx, version);
+    reg->set_version(reg->opaque, version);
 }
 
 static inline void srs_reg_game(srs_registrar *reg, const char *game_id)
 {
-    reg->add_game(reg->ctx, game_id);
+    reg->add_game(reg->opaque, game_id);
 }
 
 static inline void srs_reg_min_srs(srs_registrar *reg, const char *min_srs)
 {
-    reg->set_min_srs(reg->ctx, min_srs);
+    reg->set_min_srs(reg->opaque, min_srs);
 }
 
 static inline void srs_reg_provide_service(srs_registrar *reg, const char *name)
 {
-    reg->provide_service(reg->ctx, name);
+    reg->provide_service(reg->opaque, name);
 }
 
 static inline void srs_reg_use_service(srs_registrar *reg, const char *name)
 {
-    reg->use_service(reg->ctx, name);
+    reg->use_service(reg->opaque, name);
 }
 
 /* For plugins that cannot be stopped before srs ends, as they cannot start over. They cannot use
    services except in srs_when. */
 static inline void srs_reg_resident(srs_registrar *reg)
 {
-    reg->set_resident(reg->ctx);
+    reg->set_resident(reg->opaque);
 }
 
-static inline void srs_reg_on_init(srs_registrar *reg, srs_init_fn init, void *init_ctx)
+static inline void srs_reg_on_init(srs_registrar *reg, srs_init_fn init, void *init_data)
 {
-    reg->set_init(reg->ctx, init, init_ctx);
+    reg->set_init(reg->opaque, init, init_data);
 }
 
-static inline srs_exported *srs_open_service(srs_host *host, const char *name)
+static inline srs_exported *srs_open_service(srs_ctx *ctx, const char *name)
 {
-    return host->api->open_service(host, name);
+    return ctx->api->open_service(ctx, name);
 }
 
-static inline srs_interface *srs_resolve_service(srs_host *host, const char *name)
+static inline srs_interface *srs_resolve_service(srs_ctx *ctx, const char *name)
 {
-    return host->api->resolve_service(host, name);
+    return ctx->api->resolve_service(ctx, name);
 }
 
 static inline srs_hook *srs_add_hook(srs_exported *exported, const char *name)
@@ -571,9 +571,9 @@ static inline srs_hook *srs_get_hook(srs_interface *from, const char *name)
     return from->api->get_hook(from, name);
 }
 
-static inline HRESULT srs_hook_attach(srs_hook *hook, srs_hook_fn callback, void *ctx)
+static inline HRESULT srs_hook_attach(srs_hook *hook, srs_hook_fn callback, void *user_data)
 {
-    return hook->api->hook_attach(hook, callback, ctx);
+    return hook->api->hook_attach(hook, callback, user_data);
 }
 
 static inline int srs_hook_is_empty(srs_hook *hook)
@@ -586,19 +586,19 @@ static inline int srs_hook_is_empty(srs_hook *hook)
    SRS_HOOK_STOP, and may be NULL. */
 static inline int32_t srs_hook_run(
         srs_hook *hook, const void *input, size_t len, uint32_t *provider,
-        srs_write_bytes_fn write_out, void *write_ctx)
+        srs_write_bytes_fn write_out, void *write_data)
 {
     return hook->api->hook_run(
-            hook, (const uint8_t *) input, len, provider, write_out, write_ctx);
+            hook, (const uint8_t *) input, len, provider, write_out, write_data);
 }
 
 /* Same as srs_hook_run, but only runs the handlers of one plugin. */
 static inline int32_t srs_hook_call_provider(
         srs_hook *hook, uint32_t provider, const void *input, size_t len,
-        srs_write_bytes_fn write_out, void *write_ctx)
+        srs_write_bytes_fn write_out, void *write_data)
 {
     return hook->api->hook_call_provider(
-            hook, provider, (const uint8_t *) input, len, write_out, write_ctx);
+            hook, provider, (const uint8_t *) input, len, write_out, write_data);
 }
 
 /* To publish on an event of another plugin, or to subscribe with srs_subscribe_sourced. */
@@ -609,9 +609,9 @@ static inline srs_event *srs_get_event(srs_interface *from, const char *name)
 
 /* Same as srs_subscribe, also passing the ID of the plugin that published. */
 static inline HRESULT srs_subscribe_sourced(
-        srs_event *event, srs_sourced_data_fn callback, void *ctx)
+        srs_event *event, srs_sourced_data_fn callback, void *user_data)
 {
-    return event->api->event_subscribe_sourced(event, callback, ctx);
+    return event->api->event_subscribe_sourced(event, callback, user_data);
 }
 
 static inline int srs_event_has_subscribers(srs_event *event)
@@ -621,9 +621,9 @@ static inline int srs_event_has_subscribers(srs_event *event)
 
 /* Name of the plugin that provides a service. Returns its length, or 0 if there is none. */
 static inline size_t srs_service_provider(
-        srs_host *host, const char *service, char *out, size_t cap)
+        srs_ctx *ctx, const char *service, char *out, size_t cap)
 {
-    return host->api->service_provider(host, service, out, cap);
+    return ctx->api->service_provider(ctx, service, out, cap);
 }
 
 /* ---- Settings ---- */
@@ -637,39 +637,39 @@ typedef struct srs_value_ {
     size_t len;
 } srs_value_;
 
-static inline void srs_value_store_(void *ctx, const uint8_t *data, size_t len)
+static inline void srs_value_store_(void *user_data, const uint8_t *data, size_t len)
 {
-    srs_value_ *value = (srs_value_ *) ctx;
+    srs_value_ *value = (srs_value_ *) user_data;
 
     value->len = len;
     memcpy(value->data, data, len < value->cap ? len : value->cap);
 }
 
 /* Length of the encoded value, or 0. Only `cap` bytes of it are stored. */
-static inline size_t srs_get_setting_(srs_host *host, const char *key, uint8_t *data, size_t cap)
+static inline size_t srs_get_setting_(srs_ctx *ctx, const char *key, uint8_t *data, size_t cap)
 {
     srs_value_ value = { data, cap, 0 };
 
-    return host->api->get_setting(host, key, srs_value_store_, &value) != 0 ? value.len : 0;
+    return ctx->api->get_setting(ctx, key, srs_value_store_, &value) != 0 ? value.len : 0;
 }
 
-static inline int srs_setting_bool(srs_host *host, const char *key, int fallback)
+static inline int srs_setting_bool(srs_ctx *ctx, const char *key, int fallback)
 {
     uint8_t data[2];
 
-    if (srs_get_setting_(host, key, data, sizeof(data)) != 2 || data[0] != SRS_VALUE_BOOL) {
+    if (srs_get_setting_(ctx, key, data, sizeof(data)) != 2 || data[0] != SRS_VALUE_BOOL) {
         return fallback;
     }
 
     return data[1] != 0;
 }
 
-static inline int64_t srs_setting_int(srs_host *host, const char *key, int64_t fallback)
+static inline int64_t srs_setting_int(srs_ctx *ctx, const char *key, int64_t fallback)
 {
     uint8_t data[9];
     int64_t value;
 
-    if (srs_get_setting_(host, key, data, sizeof(data)) != 9 || data[0] != SRS_VALUE_INT) {
+    if (srs_get_setting_(ctx, key, data, sizeof(data)) != 9 || data[0] != SRS_VALUE_INT) {
         return fallback;
     }
 
@@ -680,10 +680,10 @@ static inline int64_t srs_setting_int(srs_host *host, const char *key, int64_t f
 
 /* Stores a terminated string. `cap` must be at least 1; what does not fit is cut off. */
 static inline void srs_setting_string(
-        srs_host *host, const char *key, const char *fallback, char *out, size_t cap)
+        srs_ctx *ctx, const char *key, const char *fallback, char *out, size_t cap)
 {
     /* The terminator takes the place of the first byte. */
-    size_t len = srs_get_setting_(host, key, (uint8_t *) out, cap);
+    size_t len = srs_get_setting_(ctx, key, (uint8_t *) out, cap);
 
     if (len > 0 && out[0] == SRS_VALUE_STR) {
         len = (len < cap ? len : cap) - 1;
@@ -698,9 +698,9 @@ static inline void srs_setting_string(
 }
 
 /* Runs `callback` when the plugin's settings have changed. Without it, the plugin starts again. */
-static inline HRESULT srs_on_update(srs_host *host, srs_update_fn callback, void *ctx)
+static inline HRESULT srs_on_update(srs_ctx *ctx, srs_update_fn callback, void *user_data)
 {
-    return host->api->on_update(host, callback, ctx);
+    return ctx->api->on_update(ctx, callback, user_data);
 }
 
 /* These describe settings. The user is told about any others in the plugin's section. */
@@ -720,7 +720,7 @@ static inline void srs_reg_setting(
     setting.default_len = len;
     setting.min = INT64_MIN;
     setting.max = INT64_MAX;
-    reg->add_setting(reg->ctx, &setting);
+    reg->add_setting(reg->opaque, &setting);
 }
 
 static inline void srs_reg_setting_bool(

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
 use srs_plugin::settings::{Config, Section, Setting, Value};
-use srs_plugin::{config, CommandChannel, Event, Export, Hook, Host, Request, Result, State};
+use srs_plugin::{config, CommandChannel, Ctx, Event, Export, Hook, Request, Result, State};
 
 use super::keys::Key;
 use super::{wire, Emulator};
@@ -239,13 +239,13 @@ impl Emulator for Io4Board {
         wire::io4::Board::new(commands)
     }
 
-    fn init(host: Host, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
-        init(host, commands, svc, config)
+    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+        init(ctx, commands, svc, config)
     }
 }
 
 fn init(
-    _host: Host,
+    _ctx: Ctx,
     device: CommandChannel,
     iface: Export,
     config: Settings,

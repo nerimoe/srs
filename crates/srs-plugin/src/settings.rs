@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::ops::Deref;
 
-use crate::{abi, c_str, write_to_vec, Host};
+use crate::{abi, c_str, write_to_vec, Ctx};
 
 /// A value as it is in the config.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,17 +87,17 @@ impl Setting {
 /// The settings of a running plugin, or a section of them.
 #[derive(Clone)]
 pub struct Settings {
-    host: Host,
+    ctx: Ctx,
     prefix: String,
 }
 
 impl Settings {
-    pub(crate) fn of(host: &Host) -> Self {
-        Self { host: *host, prefix: String::new() }
+    pub(crate) fn of(ctx: Ctx) -> Self {
+        Self { ctx, prefix: String::new() }
     }
 
     pub fn section(&self, name: &str) -> Self {
-        Self { host: self.host, prefix: format!("{}{name}.", self.prefix) }
+        Self { ctx: self.ctx, prefix: format!("{}{name}.", self.prefix) }
     }
 
     /// What is set, or the default if the plugin has described this setting.
@@ -105,16 +105,16 @@ impl Settings {
         let key = c_str(&format!("{}{key}", self.prefix));
         let mut out = Vec::new();
         let sink = &mut out as *mut Vec<u8> as *mut c_void;
-        let H(host) = self.host.0;
-        let get = self.host.0.api().get_setting;
-        let found = unsafe { get(host, key.as_ptr(), write_to_vec, sink) } != 0;
+        let H(ctx) = self.ctx.0;
+        let get = self.ctx.0.api().get_setting;
+        let found = unsafe { get(ctx, key.as_ptr(), write_to_vec, sink) } != 0;
         found.then(|| Raw::decode(&out)).flatten()
     }
 
     /// `None` if it is not set, or not usable.
     pub fn get<T: Value>(&self, key: &str) -> Option<T> {
         T::from_raw(&self.raw(key)?)
-            .inspect_err(|why| self.host.log(format!("setting {}{key}: {why}", self.prefix)))
+            .inspect_err(|why| self.ctx.log(format!("setting {}{key}: {why}", self.prefix)))
             .ok()
     }
 
@@ -122,7 +122,7 @@ impl Settings {
     pub fn keys(&self) -> Vec<String> {
         let mut out = Vec::new();
         let sink = &mut out as *mut Vec<u8> as *mut c_void;
-        unsafe { (self.host.0.api().setting_keys)(self.host.0 .0, write_to_vec, sink) };
+        unsafe { (self.ctx.0.api().setting_keys)(self.ctx.0 .0, write_to_vec, sink) };
         let text = String::from_utf8_lossy(&out);
         text.lines().filter_map(|key| key.strip_prefix(&self.prefix)).map(String::from).collect()
     }

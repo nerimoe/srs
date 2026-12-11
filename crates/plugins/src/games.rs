@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics
 use srs_plugin::builtin::{Adc, Button, Io4};
 use srs_plugin::plugin::register;
 use srs_plugin::settings::{Config, IntoSetting, Setting, Settings};
-use srs_plugin::{Host, Plugin, Registrar, Result};
+use srs_plugin::{Ctx, Plugin, Registrar, Result};
 
 use crate::emulate::keys::Key;
 
@@ -78,8 +78,8 @@ macro_rules! game {
             type Config = Keyboard<Self>;
             type Uses = Io4;
 
-            fn start(host: &Host, config: Keyboard<Self>, io4: Io4) -> Result<Self> {
-                start(*host, config, io4)?;
+            fn start(ctx: Ctx, config: Keyboard<Self>, io4: Io4) -> Result<Self> {
+                start(ctx, config, io4)?;
                 Ok(Self)
             }
         }
@@ -152,8 +152,8 @@ fn active_low_mask(specs: &[ButtonSpec]) -> [u16; 2] {
     masks
 }
 
-fn start<G: Game>(host: Host, config: Keyboard<G>, io4: Io4) -> Result<()> {
-    let svc = host.provide(G::SERVICE)?;
+fn start<G: Game>(ctx: Ctx, config: Keyboard<G>, io4: Io4) -> Result<()> {
+    let svc = ctx.provide(G::SERVICE)?;
     io4.set_active_low(active_low_mask(G::BUTTONS))?;
     let mut keys = Vec::new();
     for (spec, key) in G::BUTTONS.iter().zip(&config.keys) {
@@ -178,18 +178,18 @@ fn start<G: Game>(host: Host, config: Keyboard<G>, io4: Io4) -> Result<()> {
         adc0.set(lever_to_adc(0));
         mouse_lever = (config.enable && lever.eq_ignore_ascii_case("mouse")).then_some(adc0);
     }
-    spawn_keyboard_poll(host, keys, mouse_lever)
+    spawn_keyboard_poll(ctx, keys, mouse_lever)
 }
 
 fn spawn_keyboard_poll(
-    host: Host,
+    ctx: Ctx,
     keys: Vec<(Key, Button)>,
     mouse_lever: Option<Adc>,
 ) -> Result<()> {
     if keys.is_empty() && mouse_lever.is_none() {
         return Ok(());
     }
-    host.spawn("keyboard", move |stop| {
+    ctx.spawn("keyboard", move |stop| {
         let mut last_keys = vec![false; keys.len()];
         let mut last_adc = None;
         while stop.sleep(std::time::Duration::from_millis(2)) {
@@ -246,8 +246,8 @@ mod tests {
         let t = TestBus::new(game_id, &config);
         let ch = crate::emulate::test::init_io4_for_test(&t);
         let board = crate::emulate::wire::io4::Board::new(ch);
-        let (_, host) = t.plugin_with(G::NAME, G::PROVIDES, &["io4"]);
-        G::start(&host, G::Config::read(&host.settings()), host.service_as().unwrap()).unwrap();
+        let (_, ctx) = t.plugin_with(G::NAME, G::PROVIDES, &["io4"]);
+        G::start(ctx, G::Config::read(&ctx.settings()), ctx.service_as().unwrap()).unwrap();
         (t, board)
     }
 

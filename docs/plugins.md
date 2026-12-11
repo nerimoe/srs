@@ -33,7 +33,7 @@ A panic in a callback of a Rust plugin is logged once and then treated as `Flow:
 ## Writing a Plugin in Rust
 
 ```rust
-use srs_plugin::{builtin::Nfc, config, export, Flow, Host, Plugin, Protocol, Result};
+use srs_plugin::{builtin::Nfc, config, export, Ctx, Flow, Plugin, Protocol, Result};
 
 config! {
     /// What is in [plugin.my_plugin] of srs.toml
@@ -51,10 +51,9 @@ impl Plugin for MyPlugin {
     type Config = Settings;
     type Uses = Nfc;
 
-    fn start(host: &Host, config: Settings, nfc: Nfc) -> Result<Self> {
-        let host = *host;
+    fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
         // Listen to an event
-        nfc.on_led_changed(move |r, g, b| host.log(format!("light: {r},{g},{b}")))?;
+        nfc.on_led_changed(move |r, g, b| ctx.log(format!("light: {r},{g},{b}")))?;
 
         // Patch the reply to one command without breaking anything else
         Protocol::new(nfc.interface)?.on_reply(move |cmd| {
@@ -71,9 +70,10 @@ impl Plugin for MyPlugin {
 
 - **`Config`**: the settings, see below. `()` for none.
 - **`Uses`**: the services it needs, as a type or a tuple of up to four: `Nfc`, `(Mai2, Io4)`. `()` for none. `builtin` and `games` have types for the built-in ones; `srs_plugin::service!` makes one for any other.
-- **`PROVIDES`**: the services it offers, opened with `host.provide("name")` in `start`. Only their provider can add states, hooks, events and so on to them.
+- **`PROVIDES`**: the services it offers, opened with `ctx.provide("name")` in `start`. Only their provider can add states, hooks, events and so on to them.
 - **`GAMES`**, **`MIN_SRS`**, **`VERSION`**: where it runs.
-- **`RESIDENT`**: for plugins that cannot start over, e.g. because of global state. They run until srs ends, and cannot use services except in `host.when`.
+- **`RESIDENT`**: for plugins that cannot start over, e.g. because of global state. They run until srs ends, and cannot use services except in `ctx.when`.
+- **`ctx`** is how a plugin does everything else: `log`, `provide`, `when`, `spawn`, `on_stop`. It stands for what is running right now, and what you register through it, or through services you got from it, goes away with that.
 - The value returned by `start` is dropped once the plugin has stopped, so put whatever needs cleanup into it.
 
 More examples are in [examples](../examples).
@@ -102,7 +102,7 @@ config! {
 When the user changes a setting while the plugin runs, it starts again. Implement `update` to apply settings on the fly instead:
 
 ```rust
-fn update(&mut self, _: &Host, config: Settings) -> Result<Update> {
+fn update(&mut self, _: Ctx, config: Settings) -> Result<Update> {
     if config.port != self.port {
         return Ok(Update::Restart);
     }
@@ -136,15 +136,15 @@ If a plugin provides a service with its own name, that of another instance has t
 
 A plugin runs while everything in its `Uses` is there. If one of these services goes away or gets another provider, the plugin is stopped and starts again once it can.
 
-For services you can do without, use `host.when` in `start`. What you register in there is undone when the service goes away, and the closure runs again when it is back; the rest of your plugin does not notice:
+For services you can do without, use `ctx.when` in `start`. What you register in there is undone when the service goes away, and the closure runs again when it is back; the rest of your plugin does not notice:
 
 ```rust
-host.when(|_, nfc: Nfc| nfc.on_led_changed(show))?;                 // one service
-host.when(|host, (mai2, io4): (Mai2, Io4)| watch(host, mai2, io4))?; // all of them
-host.when_service("my.service", |host, svc| { /* ... */ Ok(()) })?;  // without a type
+ctx.when(|_, nfc: Nfc| nfc.on_led_changed(show))?;                 // one service
+ctx.when(|ctx, (mai2, io4): (Mai2, Io4)| watch(ctx, mai2, io4))?; // all of them
+ctx.when_service("my.service", |ctx, svc| { /* ... */ Ok(()) })?;  // without a type
 ```
 
-Use the `host` and the services the closure gets, not those from outside, or what you register stays and piles up. In C this is `srs_when`.
+Use the `ctx` and the services the closure gets, not those from outside, or what you register stays and piles up. In C this is `srs_when`.
 
 Of several plugins that provide the same service, the one with the highest precedence runs, and the others stand by in case it stops or fails.
 
@@ -161,8 +161,8 @@ srs follows `srs.toml`. Plugins get their new settings, `enable` starts and stop
 Plugins can be stopped at any time, and `start` may run again afterwards.
 
 - Whatever you register through a handle (hooks, subscriptions, states, claims, services) belongs to your plugin and is undone for you. A value you have `set` is released.
-- Start threads with `host.spawn("name", |stop| ...)` instead of `std::thread::spawn`. Use `stop.sleep(...)` to pause; it returns false once the thread has to return. Don't block without a timeout: make sockets non-blocking, and use `recv_timeout` for channels.
-- `host.on_stop(|| ...)` is for everything else, such as turning off lights. It runs once nothing calls into the plugin any more; the last one added runs first. Services you use still work then, as plugins stop before those they depend on.
+- Start threads with `ctx.spawn("name", |stop| ...)` instead of `std::thread::spawn`. Use `stop.sleep(...)` to pause; it returns false once the thread has to return. Don't block without a timeout: make sockets non-blocking, and use `recv_timeout` for channels.
+- `ctx.on_stop(|| ...)` is for everything else, such as turning off lights. It runs once nothing calls into the plugin any more; the last one added runs first. Services you use still work then, as plugins stop before those they depend on.
 - A callback or thread that has not returned after 5 seconds is reported and given up on.
 - Handles that are used too late do nothing, or return an error.
 
@@ -173,7 +173,7 @@ In C, use `srs_on_stop` to end threads (they can ask `srs_is_stopping`) and to f
 Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)`:
 
 - Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_resident`, `srs_reg_on_init`
-- Services in `init`: `srs_open_service(host, "name")`, `srs_resolve_service(host, "name")`
+- Services in `init`: `srs_open_service(ctx, "name")`, `srs_resolve_service(ctx, "name")`
 - Settings: described with `srs_reg_setting_bool`, `srs_reg_setting_int`, `srs_reg_setting_string`, read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`
 - Primitives: `srs_state_*`, `srs_add_hook` / `srs_get_hook` / `srs_hook_attach` / `srs_hook_run`, `srs_subscribe` / `srs_get_event` / `srs_event_has_subscribers`, `srs_has_member`
 - Services that come and go: `srs_when`
@@ -192,7 +192,6 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
 | `auto` | `Hook`: `write_defaults` *(replaceable via `provide("auto")`)* | — |
-| `config_source` | `State`: `document` *(nobody provides it by default, see below)* | — |
 | `devices` | `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
 | `launch` | — | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
@@ -259,10 +258,4 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 | `launch.process.started` / `launch.process.exited` | `daemon`, `game` or `single`, a tab, command line / exit code in decimal |
 | `command_event` of any `CommandChannel` | Opcode, unit, status (`u32` each), handled `u8`, request length `u16`, request, reply. See `CommandRecord` |
 
-## Bringing Settings from Elsewhere
-
-A plugin that provides `config_source` can add to `srs.toml` and override it, or do without it entirely. It puts TOML into the state `document` of that service, and may change it at any time; the effect is the same as that of editing the file.
-
-Such a plugin is started before all others, so it cannot use services except in `when`. Its own settings can only come from `srs.toml`. [config_plugin.rs](../crates/srs/examples/config_plugin.rs) is a complete example.
-
-`auto` gets settings to add to the config as a list of `[key, value, comment]` in the hook `write_defaults`. Values are encoded as `0x01` + `u8` for booleans, `0x02` + `i64` for numbers, `0x03` + UTF-8 for texts, and `0x04` + (`u32` length, value) per item for lists.
+**Values of settings**, as `write_defaults` gets them in a list of `[key, value, comment]`: `0x01` + `u8` for booleans, `0x02` + `i64` for numbers, `0x03` + UTF-8 for texts, and `0x04` + (`u32` length, value) per item for lists.

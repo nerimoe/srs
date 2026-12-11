@@ -7,7 +7,7 @@ use srs_plugin::builtin::{
     Card, CardEvent, DetectResult, TransactReq, TransactResp, CARD_TYPE_FELICA, CARD_TYPE_MIFARE,
 };
 use srs_plugin::settings::Section;
-use srs_plugin::{config, CommandChannel, Event, Export, Flow, Hook, Host, Request, Result, State};
+use srs_plugin::{config, CommandChannel, Ctx, Event, Export, Flow, Hook, Request, Result, State};
 use winhook::iobuf::{failed, ConstIoBuf, IoBuf};
 
 use super::{handle_state, wire, Emulator};
@@ -198,7 +198,7 @@ impl NfcShell {
 /// expand 3-prefix Aime cards into Banapass without duplicating software emulation), and serves
 /// `0x43..0x71`.
 struct SoftCardProvider {
-    host: Host,
+    ctx: Ctx,
     mobile_felica: bool,
     proxy_flag: u8,
     authdata_path: String,
@@ -303,7 +303,7 @@ impl SoftCardProvider {
         };
         let path = &self.authdata_path;
         let auth = std::fs::read(path)
-            .inspect_err(|e| self.host.log(format!("cannot read '{path}': {e}")))
+            .inspect_err(|e| self.ctx.log(format!("cannot read '{path}': {e}")))
             .ok()?;
         for (dst, src) in data.iter_mut().zip(auth.iter().skip(offset)) {
             *dst = *src;
@@ -399,13 +399,13 @@ impl Emulator for NfcReader {
         wire::nfc::Reader::new(commands)
     }
 
-    fn init(host: Host, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
-        init(host, commands, svc, config)
+    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+        init(ctx, commands, svc, config)
     }
 }
 
 fn init(
-    host: Host,
+    ctx: Ctx,
     device: CommandChannel,
     svc: Export,
     config: Settings,
@@ -416,12 +416,12 @@ fn init(
     let transact = svc.hook("transact")?;
 
     let soft = Arc::new(Mutex::new(SoftCardProvider {
-        host,
+        ctx,
         mobile_felica: config.mobile_felica,
         proxy_flag: config.proxy_flag,
         authdata_path: config.authdata_path,
         cards,
-        card_file: CardFile::new(host, config.card_file.0),
+        card_file: CardFile::new(ctx, config.card_file.0),
         emulate,
         mifare: MifareCard::default(),
         felica: FeliCaCard::default(),
@@ -544,7 +544,7 @@ mod tests {
             ]
         );
         let ev = CardEvent::from_bytes(&events[1].1).unwrap();
-        assert_eq!(ev, CardEvent { source: rig.host.id(), rev, card });
+        assert_eq!(ev, CardEvent { source: rig.ctx.id(), rev, card });
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::time::Duration;
 use srs_plugin::abi::HResult;
 use srs_plugin::builtin::{Button, Io4};
 use srs_plugin::games::Mai2;
-use srs_plugin::{Error, Host, Result};
+use srs_plugin::{Ctx, Error, Result};
 
 use crate::loader::Library;
 
@@ -33,7 +33,7 @@ fn set_buttons(buttons: &[Button], mask: u16) {
     }
 }
 
-pub fn attach(lib: &Library, host: Host) -> Result<()> {
+pub fn attach(lib: &Library, ctx: Ctx) -> Result<()> {
     macro_rules! sym {
         ($name:literal, $ty:ty) => {
             unsafe { lib.symbol::<$ty>(concat!("mai2_io_", $name)) }
@@ -53,12 +53,12 @@ pub fn attach(lib: &Library, host: Host) -> Result<()> {
 
     let get_op = sym!("get_opbtns", OpButtonsFn);
     let get_game = sym!("get_gamebtns", GameButtonsFn);
-    host.when(move |host, (io4, mai2): (Io4, Mai2)| {
+    ctx.when(move |ctx, (io4, mai2): (Io4, Mai2)| {
         let op = [io4.test()?, io4.service()?];
         let players = ["p1", "p2"].map(|p| buttons(&mai2, &BUTTONS.map(|b| format!("{p}_{b}"))));
         let [p1, p2] = players;
         let (p1, p2) = (p1?, p2?);
-        host.spawn("poll", move |stop| {
+        ctx.spawn("poll", move |stop| {
             let mut last = (0u8, 0u16, 0u16);
             while stop.sleep(Duration::from_millis(2)) {
                 unsafe {
@@ -96,7 +96,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<()> {
         ("led15070.gs.updated", sym!("led_gs_update", LedFn)),
     ];
     if leds_ok && leds.iter().any(|(_, f)| f.is_some()) {
-        host.when_service("led15070", move |_, boards| {
+        ctx.when_service("led15070", move |_, boards| {
             for (event, f) in leds {
                 if let Some(f) = f {
                     boards.subscribe(event, move |data| unsafe { f(data[0], data[1..].as_ptr()) })?;
@@ -106,7 +106,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<()> {
         })?;
     }
     if let Some(f) = sym!("led_cam_set", CamFn) {
-        host.when(move |_, io4: Io4| {
+        ctx.when(move |_, io4: Io4| {
             io4.on_gpio_changed(move |data| {
                 let &[a, b, ..] = data else { return };
                 let lamps = [a & 0x20, a & 0x04, b & 0x80, b & 0x40];
@@ -116,7 +116,7 @@ pub fn attach(lib: &Library, host: Host) -> Result<()> {
         })?;
     }
     if let Some(f) = sym!("led_billboard_set", LedFn) {
-        host.when(move |_, io4: Io4| {
+        ctx.when(move |_, io4: Io4| {
             io4.subscribe("io4.unique.changed", move |data| {
                 let &[_, _, r1, r2, g1, g2, b1, b2, ..] = data else {
                     return;
@@ -129,6 +129,6 @@ pub fn attach(lib: &Library, host: Host) -> Result<()> {
         })?;
     }
 
-    host.log("attached as mai2io");
+    ctx.log("attached as mai2io");
     Ok(())
 }

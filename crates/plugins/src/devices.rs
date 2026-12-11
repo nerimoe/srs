@@ -1,5 +1,5 @@
 //! Built-in `devices` plugin: reads declarative `[plugin.devices.<id>]`
-//! entries from the config and registers their raw OS transports via `Host::register_transport`.
+//! entries from the config and registers their raw OS transports via `Ctx::register_transport`.
 //!
 //! Exposes the `devices` service (`Hook("resolve")`), which resolves device names, allows
 //! external plugins to alias/redirect names, and creates unused `com<N>` serial ports on demand.
@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use srs_plugin::settings::{Config, Setting, Settings};
-use srs_plugin::{Flow, Host, Plugin, Result, Transport};
+use srs_plugin::{Ctx, Flow, Plugin, Result, Transport};
 use winhook::dprintf;
 
 pub struct DeviceTable;
@@ -32,10 +32,9 @@ impl Plugin for DeviceTable {
     type Config = Declared;
     type Uses = ();
 
-    fn start(host: &Host, config: Declared, (): ()) -> Result<Self> {
-        let host = *host;
-        let svc = host.provide("devices")?;
-        let (registered, used_ports) = register_declared(&config.0, &host);
+    fn start(ctx: Ctx, config: Declared, (): ()) -> Result<Self> {
+        let svc = ctx.provide("devices")?;
+        let (registered, used_ports) = register_declared(&config.0, ctx);
         let registered = Mutex::new(registered);
         svc.hook("resolve")?.attach(move |h| {
             let Ok(name) = std::str::from_utf8(h.data()) else {
@@ -51,7 +50,7 @@ impl Plugin for DeviceTable {
                             );
                         } else {
                             let id = format!("com{port_no}");
-                            let _ = host.register_transport(
+                            let _ = ctx.register_transport(
                                 &id,
                                 &Transport::Serial {
                                     port: port_no,
@@ -70,7 +69,7 @@ impl Plugin for DeviceTable {
     }
 }
 
-fn register_declared(cfg: &Settings, host: &Host) -> (BTreeSet<String>, Vec<u32>) {
+fn register_declared(cfg: &Settings, ctx: Ctx) -> (BTreeSet<String>, Vec<u32>) {
     let mut registered = BTreeSet::new();
     let mut used_ports = Vec::new();
 
@@ -113,7 +112,7 @@ fn register_declared(cfg: &Settings, host: &Host) -> (BTreeSet<String>, Vec<u32>
             }
         };
 
-        if host.register_transport(id, &transport).is_ok() {
+        if ctx.register_transport(id, &transport).is_ok() {
             registered.insert(id.to_string());
         }
     }

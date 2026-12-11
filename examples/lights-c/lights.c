@@ -7,38 +7,38 @@
 
 #include "srs_plugin.h"
 
-static srs_host *srs;
+static srs_ctx *srs;
 static int show_light;
 
 /* Listeners run on a thread of this plugin, so they may take their time. A real plugin would
    talk to an LED strip here. */
-static void on_led(void *ctx, const uint8_t *rgb, size_t len)
+static void on_led(void *user_data, const uint8_t *rgb, size_t len)
 {
     char text[64];
 
-    (void) ctx;
+    (void) user_data;
     if (show_light && len == 3) {
         snprintf(text, sizeof(text), "reader light #%02x%02x%02x", rgb[0], rgb[1], rgb[2]);
         srs_log(srs, text);
     }
 }
 
-static void on_card(void *ctx, const uint8_t *card, size_t len)
+static void on_card(void *user_data, const uint8_t *card, size_t len)
 {
-    /* The same function listens to both events; ctx tells them apart. */
+    /* The same function listens to both events; user_data tells them apart. */
     (void) card;
     (void) len;
-    srs_log(srs, (const char *) ctx);
+    srs_log(srs, (const char *) user_data);
 }
 
-static HRESULT init(void *ctx, srs_host *host)
+static HRESULT init(void *user_data, srs_ctx *ctx)
 {
     srs_interface *nfc;
 
-    (void) ctx;
-    srs = host;
-    show_light = srs_setting_bool(host, "show_light", 1);
-    nfc = srs_resolve_service(host, "nfc");
+    (void) user_data;
+    srs = ctx;
+    show_light = srs_setting_bool(ctx, "show_light", 1);
+    nfc = srs_resolve_service(ctx, "nfc");
 
     if (nfc == NULL) {
         return E_FAIL;

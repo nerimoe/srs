@@ -244,8 +244,8 @@ mod tests {
     #[test]
     fn acks_start_after_reset_and_bad_frames_do_not_stall() {
         let t = crate::host::test::TestBus::new("", "");
-        let (_, host) = t.plugin_with("emulate.led15070", &["led15070"], &[]);
-        let ch = host.provide("led15070").unwrap().command_channel("commands").unwrap();
+        let (_, ctx) = t.plugin_with("emulate.led15070", &["led15070"], &[]);
+        let ch = ctx.provide("led15070").unwrap().command_channel("commands").unwrap();
         let board = Board::new(ch, 0);
         ch.on_command(|cmd| match cmd.opcode {
             0x10 | 0x31 | 0xF1 => srs_plugin::Flow::Stop,
