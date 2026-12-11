@@ -223,7 +223,7 @@ value! {
     i64, VALUE_INT, Int;
     String, VALUE_STR, Str;
 }
-number! { i8 i16 i32 u8 u16 u32 u64 }
+number! { i8 i16 i32 u8 u16 u32 u64 usize }
 
 impl<T: Value> Value for Vec<T> {
     const KIND: u8 = abi::VALUE_LIST;

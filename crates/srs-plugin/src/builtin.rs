@@ -526,9 +526,67 @@ pub struct VfdState {
 
 const _: () = assert!(std::mem::size_of::<VfdState>() == 24);
 
+impl Vfd {
+    /// The game has written a text. It continues at the cursor unless the state says otherwise.
+    pub fn on_text_written(&self, f: impl Fn(VfdState, &str) + Send + Sync + 'static) -> Result<()> {
+        self.subscribe("vfd.text.written", move |data| {
+            if let Some((state, text)) = VfdState::split_from(data) {
+                f(state, &state.decode(text));
+            }
+        })
+    }
+
+    /// Anything else has changed, such as the cursor, or [`VfdState::clear_seq`].
+    pub fn on_state_changed(&self, f: impl Fn(VfdState) + Send + Sync + 'static) -> Result<()> {
+        self.subscribe("vfd.state.changed", move |data| {
+            if let Some((state, _)) = VfdState::split_from(data) {
+                f(state);
+            }
+        })
+    }
+}
+
+impl Led15070 {
+    /// The board shows new colors on its 32 LEDs: board, then R, G, B and the speed at which it
+    /// fades to them, 0 for at once.
+    pub fn on_gs_updated(&self, f: impl Fn(u8, &[[u8; 4]]) + Send + Sync + 'static) -> Result<()> {
+        self.subscribe("led15070.gs.updated", move |data| {
+            if let Some((&board, leds)) = data.split_first() {
+                f(board, leds.as_chunks().0);
+            }
+        })
+    }
+}
+
 impl VfdState {
     pub fn as_bytes(&self) -> &[u8; 24] {
         unsafe { &*(self as *const Self as *const [u8; 24]) }
+    }
+
+    /// Text in the encoding the display is set to
+    pub fn decode(&self, text: &[u8]) -> String {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MultiByteToWideChar(
+                code_page: u32,
+                flags: u32,
+                text: *const u8,
+                len: i32,
+                out: *mut u16,
+                cap: i32,
+            ) -> i32;
+        }
+        let code_page = match self.encoding {
+            0 => 936, // GB 2312
+            1 => 950, // Big5
+            3 => 949, // KS C 5601
+            _ => 932, // Shift JIS
+        };
+        // No encoding has more UTF-16 units than bytes.
+        let mut wide = vec![0; text.len()];
+        let (len, cap) = (text.len() as i32, wide.len() as i32);
+        let n = unsafe { MultiByteToWideChar(code_page, 0, text.as_ptr(), len, wide.as_mut_ptr(), cap) };
+        String::from_utf16_lossy(&wide[..n as usize])
     }
 
     /// Splits an event payload into the state and what follows it.
@@ -577,5 +635,13 @@ mod tests {
 
         let resp = TransactResp::ok(vec![9, 8, 7]);
         assert_eq!(TransactResp::from_bytes(&resp.to_bytes()), Some(resp));
+    }
+
+    #[test]
+    fn texts_are_in_the_encoding_of_the_display() {
+        let decode = |encoding, text: &[u8]| VfdState { encoding, ..Default::default() }.decode(text);
+        assert_eq!(decode(2, b"\x83e\x83X\x83g 1"), "テスト 1");
+        assert_eq!(decode(0, b"\xD6\xD0"), "中");
+        assert_eq!(decode(2, b""), "");
     }
 }

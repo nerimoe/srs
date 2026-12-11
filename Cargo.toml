@@ -12,6 +12,9 @@ members = [
     "examples/xbox-controller",
     "examples/net-router",
     "examples/nfc-monitor",
+    "examples/serial-bridge",
+    "examples/web-panel",
+    "examples/wled-lights",
 ]
 # srs.exe contains the hook DLL, so that is all there is to build.
 default-members = ["crates/srs"]

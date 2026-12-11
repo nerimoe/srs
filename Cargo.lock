@@ -60,6 +60,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "serial-bridge"
+version = "0.1.0"
+dependencies = [
+ "srs-plugin",
+ "windows-sys",
+]
+
+[[package]]
 name = "srs"
 version = "0.1.0"
 dependencies = [
@@ -73,6 +81,13 @@ dependencies = [
 [[package]]
 name = "srs-plugin"
 version = "0.1.0"
+
+[[package]]
+name = "web-panel"
+version = "0.1.0"
+dependencies = [
+ "srs-plugin",
+]
 
 [[package]]
 name = "windows-sys"
@@ -152,6 +167,13 @@ name = "winhook"
 version = "0.1.0"
 dependencies = [
  "windows-sys",
+]
+
+[[package]]
+name = "wled-lights"
+version = "0.1.0"
+dependencies = [
+ "srs-plugin",
 ]
 
 [[package]]

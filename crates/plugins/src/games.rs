@@ -270,6 +270,13 @@ mod tests {
     }
 
     #[test]
+    fn plugins_know_the_names_of_the_buttons() {
+        let names = |specs: &[ButtonSpec]| specs.iter().map(|b| b.name).collect::<Vec<_>>();
+        assert_eq!(names(MAI2_BUTTONS), Mai2::BUTTONS);
+        assert_eq!(names(MU3_BUTTONS), Mu3::BUTTONS);
+    }
+
+    #[test]
     fn mai2_controls_map_active_low_ring_buttons() {
         let (t, board) = setup::<Mai2Game>("SDEZ");
         let (_, user) = t.plugin_with("pad", &[], &["mai2"]);

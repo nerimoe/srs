@@ -20,8 +20,14 @@ impl Import for Mai2 {
 }
 
 impl Mai2 {
-    /// Named control: `p1_button1`..`p1_button8`, `p1_select`, `p2_button1`..`p2_button8`,
-    /// `p2_select`.
+    /// Names of all buttons
+    pub const BUTTONS: &'static [&'static str] = &[
+        "p1_button1", "p1_button2", "p1_button3", "p1_button4", "p1_button5", "p1_button6",
+        "p1_button7", "p1_button8", "p1_select", "p2_button1", "p2_button2", "p2_button3",
+        "p2_button4", "p2_button5", "p2_button6", "p2_button7", "p2_button8", "p2_select",
+    ];
+
+    /// One of [`Self::BUTTONS`]
     pub fn button(&self, name: &str) -> Result<Button> {
         self.interface.state(name).map(Button)
     }
@@ -73,8 +79,13 @@ impl Import for Mu3 {
 }
 
 impl Mu3 {
-    /// Named button: `left1`..`left3`, `right1`..`right3`, `left_side`, `right_side`,
-    /// `left_menu`, `right_menu`.
+    /// Names of all buttons
+    pub const BUTTONS: &'static [&'static str] = &[
+        "left1", "left2", "left3", "right1", "right2", "right3", "left_side", "right_side",
+        "left_menu", "right_menu",
+    ];
+
+    /// One of [`Self::BUTTONS`]
     pub fn button(&self, name: &str) -> Result<Button> {
         self.interface.state(name).map(Button)
     }

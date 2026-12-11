@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>srs</title>
+<style>
+  body { font: 15px system-ui; background: #16181d; color: #e8e8ea; max-width: 720px; margin: 24px auto; padding: 0 16px }
+  h2 { font-size: 13px; color: #9a9ca5; font-weight: 600; margin: 24px 0 8px }
+  .row { display: flex; flex-wrap: wrap; gap: 8px }
+  button { font: inherit; color: inherit; background: #2a2d36; border: 0; border-radius: 8px; padding: 12px 14px; touch-action: none; user-select: none }
+  button.on { background: #4c7dff }
+  .led { width: 18px; height: 18px; border-radius: 50%; border: 1px solid #3a3d47 }
+  #display { font: 18px monospace; background: #0b1f1c; color: #7dffdc; padding: 12px; border-radius: 8px; min-height: 24px; white-space: pre-wrap }
+  #log { font: 13px monospace; color: #b8bac2; white-space: pre-wrap }
+  .off { opacity: .35 }
+  #lost { color: #ff8080 }
+</style>
+<div id="lost" hidden>srs is not running</div>
+<h2>Controls</h2><div class="row" id="buttons"></div>
+<h2>Display</h2><div id="display"></div>
+<h2>Card reader</h2><div class="led" id="reader"></div>
+<h2>LED boards</h2><div id="boards"></div>
+<h2>Log</h2><div id="log"></div>
+<script>
+const $ = id => document.getElementById(id)
+// One after the other, or a button might be released before it is pressed.
+let queue = Promise.resolve()
+const post = path => queue = queue.then(() => fetch(path, { method: 'POST' })).catch(() => {})
+
+let shown = ''
+function showButtons(names, coin) {
+  if (shown === (shown = names + coin)) return
+  $('buttons').replaceChildren(...names.map(name => {
+    const b = document.createElement('button')
+    b.textContent = name.replaceAll('_', ' ')
+    const set = on => {
+      if (b.classList.contains('on') === on) return
+      b.classList.toggle('on', on)
+      post((on ? '/press/' : '/release/') + name)
+    }
+    b.onpointerdown = e => { b.setPointerCapture(e.pointerId); set(true) }
+    b.onpointerup = b.onpointercancel = () => set(false)
+    return b
+  }))
+  if (coin) {
+    const b = document.createElement('button')
+    b.textContent = 'coin'
+    b.onclick = () => post('/coin')
+    $('buttons').append(b)
+  }
+}
+
+const led = color => {
+  const d = document.createElement('div')
+  d.className = 'led'
+  d.style.background = color
+  return d
+}
+
+const events = new EventSource('/events')
+events.onopen = () => $('lost').hidden = true
+events.onerror = () => $('lost').hidden = false
+events.onmessage = e => {
+  const s = JSON.parse(e.data)
+  showButtons(s.buttons, s.coin)
+  $('display').textContent = s.display ?? ''
+  $('display').classList.toggle('off', s.display === null)
+  $('reader').style.background = s.reader ?? ''
+  $('reader').classList.toggle('off', s.reader === null)
+  $('boards').replaceChildren(...s.boards.map(leds => {
+    const row = document.createElement('div')
+    row.className = 'row'
+    row.append(...leds.map(led))
+    return row
+  }))
+  $('log').textContent = s.log.toReversed().join('\n')
+}
+</script>
