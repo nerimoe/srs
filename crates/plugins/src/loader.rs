@@ -5,19 +5,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{GetLastError, HMODULE, S_FALSE, S_OK};
+use windows_sys::Win32::Foundation::{GetLastError, HMODULE, S_OK};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
 
 use bus::{Bus, PluginOrder};
-use srs_plugin::abi::{CFile, CRegistrar, Handle, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL};
+use srs_plugin::abi::{CFile, CRegistrar, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL};
 use srs_plugin::Registrar;
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
 
 use crate::exports::{inspect, Dll};
-use crate::host::{make_host, Context, Ctx, Loader, Version, SRS_VERSION};
+use crate::host::{Context, Ctx, Loader, Version, SRS_VERSION};
+use crate::instances::Spec;
 use crate::{auto, config, devices, emulate, games, launch, legacy};
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
@@ -71,6 +72,8 @@ struct Candidate<E> {
     /// Unified 1-based token table for `uses` + `optional` services.
     imports: Vec<String>,
     min_srs: String,
+    /// The plugin whose loader has made this one.
+    parent: Option<String>,
     entry: E,
 }
 
@@ -194,8 +197,30 @@ fn collect_registration(
         optional: state.optional,
         imports: state.imports,
         min_srs: state.min_srs,
+        parent: None,
         entry,
     })
+}
+
+impl Candidate<Entry> {
+    fn spec(&self) -> Spec {
+        Spec {
+            order: self.order,
+            file: self.file.clone(),
+            name: self.name.clone(),
+            provides: self.provides.clone(),
+            imports: self.imports.clone(),
+            parent: self.parent.clone(),
+            init: self.entry.init,
+            init_ctx: self.entry.ctx,
+        }
+    }
+}
+
+/// How to start a plugin that is part of this program.
+#[cfg(test)]
+pub fn builtin_spec(register: impl FnOnce(&mut Registrar<'_>)) -> Spec {
+    collect_builtin(PluginOrder::builtin(0, 0), register).spec()
 }
 
 fn collect_builtin(
@@ -387,42 +412,6 @@ fn start_in_order<E>(
         .collect()
 }
 
-/// Registers a plugin and runs its init. Undoes everything if that fails.
-fn start(
-    context: &'static Context,
-    name: &str,
-    file: &str,
-    order: PluginOrder,
-    provides: Vec<String>,
-    imports: Vec<String>,
-    init: impl FnOnce(*mut Handle) -> HRESULT,
-) -> bool {
-    let Some(plugin) = context.bus.add_plugin_ordered(name, file, order) else {
-        return false;
-    };
-    let declared_provides = provides.clone();
-    let hr = init(make_host(&plugin, context, provides, imports));
-    let mut ok = hr >= 0 && hr != S_FALSE;
-    if ok {
-        for svc in &declared_provides {
-            if context.bus.service_provider(svc).as_deref() != Some(name) {
-                dprintf!(
-                    "Plugins: {file} declared provides '{svc}' but never opened it during init\n"
-                );
-                ok = false;
-                break;
-            }
-        }
-    }
-    if !ok {
-        context.bus.remove_plugin(&plugin);
-        if hr < 0 || hr == S_FALSE {
-            dprintf!("Plugins: {file} is not used, it returned 0x{:08x}\n", hr as u32);
-        }
-    }
-    ok
-}
-
 /// Everything in the plugins folder, by name.
 fn find_files() -> Vec<PathBuf> {
     let dir = std::env::var_os("SRS_PLUGINS").map_or_else(|| "plugins".into(), PathBuf::from);
@@ -439,6 +428,7 @@ fn find_files() -> Vec<PathBuf> {
 struct Startup {
     context: &'static Context,
     unknown: Vec<(usize, Unknown)>,
+    /// Plugins are numbered as they start: loaders of those below have been asked.
     loaders_asked: usize,
     idle: Vec<String>,
 }
@@ -489,16 +479,21 @@ impl Startup {
     fn ask_loaders(&mut self) -> Vec<Candidate<Entry>> {
         let mut plugins = Vec::new();
         let loaders = self.context.loaders.lock().unwrap().clone();
-        let new = loaders[self.loaders_asked..].iter().filter(|l| l.plugin.alive());
-        for loader in new {
+        for loader in &loaders {
+            if loader.plugin.id < self.loaders_asked {
+                continue;
+            }
+            self.loaders_asked = loader.plugin.id + 1;
             for (position, file) in std::mem::take(&mut self.unknown) {
                 match load_hosted(loader, &file) {
-                    Some(plugin) => plugins.push(self.prepare_external(plugin, position)),
+                    Some(mut plugin) => {
+                        plugin.parent = Some(loader.plugin.name.clone());
+                        plugins.push(self.prepare_external(plugin, position));
+                    }
                     None => self.unknown.push((position, file)),
                 }
             }
         }
-        self.loaders_asked = loaders.len();
         plugins
     }
 
@@ -535,10 +530,9 @@ impl Startup {
             return None;
         }
 
-        let Candidate { order, file, name, version, provides, imports, entry, .. } = plugin;
-        let ok = start(self.context, &name, &file, order, provides, imports, |host| unsafe {
-            (entry.init)(entry.ctx.get(), host)
-        });
+        let spec = Arc::new(plugin.spec());
+        let Candidate { order, file, name, version, .. } = plugin;
+        let ok = self.context.instances.start(self.context, spec);
         if ok && order.external {
             dprintf!("Plugins: {file} runs as '{name}' {version}\n");
         }
@@ -563,6 +557,15 @@ pub struct LoadedPlugins {
     pub doc: Arc<TomlDoc>,
     pub game_id: String,
     pub idle: Vec<String>,
+    pub(crate) context: &'static Context,
+}
+
+impl LoadedPlugins {
+    /// Lets plugins clean up before srs exits.
+    pub fn stopper(&self) -> impl FnOnce() {
+        let context = self.context;
+        move || context.instances.stop_all(context)
+    }
 }
 
 /// Loads all built-in plugins (`auto`, `config`, `emulate`, `launch`, 7 hardware device plugins,
@@ -643,7 +646,7 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     launch::emit_config_resolved(bus, &config_path.to_string_lossy());
     bus.log_handlers();
 
-    LoadedPlugins { doc, game_id, idle: startup.idle }
+    LoadedPlugins { doc, game_id, idle: startup.idle, context }
 }
 
 #[cfg(test)]
@@ -666,6 +669,7 @@ mod tests {
             optional: Vec::new(),
             imports: Vec::new(),
             min_srs: String::new(),
+            parent: None,
             entry: (),
         }
     }

@@ -35,7 +35,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use winhook::dprintf;
 
-use crate::device::{Device, RawDevice, Transport};
+use crate::device::{Claimed, RawDevice, Transport};
 use crate::Bus;
 
 /// Buffer size for the stack fast path. Larger messages fall back to the heap via `ERROR_MORE_DATA`.
@@ -492,11 +492,11 @@ fn serve_connection(
                 let _ = write_message(pipe.0, &[0, 0]);
                 return;
             };
-            let claimed = u8::from(device.raw().is_some());
+            let claimed = u8::from(device.is_active());
             if write_message(pipe.0, &[1, claimed]).is_err() {
                 return;
             }
-            serve_device(pipe, &device);
+            serve_device(pipe, bus, id);
         }
         _ => {}
     }
@@ -554,7 +554,9 @@ fn decode_used_keys(mut data: &[u8]) -> Option<Vec<String>> {
     Some(keys)
 }
 
-fn serve_device(pipe: PipeHandle, device: &Device) {
+/// The game keeps the device open while the plugins behind it come and go, so who answers is
+/// looked up every time.
+fn serve_device(pipe: PipeHandle, bus: &Bus, id: &str) {
     let mut reply_buf = [0u8; INLINE_BUF];
     loop {
         let Ok(msg) = read_message(pipe.0) else {
@@ -564,23 +566,24 @@ fn serve_device(pipe: PipeHandle, device: &Device) {
         let Some(&tag) = req.first() else {
             return;
         };
+        let raw = bus.find_device(id).and_then(|device| device.raw());
         let ok = match tag {
             MSG_RAW_OPEN => {
-                let hr = device.raw().map_or(S_OK, |r| r.on_open());
+                let hr = raw.map_or(S_OK, |r| r.on_open());
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
             }
             MSG_RAW_CLOSE => {
-                if let Some(raw) = device.raw() {
+                if let Some(raw) = raw {
                     raw.on_close();
                 }
                 write_message(pipe.0, &[0]).is_ok()
             }
             MSG_RAW_WRITE => {
-                let hr = device.raw().map_or(S_OK, |r| r.on_write(&req[1..]));
+                let hr = raw.map_or(S_OK, |r| r.on_write(&req[1..]));
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
             }
-            MSG_RAW_READ => handle_raw_read(pipe.0, device, &req[1..], &mut reply_buf),
-            MSG_RAW_IOCTL => handle_raw_ioctl(pipe.0, device, &req[1..], &mut reply_buf),
+            MSG_RAW_READ => handle_raw_read(pipe.0, raw, &req[1..], &mut reply_buf),
+            MSG_RAW_IOCTL => handle_raw_ioctl(pipe.0, raw, &req[1..], &mut reply_buf),
             _ => false,
         };
         if !ok {
@@ -589,11 +592,11 @@ fn serve_device(pipe: PipeHandle, device: &Device) {
     }
 }
 
-fn handle_raw_read(pipe: HANDLE, device: &Device, req: &[u8], reply_buf: &mut [u8; INLINE_BUF]) -> bool {
+fn handle_raw_read(pipe: HANDLE, raw: Option<Claimed>, req: &[u8], reply_buf: &mut [u8; INLINE_BUF]) -> bool {
     let Some(max_len) = le_u32(req, 0).map(|n| (n as usize).min(MAX_MESSAGE)) else {
         return false;
     };
-    let Some(raw) = device.raw() else {
+    let Some(raw) = raw else {
         return write_message(pipe, &S_OK.to_le_bytes()).is_ok();
     };
     if 4 + max_len <= reply_buf.len() {
@@ -618,13 +621,13 @@ fn handle_raw_read(pipe: HANDLE, device: &Device, req: &[u8], reply_buf: &mut [u
     }
 }
 
-fn handle_raw_ioctl(pipe: HANDLE, device: &Device, req: &[u8], reply_buf: &mut [u8; INLINE_BUF]) -> bool {
+fn handle_raw_ioctl(pipe: HANDLE, raw: Option<Claimed>, req: &[u8], reply_buf: &mut [u8; INLINE_BUF]) -> bool {
     let (Some(code), Some(out_cap)) = (le_u32(req, 0), le_u32(req, 4)) else {
         return false;
     };
     let out_cap = (out_cap as usize).min(MAX_MESSAGE);
     let data = &req[8..];
-    let Some(raw) = device.raw() else {
+    let Some(raw) = raw else {
         return write_message(pipe, &S_FALSE.to_le_bytes()).is_ok();
     };
     if 4 + out_cap <= reply_buf.len() {

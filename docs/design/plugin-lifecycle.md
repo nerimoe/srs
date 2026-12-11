@@ -1,6 +1,6 @@
 # 插件生命周期草案（ABI v6）
 
-状态：**草案，待确认，尚未实现**。当前行为见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+状态：方向已确认。**第 1 步已实现**，其余尚未开始。当前行为见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
 
 目标是让插件在运行中的任何时刻都能干净地启动、停止、重来，依赖它的东西自动跟着变。参照 [cordis](https://github.com/cordiverse/cordis) 的 effect / fiber 模型，但按原生代码和街机游戏的约束取舍。
 
@@ -8,7 +8,7 @@
 
 ## 1. 写起来是什么样
 
-以下三例的签名已用桩代码通过编译检查。
+这是第 3 步完成后的样子；在那之前，插件仍用 `Registrar` 登记。
 
 ### 普通插件：刷卡
 
@@ -53,10 +53,10 @@ impl Plugin for NetworkCard {
 ### 依赖随时出现或消失：手柄
 
 ```rust
-fn start(ctx: &Ctx, config: Settings, io4: Io4) -> Result<Self> {
+fn start(ctx: &Ctx, config: Settings, (): ()) -> Result<Self> {
     let (pad, keys) = (config.pad, parse(&config)?);
-    ctx.when(move |ctx, game: Mai2| watch(ctx, pad, buttons(&game, &keys)?, None, io4));
-    ctx.when(move |ctx, game: Mu3| watch(ctx, pad, vec![], Some(game.lever()?), io4));
+    ctx.when(move |ctx, (game, io4): (Mai2, Io4)| watch(ctx, pad, buttons(&game, &keys)?, None, io4));
+    ctx.when(move |ctx, (game, io4): (Mu3, Io4)| watch(ctx, pad, vec![], Some(game.lever()?), io4));
     Ok(Self)
 }
 ```
@@ -78,11 +78,11 @@ impl Plugin for Hinata {
     fn start(ctx: &Ctx, config: Settings, (): ()) -> Result<Self> {
         backend::init();
         let reader = Arc::new(Mutex::new(SegaReader::new(&config)));
-        ctx.when(|ctx, vfd: Vfd| vfd.on_text(ctx, backend::vfd_text));
+        ctx.when(|ctx, vfd: Vfd| vfd.on_text(backend::vfd_text));
         let shared = reader.clone();
         ctx.when(move |ctx, nfc: Nfc| {
             let reader = shared.clone();
-            nfc.commands().on_command(ctx, move |req| reader.lock().unwrap().handle(req))
+            nfc.commands().on_command(move |req| reader.lock().unwrap().handle(req))
         });
         Ok(Self { reader })
     }
@@ -102,6 +102,8 @@ impl Plugin for Hinata {
 **实例**是一个插件带着一份配置的一次运行。**作用域**是副作用的归属单位：实例本身是根作用域，每个 `ctx.when` 是一个子作用域。
 
 所有会留下痕迹的操作都记在作用域上：提供服务、写 `State`、挂 `Hook`、订阅 `Event`、接管设备、`ctx.spawn`、`ctx.on_stop`、`ctx.when`。没有绕过作用域的注册入口。
+
+归属由**句柄**决定：经哪个作用域得到的服务，注册就算在哪个作用域上，因此注册函数不需要另外传 `ctx`。代价是在 `ctx.when` 里不能用外层的句柄注册，否则每次重跑都会多留一份；子作用域要用的服务都应写进它自己的参数，例如 `|ctx, (game, io4): (Mai2, Io4)|`。
 
 ### 停止顺序
 
@@ -188,9 +190,9 @@ enable = false
 ## 7. C ABI
 
 - 导出不变：`srs_plugin_abi` 与 `srs_plugin_register`。
-- 登记内容变为：名字、游戏、提供与使用的服务、是否常驻、配置结构表，以及 `start`、`update`、`stop` 三个函数。
-- 所有注册函数的第一个参数是作用域。新增 `srs_when`、`srs_on_stop`、`srs_is_stopping`。
-- 宿主保证 `stop` 返回之后不再调用该实例的任何函数，所以 C 插件在 `stop` 里释放内存是安全的。线程由插件在 `stop` 里自行结束。
+- 登记内容变为：名字、游戏、提供与使用的服务、是否常驻、配置结构表，以及 `start`、`update` 两个函数。
+- 归属取自句柄，现有注册函数的签名不变。新增 `srs_when`；`srs_on_stop` 与 `srs_is_stopping` 已加入。
+- `srs_on_stop` 的回调执行时，宿主保证不再调用该实例的任何函数，所以可以在其中释放内存。线程也在其中结束。
 - 令牌相关函数删除。`start` 按声明顺序收到各服务。
 
 ## 8. 什么留在内核
@@ -199,11 +201,11 @@ enable = false
 
 ## 9. 实施与验收
 
-每一步都保持测试通过；v6 的版本号在第 3 步完成时才确定。
+每一步都保持测试通过。ABI 版本号已升到 6，但在第 3 步完成前布局还会变，不要对外发布插件。
 
 | 步骤 | 内容 | 验收 |
 |---|---|---|
-| 1 | 作用域与停止顺序；内置插件全部迁移 | 逐个停掉每个插件，总线上不留它的任何注册；在回调高频执行时反复启停一千次，无崩溃、无死锁 |
+| 1 ✅ | 作用域与停止顺序；内置插件全部迁移 | 逐个停掉每个插件，总线上不留它的任何注册；在回调高频执行时反复启停一千次，无崩溃、无死锁 |
 | 2 | 响应式依赖与候补 | 运行中停掉外部 `nfc`，内置版接手，依赖方恢复；停掉 `io4` 时 `game.*` 进入等待，回来后恢复 |
 | 3 | 配置下发、监视文件、多实例 | 假游戏运行中改键位立即生效且进程不重启；同一插件开两份；拼错的键被指出 |
 | 4 | 开发模式热更新 | 假游戏运行中更换 DLL，新代码生效 |
@@ -212,5 +214,5 @@ enable = false
 ## 10. 代价与风险
 
 - 所有插件都要改写，不只是重新编译。旧的 `aimeio` / `mai2io` 由 `legacy` 加载，不受影响，但它们没有停止接口，一律按常驻处理。
-- 每次回调多一次进出登记，每次使用句柄多一次有效性检查。相对于每次轮询本来就有的命名管道往返应当很小，第 1 步会实测。
+- 每次回调多一次进出登记，每次使用句柄多一次有效性检查。实测一次 `io4` 轮询（不含管道往返）从约 1.1 微秒增至 2.1 微秒。
 - 死锁是主要风险：生命周期线程在等某个回调，而那个回调又在等别的实例。靠第 2 节的线程规则和超时兜底，第 1 步的压力测试专门覆盖。

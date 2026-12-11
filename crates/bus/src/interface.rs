@@ -12,6 +12,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::command::CommandChannel;
 use crate::plugin::Plugin;
 
+/// Removes everything of `plugin` from a copy-on-write list.
+pub(crate) fn without<T: Clone>(list: &[T], plugin: &Plugin, owner: fn(&T) -> &Arc<Plugin>) -> Arc<[T]> {
+    list.iter().filter(|e| !std::ptr::eq(Arc::as_ptr(owner(e)), plugin)).cloned().collect()
+}
+
 pub type DataFn = Arc<dyn Fn(&[u8]) + Send + Sync>;
 pub type SourcedDataFn = Arc<dyn Fn(u32, &[u8]) + Send + Sync>;
 pub type MapFn = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
@@ -47,7 +52,8 @@ enum StateKind {
     Owned(Mutex<StateStore>),
     Mapped {
         target: Arc<State>,
-        map: Option<MapFn>,
+        /// Along with whose function it is.
+        map: Option<(Arc<Plugin>, MapFn)>,
     },
 }
 
@@ -63,7 +69,7 @@ impl Default for State {
 impl State {
     /// Creates a view onto `target`. Writes and releases act as the calling plugin on `target`,
     /// preserving load-order priority without an intermediate hop.
-    pub fn mapped(target: Arc<State>, map: Option<MapFn>) -> Self {
+    pub fn mapped(target: Arc<State>, map: Option<(Arc<Plugin>, MapFn)>) -> Self {
         Self(StateKind::Mapped { target, map })
     }
 
@@ -73,16 +79,20 @@ impl State {
         match &self.0 {
             StateKind::Owned(store) => {
                 let mut store = store.lock().unwrap();
+                // Checked under the lock: a stopping plugin releases its values afterwards.
+                if !plugin.alive() {
+                    return 0;
+                }
                 store.next_rev = store.next_rev.wrapping_add(1).max(1);
                 let rev = store.next_rev;
                 store.replace(plugin, Some((plugin.clone(), rev, data.into())));
                 rev
             }
             StateKind::Mapped { target, map } => match map {
-                Some(map) => match map(data) {
-                    Some(mapped) => target.set(plugin, &mapped),
-                    None => 0,
-                },
+                Some((owner, map)) => {
+                    let mapped = owner.enter().and_then(|_entered| map(data));
+                    mapped.map_or(0, |mapped| target.set(plugin, &mapped))
+                }
                 None => target.set(plugin, data),
             },
         }
@@ -114,6 +124,15 @@ impl State {
         let mut entries = Vec::new();
         self.for_each(|id, rev, data| entries.push((id, rev, data.into())));
         entries
+    }
+
+    pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
+        match &self.0 {
+            StateKind::Owned(store) => {
+                store.lock().unwrap().entries.iter().map(|(p, ..)| p.clone()).collect()
+            }
+            StateKind::Mapped { .. } => Vec::new(),
+        }
     }
 
     /// Current values, the one of the plugin loaded last first.
@@ -153,14 +172,27 @@ impl Event {
         }
     }
 
-    pub fn subscribe(&self, plugin: &Arc<Plugin>, callback: DataFn) {
+    pub fn subscribe(self: &Arc<Self>, plugin: &Arc<Plugin>, callback: DataFn) {
         self.subscribe_sourced(plugin, Arc::new(move |_sender, data| callback(data)));
     }
 
-    pub fn subscribe_sourced(&self, plugin: &Arc<Plugin>, callback: SourcedDataFn) {
+    pub fn subscribe_sourced(self: &Arc<Self>, plugin: &Arc<Plugin>, callback: SourcedDataFn) {
         let mut subs = self.subs.write().unwrap();
         subs.push((plugin.clone(), callback));
         self.sub_count.store(subs.len(), Ordering::Relaxed);
+        drop(subs);
+        let (event, owner) = (self.clone(), plugin.clone());
+        plugin.own(move || event.unsubscribe(&owner));
+    }
+
+    fn unsubscribe(&self, plugin: &Arc<Plugin>) {
+        let mut subs = self.subs.write().unwrap();
+        subs.retain(|(p, _)| !Arc::ptr_eq(p, plugin));
+        self.sub_count.store(subs.len(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
+        self.subs.read().unwrap().iter().map(|(p, _)| p.clone()).collect()
     }
 }
 
@@ -293,13 +325,26 @@ impl Default for Hook {
 }
 
 impl Hook {
-    pub fn attach(&self, plugin: &Arc<Plugin>, handler: HookFn) {
+    pub fn attach(self: &Arc<Self>, plugin: &Arc<Plugin>, handler: HookFn) {
         let mut guard = self.entries.lock().unwrap();
         let mut entries: Vec<HookEntry> = guard.iter().cloned().collect();
         entries.push((plugin.clone(), handler));
         entries.sort_by_key(|(p, _)| std::cmp::Reverse(p.priority_key()));
         self.count.store(entries.len(), Ordering::Relaxed);
         *guard = entries.into();
+        drop(guard);
+        let (hook, owner) = (self.clone(), plugin.clone());
+        plugin.own(move || hook.detach(&owner));
+    }
+
+    fn detach(&self, plugin: &Arc<Plugin>) {
+        let mut entries = self.entries.lock().unwrap();
+        *entries = without(&entries, plugin, |(p, _)| p);
+        self.count.store(entries.len(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
+        self.entries.lock().unwrap().iter().map(|(p, _)| p.clone()).collect()
     }
 
     /// Lock-free check to skip encoding input when no handlers are attached.
@@ -315,9 +360,9 @@ impl Hook {
         let entries = self.entries.lock().unwrap().clone();
         let mut stopped_by = None;
         for (plugin, handler) in entries.iter() {
-            if !plugin.alive() {
+            let Some(_entered) = plugin.enter() else {
                 continue;
-            }
+            };
             if handler(buf) == HookFlow::Stop {
                 stopped_by = Some(plugin.id as u32);
                 break;
@@ -343,9 +388,12 @@ impl Hook {
         let entries = self.entries.lock().unwrap().clone();
         let mut stopped_by = None;
         for (plugin, handler) in entries.iter() {
-            if !plugin.alive() || plugin.id as u32 != provider_id {
+            if plugin.id as u32 != provider_id {
                 continue;
             }
+            let Some(_entered) = plugin.enter() else {
+                continue;
+            };
             if handler(buf) == HookFlow::Stop {
                 stopped_by = Some(provider_id);
                 break;
@@ -416,6 +464,23 @@ impl Interface {
         let data: Arc<[u8]> = data.into();
         self.owner.post(move || handler(&data));
         true
+    }
+
+    /// Who has something registered on this service, and where.
+    pub(crate) fn registrations(&self) -> Vec<(String, Arc<Plugin>)> {
+        let members = self.members.lock().unwrap().clone();
+        let mut all = Vec::new();
+        for (name, member) in members {
+            let owners = match member {
+                Member::State(state) => state.owners(),
+                Member::Input(_) => Vec::new(),
+                Member::Event(event) => event.owners(),
+                Member::Hook(hook) => hook.owners(),
+                Member::Command(channel) => channel.owners(),
+            };
+            all.extend(owners.into_iter().map(|p| (format!("{}.{name}", self.name), p)));
+        }
+        all
     }
 
     pub fn hooks(&self) -> Vec<(String, Arc<Hook>)> {

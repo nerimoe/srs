@@ -1,4 +1,4 @@
-/* srs plugin API, version 5.
+/* srs plugin API, version 6.
 
    A plugin is a 64-bit DLL in the `plugins` folder next to srs.exe. It exports one function:
 
@@ -27,7 +27,11 @@
 
    Threads: the game waits for `init`, command handlers and raw devices, so keep them short.
    Subscribers and inputs run on a thread of the plugin's own. All functions may be called from
-   any thread. Everything the host hands out stays valid for the life of the process.
+   any thread.
+
+   Stopping: plugins may be stopped, and `init` may run again later. What a plugin has registered is
+   undone for it, but it has to end its threads and free its memory in srs_on_stop. Until these have
+   run, everything srs handed out can be used. Afterwards it is harmless, but does nothing.
 
    srs only loads plugins made for its own API version. This header exports that version along with
    your plugin, so there is nothing to do but to rebuild it when the version changes.
@@ -42,7 +46,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define SRS_ABI_VERSION 5
+#define SRS_ABI_VERSION 6
 
 /* Single-chain hook flow & outcome flags */
 #define SRS_HOOK_CONTINUE 0
@@ -118,6 +122,9 @@ typedef int32_t (*srs_command_fn)(void *ctx, srs_command *cmd);
 typedef void (*srs_sourced_data_fn)(void *ctx, uint32_t sender, const uint8_t *data, size_t len);
 typedef void (*srs_write_bytes_fn)(void *ctx, const uint8_t *data, size_t len);
 typedef int32_t (*srs_hook_fn)(void *ctx, const uint8_t *input, size_t input_len, srs_write_bytes_fn write_out, void *write_ctx);
+
+/* Cleans up. Returns a failure if parts of the plugin are still running. */
+typedef HRESULT (*srs_stop_fn)(void *ctx);
 
 /* A file in the plugins folder. Only valid during the call. */
 typedef struct srs_file {
@@ -213,6 +220,9 @@ struct srs_api {
     int32_t (*channel_dispatch)(srs_command_channel *, srs_command *cmd);
 
     int32_t (*has_member)(srs_interface *, const char *name);
+
+    HRESULT (*on_stop)(void *handle, srs_stop_fn, void *ctx); /* Any handle */
+    int32_t (*is_stopping)(void *handle);                     /* Any handle */
 };
 
 /* ---- Basics ---- */
@@ -242,6 +252,19 @@ static inline uint32_t srs_plugin_id(srs_host *host)
 static inline const char *srs_game_id(srs_host *host)
 {
     return host->api->game_id(host);
+}
+
+/* Runs `callback` when the plugin stops, once nothing calls into it any more. The last one added
+   runs first. End your threads here, and wait for them. */
+static inline HRESULT srs_on_stop(srs_host *host, srs_stop_fn callback, void *ctx)
+{
+    return host->api->on_stop(host, callback, ctx);
+}
+
+/* Whether it is time for threads to end. */
+static inline int srs_is_stopping(srs_host *host)
+{
+    return host->api->is_stopping(host) != 0;
 }
 
 /* This plugin's registered name. */

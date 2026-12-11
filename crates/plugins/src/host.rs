@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{E_INVALIDARG, S_FALSE, S_OK};
+use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
     Bus, Command, CommandChannel, DeviceHook, DeviceRef, Event, Hook, HookBuf, HookFlow,
@@ -13,12 +13,14 @@ use bus::{
 use srs_plugin::abi::{
     DEV_HOOK_COMMAND, DEV_HOOK_REPLY,
     Api, CCommand, CRawDevice, CommandFn, DataFn, Handle, HookFn, LoaderFn, MapStateFn,
-    SourceDataFn, SourcedDataFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
+    SourceDataFn, SourcedDataFn, StopFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
     HOOK_STOP, TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL,
     TRANSPORT_NET, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
+
+use crate::instances::Instances;
 
 pub type Version = (u32, u32, u32);
 
@@ -48,6 +50,7 @@ pub struct Context {
     pub doc: RwLock<Arc<TomlDoc>>,
     pub game_id: RwLock<&'static CStr>,
     pub loaders: Mutex<Vec<Loader>>,
+    pub instances: Instances,
 }
 
 impl Context {
@@ -59,6 +62,7 @@ impl Context {
             doc: RwLock::new(doc),
             game_id: RwLock::new(c_game),
             loaders: Mutex::default(),
+            instances: Instances::default(),
         }
     }
 
@@ -133,14 +137,22 @@ static API: Api = Api {
     channel_event,
     channel_dispatch,
     has_member,
+    on_stop,
+    is_stopping,
 };
 
 /// A handle together with what it stands for and whose it is.
 #[repr(C)]
 struct Object<T> {
     owner: Owner,
-    inner: T,
+    /// `None` once the owner has stopped. Plugins may keep handles, and their threads may use them
+    /// at the wrong time, so these few bytes are never freed.
+    inner: RwLock<Option<T>>,
 }
+
+// The handle only points to `API`, and `inner` is what a lock protects.
+unsafe impl<T: Send + Sync> Send for Object<T> {}
+unsafe impl<T: Send + Sync> Sync for Object<T> {}
 
 /// How every handle starts, whatever it stands for.
 #[repr(C)]
@@ -149,32 +161,66 @@ struct Owner {
     plugin: Arc<Plugin>,
 }
 
-impl<T> std::ops::Deref for Object<T> {
-    type Target = Owner;
-    fn deref(&self) -> &Owner {
-        &self.owner
-    }
+/// A handle in use. It is a copy, so that no lock is held while calling other plugins.
+struct Live<T> {
+    plugin: &'static Arc<Plugin>,
+    inner: T,
 }
 
-/// Plugins may keep handles forever, so they are never freed.
-fn make<T>(plugin: &Arc<Plugin>, inner: T) -> *mut Handle {
-    let object = Object {
+fn make<T: Send + Sync + 'static>(plugin: &Arc<Plugin>, inner: T) -> *mut Handle {
+    let object: &'static Object<T> = Box::leak(Box::new(Object {
         owner: Owner { handle: Handle { api: &API }, plugin: plugin.clone() },
-        inner,
+        inner: RwLock::new(Some(inner)),
+    }));
+    plugin.own_handle(move || drop(object.inner.write().unwrap().take()));
+    (object as *const Object<T>).cast_mut().cast()
+}
+
+unsafe fn get<T: Clone + 'static>(handle: *mut Handle) -> Option<Live<T>> {
+    let object: &'static Object<T> = handle.cast::<Object<T>>().as_ref()?;
+    let inner = object.inner.read().unwrap().clone()?;
+    Some(Live { plugin: &object.owner.plugin, inner })
+}
+
+/// What a function returns if it is called with a handle that is no longer valid.
+trait Dead {
+    const DEAD: Self;
+}
+impl Dead for () {
+    const DEAD: Self = ();
+}
+impl Dead for i32 {
+    const DEAD: Self = 0;
+}
+impl Dead for u64 {
+    const DEAD: Self = 0;
+}
+impl Dead for usize {
+    const DEAD: Self = 0;
+}
+impl<T> Dead for *mut T {
+    const DEAD: Self = std::ptr::null_mut();
+}
+
+macro_rules! live {
+    ($t:ty, $handle:expr) => {
+        live!($t, $handle, Dead::DEAD)
     };
-    Box::into_raw(Box::new(object)).cast()
+    ($t:ty, $handle:expr, $dead:expr) => {
+        match get::<$t>($handle) {
+            Some(object) => object,
+            None => return $dead,
+        }
+    };
 }
 
-unsafe fn get<'a, T>(handle: *mut Handle) -> &'a Object<T> {
-    &*handle.cast()
-}
-
+#[derive(Clone)]
 pub struct HostState {
     pub context: &'static Context,
     /// 1-based token table of services declared via `CRegistrar::provide_service`.
-    pub provides: Vec<String>,
+    pub provides: Arc<[String]>,
     /// 1-based token table of services declared via `CRegistrar::use_service` / `optional_service`.
-    pub imports: Vec<String>,
+    pub imports: Arc<[String]>,
 }
 
 pub fn make_host(
@@ -183,10 +229,11 @@ pub fn make_host(
     provides: Vec<String>,
     imports: Vec<String>,
 ) -> *mut Handle {
-    make(plugin, HostState { context, provides, imports })
+    make(plugin, HostState { context, provides: provides.into(), imports: imports.into() })
 }
 
 type HostObject = HostState;
+#[derive(Clone)]
 struct InterfaceState {
     interface: Arc<Interface>,
     bus: &'static Bus,
@@ -272,25 +319,28 @@ fn result(ok: bool) -> HRESULT {
 unsafe extern "C" fn log(handle: *mut Handle, message: *const c_char) {
     if !message.is_null() {
         let message = CStr::from_ptr(message).to_string_lossy();
-        let owner = &*handle.cast::<Owner>();
+        let Some(owner) = handle.cast::<Owner>().as_ref() else { return };
         dprintf!("{}: {message}\n", owner.plugin.name);
     }
 }
 
 unsafe extern "C" fn plugin_id(host: *mut Handle) -> u32 {
-    get::<HostObject>(host).plugin.id as u32
+    (&*host.cast::<Owner>()).plugin.id as u32
 }
 
 unsafe extern "C" fn plugin_name(host: *mut Handle) -> *const c_char {
-    get::<HostObject>(host).plugin.c_name.as_ptr()
+    (&*host.cast::<Owner>()).plugin.c_name.as_ptr()
 }
 
 unsafe extern "C" fn game_id(host: *mut Handle) -> *const c_char {
-    get::<HostObject>(host).inner.context.game_id.read().unwrap().as_ptr()
+    match get::<HostObject>(host) {
+        Some(host) => host.inner.context.game_id.read().unwrap().as_ptr(),
+        None => c"".as_ptr(),
+    }
 }
 
 unsafe extern "C" fn open_service(host: *mut Handle, token: u32) -> *mut Handle {
-    let host = get::<HostObject>(host);
+    let host = live!(HostObject, host);
     let Some(name) = token.checked_sub(1).and_then(|i| host.inner.provides.get(i as usize)) else {
         dprintf!(
             "Plugins: {} tried to open undeclared service token {token}\n",
@@ -305,7 +355,7 @@ unsafe extern "C" fn open_service(host: *mut Handle, token: u32) -> *mut Handle 
 }
 
 unsafe extern "C" fn resolve_service(host: *mut Handle, token: u32) -> *mut Handle {
-    let host = get::<HostObject>(host);
+    let host = live!(HostObject, host);
     let Some(name) = token.checked_sub(1).and_then(|i| host.inner.imports.get(i as usize)) else {
         dprintf!(
             "Plugins: {} tried to resolve undeclared service token {token}\n",
@@ -325,7 +375,7 @@ unsafe extern "C" fn service_provider(
     out: *mut c_char,
     cap: usize,
 ) -> usize {
-    let host = get::<HostObject>(host);
+    let host = live!(HostObject, host);
     match host.inner.context.bus.service_provider(text(name)) {
         Some(provider) => write_c_string(&provider, out, cap),
         None => 0,
@@ -334,7 +384,7 @@ unsafe extern "C" fn service_provider(
 
 
 /// Logs what a plugin looked for in vain.
-fn missing(interface: &Object<InterfaceObject>, what: &str, name: &str) {
+fn missing(interface: &Live<InterfaceObject>, what: &str, name: &str) {
     let (who, from) = (&interface.plugin.file, &interface.inner);
     if from.owner.order.external {
         dprintf!(
@@ -346,30 +396,37 @@ fn missing(interface: &Object<InterfaceObject>, what: &str, name: &str) {
     }
 }
 
+/// Whatever the plugin sets through the handle goes away with the plugin.
+fn make_state(plugin: &Arc<Plugin>, state: Arc<State>) -> *mut Handle {
+    let (target, owner) = (state.clone(), plugin.clone());
+    plugin.own(move || target.release(&owner));
+    make(plugin, state)
+}
+
 unsafe extern "C" fn get_state(interface: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (interface, name) = (get::<InterfaceObject>(interface), text(name));
+    let (interface, name) = (live!(InterfaceObject, interface), text(name));
     if let Some(Member::State(state)) = interface.inner.member(name) {
-        return make(&interface.plugin, state);
+        return make_state(&interface.plugin, state);
     }
-    missing(interface, "state", name);
+    missing(&interface, "state", name);
     std::ptr::null_mut()
 }
 
 unsafe extern "C" fn get_event(interface: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (interface, name) = (get::<InterfaceObject>(interface), text(name));
+    let (interface, name) = (live!(InterfaceObject, interface), text(name));
     if let Some(Member::Event(event)) = interface.inner.member(name) {
         return make(&interface.plugin, event);
     }
-    missing(interface, "event", name);
+    missing(&interface, "event", name);
     std::ptr::null_mut()
 }
 
 unsafe extern "C" fn get_hook(interface: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (interface, name) = (get::<InterfaceObject>(interface), text(name));
+    let (interface, name) = (live!(InterfaceObject, interface), text(name));
     if let Some(Member::Hook(hook)) = interface.inner.member(name) {
         return make(&interface.plugin, hook);
     }
-    missing(interface, "hook", name);
+    missing(&interface, "hook", name);
     std::ptr::null_mut()
 }
 
@@ -379,10 +436,10 @@ unsafe extern "C" fn send(
     data: *const u8,
     len: usize,
 ) -> HRESULT {
-    let (interface, input) = (get::<InterfaceObject>(interface), text(input));
+    let (interface, input) = (live!(InterfaceObject, interface, E_HANDLE), text(input));
     let sent = interface.inner.send(input, bytes(data, len));
     if !sent {
-        missing(interface, "input", input);
+        missing(&interface, "input", input);
     }
     result(sent)
 }
@@ -393,9 +450,9 @@ unsafe extern "C" fn subscribe(
     cb: Option<DataFn>,
     ctx: *mut c_void,
 ) -> HRESULT {
-    let (interface, name) = (get::<InterfaceObject>(interface), text(event));
+    let (interface, name) = (live!(InterfaceObject, interface, E_HANDLE), text(event));
     let (Some(Member::Event(event)), Some(cb)) = (interface.inner.member(name), cb) else {
-        missing(interface, "event", name);
+        missing(&interface, "event", name);
         return E_INVALIDARG;
     };
     event.subscribe(&interface.plugin, data_callback(cb, ctx));
@@ -410,26 +467,26 @@ unsafe extern "C" fn event_subscribe_sourced(
     let Some(cb) = cb else {
         return E_INVALIDARG;
     };
-    let ev = get::<EventObject>(event);
+    let ev = live!(EventObject, event, E_HANDLE);
     ev.inner.subscribe_sourced(&ev.plugin, sourced_data_callback(cb, ctx));
     S_OK
 }
 
 unsafe extern "C" fn event_has_subscribers(event: *mut Handle) -> i32 {
-    get::<EventObject>(event).inner.has_subscribers() as i32
+    live!(EventObject, event).inner.has_subscribers() as i32
 }
 
 
 unsafe extern "C" fn add_state(export: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (export, state) = (get::<InterfaceObject>(export), StateObject::default());
+    let (export, state) = (live!(InterfaceObject, export), StateObject::default());
     match export.inner.add(text(name), Member::State(state.clone())) {
-        true => make(&export.plugin, state),
+        true => make_state(&export.plugin, state),
         false => std::ptr::null_mut(),
     }
 }
 
 unsafe extern "C" fn add_hook(export: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (export, hook) = (get::<InterfaceObject>(export), HookObject::default());
+    let (export, hook) = (live!(InterfaceObject, export), HookObject::default());
     match export.inner.add(text(name), Member::Hook(hook.clone())) {
         true => make(&export.plugin, hook),
         false => std::ptr::null_mut(),
@@ -458,7 +515,7 @@ unsafe extern "C" fn hook_attach(
     let Some(cb) = cb else {
         return E_INVALIDARG;
     };
-    let hook = get::<HookObject>(hook);
+    let hook = live!(HookObject, hook, E_HANDLE);
     let ctx = Ctx(ctx);
     let handler: bus::HookFn = Arc::new(move |buf: &mut HookBuf<'_>| {
         let slice = buf.as_slice();
@@ -479,7 +536,7 @@ unsafe extern "C" fn hook_attach(
 }
 
 unsafe extern "C" fn hook_is_empty(hook: *mut Handle) -> i32 {
-    get::<HookObject>(hook).inner.is_empty() as i32
+    live!(HookObject, hook).inner.is_empty() as i32
 }
 
 unsafe extern "C" fn hook_run(
@@ -490,7 +547,7 @@ unsafe extern "C" fn hook_run(
     write_out: WriteBytesFn,
     write_ctx: *mut c_void,
 ) -> i32 {
-    let hook = get::<HookObject>(hook);
+    let hook = live!(HookObject, hook);
     let mut buf = HookBuf::small(bytes(input, input_len));
     let outcome = hook.inner.run_buf(&mut buf);
     if outcome.modified || outcome.stopped_by.is_some() {
@@ -508,7 +565,7 @@ unsafe extern "C" fn hook_call_provider(
     write_out: WriteBytesFn,
     write_ctx: *mut c_void,
 ) -> i32 {
-    let hook = get::<HookObject>(hook);
+    let hook = live!(HookObject, hook);
     let (outcome, out) = hook.inner.call_provider(provider, bytes(input, input_len));
     if outcome.modified || outcome.stopped_by.is_some() {
         write_out(write_ctx, out.as_ptr(), out.len());
@@ -526,11 +583,11 @@ unsafe extern "C" fn on_input(
         return E_INVALIDARG;
     };
     let member = Member::Input(data_callback(cb, ctx));
-    result(get::<InterfaceObject>(export).inner.add(text(name), member))
+    result(live!(InterfaceObject, export, E_HANDLE).inner.add(text(name), member))
 }
 
 unsafe extern "C" fn add_event(export: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (export, event) = (get::<InterfaceObject>(export), EventObject::default());
+    let (export, event) = (live!(InterfaceObject, export), EventObject::default());
     match export.inner.add(text(name), Member::Event(event.clone())) {
         true => make(&export.plugin, event),
         false => std::ptr::null_mut(),
@@ -547,8 +604,8 @@ unsafe extern "C" fn add_mapped_state(
     if target.is_null() {
         return std::ptr::null_mut();
     }
-    let export = get::<InterfaceObject>(export);
-    let target = get::<StateObject>(target).inner.clone();
+    let export = live!(InterfaceObject, export);
+    let target = live!(StateObject, target).inner.clone();
     let map: Option<MapFn> = cb.map(|cb| {
         let ctx = Ctx(ctx);
         Arc::new(move |data: &[u8]| {
@@ -565,31 +622,32 @@ unsafe extern "C" fn add_mapped_state(
             Some(out)
         }) as MapFn
     });
+    let map = map.map(|map| (export.plugin.clone(), map));
     let state = Arc::new(State::mapped(target, map));
     match export.inner.add(text(name), Member::State(state.clone())) {
-        true => make(&export.plugin, state),
+        true => make_state(&export.plugin, state),
         false => std::ptr::null_mut(),
     }
 }
 
 unsafe extern "C" fn state_set(state: *mut Handle, data: *const u8, len: usize) {
-    let state = get::<StateObject>(state);
+    let state = live!(StateObject, state);
     state.inner.set(&state.plugin, bytes(data, len));
 }
 
 unsafe extern "C" fn state_set_rev(state: *mut Handle, data: *const u8, len: usize) -> u64 {
-    let state = get::<StateObject>(state);
+    let state = live!(StateObject, state);
     state.inner.set(&state.plugin, bytes(data, len))
 }
 
 unsafe extern "C" fn state_release(state: *mut Handle) {
-    let state = get::<StateObject>(state);
+    let state = live!(StateObject, state);
     state.inner.release(&state.plugin);
 }
 
 unsafe extern "C" fn state_for_each(state: *mut Handle, cb: Option<DataFn>, ctx: *mut c_void) {
     if let Some(cb) = cb {
-        get::<StateObject>(state).inner.for_each(|_, _, value| cb(ctx, value.as_ptr(), value.len()));
+        live!(StateObject, state).inner.for_each(|_, _, value| cb(ctx, value.as_ptr(), value.len()));
     }
 }
 
@@ -599,19 +657,19 @@ unsafe extern "C" fn state_for_each_source(
     ctx: *mut c_void,
 ) {
     if let Some(cb) = cb {
-        get::<StateObject>(state)
+        live!(StateObject, state)
             .inner
             .for_each(|source, rev, value| cb(ctx, source, rev, value.as_ptr(), value.len()));
     }
 }
 
 unsafe extern "C" fn publish(event: *mut Handle, data: *const u8, len: usize) {
-    let ev = get::<EventObject>(event);
+    let ev = live!(EventObject, event);
     ev.inner.publish_from(ev.plugin.id as u32, bytes(data, len));
 }
 
 unsafe extern "C" fn get_device(iface: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (iface, mut name) = (get::<InterfaceObject>(iface), text(name).to_string());
+    let (iface, mut name) = (live!(InterfaceObject, iface), text(name).to_string());
     // Plugins may alias names here, and `com<N>` ports only exist once somebody asks for them.
     if let Some(Member::Hook(resolve)) = iface.inner.member("resolve") {
         let (_, resolved) = resolve.run(name.as_bytes());
@@ -634,7 +692,7 @@ unsafe extern "C" fn register_transport(
     baud: u32,
     flags: u32,
 ) -> *mut Handle {
-    let host = get::<HostObject>(host);
+    let host = live!(HostObject, host);
     let id = text(id);
     if id.is_empty() {
         return std::ptr::null_mut();
@@ -651,7 +709,7 @@ unsafe extern "C" fn register_transport(
         TRANSPORT_NET => Transport::Net,
         _ => return std::ptr::null_mut(),
     };
-    host.inner.context.bus.register_device(id, transport);
+    host.inner.context.bus.register_device_of(&host.plugin, id, transport);
     match host.inner.context.bus.device(&host.plugin, id) {
         Some(device) => make(&host.plugin, device),
         None => std::ptr::null_mut(),
@@ -659,11 +717,11 @@ unsafe extern "C" fn register_transport(
 }
 
 unsafe extern "C" fn has_member(interface: *mut Handle, name: *const c_char) -> i32 {
-    get::<InterfaceObject>(interface).inner.member(text(name)).is_some() as i32
+    live!(InterfaceObject, interface).inner.member(text(name)).is_some() as i32
 }
 
 unsafe extern "C" fn add_command_channel(export: *mut Handle, name: *const c_char) -> *mut Handle {
-    let export = get::<InterfaceObject>(export);
+    let export = live!(InterfaceObject, export);
     let member_name = text(name);
     let svc_short = &export.inner.name;
     let ch_name = if member_name == "commands" {
@@ -682,16 +740,16 @@ unsafe extern "C" fn get_command_channel(
     interface: *mut Handle,
     name: *const c_char,
 ) -> *mut Handle {
-    let (interface, name) = (get::<InterfaceObject>(interface), text(name));
+    let (interface, name) = (live!(InterfaceObject, interface), text(name));
     if let Some(Member::Command(ch)) = interface.inner.member(name) {
         return make(&interface.plugin, ch);
     }
-    missing(interface, "command channel", name);
+    missing(&interface, "command channel", name);
     std::ptr::null_mut()
 }
 
 unsafe extern "C" fn set_command_name(channel: *mut Handle, opcode: u32, name: *const c_char) {
-    get::<CommandChannelObject>(channel).inner.set_command_name(opcode, text(name));
+    live!(CommandChannelObject, channel).inner.set_command_name(opcode, text(name));
 }
 
 unsafe extern "C" fn channel_hook(
@@ -700,7 +758,7 @@ unsafe extern "C" fn channel_hook(
     cb: Option<CommandFn>,
     ctx: *mut c_void,
 ) -> HRESULT {
-    let (ch, ctx) = (get::<CommandChannelObject>(channel), Ctx(ctx));
+    let (ch, ctx) = (live!(CommandChannelObject, channel, E_HANDLE), Ctx(ctx));
     let Some(cb) = cb else {
         return E_INVALIDARG;
     };
@@ -715,7 +773,7 @@ unsafe extern "C" fn channel_hook(
 }
 
 unsafe extern "C" fn channel_event(channel: *mut Handle) -> *mut Handle {
-    let ch = get::<CommandChannelObject>(channel);
+    let ch = live!(CommandChannelObject, channel);
     make(&ch.plugin, ch.inner.command_event())
 }
 
@@ -728,7 +786,7 @@ unsafe extern "C" fn channel_dispatch(channel: *mut Handle, c_cmd: *mut CCommand
     if c_cmd.is_null() {
         return 0;
     }
-    let ch = get::<CommandChannelObject>(channel);
+    let ch = live!(CommandChannelObject, channel);
     let c = &mut *c_cmd;
     let data = bytes(c.data, c.len);
     let buf = DISPATCH_BUF
@@ -783,7 +841,7 @@ unsafe extern "C" fn claim_device(device: *mut Handle, raw: *const CRawDevice) -
     if raw.is_null() || ((*raw).struct_size as usize) < std::mem::size_of::<CRawDevice>() {
         return E_INVALIDARG;
     }
-    let device = get::<DeviceObject>(device);
+    let device = live!(DeviceObject, device, E_HANDLE);
     result(device.inner.claim(&device.plugin, Arc::new(Raw(*raw))))
 }
 
@@ -792,13 +850,37 @@ unsafe extern "C" fn add_loader(
     cb: Option<LoaderFn>,
     ctx: *mut c_void,
 ) -> HRESULT {
-    let host = get::<HostObject>(host);
+    let host = live!(HostObject, host, E_HANDLE);
     let Some(callback) = cb else {
         return E_INVALIDARG;
     };
     let (plugin, ctx) = (host.plugin.clone(), Ctx(ctx));
-    host.inner.context.loaders.lock().unwrap().push(Loader { plugin, callback, ctx });
+    let context = host.inner.context;
+    let owner = plugin.clone();
+    context.loaders.lock().unwrap().push(Loader { plugin, callback, ctx });
+    owner.clone().own(move || {
+        context.loaders.lock().unwrap().retain(|loader| !Arc::ptr_eq(&loader.plugin, &owner));
+    });
     S_OK
+}
+
+unsafe extern "C" fn on_stop(
+    handle: *mut Handle,
+    cb: Option<StopFn>,
+    ctx: *mut c_void,
+) -> HRESULT {
+    let (Some(owner), Some(cb)) = (handle.cast::<Owner>().as_ref(), cb) else {
+        return E_INVALIDARG;
+    };
+    let ctx = Ctx(ctx);
+    match owner.plugin.on_stop(move || unsafe { cb(ctx.get()) } >= 0) {
+        true => S_OK,
+        false => E_HANDLE,
+    }
+}
+
+unsafe extern "C" fn is_stopping(handle: *mut Handle) -> i32 {
+    handle.cast::<Owner>().as_ref().is_none_or(|owner| !owner.plugin.alive()) as i32
 }
 
 struct Raw(CRawDevice);

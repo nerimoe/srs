@@ -514,6 +514,7 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("srs.toml"));
     let loaded = plugins::load_plugins(bus, &config_path);
+    let stop_plugins = loaded.stopper();
     let doc: &'static TomlDoc = Box::leak(Box::new(loaded.doc));
     let game_id = loaded.game_id;
     let idle: &'static [String] = Box::leak(loaded.idle.into_boxed_slice());
@@ -656,5 +657,6 @@ fn main() {
 
     drop(server);
     drop(job);
+    stop_plugins();
     std::process::exit(exit_code as i32);
 }

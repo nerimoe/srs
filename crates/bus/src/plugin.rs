@@ -1,20 +1,57 @@
 use std::collections::VecDeque;
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use winhook::dprintf;
 
 /// Messages waiting for one plugin. Beyond that the oldest are dropped.
 const QUEUE_LIMIT: usize = 1024;
 
+/// How long a stopping plugin may take to return from its callbacks.
+const STOP_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5000 });
+
 type Job = Box<dyn FnOnce() + Send>;
+type StopFn = Box<dyn FnOnce() -> bool + Send>;
 
 #[derive(Default)]
 struct Queue {
     jobs: VecDeque<Job>,
     started: bool,
     overflowing: bool,
+    closed: bool,
+}
+
+/// Set in `Plugin::gate` once the plugin is stopping. The rest counts calls into it.
+const CLOSED: usize = 1 << (usize::BITS - 1);
+
+/// What has to be undone when the plugin stops. `None` once that has happened.
+struct Owned {
+    /// Registrations, which lead to new calls into the plugin.
+    registrations: Option<Vec<Job>>,
+    /// The plugin's own cleanup. `false` if it did not succeed.
+    stop: Option<Vec<StopFn>>,
+    handles: Option<Vec<Job>>,
+}
+
+impl Default for Owned {
+    fn default() -> Self {
+        Self {
+            registrations: Some(Vec::new()),
+            stop: Some(Vec::new()),
+            handles: Some(Vec::new()),
+        }
+    }
+}
+
+/// A call into a plugin. The plugin does not finish stopping while one of these exists.
+pub struct Entered(Arc<Plugin>);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
 }
 
 /// Runtime precedence of a plugin, decoupled from topological startup order (`Plugin::id`).
@@ -38,8 +75,9 @@ impl PluginOrder {
     }
 }
 
-/// A loaded plugin. Messages for it are delivered on a thread of its own, so a plugin that
-/// blocks only holds up itself.
+/// One run of a plugin, from `init` until it is stopped. Everything it registers belongs to it and
+/// goes away with it. Messages for it are delivered on a thread of its own, so a plugin that blocks
+/// only holds up itself.
 pub struct Plugin {
     /// Unique identifier assigned in startup order.
     pub id: usize,
@@ -51,7 +89,9 @@ pub struct Plugin {
     pub c_name: CString,
     /// What the user knows it as: the DLL.
     pub file: String,
-    alive: AtomicBool,
+    gate: AtomicUsize,
+    idle: (Mutex<()>, Condvar),
+    owned: Mutex<Owned>,
     queue: Mutex<Queue>,
     ready: Condvar,
 }
@@ -64,7 +104,9 @@ impl Plugin {
             name: name.to_string(),
             c_name: CString::new(name).unwrap_or_default(),
             file: file.to_string(),
-            alive: AtomicBool::new(true),
+            gate: AtomicUsize::new(0),
+            idle: Default::default(),
+            owned: Mutex::default(),
             queue: Mutex::default(),
             ready: Condvar::new(),
         }
@@ -75,18 +117,122 @@ impl Plugin {
         (self.order, self.id)
     }
 
+    /// False as soon as it begins to stop.
     pub fn alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        self.gate.load(Ordering::Acquire) & CLOSED == 0
     }
 
-    /// Makes everything the plugin registered ineffective.
-    pub(crate) fn kill(&self) {
-        self.alive.store(false, Ordering::Release);
+    /// Has to be held during every call into the plugin. `None` if it is stopping, so that there
+    /// must be no call.
+    pub fn enter(self: &Arc<Self>) -> Option<Entered> {
+        if self.gate.fetch_add(1, Ordering::AcqRel) & CLOSED != 0 {
+            self.leave();
+            return None;
+        }
+        Some(Entered(self.clone()))
+    }
+
+    fn leave(&self) {
+        if self.gate.fetch_sub(1, Ordering::AcqRel) == CLOSED | 1 {
+            let _guard = self.idle.0.lock().unwrap();
+            self.idle.1.notify_all();
+        }
+    }
+
+    /// Undoes a registration when the plugin stops. If it already has, that is right now.
+    pub fn own(&self, undo: impl FnOnce() + Send + 'static) {
+        match &mut self.owned.lock().unwrap().registrations {
+            Some(list) => return list.push(Box::new(undo)),
+            None => {}
+        }
+        undo();
+    }
+
+    /// Runs `f` once nothing calls into the plugin any more, the last one first. False if the
+    /// plugin has already got past that point, in which case `f` is dropped.
+    pub fn on_stop(&self, f: impl FnOnce() -> bool + Send + 'static) -> bool {
+        match &mut self.owned.lock().unwrap().stop {
+            Some(list) => {
+                list.push(Box::new(f));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Invalidates a handle at the very end.
+    pub fn own_handle(&self, invalidate: impl FnOnce() + Send + 'static) {
+        match &mut self.owned.lock().unwrap().handles {
+            Some(list) => return list.push(Box::new(invalidate)),
+            None => {}
+        }
+        invalidate();
+    }
+
+    /// Stops the plugin and undoes everything it did. False if it does not cooperate; then parts
+    /// of it may still be running, and its memory must stay.
+    ///
+    /// Must not be called from within the plugin, as this waits for it.
+    pub fn stop(&self) -> bool {
+        if self.gate.fetch_or(CLOSED, Ordering::AcqRel) & CLOSED != 0 {
+            return false; // Somebody else is on it, or was
+        }
+        let registrations = self.owned.lock().unwrap().registrations.take();
+        for undo in registrations.into_iter().flatten().rev() {
+            undo();
+        }
+        let jobs = {
+            let mut queue = self.queue.lock().unwrap();
+            queue.closed = true;
+            self.ready.notify_all();
+            std::mem::take(&mut queue.jobs)
+        };
+        drop(jobs);
+
+        let mut clean = self.wait_until_idle(STOP_TIMEOUT);
+        if clean {
+            // More may be added while these run.
+            loop {
+                let next = {
+                    let mut owned = self.owned.lock().unwrap();
+                    let next = owned.stop.as_mut().and_then(Vec::pop);
+                    if next.is_none() {
+                        owned.stop = None;
+                    }
+                    next
+                };
+                let Some(f) = next else { break };
+                clean &= f();
+            }
+        } else {
+            dprintf!("Plugins: WARNING: {} does not stop, one of its callbacks hangs\n", self.file);
+            self.owned.lock().unwrap().stop = None;
+        }
+        let handles = self.owned.lock().unwrap().handles.take();
+        for invalidate in handles.into_iter().flatten() {
+            invalidate();
+        }
+        clean
+    }
+
+    fn wait_until_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.idle.0.lock().unwrap();
+        while self.gate.load(Ordering::Acquire) != CLOSED {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            guard = self.idle.1.wait_timeout(guard, left).unwrap().0;
+        }
+        true
     }
 
     /// Runs `job` on the plugin's thread. Never blocks.
     pub(crate) fn post(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) {
         let mut queue = self.queue.lock().unwrap();
+        if queue.closed {
+            return;
+        }
         if queue.jobs.len() >= QUEUE_LIMIT {
             queue.jobs.pop_front();
             if !queue.overflowing {
@@ -103,11 +249,14 @@ impl Plugin {
         self.ready.notify_one();
     }
 
-    fn work(&self) {
+    fn work(self: Arc<Self>) {
         loop {
             let job = {
                 let mut queue = self.queue.lock().unwrap();
                 loop {
+                    if queue.closed {
+                        return;
+                    }
                     if let Some(job) = queue.jobs.pop_front() {
                         break job;
                     }
@@ -115,7 +264,7 @@ impl Plugin {
                     queue = self.ready.wait(queue).unwrap();
                 }
             };
-            if self.alive() {
+            if let Some(_entered) = self.enter() {
                 job();
             }
         }

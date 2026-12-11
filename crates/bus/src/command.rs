@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use winhook::dprintf;
 use winhook::log::log_commands;
 
-use crate::interface::{Event, HookFlow};
+use crate::interface::{without, Event, HookFlow};
 use crate::plugin::Plugin;
 
 pub type CommandFn = Arc<dyn Fn(&mut Command) -> HookFlow + Send + Sync>;
@@ -101,7 +101,7 @@ impl CommandChannel {
         }
     }
 
-    pub fn attach_hook(&self, which: DeviceHook, plugin: &Arc<Plugin>, handler: CommandFn) {
+    pub fn attach_hook(self: &Arc<Self>, which: DeviceHook, plugin: &Arc<Plugin>, handler: CommandFn) {
         let slot = match which {
             DeviceHook::Command => &self.command_hooks,
             DeviceHook::Reply => &self.reply_hooks,
@@ -111,6 +111,24 @@ impl CommandChannel {
         list.push((plugin.clone(), handler));
         list.sort_by_key(|(p, _)| std::cmp::Reverse(p.priority_key()));
         *handlers = list.into();
+        drop(handlers);
+        let (channel, owner) = (self.clone(), plugin.clone());
+        plugin.own(move || channel.detach_hooks(&owner));
+    }
+
+    fn detach_hooks(&self, plugin: &Arc<Plugin>) {
+        for slot in [&self.command_hooks, &self.reply_hooks] {
+            let mut handlers = slot.write().unwrap();
+            *handlers = without(&handlers, plugin, |(p, _)| p);
+        }
+    }
+
+    pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
+        let mut owners = self.command_event.owners();
+        for slot in [&self.command_hooks, &self.reply_hooks] {
+            owners.extend(slot.read().unwrap().iter().map(|(p, _)| p.clone()));
+        }
+        owners
     }
 
     pub fn command_event(&self) -> Arc<Event> {
@@ -141,9 +159,9 @@ impl CommandChannel {
         cmd.handled = false;
 
         for (plugin, handler) in chain.iter() {
-            if !plugin.alive() {
+            let Some(_entered) = plugin.enter() else {
                 continue;
-            }
+            };
             cmd.out.clear();
             cmd.status = preset_status;
             cmd.reply = preset_reply;
@@ -158,9 +176,9 @@ impl CommandChannel {
             let replies = self.reply_hooks.read().unwrap().clone();
             if !replies.is_empty() {
                 for (plugin, handler) in replies.iter() {
-                    if !plugin.alive() {
+                    let Some(_entered) = plugin.enter() else {
                         continue;
-                    }
+                    };
                     if handler(cmd) == HookFlow::Stop {
                         break;
                     }

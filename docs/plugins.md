@@ -1,4 +1,4 @@
-# Writing srs Plugins (ABI v5)
+# Writing srs Plugins (ABI v6)
 
 Plugins are 64-bit DLLs placed in `plugins/` (or the directory in `SRS_PLUGINS`) that export `srs_plugin_register` and `srs_plugin_abi`.
 They run inside `srs.exe` (separate from the game process), communicate with emulated devices and other plugins over the `bus`, and can be written in Rust (`srs-plugin` crate) or C/C++ (`include/srs_plugin.h`).
@@ -44,6 +44,18 @@ A panic in a callback of a Rust plugin is logged once and then treated as `Flow:
    - Precedence (`PluginOrder`): External plugins always outrank all built-in plugins regardless of topological startup order; among external plugins, later files in `plugins/` (alphabetical) take precedence.
    - Only a service's provider may create slots on it. Consumers fail fast during `on_init` if a required slot does not exist (with a log message naming the active provider and how to disable it in `srs.toml`).
 
+## Stopping
+
+Plugins can be stopped at any time, and `on_init` may run again afterwards. So far this happens when `on_init` fails and when srs exits; [more is planned](./design/plugin-lifecycle.md).
+
+- Whatever you register through a handle (hooks, subscriptions, states, claims, services) belongs to your plugin and is undone for you. A value you have `set` is released.
+- Start threads with `host.spawn("name", |stop| ...)` instead of `std::thread::spawn`. Use `stop.sleep(...)` to pause; it returns false once the thread has to return. Don't block without a timeout: make sockets non-blocking, and use `recv_timeout` for channels.
+- `host.on_stop(|| ...)` is for everything else, such as turning off lights. It runs once nothing calls into the plugin any more; the last one added runs first. Services you use still work then, as plugins stop before those they depend on.
+- A callback or thread that has not returned after 5 seconds is reported and given up on.
+- Handles that are used too late do nothing, or return an error.
+
+In C, use `srs_on_stop` to end threads (they can ask `srs_is_stopping`) and to free what your callbacks use.
+
 ## Rust Example
 
 ```rust
@@ -87,6 +99,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 - Token-based service access in `init`: `srs_open_service(host, token)`, `srs_resolve_service(host, token)`
 - Settings: `srs_config_bool`, `srs_config_int`, `srs_config_string`
 - Primitives: `srs_state_*`, `srs_add_hook` / `srs_get_hook` / `srs_hook_attach` / `srs_hook_run`, `srs_subscribe` / `srs_get_event` / `srs_event_has_subscribers`, `srs_has_member`
+- Cleanup: `srs_on_stop`, `srs_is_stopping`
 - Raw devices & command channels: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_add_command_channel`, `srs_get_command_channel`, `srs_set_command_name`, `srs_on_command`, `srs_on_reply`, `srs_channel_event`, `srs_channel_dispatch`
 
 ## Built-in Services & Events

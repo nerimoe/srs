@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_void};
 
 pub type HResult = i32;
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 pub const S_OK: HResult = 0;
 pub const S_FALSE: HResult = 1;
@@ -94,6 +94,9 @@ pub type MapStateFn = unsafe extern "C" fn(
     out_len: *mut usize,
 ) -> i32;
 pub type CommandFn = unsafe extern "C" fn(ctx: *mut c_void, cmd: *mut CCommand) -> i32;
+
+/// Cleans up. Returns a failure if parts of the plugin are still running.
+pub type StopFn = unsafe extern "C" fn(ctx: *mut c_void) -> HResult;
 
 /// Caller-owned sink callback for returning arbitrary-length byte buffers across DLL boundaries
 /// without sharing allocators or truncating at a fixed stack size.
@@ -220,6 +223,13 @@ pub struct Api {
 
     /// Whether a service has a state, input, event, hook or command channel of that name.
     pub has_member: unsafe extern "C" fn(interface: H, name: Str) -> i32,
+
+    /// Takes any handle. Runs `cb` when the plugin stops, once nothing calls into it any more. The
+    /// last one added runs first.
+    pub on_stop:
+        unsafe extern "C" fn(handle: H, cb: Option<StopFn>, ctx: *mut c_void) -> HResult,
+    /// Takes any handle. Nonzero once the plugin has to stop.
+    pub is_stopping: unsafe extern "C" fn(handle: H) -> i32,
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -233,7 +243,7 @@ pub struct CFile {
     pub export_count: usize,
 }
 
-/// Runs once all declared dependencies are ready.
+/// Runs once all declared dependencies are ready. May run again after the plugin was stopped.
 pub type InitFn = unsafe extern "C" fn(ctx: *mut c_void, host: H) -> HResult;
 
 /// Registration-phase vtable passed to `srs_plugin_register` and `LoaderFn`.
@@ -320,6 +330,6 @@ mod tests {
             size_of::<super::CRegistrar>(),
             size_of::<super::CFile>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (5, [336, 64, 56, 80, 32]));
+        assert_eq!((super::ABI_VERSION, sizes), (6, [352, 64, 56, 80, 32]));
     }
 }

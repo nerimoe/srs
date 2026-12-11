@@ -65,11 +65,9 @@ pub fn attach(
 
     let get_op = sym!("get_opbtns", OpButtonsFn);
     let get_game = sym!("get_gamebtns", GameButtonsFn);
-    std::thread::Builder::new()
-        .name("legacy-mai2-poll".into())
-        .spawn(move || {
+    host.spawn("poll", move |stop| {
             let mut last = (0u8, 0u16, 0u16);
-            loop {
+            while stop.sleep(Duration::from_millis(2)) {
                 unsafe {
                     if poll() >= 0 {
                         let (mut now_op, mut now_p1, mut now_p2) = (0u8, 0u16, 0u16);
@@ -94,9 +92,8 @@ pub fn attach(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(2));
             }
-        })?;
+    })?;
 
     let leds_ok = sym!("led_init", InitFn).is_none_or(|f| unsafe { f() } >= 0);
     let leds = [

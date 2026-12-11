@@ -451,6 +451,8 @@ fn io4_nfc_and_claimed_com_port_work_over_ipc() {
         out.status.code()
     );
     assert!(stderr.contains("Plugins: dev.com7 -> test_plugin.dll"), "stderr:\n{stderr}");
+    assert!(stderr.contains("test_plugin: cleaned up"), "stderr:\n{stderr}");
+    assert!(!stderr.contains("does not stop"), "stderr:\n{stderr}");
     assert!(!stderr.contains("Config: WARNING"), "unexpected unused config warning:\n{stderr}");
 }
 

@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
 
-use crate::plugin::Plugin;
+use crate::plugin::{Entered, Plugin};
 
 /// Raw Win32 I/O handler for a claimed OS transport.
 pub trait RawDevice: Send + Sync {
@@ -21,6 +21,19 @@ pub trait RawDevice: Send + Sync {
     /// `Err(S_FALSE)` falls back to the usual handling.
     fn on_ioctl(&self, _code: u32, _data: &[u8], _out: &mut [u8]) -> Result<usize, HRESULT> {
         Err(S_FALSE)
+    }
+}
+
+/// The plugin behind a device, which does not stop while this exists.
+pub struct Claimed {
+    raw: Arc<dyn RawDevice>,
+    _entered: Entered,
+}
+
+impl std::ops::Deref for Claimed {
+    type Target = dyn RawDevice;
+    fn deref(&self) -> &Self::Target {
+        &*self.raw
     }
 }
 
@@ -60,21 +73,30 @@ impl Device {
         Self { id, transport, claims: RwLock::default() }
     }
 
-    pub(crate) fn claim(&self, plugin: &Arc<Plugin>, raw: Arc<dyn RawDevice>) {
+    pub(crate) fn claim(self: &Arc<Self>, plugin: &Arc<Plugin>, raw: Arc<dyn RawDevice>) {
         let mut claims = self.claims.write().unwrap();
         claims.push((plugin.clone(), raw));
         claims.sort_by_key(|(plugin, _)| plugin.priority_key());
+        drop(claims);
+        let (device, owner) = (self.clone(), plugin.clone());
+        plugin.own(move || device.unclaim(&owner));
+    }
+
+    fn unclaim(&self, plugin: &Arc<Plugin>) {
+        self.claims.write().unwrap().retain(|(p, _)| !Arc::ptr_eq(p, plugin));
     }
 
     /// True when at least one live plugin has claimed this raw transport.
     pub fn is_active(&self) -> bool {
-        self.raw().is_some()
+        self.claims.read().unwrap().iter().any(|(p, _)| p.alive())
     }
 
     /// The highest-priority live `RawDevice` claiming this channel.
-    pub fn raw(&self) -> Option<Arc<dyn RawDevice>> {
+    pub fn raw(&self) -> Option<Claimed> {
         let claims = self.claims.read().unwrap();
-        claims.iter().rev().find(|(p, _)| p.alive()).map(|(_, raw)| raw.clone())
+        claims.iter().rev().find_map(|(p, raw)| {
+            Some(Claimed { _entered: p.enter()?, raw: raw.clone() })
+        })
     }
 
     /// Live plugins claiming this channel, effective one first.

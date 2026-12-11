@@ -18,10 +18,12 @@
 //!         // Resolve the declared service token
 //!         let nfc = nfc.get(&host)?;
 //!         nfc.on_led_changed(|r, g, b| println!("{r} {g} {b}"))?;
-//!         std::thread::spawn(move || {
+//!         host.spawn("reader", move |stop| {
 //!             println!("waiting for cards on {port}");
-//!             nfc.set_card(None);
-//!         });
+//!             while stop.sleep(std::time::Duration::from_millis(50)) {
+//!                 nfc.set_card(None);
+//!             }
+//!         })?;
 //!
 //!         // Protocol hook: patch or intercept commands using Flow::Continue / Flow::Stop
 //!         srs_plugin::Protocol::new(nfc.interface)?.on_reply(|cmd| {
@@ -34,6 +36,10 @@
 //! }
 //! # fn main() {}
 //! ```
+//!
+//! What a plugin registers is undone when it stops, so it can be stopped and started at any time.
+//! Threads have to be started with [`Host::spawn`] for that; everything else goes into
+//! [`Host::on_stop`].
 //!
 //! The game waits for `init` and for command handlers, so keep them short. Subscribers and
 //! inputs run on a thread of the plugin's own.
@@ -49,7 +55,8 @@ use std::marker::PhantomData;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use abi::{Api, CCommand, CFile, CRawDevice, CRegistrar, HResult, Handle};
 
@@ -111,9 +118,20 @@ struct Callback<F> {
     panicked: AtomicBool,
 }
 
-/// Registered callbacks live as long as the process.
+/// Registered callbacks live until the plugin has stopped.
 fn leak<F>(owner: H, f: F) -> *mut c_void {
-    Box::into_raw(Box::new(Callback { f, owner, panicked: AtomicBool::new(false) })).cast()
+    let callback = Callback { f, owner, panicked: AtomicBool::new(false) };
+    let ctx = Box::into_raw(Box::new(callback));
+    unsafe extern "C" fn free<F>(ctx: *mut c_void) -> HResult {
+        let callback = Box::from_raw(ctx as *mut Callback<F>);
+        // Whatever it has captured may panic on drop.
+        match catch_unwind(AssertUnwindSafe(|| drop(callback))) {
+            Ok(()) => abi::S_OK,
+            Err(_) => abi::E_FAIL,
+        }
+    }
+    unsafe { (owner.api().on_stop)(owner.0, Some(free::<F>), ctx.cast()) };
+    ctx.cast()
 }
 
 /// Runs a callback made by [`leak`]. A panic must not get into srs, as it would end srs and the
@@ -192,6 +210,72 @@ impl Host {
 
     pub fn log(&self, message: impl Display) {
         self.0.log(message)
+    }
+
+    /// Runs `f` when the plugin stops, once nothing calls into it any more. The last one added runs
+    /// first. What the plugin has registered, and threads of [`Self::spawn`], need no cleanup.
+    pub fn on_stop(&self, f: impl FnOnce() + Send + 'static) {
+        self.on_stop_checked(move || {
+            f();
+            true
+        });
+    }
+
+    fn on_stop_checked<F: FnOnce() -> bool + Send + 'static>(&self, f: F) {
+        struct Cleanup<F>(F, H);
+        unsafe extern "C" fn run<F: FnOnce() -> bool>(ctx: *mut c_void) -> HResult {
+            let Cleanup(f, owner) = *Box::from_raw(ctx as *mut Cleanup<F>);
+            match catch_unwind(AssertUnwindSafe(f)) {
+                Ok(true) => abi::S_OK,
+                Ok(false) => abi::E_FAIL,
+                Err(panic) => {
+                    owner.log(format!("it panicked while stopping: {}", panic_message(&*panic)));
+                    abi::E_FAIL
+                }
+            }
+        }
+        let ctx = Box::into_raw(Box::new(Cleanup(f, self.0)));
+        let added = unsafe { (self.0.api().on_stop)(self.0 .0, Some(run::<F>), ctx.cast()) };
+        if added < 0 {
+            // Too late, so there is nothing to wait for.
+            unsafe { run::<F>(ctx.cast()) };
+        }
+    }
+
+    /// Starts a thread of the plugin. It has to return soon after `stop` says so, which is what
+    /// makes it possible to stop and update the plugin while the game runs. So don't use
+    /// `std::thread::spawn`.
+    ///
+    /// ```ignore
+    /// host.spawn("poll", move |stop| {
+    ///     while stop.sleep(Duration::from_millis(2)) {
+    ///         button.set(read());
+    ///     }
+    /// })?;
+    /// ```
+    pub fn spawn(&self, name: &str, f: impl FnOnce(Stop) + Send + 'static) -> Result<()> {
+        let (host, name) = (*self, name.to_string());
+        let stop = Stop(Arc::default());
+        let signal = stop.clone();
+        let label = format!("{}-{name}", self.name());
+        let thread = std::thread::Builder::new().name(label).spawn(move || {
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| f(stop))) {
+                host.log(format!("a thread panicked: {}", panic_message(&*panic)));
+            }
+        })?;
+        self.on_stop_checked(move || {
+            signal.set();
+            let deadline = Instant::now() + THREAD_TIMEOUT;
+            while !thread.is_finished() {
+                if Instant::now() > deadline {
+                    host.log(format!("thread '{name}' does not stop"));
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            thread.join().is_ok()
+        });
+        Ok(())
     }
 
     /// Version of srs, to work around its bugs. To find out whether a feature exists, just try
@@ -304,6 +388,30 @@ impl Host {
     }
 }
 
+/// How long a thread may take to notice that it has to stop.
+const THREAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tells a thread of [`Host::spawn`] when to return.
+#[derive(Clone)]
+pub struct Stop(Arc<(Mutex<bool>, Condvar)>);
+
+impl Stop {
+    fn set(&self) {
+        *self.0 .0.lock().unwrap() = true;
+        self.0 .1.notify_all();
+    }
+
+    pub fn is_set(&self) -> bool {
+        *self.0 .0.lock().unwrap()
+    }
+
+    /// Waits. Returns false, possibly early, if it is time to return.
+    pub fn sleep(&self, duration: Duration) -> bool {
+        let set = self.0 .0.lock().unwrap();
+        !*self.0 .1.wait_timeout_while(set, duration, |set| !*set).unwrap().0
+    }
+}
+
 /// Token returned by [`Registrar::provides`]. Call [`Self::open`] inside `on_init`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProvideHandle(pub u32);
@@ -366,7 +474,7 @@ impl<T: Import> TypedOptional<T> {
     }
 }
 
-type Init = Box<dyn FnOnce(Host) -> Result<()> + Send>;
+type Init = Box<dyn Fn(Host) -> Result<()> + Send + Sync>;
 
 /// Registration-phase builder passed to a plugin's `register` function.
 ///
@@ -443,19 +551,17 @@ impl Registrar<'_> {
         TypedOptional(h.0, PhantomData)
     }
 
-    /// Sets the `init` callback that runs once all declared dependencies are available.
+    /// Sets the `init` callback that runs once all declared dependencies are available. It runs
+    /// again if the plugin is started again after it was stopped.
     pub fn on_init<F>(&mut self, init: F)
     where
-        F: FnOnce(Host) -> Result<()> + Send + 'static,
+        F: Fn(Host) -> Result<()> + Send + Sync + 'static,
     {
         unsafe extern "C" fn start(ctx: *mut c_void, host: *mut Handle) -> HResult {
-            match (*(ctx as *const Mutex<Option<Init>>)).lock().unwrap().take() {
-                Some(init) => run_init(host, init),
-                None => abi::E_FAIL,
-            }
+            run_init(host, &*(ctx as *const Init))
         }
         let boxed: Init = Box::new(init);
-        unsafe { (self.0.set_init)(self.0.ctx, Some(start), Box::into_raw(Box::new(Mutex::new(Some(boxed)))).cast()) };
+        unsafe { (self.0.set_init)(self.0.ctx, Some(start), Box::into_raw(Box::new(boxed)).cast()) };
     }
 }
 

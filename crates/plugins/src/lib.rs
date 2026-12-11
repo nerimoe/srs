@@ -10,6 +10,7 @@ mod exports;
 mod games;
 mod host;
 mod icf;
+mod instances;
 pub mod launch;
 mod legacy;
 mod loader;

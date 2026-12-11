@@ -83,6 +83,8 @@ fn register(reg: &mut Registrar) {
             })?;
         }
 
+        host.on_stop(move || host.log("cleaned up"));
+
         match cfg.string("panic_in", "").as_str() {
             "init" => panic!("oops in init"),
             "callbacks" => {

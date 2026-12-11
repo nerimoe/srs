@@ -112,37 +112,33 @@ fn wire_buttons(
 }
 
 fn spawn_keyboard_poll(
-    name: &str,
+    host: Host,
     keys: Vec<(Key, Button)>,
     mouse_lever: Option<Adc>,
 ) -> Result<()> {
     if keys.is_empty() && mouse_lever.is_none() {
         return Ok(());
     }
-    std::thread::Builder::new()
-        .name(format!("{name}-kb"))
-        .spawn(move || {
-            let mut last_keys = vec![false; keys.len()];
-            let mut last_adc = None;
-            loop {
-                for ((key, button), last) in keys.iter().zip(&mut last_keys) {
-                    let down = key.down();
-                    if down != *last {
-                        *last = down;
-                        button.set(down);
-                    }
+    host.spawn("keyboard", move |stop| {
+        let mut last_keys = vec![false; keys.len()];
+        let mut last_adc = None;
+        while stop.sleep(std::time::Duration::from_millis(2)) {
+            for ((key, button), last) in keys.iter().zip(&mut last_keys) {
+                let down = key.down();
+                if down != *last {
+                    *last = down;
+                    button.set(down);
                 }
-                if let Some(adc) = mouse_lever {
-                    let val = lever_to_adc(mouse_position());
-                    if last_adc != Some(val) {
-                        last_adc = Some(val);
-                        adc.set(val);
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-        })?;
-    Ok(())
+            if let Some(adc) = mouse_lever {
+                let val = lever_to_adc(mouse_position());
+                if last_adc != Some(val) {
+                    last_adc = Some(val);
+                    adc.set(val);
+                }
+            }
+        }
+    })
 }
 
 fn lever_to_adc(position: i16) -> u16 {
@@ -191,13 +187,13 @@ fn register_chusan(reg: &mut Registrar<'_>) {
     reg.on_init(move |host| {
         let io4 = io4.get(&host)?;
         let cfg = cfg.get(&host)?;
-        init_chuni_ir(host, "chusan", svc, &cfg, io4)
+        init_chuni_ir(host, svc, &cfg, io4)
     });
 }
 
 fn init_mai2(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
     let (_, keys) = wire_buttons(host, svc, cfg, &io4, MAI2_BUTTONS)?;
-    spawn_keyboard_poll("mai2", keys, None)
+    spawn_keyboard_poll(host, keys, None)
 }
 
 fn init_mu3(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
@@ -219,7 +215,7 @@ fn init_mu3(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()
     let use_keyboard = keyboard.bool("enable", true);
     let lever_src = keyboard.string("lever", "Mouse");
     let mouse_lever = (use_keyboard && lever_src.eq_ignore_ascii_case("mouse")).then_some(adc0);
-    spawn_keyboard_poll("mu3", keys, mouse_lever)
+    spawn_keyboard_poll(host, keys, mouse_lever)
 }
 
 fn register_chuni(reg: &mut Registrar<'_>) {
@@ -230,13 +226,13 @@ fn register_chuni(reg: &mut Registrar<'_>) {
     reg.on_init(move |host| {
         let io4 = io4.get(&host)?;
         let cfg = cfg.get(&host)?;
-        init_chuni_ir(host, "chuni", svc, &cfg, io4)
+        init_chuni_ir(host, svc, &cfg, io4)
     });
 }
 
-fn init_chuni_ir(host: Host, name: &str, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
+fn init_chuni_ir(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
     let (_, keys) = wire_buttons(host, svc, cfg, &io4, CHUNI_IR_BUTTONS)?;
-    spawn_keyboard_poll(name, keys, None)
+    spawn_keyboard_poll(host, keys, None)
 }
 
 #[cfg(test)]
@@ -269,8 +265,8 @@ mod tests {
         match game_plugin.name {
             "game.mai2" => init_mai2(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
             "game.mu3" => init_mu3(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
-            "game.chusan" => init_chuni_ir(game_host, "chusan", ProvideHandle(1), &cfg, io4).unwrap(),
-            "game.chuni" => init_chuni_ir(game_host, "chuni", ProvideHandle(1), &cfg, io4).unwrap(),
+            "game.chusan" => init_chuni_ir(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
+            "game.chuni" => init_chuni_ir(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
             other => panic!("unknown game plugin {other}"),
         }
         (t, board)

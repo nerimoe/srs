@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use srs_plugin::builtin::{Button, Io4};
 use srs_plugin::games::{Lever, Mai2, Mu3};
-use srs_plugin::{Config, Error, Host, Registrar};
+use srs_plugin::{Config, Error, Host, Registrar, Result};
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
 };
@@ -161,7 +161,7 @@ fn register(reg: &mut Registrar) {
             } else {
                 controller.release_all();
             }
-        });
+        })
     } else {
         let game = mai2.get(&host).ok_or_else(|| Error("service 'mai2' is not available".into()))?;
         for &(name, default) in MAI2 {
@@ -180,9 +180,8 @@ fn register(reg: &mut Registrar) {
             } else {
                 controller.release_all();
             }
-        });
+        })
     }
-        Ok(())
     });
 }
 
@@ -190,11 +189,12 @@ fn spawn_worker(
     host: Host,
     pad_index: u32,
     mut on_tick: impl FnMut(bool, &XINPUT_GAMEPAD) + Send + 'static,
-) {
+) -> Result<()> {
     // init has to return quickly, so watch the controller on a thread.
-    std::thread::spawn(move || {
+    host.spawn("pad", move |stop| {
         let mut connected = false;
-        loop {
+        let mut pause = Duration::ZERO;
+        while stop.sleep(pause) {
             let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
             let found = unsafe { XInputGetState(pad_index, &mut state) } == 0;
             if found != connected {
@@ -203,9 +203,9 @@ fn spawn_worker(
             }
             on_tick(found, &state.Gamepad);
             // Looking for a missing controller is slow, so don't do it all the time.
-            std::thread::sleep(Duration::from_millis(if found { 2 } else { 1000 }));
+            pause = Duration::from_millis(if found { 2 } else { 1000 });
         }
-    });
+    })
 }
 
 #[cfg(test)]

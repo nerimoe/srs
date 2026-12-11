@@ -1,6 +1,6 @@
 # srs 架构说明
 
-本文档描述 `segatools-rs` (`srs`) 当前的运行时架构、总线原语、插件生命周期（ABI v5）与配置模型。关于设计动机与历次重构脉络，见 [docs/HISTORY.md](./HISTORY.md)；插件开发接口见 [docs/plugins.md](./plugins.md)。
+本文档描述 `segatools-rs` (`srs`) 当前的运行时架构、总线原语、插件生命周期（ABI v6）与配置模型。关于设计动机与历次重构脉络，见 [docs/HISTORY.md](./HISTORY.md)；插件开发接口见 [docs/plugins.md](./plugins.md)。
 
 ## 1. 进程模型与分层边界
 
@@ -56,7 +56,7 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
   - `nfc`：`Hook("detect")` 与 `Hook("transact")` 链尾挂载内置 `SoftCardProvider`（读取 `State("card")` 并执行 `Hook("emulate")`）。实机插件有实体卡时返回 `Stop` 接管会话，无卡时返回 `Continue` 回落到软卡模拟；业务事件统一由 `nfc` 服务广播。
   - `net`：声明式规则写入 `State("dns_rules")`，动态拦截挂 `Hook("dns_resolve")`（改写后 `Continue` 或直接返回结果 `Stop`）。
 
-## 4. 插件生命周期、依赖解析与覆盖裁决（ABI v5）
+## 4. 插件生命周期、依赖解析与覆盖裁决（ABI v6）
 
 ### 两阶段模型：`register` 发令牌 + `on_init` 仅认令牌
 
@@ -72,6 +72,12 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 ### ABI 版本与故障隔离
 - 插件通过导出的 `srs_plugin_abi` 声明自己的 ABI 版本（Rust SDK 与 C 头文件自动导出），加载器在调用任何插件函数之前校验，**只接受与自身完全一致的版本**；不一致时在日志中说明插件过旧还是 `srs` 过旧。任何 `#[repr(C)]` 布局或回调签名变化都必须提升版本，由 `abi.rs` 中的测试守护（同时校验与 C 头文件的字段顺序一致）。
 - SDK 在每个回调边界捕获 panic：`on_init` 中的 panic 等同于初始化失败并回滚；其余回调记录一次日志后按 `Flow::Continue` 处理，裸设备回调则返回错误。C 插件的崩溃无法隔离。
+
+### 停止与副作用归属
+- 插件经句柄留下的一切（服务、`State` 值、`Hook`、订阅、设备接管、裸传输、加载器）都记在它名下。停止时依次：先停依赖它的插件 → 拒绝新的调用并撤销全部注册 → 等正在执行的回调返回（最多 5 秒）→ 按相反顺序执行 `on_stop`、结束 `Host::spawn` 的线程并释放回调 → 句柄失效。
+- 初始化失败与 `srs` 退出走同一条路径。实现见 `bus::Plugin::stop` 与 `plugins::instances`。
+- 游戏打开的设备通道与插件无关：每次请求现查当前接管者。
+- 运行中自动重启、响应式依赖等后续计划见 [插件生命周期草案](./design/plugin-lifecycle.md)。
 
 ### 服务覆盖与槽位缺失裁决
 - 当外部插件 `custom_nfc` 与内置 `nfc` 同时声明 `provides = ["nfc"]` 时，`custom_nfc` 整块覆盖内置 `nfc`（内置版不启动）；仅当 `custom_nfc` 初始化失败并回滚时，内置版作为 fallback 启动。

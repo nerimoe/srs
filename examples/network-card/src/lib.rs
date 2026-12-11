@@ -18,7 +18,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{Config, Event, Registrar};
+use srs_plugin::{Config, Event, Registrar, Stop};
 
 srs_plugin::export!(register);
 
@@ -62,10 +62,12 @@ struct Server {
     nfc: Nfc,
     scanned: Event,
     hold: Duration,
+    stop: Stop,
 }
 
 impl Server {
     fn handle(&self, mut stream: TcpStream) -> std::io::Result<()> {
+        stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         let card = read_request(&stream)?.and_then(|body| parse_card(&body));
         let status = if card.is_some() { "204 No Content" } else { "400 Bad Request" };
@@ -77,7 +79,7 @@ impl Server {
             // The game only notices the card if it stays for a moment. Blocking here is fine:
             // this is our own thread.
             self.nfc.set_card(Some(card));
-            std::thread::sleep(self.hold);
+            self.stop.sleep(self.hold);
             self.nfc.set_card(None);
         }
         Ok(())
@@ -93,20 +95,22 @@ fn register(reg: &mut Registrar) {
     reg.on_init(move |host| {
         let config = cfg.get(&host)?.plugin(host.name());
         let listen = config.string("listen", "127.0.0.1:8765");
-        let server = Server {
-            nfc: nfc.get(&host)?,
-            // Others can listen by declaring reg.uses("network_card")
-            scanned: cards.open(&host)?.event("scanned")?,
-            hold: Duration::from_millis(config.int("hold_ms", 1000).clamp(0, 60_000) as u64),
-        };
+        let nfc = nfc.get(&host)?;
+        // Others can listen by declaring reg.uses("network_card")
+        let scanned = cards.open(&host)?.event("scanned")?;
+        let hold = Duration::from_millis(config.int("hold_ms", 1000).clamp(0, 60_000) as u64);
         let listener = TcpListener::bind(&listen)?;
+        // Waiting for a connection could not be interrupted when the plugin has to stop.
+        listener.set_nonblocking(true)?;
         host.log(format!("listening on {listen}"));
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let _ = server.handle(stream);
+        host.spawn("http", move |stop| {
+            let server = Server { nfc, scanned, hold, stop: stop.clone() };
+            while stop.sleep(Duration::from_millis(20)) {
+                while let Ok((stream, _)) = listener.accept() {
+                    let _ = server.handle(stream);
+                }
             }
-        });
-        Ok(())
+        })
     });
 }
 

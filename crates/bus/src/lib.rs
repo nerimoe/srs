@@ -11,26 +11,29 @@ pub mod ipc;
 mod plugin;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use winhook::dprintf;
 
 pub use command::{Command, CommandChannel, CommandFn, CommandNames, DeviceHook};
-pub use device::{Device, RawDevice, Transport};
+pub use device::{Claimed, Device, RawDevice, Transport};
 pub use interface::{
     DataFn, Event, Hook, HookBuf, HookFlow, HookFn, HookOutcome, Interface, MapFn, Member,
     SourcedDataFn, State,
 };
-pub use plugin::{Plugin, PluginOrder};
+pub use plugin::{Entered, Plugin, PluginOrder};
 
 #[derive(Default)]
 pub struct Bus {
     plugins: RwLock<Vec<Arc<Plugin>>>,
-    services: RwLock<BTreeMap<String, Arc<Interface>>>,
-    devices: RwLock<BTreeMap<String, Arc<Device>>>,
+    next_plugin: AtomicUsize,
+    services: Arc<RwLock<BTreeMap<String, Arc<Interface>>>>,
+    devices: Arc<RwLock<BTreeMap<String, Arc<Device>>>>,
 }
 
 /// Handle to a raw OS device on the bus.
+#[derive(Clone)]
 pub struct DeviceRef(Arc<Device>);
 
 impl Bus {
@@ -49,6 +52,24 @@ impl Bus {
         }
         let device = Arc::new(Device::new(id.to_string(), transport));
         devices.insert(id.to_string(), device.clone());
+        device
+    }
+
+    /// Same, but the device disappears when `plugin` stops.
+    pub fn register_device_of(
+        &self,
+        plugin: &Arc<Plugin>,
+        id: &str,
+        transport: Transport,
+    ) -> Arc<Device> {
+        let known = self.find_device(id);
+        let device = self.register_device(id, transport);
+        if known.is_none() {
+            let (devices, ours) = (self.devices.clone(), device.clone());
+            plugin.own(move || {
+                devices.write().unwrap().retain(|_, device| !Arc::ptr_eq(device, &ours));
+            });
+        }
         device
     }
 
@@ -113,16 +134,32 @@ impl Bus {
             dprintf!("Plugins: {file}: {} is already called '{name}'\n", other.file);
             return None;
         }
-        let id = plugins.len();
+        let id = self.next_plugin.fetch_add(1, Ordering::Relaxed);
         let order = order.unwrap_or_else(|| PluginOrder::external(0, id));
         let plugin = Arc::new(Plugin::new(id, order, name, file));
         plugins.push(plugin.clone());
         Some(plugin)
     }
 
-    pub fn remove_plugin(&self, plugin: &Plugin) {
-        plugin.kill();
-        self.services.write().unwrap().retain(|_, i| i.owner.id != plugin.id);
+    /// Stops the plugin, see [`Plugin::stop`].
+    pub fn remove_plugin(&self, plugin: &Arc<Plugin>) -> bool {
+        let clean = plugin.stop();
+        self.plugins.write().unwrap().retain(|p| !Arc::ptr_eq(p, plugin));
+        clean
+    }
+
+    /// Everything registered on the bus, and by which plugin. Meant for finding out what a plugin
+    /// leaves behind.
+    pub fn registrations(&self) -> Vec<(String, Arc<Plugin>)> {
+        let mut all = Vec::new();
+        for (name, service) in self.services.read().unwrap().iter() {
+            all.push((format!("svc.{name}"), service.owner.clone()));
+            all.extend(service.registrations());
+        }
+        for (id, device) in self.devices.read().unwrap().iter() {
+            all.extend(device.claimants().into_iter().map(|p| (format!("dev.{id}"), p)));
+        }
+        all
     }
 
     pub fn has_plugin(&self, name: &str) -> bool {
@@ -145,6 +182,11 @@ impl Bus {
         }
         let iface = Arc::new(Interface::new(plugin, name));
         services.insert(name.to_string(), iface.clone());
+        drop(services);
+        let (services, ours) = (self.services.clone(), iface.clone());
+        plugin.own(move || {
+            services.write().unwrap().retain(|_, iface| !Arc::ptr_eq(iface, &ours));
+        });
         Some(iface)
     }
 
@@ -339,7 +381,7 @@ mod tests {
         let [_base, _game, raw_plug, high_plug] =
             ["builtin", "game", "raw", "high"].map(|n| bus.add_plugin(n, n).unwrap());
         let target = Arc::new(State::default());
-        let mapped = State::mapped(target.clone(), Some(Arc::new(|d| Some(vec![d[0] + 10]))));
+        let mapped = State::mapped(target.clone(), Some((_game.clone(), Arc::new(|d| Some(vec![d[0] + 10])))));
 
         target.set(&raw_plug, &[5]);
         mapped.set(&high_plug, &[7]);
@@ -355,7 +397,7 @@ mod tests {
     fn a_stuck_subscriber_blocks_nobody_else() {
         let bus = Bus::default();
         let [stuck, fine] = ["stuck", "fine"].map(|n| bus.add_plugin(n, n).unwrap());
-        let event = Event::default();
+        let event = Arc::new(Event::default());
         let (release, wait) = mpsc::channel::<()>();
         let wait = Mutex::new(wait);
         event.subscribe(&stuck, Arc::new(move |_| _ = wait.lock().unwrap().recv()));
@@ -487,7 +529,7 @@ mod tests {
     fn open_event_tracks_sender_id() {
         let bus = Bus::default();
         let [a, b] = ["a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
-        let event = Event::default();
+        let event = Arc::new(Event::default());
         assert!(!event.has_subscribers());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
@@ -498,6 +540,78 @@ mod tests {
         event.publish_from(b.id as u32, b"hi");
         a.flush();
         assert_eq!(*seen.lock().unwrap(), vec![(b.id as u32, b"hi".to_vec())]);
+    }
+
+    #[test]
+    fn stopping_waits_for_calls_and_takes_everything_along() {
+        let bus = Bus::default();
+        let [base, a] = ["base", "a"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&base, "svc").unwrap();
+        let (hook, event) = (Arc::new(Hook::default()), Arc::new(Event::default()));
+        svc.add("hook", Member::Hook(hook.clone()));
+        svc.add("event", Member::Event(event.clone()));
+
+        let (entered, in_hook) = mpsc::channel();
+        let sentinel = Arc::new(());
+        let held = sentinel.clone();
+        hook.attach(&a, Arc::new(move |_| {
+            let _held = &held;
+            entered.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            HookFlow::Stop
+        }));
+        let held = sentinel.clone();
+        event.subscribe(&a, Arc::new(move |_| _ = &held));
+        bus.register_device_of(&a, "dev", Transport::Net);
+        bus.device(&a, "dev").unwrap().claim(&a, Arc::new(DummyRaw));
+        bus.provide_service(&a, "own").unwrap();
+        assert_eq!(bus.registrations().iter().filter(|(_, p)| p.name == "a").count(), 4);
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for i in 0..2 {
+            let order = order.clone();
+            a.on_stop(move || { order.lock().unwrap().push(i); true });
+        }
+        let running = hook.clone();
+        let call = std::thread::spawn(move || running.run(&[]).0.stopped_by);
+        in_hook.recv().unwrap();
+        assert!(bus.remove_plugin(&a));
+        // The call has got to its end, and later ones don't get anywhere.
+        assert_eq!(call.join().unwrap(), Some(a.id as u32));
+        assert_eq!(hook.run(&[]).0.stopped_by, None);
+        assert_eq!(*order.lock().unwrap(), [1, 0]);
+        assert!(bus.registrations().iter().all(|(_, p)| p.name == "base"));
+        assert!(bus.find_device("dev").is_none());
+        assert_eq!(Arc::strong_count(&sentinel), 1);
+
+        // Too late for all of this.
+        hook.attach(&a, Arc::new(|_| HookFlow::Stop));
+        event.subscribe(&a, Arc::new(|_| {}));
+        assert_eq!(State::default().set(&a, &[1]), 0);
+        assert!(hook.is_empty() && !event.has_subscribers() && !a.on_stop(|| true));
+        assert!(bus.add_plugin("a", "a").is_some());
+    }
+
+    #[test]
+    fn hanging_plugins_are_given_up_on() {
+        let bus = Bus::default();
+        let a = bus.add_plugin("a", "a").unwrap();
+        let hook = Arc::new(Hook::default());
+        let (entered, in_hook) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        hook.attach(&a, Arc::new(move |_| {
+            entered.send(()).unwrap();
+            let _ = wait.lock().unwrap().recv();
+            HookFlow::Continue
+        }));
+        a.on_stop(|| panic!("the plugin is still using what this would free"));
+        let running = hook.clone();
+        let call = std::thread::spawn(move || running.run(&[]));
+        in_hook.recv().unwrap();
+        assert!(!bus.remove_plugin(&a));
+        drop(release);
+        call.join().unwrap();
     }
 
     #[test]
@@ -520,7 +634,7 @@ mod tests {
         assert_eq!(vals, [3, 2, 1]);
 
         // Hook ordering: ext_high > ext_low > builtin_late
-        let hook = Hook::default();
+        let hook = Arc::new(Hook::default());
         hook.attach(&builtin_late, Arc::new(|buf| { let mut v = buf.as_slice().to_vec(); v.push(1); buf.set(&v); HookFlow::Continue }));
         hook.attach(&ext_low, Arc::new(|buf| { let mut v = buf.as_slice().to_vec(); v.push(2); buf.set(&v); HookFlow::Continue }));
         hook.attach(&ext_high, Arc::new(|buf| { let mut v = buf.as_slice().to_vec(); v.push(3); buf.set(&v); HookFlow::Continue }));

@@ -80,9 +80,7 @@ pub fn attach(
     // Runs on a worker thread: polls immediately on START_POLLING (within the ~300ms window
     // before CARD_DETECT), retries while polling with no card so cards tapped later are noticed,
     // and re-polls after CARD_DETECT reads our card so one-shot/removed cards clear cleanly.
-    std::thread::Builder::new()
-        .name("legacy-aime-poll".into())
-        .spawn(move || {
+    host.spawn("poll", move |stop| {
             let poll_once = || {
                 let _guard = lock.lock().unwrap();
                 if unsafe { poll(UNIT) } < 0 {
@@ -102,18 +100,18 @@ pub fn attach(
             let mut polling = false;
             let mut active: Option<Card> = None;
             loop {
-                let msg = if polling && active.is_none() {
-                    match rx.recv_timeout(POLL_RETRY) {
-                        Ok(msg) => Some(msg),
-                        Err(RecvTimeoutError::Timeout) => None,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
-                } else {
-                    match rx.recv() {
-                        Ok(msg) => Some(msg),
-                        Err(_) => return,
-                    }
+                let msg = match rx.recv_timeout(POLL_RETRY) {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
                 };
+                if stop.is_set() {
+                    return;
+                }
+                // Only look for new cards while there is none.
+                if msg.is_none() && !(polling && active.is_none()) {
+                    continue;
+                }
 
                 match msg {
                     Some(PollMsg::Polling(false)) => {
@@ -144,7 +142,7 @@ pub fn attach(
                     nfc.set_card(active);
                 }
             }
-        })?;
+    })?;
 
     if let Some(f) = sym!("led_set_color", SetColorFn) {
         let lock = reader.clone();
