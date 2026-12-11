@@ -1,20 +1,16 @@
-//! Network control-plane device: routes DNS resolution and virtual LAN configuration to plugins
-//! in `srs.exe` over the standard bus/IPC channel.
+//! Network control-plane command definitions and test helpers.
 
 #[cfg(test)]
 use std::net::Ipv4Addr;
 
-
-use bus::CommandNames;
 #[cfg(test)]
-use bus::{Command, Endpoint};
+use srs_plugin::CommandChannel;
 #[cfg(test)]
 use winhook::dns::DnsDecision;
 
 pub const OP_DNS_RESOLVE: u32 = 0x01;
 pub const OP_GET_NETENV: u32 = 0x02;
 
-/// Reply status codes for `OP_DNS_RESOLVE`.
 #[cfg(test)]
 pub const STATUS_OK: u32 = 0;
 #[cfg(test)]
@@ -22,12 +18,10 @@ pub const STATUS_PASSTHROUGH: u32 = 1;
 #[cfg(test)]
 pub const STATUS_FALLBACK: u32 = 2;
 
-/// Wire size of `OP_GET_NETENV` reply:
-/// `local_ip(4) + router_ip(4) + subnet(4) + has_broadcast(1) + broadcast(4) + mac(6)`.
 #[cfg(test)]
 pub const NETENV_LEN: usize = 23;
 
-pub const COMMANDS: CommandNames = &[
+pub const COMMANDS: &[(u32, &str)] = &[
     (OP_DNS_RESOLVE, "dns_resolve"),
     (OP_GET_NETENV, "get_netenv"),
 ];
@@ -52,29 +46,23 @@ impl NetenvOverride {
         let broadcast = (data[12] != 0).then(|| ip(13));
         let mut mac = [0u8; 6];
         mac.copy_from_slice(&data[17..23]);
-        Some(Self {
-            local_ip: ip(0),
-            router_ip: ip(4),
-            subnet: ip(8),
-            broadcast,
-            mac,
-        })
+        Some(Self { local_ip: ip(0), router_ip: ip(4), subnet: ip(8), broadcast, mac })
     }
 }
 
-/// Dispatches a single DNS resolution query through `endpoint`.
 #[cfg(test)]
-pub fn resolve(endpoint: &dyn Endpoint, host: &str) -> DnsDecision {
-    let mut cmd = Command::new(host.as_bytes(), 256);
-    if !endpoint.dispatch(OP_DNS_RESOLVE, &mut cmd) {
+pub fn resolve(ch: CommandChannel, host: &str) -> DnsDecision {
+    let mut out = [0u8; 256];
+    let res = ch.dispatch_into(0, OP_DNS_RESOLVE, host.as_bytes(), &mut out, 0, true);
+    if !res.handled {
         return DnsDecision::Fallback;
     }
-    match cmd.status {
+    match res.status {
         STATUS_OK => {
-            if cmd.out.is_empty() {
+            if res.out_len == 0 {
                 DnsDecision::Block
             } else {
-                match std::str::from_utf8(&cmd.out) {
+                match std::str::from_utf8(&out[..res.out_len]) {
                     Ok(target) => DnsDecision::Redirect(target.to_string()),
                     Err(_) => DnsDecision::Fallback,
                 }
@@ -85,60 +73,52 @@ pub fn resolve(endpoint: &dyn Endpoint, host: &str) -> DnsDecision {
     }
 }
 
-/// Queries optional virtual LAN overrides from `endpoint`.
 #[cfg(test)]
-pub fn query_netenv(endpoint: &dyn Endpoint) -> Option<NetenvOverride> {
-    let mut cmd = Command::new(&[], NETENV_LEN);
-    if !endpoint.dispatch(OP_GET_NETENV, &mut cmd) || cmd.status != STATUS_OK {
+pub fn query_netenv(ch: CommandChannel) -> Option<NetenvOverride> {
+    let mut out = [0u8; NETENV_LEN];
+    let res = ch.dispatch_into(0, OP_GET_NETENV, &[], &mut out, 0, true);
+    if !res.handled || res.status != STATUS_OK {
         return None;
     }
-    NetenvOverride::decode(&cmd.out)
+    NetenvOverride::decode(&out[..res.out_len])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[test]
     fn net_device_decodes_dns_decisions_and_netenv_override() {
-        let bus = bus::Bus::default();
-        let dev = bus.add_device("net", None, COMMANDS);
-        let p = bus.add_plugin("test", "test").unwrap();
-        let dref = bus.device(&p, "net").unwrap();
-        dref.on_command(
-            &p,
-            Arc::new(|cmd| match cmd.opcode {
-                OP_DNS_RESOLVE => {
-                    match cmd.data {
-                        b"naominet.jp" => cmd.out.extend_from_slice(b"10.0.0.5"),
-                        b"blocked.loc" => {}
-                        b"direct.example" => cmd.status = STATUS_PASSTHROUGH,
-                        _ => cmd.status = STATUS_FALLBACK,
-                    }
-                    bus::HookFlow::Stop
+        let t = crate::host::test::TestBus::new("", "");
+        let (_, host) = t.plugin_with("net", &["net"], &[]);
+        let ch = host.open(srs_plugin::ProvideHandle(1)).unwrap().command_channel("commands").unwrap();
+        ch.on_command(|cmd| match cmd.opcode {
+            OP_DNS_RESOLVE => {
+                match cmd.data {
+                    b"naominet.jp" => cmd.reply(b"10.0.0.5"),
+                    b"blocked.loc" => {}
+                    b"direct.example" => cmd.set_status(STATUS_PASSTHROUGH),
+                    _ => cmd.set_status(STATUS_FALLBACK),
                 }
-                OP_GET_NETENV => {
-                    cmd.out.extend_from_slice(&[
-                        192, 168, 50, 11,
-                        192, 168, 50, 254,
-                        192, 168, 50, 0,
-                        1,
-                        192, 168, 50, 255,
-                        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
-                    ]);
-                    bus::HookFlow::Stop
-                }
-                _ => bus::HookFlow::Continue,
-            }),
-        );
+                srs_plugin::Flow::Stop
+            }
+            OP_GET_NETENV => {
+                cmd.reply(&[
+                    192, 168, 50, 11, 192, 168, 50, 254, 192, 168, 50, 0, 1,
+                    192, 168, 50, 255, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+                ]);
+                srs_plugin::Flow::Stop
+            }
+            _ => srs_plugin::Flow::Continue,
+        })
+        .unwrap();
 
-        assert_eq!(resolve(dev.as_ref(), "naominet.jp"), DnsDecision::Redirect("10.0.0.5".into()));
-        assert_eq!(resolve(dev.as_ref(), "blocked.loc"), DnsDecision::Block);
-        assert_eq!(resolve(dev.as_ref(), "direct.example"), DnsDecision::Passthrough);
-        assert_eq!(resolve(dev.as_ref(), "other.test"), DnsDecision::Fallback);
+        assert_eq!(resolve(ch, "naominet.jp"), DnsDecision::Redirect("10.0.0.5".into()));
+        assert_eq!(resolve(ch, "blocked.loc"), DnsDecision::Block);
+        assert_eq!(resolve(ch, "direct.example"), DnsDecision::Passthrough);
+        assert_eq!(resolve(ch, "other.test"), DnsDecision::Fallback);
 
-        let ov = query_netenv(dev.as_ref()).unwrap();
+        let ov = query_netenv(ch).unwrap();
         assert_eq!(ov.local_ip, Ipv4Addr::new(192, 168, 50, 11));
         assert_eq!(ov.router_ip, Ipv4Addr::new(192, 168, 50, 254));
         assert_eq!(ov.subnet, Ipv4Addr::new(192, 168, 50, 0));

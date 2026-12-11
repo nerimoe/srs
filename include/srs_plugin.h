@@ -47,6 +47,13 @@
 #define SRS_HOOK_OUT_STOPPED 1
 #define SRS_HOOK_OUT_MODIFIED 2
 
+#define SRS_TRANSPORT_VIRTUAL 0
+#define SRS_TRANSPORT_SERIAL  1
+#define SRS_TRANSPORT_HID     2
+#define SRS_TRANSPORT_IOCTL   3
+#define SRS_TRANSPORT_NET     4
+#define SRS_TRANSPORT_FLAG_THROTTLE_ASYNC_READ (1u << 0)
+
 /* First byte of a card, matching SEGA eDetectCardType (see docs/plugins.md) */
 #define SRS_CARD_MIFARE 0x10 /* uid_len[1], uid[uid_len], sector0[64] (blocks 0..=3) */
 #define SRS_CARD_FELICA 0x20 /* IDm[8], optionally PMm[8] */
@@ -60,6 +67,7 @@ typedef struct srs_state { const srs_api *api; } srs_state;
 typedef struct srs_event { const srs_api *api; } srs_event;
 typedef struct srs_device { const srs_api *api; } srs_device;
 typedef struct srs_hook { const srs_api *api; } srs_hook;
+typedef struct srs_command_channel { const srs_api *api; } srs_command_channel;
 
 /* One command. Framing, escaping and checksums are already handled. */
 typedef struct srs_command srs_command;
@@ -157,7 +165,6 @@ struct srs_api {
     void (*publish)(srs_event *, const uint8_t *data, size_t len);
 
     srs_device *(*get_device)(srs_interface *, const char *name);
-    HRESULT (*device_hook)(srs_device *, uint8_t which, srs_command_fn, void *ctx);
     HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
 
     HRESULT (*add_loader)(srs_host *, srs_loader_fn, void *ctx);
@@ -188,7 +195,16 @@ struct srs_api {
     HRESULT (*event_subscribe_sourced)(srs_event *, srs_sourced_data_fn, void *ctx);
     int32_t (*event_has_subscribers)(srs_event *);
 
-    srs_event *(*device_event)(srs_device *);
+    srs_device *(*register_transport)(
+            srs_host *, const char *id, uint32_t kind, const char *path,
+            uint32_t port, uint32_t baud, uint32_t flags);
+
+    srs_command_channel *(*add_command_channel)(srs_exported *, const char *name);
+    srs_command_channel *(*get_command_channel)(srs_interface *, const char *name);
+    void (*set_command_name)(srs_command_channel *, uint32_t opcode, const char *name);
+    HRESULT (*channel_hook)(srs_command_channel *, uint8_t which, srs_command_fn, void *ctx);
+    srs_event *(*channel_event)(srs_command_channel *);
+    int32_t (*channel_dispatch)(srs_command_channel *, srs_command *cmd);
 };
 
 /* ---- Basics ---- */
@@ -334,24 +350,54 @@ static inline srs_device *srs_get_device(srs_interface *service, const char *nam
     return service->api->get_device(service, name);
 }
 
-/* Attaches a handler to a device hook (SRS_DEV_HOOK_COMMAND or SRS_DEV_HOOK_REPLY).
- * Return SRS_HOOK_STOP to handle/stop, or SRS_HOOK_CONTINUE to fall through. */
-static inline HRESULT srs_device_hook(
-        srs_device *device, uint8_t which, srs_command_fn callback, void *ctx)
+static inline srs_device *srs_register_transport(
+        srs_host *host, const char *id, uint32_t kind, const char *path,
+        uint32_t port, uint32_t baud, uint32_t flags)
 {
-    return device->api->device_hook(device, which, callback, ctx);
+    return host->api->register_transport(host, id, kind, path, port, baud, flags);
+}
+
+static inline srs_command_channel *srs_add_command_channel(srs_exported *exported, const char *name)
+{
+    return exported->api->add_command_channel(exported, name);
+}
+
+static inline srs_command_channel *srs_get_command_channel(srs_interface *from, const char *name)
+{
+    return from->api->get_command_channel(from, name);
+}
+
+static inline void srs_set_command_name(srs_command_channel *ch, uint32_t opcode, const char *name)
+{
+    ch->api->set_command_name(ch, opcode, name);
+}
+
+static inline HRESULT srs_channel_hook(
+        srs_command_channel *ch, uint8_t which, srs_command_fn callback, void *ctx)
+{
+    return ch->api->channel_hook(ch, which, callback, ctx);
 }
 
 static inline HRESULT srs_on_command(
-        srs_device *device, srs_command_fn callback, void *ctx)
+        srs_command_channel *ch, srs_command_fn callback, void *ctx)
 {
-    return device->api->device_hook(device, SRS_DEV_HOOK_COMMAND, callback, ctx);
+    return ch->api->channel_hook(ch, SRS_DEV_HOOK_COMMAND, callback, ctx);
 }
 
 static inline HRESULT srs_on_reply(
-        srs_device *device, srs_command_fn callback, void *ctx)
+        srs_command_channel *ch, srs_command_fn callback, void *ctx)
 {
-    return device->api->device_hook(device, SRS_DEV_HOOK_REPLY, callback, ctx);
+    return ch->api->channel_hook(ch, SRS_DEV_HOOK_REPLY, callback, ctx);
+}
+
+static inline srs_event *srs_channel_event(srs_command_channel *ch)
+{
+    return ch->api->channel_event(ch);
+}
+
+static inline int srs_channel_dispatch(srs_command_channel *ch, srs_command *cmd)
+{
+    return ch->api->channel_dispatch(ch, cmd) != 0;
 }
 
 /* Sets the protocol status byte (serial) or Win32 error code (IOCTL). */
@@ -456,10 +502,6 @@ static inline int srs_event_has_subscribers(srs_event *event)
     return event->api->event_has_subscribers(event) != 0;
 }
 
-static inline srs_event *srs_device_event(srs_device *device)
-{
-    return device->api->device_event(device);
-}
 
 /* Replaces a device, command parser included. `raw` is copied. */
 static inline HRESULT srs_claim_device(srs_device *device, const srs_raw_device *raw)

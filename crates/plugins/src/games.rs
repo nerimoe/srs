@@ -268,8 +268,8 @@ mod tests {
             game_plugin.name
         );
         let t = TestBus::new(game_id, &config);
-        let board = crate::emulate::protocol::io4::Board::new(t.bus.add_device("io4", None, crate::emulate::protocol::io4::COMMANDS));
-        crate::emulate::handler::test::init_io4_for_test(&t);
+        let ch = crate::emulate::handler::test::init_io4_for_test(&t);
+        let board = crate::emulate::protocol::io4::Board::new(ch);
         let svc_name = game_plugin.name.strip_prefix("game.").unwrap();
         let (_, game_host) = t.plugin_with(game_plugin.name, &[svc_name], &["config", "io4"]);
         let cfg = Config::new(game_host.resolve(ServiceHandle(1)).unwrap()).unwrap();

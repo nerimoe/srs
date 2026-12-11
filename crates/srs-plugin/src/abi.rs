@@ -25,6 +25,16 @@ pub const DEV_HOOK_REPLY: u8 = 1;
 pub const HOOK_OUT_STOPPED: i32 = 1;
 pub const HOOK_OUT_MODIFIED: i32 = 2;
 
+/// Transport kinds for `register_transport`.
+pub const TRANSPORT_VIRTUAL: u32 = 0;
+pub const TRANSPORT_SERIAL: u32 = 1;
+pub const TRANSPORT_HID: u32 = 2;
+pub const TRANSPORT_IOCTL: u32 = 3;
+pub const TRANSPORT_NET: u32 = 4;
+
+/// Flags for `register_transport`.
+pub const TRANSPORT_FLAG_THROTTLE_ASYNC_READ: u32 = 1 << 0;
+
 /// Everything the host hands out (host, interface, export, state, event, pipeline, device) starts
 /// like this. They stay valid for the life of the process and may be used from any thread.
 #[repr(C)]
@@ -128,12 +138,6 @@ pub struct Api {
     pub publish: unsafe extern "C" fn(event: H, data: *const u8, len: usize),
 
     pub get_device: unsafe extern "C" fn(host: H, name: Str) -> H,
-    pub device_hook: unsafe extern "C" fn(
-        device: H,
-        which: u8,
-        cb: Option<CommandFn>,
-        ctx: *mut c_void,
-    ) -> HResult,
     pub claim_device: unsafe extern "C" fn(device: H, raw: *const CRawDevice) -> HResult,
 
     pub add_loader:
@@ -189,7 +193,27 @@ pub struct Api {
         unsafe extern "C" fn(event: H, cb: Option<SourcedDataFn>, ctx: *mut c_void) -> HResult,
     pub event_has_subscribers: unsafe extern "C" fn(event: H) -> i32,
 
-    pub device_event: unsafe extern "C" fn(device: H) -> H,
+    pub register_transport: unsafe extern "C" fn(
+        host: H,
+        id: Str,
+        kind: u32,
+        path: Str,
+        port: u32,
+        baud: u32,
+        flags: u32,
+    ) -> H,
+
+    pub add_command_channel: unsafe extern "C" fn(export: H, name: Str) -> H,
+    pub get_command_channel: unsafe extern "C" fn(interface: H, name: Str) -> H,
+    pub set_command_name: unsafe extern "C" fn(channel: H, opcode: u32, name: Str),
+    pub channel_hook: unsafe extern "C" fn(
+        channel: H,
+        which: u8,
+        cb: Option<CommandFn>,
+        ctx: *mut c_void,
+    ) -> HResult,
+    pub channel_event: unsafe extern "C" fn(channel: H) -> H,
+    pub channel_dispatch: unsafe extern "C" fn(channel: H, cmd: *mut CCommand) -> i32,
 }
 
 /// A file in the plugins folder. Only valid during the call.

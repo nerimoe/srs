@@ -1,11 +1,13 @@
 //! Built-in `devices` plugin: reads declarative `[plugin.devices.<id>]`
-//! entries from `srs.toml` and registers their raw OS transports on the bus.
+//! entries from `srs.toml` and registers their raw OS transports via `Host::register_transport`.
 //!
 //! Exposes the `devices` service (`Hook("resolve")`), which resolves device names, allows
 //! external plugins to alias/redirect names, and creates unused `com<N>` serial ports on demand.
 
-use bus::{Bus, Transport};
-use srs_plugin::{Flow, Registrar};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+use srs_plugin::{Flow, Host, Registrar, Transport};
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
 
@@ -13,19 +15,21 @@ use crate::host::Context;
 
 const PREFIX: &str = "plugin.devices.";
 
-pub fn register(reg: &mut Registrar<'_>, bus: &'static Bus, context: &'static Context) {
+pub fn register(reg: &mut Registrar<'_>, context: &'static Context) {
     reg.name("devices");
     let svc = reg.provides("devices");
     let _cfg = reg.uses("config");
     reg.on_init(move |host| {
         let svc = svc.open(&host)?;
         let doc = context.doc();
-        let used_ports = register_from_doc(&doc, bus);
+        let (registered, used_ports) = register_from_doc(&doc, &host);
+        let registered = Mutex::new(registered);
         svc.hook("resolve")?.attach(move |h| {
             let Ok(name) = std::str::from_utf8(h.data()) else {
                 return Flow::Stop;
             };
-            if bus.find_device(name).is_none() {
+            let mut registered = registered.lock().unwrap();
+            if !registered.contains(name) {
                 if let Some(port_no) = name.strip_prefix("com").and_then(|n| n.parse::<u32>().ok()) {
                     if port_no > 0 {
                         if used_ports.contains(&port_no) {
@@ -33,16 +37,16 @@ pub fn register(reg: &mut Registrar<'_>, bus: &'static Bus, context: &'static Co
                                 "Ports: COM{port_no} belongs to a declared device, use its name\n"
                             );
                         } else {
-                            bus.add_device_with_transport(
-                                &format!("com{port_no}"),
-                                None,
-                                &[],
-                                Transport::Serial {
+                            let id = format!("com{port_no}");
+                            let _ = host.register_transport(
+                                &id,
+                                &Transport::Serial {
                                     port: port_no,
                                     baud_rate: 115200,
                                     throttle_async_read: false,
                                 },
                             );
+                            registered.insert(id);
                         }
                     }
                 }
@@ -53,7 +57,8 @@ pub fn register(reg: &mut Registrar<'_>, bus: &'static Bus, context: &'static Co
     });
 }
 
-pub fn register_from_doc(doc: &TomlDoc, bus: &Bus) -> Vec<u32> {
+pub fn register_from_doc(doc: &TomlDoc, host: &Host) -> (BTreeSet<String>, Vec<u32>) {
+    let mut registered = BTreeSet::new();
     let mut used_ports = Vec::new();
     let type_keys: Vec<String> = doc
         .keys_with_prefix(PREFIX)
@@ -102,18 +107,10 @@ pub fn register_from_doc(doc: &TomlDoc, bus: &Bus) -> Vec<u32> {
             }
         };
 
-        let (kind, unit) = split_kind_unit(id);
-        bus.add_device_with_transport(kind, unit, &[], transport);
-    }
-
-    used_ports
-}
-
-fn split_kind_unit(id: &str) -> (&str, Option<u32>) {
-    if let Some((head, tail)) = id.rsplit_once('.') {
-        if let Ok(unit) = tail.parse::<u32>() {
-            return (head, Some(unit));
+        if host.register_transport(id, &transport).is_ok() {
+            registered.insert(id.to_string());
         }
     }
-    (id, None)
+
+    (registered, used_ports)
 }

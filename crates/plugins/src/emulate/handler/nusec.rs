@@ -4,7 +4,7 @@ const fn nusec_ioctl(function: u32, access: u32) -> u32 {
     (0x22 << 16) | (access << 14) | (function << 2)
 }
 
-pub const COMMANDS: bus::CommandNames = &[
+pub const COMMANDS: &[(u32, &str)] = &[
     (nusec_ioctl(0x845, 2), "ping"),
     (nusec_ioctl(0x854, 3), "get_play_count"),
     (nusec_ioctl(0x855, 3), "add_play_count"),
@@ -27,7 +27,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
 };
 
-use srs_plugin::{Config, Device, Event, Flow, Host, ProvideHandle, Request, Result, TypedService};
+use srs_plugin::{CommandChannel, Config, Event, Export, Flow, Host, Request, Result, TypedService};
 
 use super::handle_state;
 
@@ -173,12 +173,11 @@ impl Keychip {
 
 pub fn init(
     host: Host,
-    device: Device,
-    svc: ProvideHandle,
+    device: CommandChannel,
+    iface: Export,
     cfg: TypedService<Config>,
 ) -> Result<()> {
     let config = cfg.get(&host)?.plugin(host.name());
-    let export = svc.open(&host)?;
     handle_state(
         device,
         Keychip {
@@ -191,7 +190,7 @@ pub fn init(
             log: vec![[0; LOG_RECORD_SIZE]; LOG_CAP],
             log_head: 0,
             log_tail: 0,
-            play_count_added: export.event("nusec.play_count.added")?,
+            play_count_added: iface.event("nusec.play_count.added")?,
         },
         Keychip::handle,
     )

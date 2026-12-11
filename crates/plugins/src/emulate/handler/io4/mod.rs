@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
-use srs_plugin::{Config, Device, Event, Hook, Host, ProvideHandle, Request, Result, State, TypedService};
+use srs_plugin::{CommandChannel, Config, Event, Export, Hook, Host, Request, Result, State, TypedService};
 
 use super::keys::Key;
 
@@ -187,8 +187,8 @@ fn reply_utf16(cmd: &mut Request, text: &str) {
 
 pub fn init(
     host: Host,
-    device: Device,
-    svc: ProvideHandle,
+    device: CommandChannel,
+    iface: Export,
     cfg: TypedService<Config>,
 ) -> Result<()> {
     let io4_cfg = cfg.get(&host)?.plugin(host.name());
@@ -216,33 +216,32 @@ pub fn init(
             }
         }
     }
-    let export = svc.open(&host)?;
 
     let mut bits_vec: Vec<[State; 16]> = Vec::with_capacity(2);
     for group in 0..2 {
         let mut group_bits = Vec::with_capacity(16);
         for bit in 0..16 {
-            group_bits.push(export.state(&format!("switch.{group}.{bit}"))?);
+            group_bits.push(iface.state(&format!("switch.{group}.{bit}"))?);
         }
         bits_vec.push(group_bits.try_into().ok().unwrap());
     }
     let bits: [[State; 16]; 2] = bits_vec.try_into().ok().unwrap();
 
     // Standard cabinet operator switches on every SEGA cabinet.
-    export.alias_state("test", bits[0][9])?;
-    export.alias_state("service", bits[0][6])?;
+    iface.alias_state("test", bits[0][9])?;
+    iface.alias_state("service", bits[0][6])?;
 
-    let poll_hook = export.hook("poll")?;
-    let button_changed = export.event("io4.button.changed")?;
-    let coin_inserted = export.event("io4.coin.inserted")?;
-    let gpio_changed = export.event("io4.gpio.changed")?;
-    let pwm_changed = export.event("io4.pwm.changed")?;
-    let unique_changed = export.event("io4.unique.changed")?;
+    let poll_hook = iface.hook("poll")?;
+    let button_changed = iface.event("io4.button.changed")?;
+    let coin_inserted = iface.event("io4.coin.inserted")?;
+    let gpio_changed = iface.event("io4.gpio.changed")?;
+    let pwm_changed = iface.event("io4.pwm.changed")?;
+    let unique_changed = iface.event("io4.unique.changed")?;
 
     let coins: Arc<[AtomicU16; 2]> = Arc::default();
     let counter = coins.clone();
     let coin_ev = coin_inserted;
-    export.input("coin", move |data| {
+    iface.input("coin", move |data| {
         if let &[chute @ 0..=1, a, b] = data {
             let added = u16::from_le_bytes([a, b]);
             let total = counter[chute as usize].fetch_add(added, Ordering::Relaxed).wrapping_add(added);
@@ -255,23 +254,23 @@ pub fn init(
 
     let mut adcs = Vec::with_capacity(8);
     for i in 0..8 {
-        adcs.push(export.state(&format!("adc.{i}"))?);
+        adcs.push(iface.state(&format!("adc.{i}"))?);
     }
     let mut spinners = Vec::with_capacity(4);
     for i in 0..4 {
-        spinners.push(export.state(&format!("spinner.{i}"))?);
+        spinners.push(iface.state(&format!("spinner.{i}"))?);
     }
 
     let panel = Panel {
         bits,
-        switches: export.state("switches")?,
-        active_low: export.state("active_low")?,
+        switches: iface.state("switches")?,
+        active_low: iface.state("active_low")?,
         force_active_low,
         force_active_high,
         switch_keys,
         adcs: adcs.try_into().ok().unwrap(),
         spinners: spinners.try_into().ok().unwrap(),
-        unique: export.state("unique")?,
+        unique: iface.state("unique")?,
         coins,
         poll_hook,
         button_changed,
@@ -310,8 +309,8 @@ mod tests {
 
     fn rig(game_id: &str, config: &str) -> (Rig<crate::emulate::protocol::io4::Board>, Io4) {
         let config = format!("[plugin.emulate.handler.io4.keyboard]\nenable = false\n{config}");
-        let rig = Rig::new(&config, game_id, |bus| {
-            crate::emulate::protocol::io4::Board::new(bus.add_device("io4", None, crate::emulate::protocol::io4::COMMANDS))
+        let rig = Rig::new("io4", &config, game_id, |ch| {
+            crate::emulate::protocol::io4::Board::new(ch)
         });
         let io4 = rig.service_as();
         (rig, io4)
@@ -443,7 +442,7 @@ mod tests {
     #[test]
     fn a_plugin_can_replace_poll() {
         let (rig, _) = rig("SDEZ", "");
-        let device = rig.service_as::<srs_plugin::Devices>().get("io4").unwrap();
+        let device = srs_plugin::Protocol::new(rig.service("protocol.io4")).unwrap();
         device
             .on_command(|cmd| match cmd.opcode {
                 OP_POLL => {

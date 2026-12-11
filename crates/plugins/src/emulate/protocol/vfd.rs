@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
-use bus::{Command, CommandNames, Endpoint, RawDevice};
+use srs_plugin::{CommandChannel, RawDevice};
 use winhook::dprintf;
 
 
@@ -19,7 +19,7 @@ const MAX_BRIGHTNESS: u8 = 4;
 /// Not sent by the game: it opened the port.
 const OP_OPEN: u32 = 0x100;
 
-pub const COMMANDS: CommandNames = &[
+pub const COMMANDS: &[(u32, &str)] = &[
     (OP_WRITE_STATIC as u32, "write_static"),
     (0x0B, "reset"),
     (OP_CLEAR_SCREEN as u32, "clear_screen"),
@@ -86,33 +86,34 @@ fn next_command<'a>(data: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
 }
 
 pub struct Display {
-    pub device: Arc<dyn Endpoint>,
+    channel: CommandChannel,
     received: Mutex<Vec<u8>>,
     readable: Mutex<VecDeque<u8>>,
 }
 
 impl Display {
-    pub fn new(device: Arc<dyn Endpoint>) -> Self {
+    pub fn new(channel: CommandChannel) -> Self {
         Self {
-            device,
+            channel,
             received: Mutex::new(Vec::new()),
             readable: Mutex::new(VecDeque::new()),
         }
     }
 
     pub fn opened(&self) {
-        self.device.dispatch(OP_OPEN, &mut Command::new(&[], 0));
+        self.channel.dispatch_into(0, OP_OPEN, &[], &mut [], 0, true);
     }
 
     pub fn process(&self, received: &mut Vec<u8>) -> Vec<u8> {
         let received = std::mem::take(received);
         let (mut rest, mut tx) = (&received[..], Vec::new());
+        let mut out = [0u8; 256];
         while let Some((opcode, args)) = next_command(&mut rest) {
-            let mut cmd = Command::new(args, 256);
-            if !self.device.dispatch(opcode as u32, &mut cmd) {
+            let res = self.channel.dispatch_into(0, opcode as u32, args, &mut out, 0, true);
+            if !res.handled {
                 dprintf!("VFD: Unknown command 0x{opcode:02x}\n");
-            } else if cmd.reply {
-                tx.extend(cmd.out);
+            } else if res.reply {
+                tx.extend_from_slice(&out[..res.out_len]);
             }
         }
         tx

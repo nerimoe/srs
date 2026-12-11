@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::{ResetEvent, SetEvent};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use bus::ipc::Client;
-use bus::{Command, Endpoint, RawDevice, Transport};
+use bus::{RawDevice, Transport};
 use winhook::dns::{dns_hook_set_resolver, DnsDecision};
 use winhook::iobuf::failed;
 use winhook::iohook::{
@@ -41,7 +41,6 @@ const IOCTL_HID_GET_INPUT_REPORT: u32 = (0x0B << 16) | (104 << 2) | 2;
 
 const OP_DNS_RESOLVE: u32 = 0x01;
 const OP_GET_NETENV: u32 = 0x02;
-const NET_STATUS_OK: u32 = 0;
 const NET_STATUS_PASSTHROUGH: u32 = 1;
 const NETENV_LEN: usize = 23;
 
@@ -75,31 +74,19 @@ fn raw_ioctl(raw: &dyn RawDevice, irp: &mut Irp) -> Option<HRESULT> {
     }
 }
 
-fn dispatch_ioctl(device: &dyn Endpoint, irp: &mut Irp) -> HRESULT {
-    let data = unsafe { irp.read_write_bytes() }.to_vec();
-    let mut cmd = Command::new(&data, irp.read_len);
-    if !device.dispatch(irp.ioctl, &mut cmd) {
-        return hr_from_win32(ERROR_INVALID_FUNCTION);
-    }
-    if cmd.status != 0 {
-        return hr_from_win32(cmd.status);
-    }
-    unsafe { irp.write_read_bytes(&cmd.out) }
-}
-
 struct SerialProxy {
     port_no: u32,
     throttle_async_read: bool,
     fd: usize,
-    device: Arc<dyn Endpoint>,
+    raw: Arc<dyn RawDevice>,
     uart: Mutex<VirtualUart>,
 }
 
 impl SerialProxy {
-    fn new(port_no: u32, baud_rate: u32, throttle_async_read: bool, device: Arc<dyn Endpoint>) -> Result<Self, HRESULT> {
+    fn new(port_no: u32, baud_rate: u32, throttle_async_read: bool, raw: Arc<dyn RawDevice>) -> Result<Self, HRESULT> {
         let mut uart = VirtualUart::new(port_no)?;
         uart.baud_rate = baud_rate;
-        Ok(Self { port_no, throttle_async_read, fd: uart.fd as usize, device, uart: Mutex::new(uart) })
+        Ok(Self { port_no, throttle_async_read, fd: uart.fd as usize, raw, uart: Mutex::new(uart) })
     }
 
     fn matches(&self, irp: &Irp) -> bool {
@@ -117,36 +104,24 @@ impl SerialProxy {
         {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let raw = self.device.raw();
+        
         if irp.op == IrpOp::Write {
             let data = unsafe { irp.read_write_bytes() }.to_vec();
             irp.write_pos = irp.write_len;
-            return raw.map_or(S_OK, |raw| raw.on_write(&data));
+            return self.raw.on_write(&data);
         }
-        if let Some(raw) = raw {
-            match irp.op {
-                IrpOp::Open => {
-                    let hr = raw.on_open();
-                    if failed(hr) {
-                        return hr;
-                    }
-                }
-                IrpOp::Close => raw.on_close(),
-                IrpOp::Ioctl => {
-                    if let Some(hr) = raw_ioctl(&*raw, irp) {
-                        return hr;
-                    }
-                }
-                _ => {}
-            }
-            let wants_data = irp.op == IrpOp::Read
-                || irp.op == IrpOp::Ioctl && irp.ioctl == IOCTL_SERIAL_GET_COMMSTATUS;
-            if wants_data && self.uart.lock().unwrap().readable.is_empty() {
-                let mut buf = [0; 512];
-                match raw.on_read(&mut buf) {
-                    Ok(n) => self.uart.lock().unwrap().readable.extend(&buf[..n]),
-                    Err(hr) => return hr,
-                }
+        match irp.op {
+            IrpOp::Open => { let hr = self.raw.on_open(); if failed(hr) { return hr; } }
+            IrpOp::Close => self.raw.on_close(),
+            IrpOp::Ioctl => { if let Some(hr) = raw_ioctl(&*self.raw, irp) { return hr; } }
+            _ => {}
+        }
+        let wants_data = irp.op == IrpOp::Read || irp.op == IrpOp::Ioctl && irp.ioctl == IOCTL_SERIAL_GET_COMMSTATUS;
+        if wants_data && self.uart.lock().unwrap().readable.is_empty() {
+            let mut buf = [0; 512];
+            match self.raw.on_read(&mut buf) {
+                Ok(n) => self.uart.lock().unwrap().readable.extend(&buf[..n]),
+                Err(hr) => return hr,
             }
         }
         self.uart.lock().unwrap().handle_irp(irp)
@@ -156,12 +131,12 @@ impl SerialProxy {
 struct IoctlProxy {
     path: String,
     fd: usize,
-    device: Arc<dyn Endpoint>,
+    raw: Arc<dyn RawDevice>,
 }
 
 impl IoctlProxy {
-    fn new(path: String, device: Arc<dyn Endpoint>) -> Result<Self, HRESULT> {
-        Ok(Self { path, fd: iohook_open_nul_fd()? as usize, device })
+    fn new(path: String, raw: Arc<dyn RawDevice>) -> Result<Self, HRESULT> {
+        Ok(Self { path, fd: iohook_open_nul_fd()? as usize, raw })
     }
 
     fn matches(&self, irp: &Irp) -> bool {
@@ -172,24 +147,20 @@ impl IoctlProxy {
     }
 
     fn handle_irp(&self, irp: &mut Irp) -> HRESULT {
-        let raw = self.device.raw();
+        
         match irp.op {
             IrpOp::Open => {
-                let hr = raw.map_or(S_OK, |raw| raw.on_open());
+                let hr = self.raw.on_open();
                 if !failed(hr) {
                     irp.fd = self.fd as HANDLE;
                 }
                 hr
             }
             IrpOp::Close => {
-                if let Some(raw) = raw {
-                    raw.on_close();
-                }
+                self.raw.on_close();
                 S_OK
             }
-            IrpOp::Ioctl => raw
-                .and_then(|raw| raw_ioctl(&*raw, irp))
-                .unwrap_or_else(|| dispatch_ioctl(&*self.device, irp)),
+            IrpOp::Ioctl => raw_ioctl(&*self.raw, irp).unwrap_or_else(|| hr_from_win32(ERROR_INVALID_FUNCTION)),
             _ => hr_from_win32(ERROR_INVALID_FUNCTION),
         }
     }
@@ -205,19 +176,19 @@ struct PendingRead {
 struct HidProxy {
     path: String,
     fd: usize,
-    device: Arc<dyn Endpoint>,
+    raw: Arc<dyn RawDevice>,
     reads: Mutex<mpsc::Sender<PendingRead>>,
     session: AtomicU32,
 }
 
 impl HidProxy {
-    fn new(path: String, device: Arc<dyn Endpoint>) -> Result<Arc<Self>, HRESULT> {
+    fn new(path: String, raw: Arc<dyn RawDevice>) -> Result<Arc<Self>, HRESULT> {
         let fd = iohook_open_nul_fd()? as usize;
         let (tx, rx) = mpsc::channel();
         let proxy = Arc::new(Self {
             path: path.clone(),
             fd,
-            device,
+            raw,
             reads: Mutex::new(tx),
             session: AtomicU32::new(0),
         });
@@ -241,12 +212,9 @@ impl HidProxy {
 
     fn wait_raw_read(&self, len: usize, keep_waiting: impl Fn() -> bool, report: &mut Vec<u8>) -> Result<(), HRESULT> {
         loop {
-            let Some(raw) = self.device.raw() else {
-                return Err(E_FAIL);
-            };
             report.clear();
             report.resize(len, 0);
-            let n = raw.on_read(report)?;
+            let n = self.raw.on_read(report)?;
             report.truncate(n);
             if !report.is_empty() {
                 return Ok(());
@@ -309,10 +277,10 @@ impl HidProxy {
     }
 
     fn handle_irp(&self, irp: &mut Irp) -> HRESULT {
-        let raw = self.device.raw();
+        
         match irp.op {
             IrpOp::Open => {
-                let hr = raw.map_or(S_OK, |raw| raw.on_open());
+                let hr = self.raw.on_open();
                 if !failed(hr) {
                     irp.fd = self.fd as HANDLE;
                 }
@@ -320,9 +288,7 @@ impl HidProxy {
             }
             IrpOp::Close => {
                 self.session.fetch_add(1, Ordering::AcqRel);
-                if let Some(raw) = raw {
-                    raw.on_close();
-                }
+                self.raw.on_close();
                 S_OK
             }
             IrpOp::Cancel => {
@@ -332,19 +298,19 @@ impl HidProxy {
             IrpOp::Read => self.handle_read(irp),
             IrpOp::Write => {
                 let data = unsafe { irp.read_write_bytes() };
-                raw.map_or(E_FAIL, |raw| raw.on_write(data))
+                self.raw.on_write(data)
             }
             IrpOp::Ioctl => {
-                if let Some(hr) = raw.as_deref().and_then(|raw| raw_ioctl(raw, irp)) {
+                if let Some(hr) = raw_ioctl(&*self.raw, irp) {
                     return hr;
                 }
                 match irp.ioctl {
                     IOCTL_HID_GET_INPUT_REPORT => self.handle_read(irp),
                     IOCTL_HID_SET_OUTPUT_REPORT => {
                         let data = unsafe { irp.read_write_bytes() };
-                        raw.map_or(E_FAIL, |raw| raw.on_write(data))
+                        self.raw.on_write(data)
                     }
-                    _ => dispatch_ioctl(&*self.device, irp),
+                    _ => hr_from_win32(ERROR_INVALID_FUNCTION),
                 }
             }
             _ => hr_from_win32(ERROR_INVALID_FUNCTION),
@@ -352,33 +318,25 @@ impl HidProxy {
     }
 }
 
-fn resolve_dns(endpoint: &dyn Endpoint, host: &str) -> DnsDecision {
-    let mut cmd = Command::new(host.as_bytes(), 256);
-    if !endpoint.dispatch(OP_DNS_RESOLVE, &mut cmd) {
-        return DnsDecision::Fallback;
-    }
-    match cmd.status {
-        NET_STATUS_OK => {
-            if cmd.out.is_empty() {
-                DnsDecision::Block
-            } else {
-                match std::str::from_utf8(&cmd.out) {
-                    Ok(target) => DnsDecision::Redirect(target.to_string()),
-                    Err(_) => DnsDecision::Fallback,
-                }
-            }
-        }
-        NET_STATUS_PASSTHROUGH => DnsDecision::Passthrough,
-        _ => DnsDecision::Fallback,
+fn resolve_dns(raw: &dyn RawDevice, host: &str) -> DnsDecision {
+    let mut out = [0u8; 256];
+    match raw.on_ioctl(OP_DNS_RESOLVE, host.as_bytes(), &mut out) {
+        Ok(0) => DnsDecision::Block,
+        Ok(n) => match std::str::from_utf8(&out[..n]) {
+            Ok(target) => DnsDecision::Redirect(target.to_string()),
+            Err(_) => DnsDecision::Fallback,
+        },
+        Err(hr) if hr == hr_from_win32(NET_STATUS_PASSTHROUGH) => DnsDecision::Passthrough,
+        Err(_) => DnsDecision::Fallback,
     }
 }
 
-fn query_netenv(endpoint: &dyn Endpoint) -> Option<NetenvOverride> {
-    let mut cmd = Command::new(&[], NETENV_LEN);
-    if !endpoint.dispatch(OP_GET_NETENV, &mut cmd) || cmd.status != NET_STATUS_OK {
-        return None;
+fn query_netenv(raw: &dyn RawDevice) -> Option<NetenvOverride> {
+    let mut out = [0u8; NETENV_LEN];
+    match raw.on_ioctl(OP_GET_NETENV, &[], &mut out) {
+        Ok(n) => decode_netenv(&out[..n]),
+        Err(_) => None,
     }
-    decode_netenv(&cmd.out)
 }
 
 struct Registry {
@@ -400,7 +358,7 @@ pub fn init(client: &Client) -> Result<Option<NetenvOverride>, HRESULT> {
         if dev.transport == Transport::Virtual {
             continue;
         }
-        let endpoint: Arc<dyn Endpoint> = match client.attach(&dev.id) {
+        let endpoint: Arc<dyn RawDevice> = match client.attach(&dev.id) {
             Ok(ep) => ep,
             Err(e) => {
                 dprintf!("Transport: cannot attach '{}': {e}\n", dev.id);

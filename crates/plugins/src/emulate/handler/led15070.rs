@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use srs_plugin::{Config, Device, Event, Flow, Host, ProvideHandle, Request, Result, TypedService};
+use srs_plugin::{CommandChannel, Config, Event, Export, Flow, Host, Request, Result, TypedService};
 
 use super::handle_state;
 
@@ -168,12 +168,11 @@ impl Boards {
 
 pub fn init(
     host: Host,
-    device: Device,
-    svc: ProvideHandle,
+    device: CommandChannel,
+    iface: Export,
     cfg: TypedService<Config>,
 ) -> Result<()> {
     let config = cfg.get(&host)?.plugin(host.name());
-    let export = svc.open(&host)?;
     handle_state(
         device,
         Boards {
@@ -181,9 +180,9 @@ pub fn init(
             board_number: board_number(&config.string("board_number", "15070-04")),
             fw_ver: config.int("fw_ver", 0x90) as u8,
             fw_sum: config.int("fw_sum", 0xADF7) as u16,
-            fet_updated: export.event("led15070.fet.updated")?,
-            dc_updated: export.event("led15070.dc.updated")?,
-            gs_updated: export.event("led15070.gs.updated")?,
+            fet_updated: iface.event("led15070.fet.updated")?,
+            dc_updated: iface.event("led15070.dc.updated")?,
+            gs_updated: iface.event("led15070.gs.updated")?,
         },
         Boards::handle,
     )
@@ -208,9 +207,9 @@ mod tests {
 
     #[test]
     fn updates_name_the_board_and_start_fades_from_the_old_color() {
-        let rig = Rig::new("", "SDEZ", |bus| {
+        let rig = Rig::new("led15070", "", "SDEZ", |ch| {
             [0, 1].map(|i| {
-                Board::new(bus.add_device("led15070", Some(i), crate::emulate::protocol::led15070::COMMANDS))
+                Board::new(ch, i)
             })
         });
         let log = rig.record("led15070", &["led15070.fet.updated", "led15070.gs.updated"]);

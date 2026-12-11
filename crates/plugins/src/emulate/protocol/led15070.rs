@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{ERROR_CRC, S_OK};
 
-use bus::{Command, CommandNames, Endpoint, RawDevice};
+use srs_plugin::{CommandChannel, RawDevice};
 use winhook::{dprintf, hr_from_win32};
 
 
@@ -22,7 +22,7 @@ const OP_RESET: u8 = 0x10;
 const OP_ACK_ON: u8 = 0x7D;
 const OP_ACK_OFF: u8 = 0x7E;
 
-pub const COMMANDS: CommandNames = &[
+pub const COMMANDS: &[(u32, &str)] = &[
     (0x10, "reset"),
     (0x28, "set_input"),
     (0x30, "set_normal_12bit"),
@@ -128,17 +128,18 @@ fn ack_is_optional(opcode: u8) -> bool {
 }
 
 pub struct Board {
-    pub device: Arc<dyn Endpoint>,
-    /// Part of the protocol rather than of any handler, so it works whoever handles commands.
+    channel: CommandChannel,
+    unit: u32,
     acks: AtomicBool,
     received: Mutex<Vec<u8>>,
     readable: Mutex<VecDeque<u8>>,
 }
 
 impl Board {
-    pub fn new(device: Arc<dyn Endpoint>) -> Self {
+    pub fn new(channel: CommandChannel, unit: u32) -> Self {
         Self {
-            device,
+            channel,
+            unit,
             acks: AtomicBool::new(false),
             received: Mutex::new(Vec::new()),
             readable: Mutex::new(VecDeque::new()),
@@ -156,27 +157,32 @@ impl Board {
         }
     }
 
-    /// `frame` is sync, destination, source, length, opcode, payload, checksum.
     fn run(&self, frame: &[u8], tx: &mut Vec<u8>) {
         let [_, _, _, _, opcode, payload @ .., _] = frame else {
             return;
         };
-        let mut cmd = Command::new(payload, MAX_REPLY);
-        cmd.status = STATUS_OK as u32;
-        cmd.reply = !ack_is_optional(*opcode) || self.acks.load(Ordering::Relaxed);
-        let handled = self.device.dispatch(*opcode as u32, &mut cmd);
+        let preset_reply = !ack_is_optional(*opcode) || self.acks.load(Ordering::Relaxed);
+        let mut out = [0u8; MAX_REPLY];
+        let res = self.channel.dispatch_into(
+            self.unit,
+            *opcode as u32,
+            payload,
+            &mut out,
+            STATUS_OK as u32,
+            preset_reply,
+        );
         match *opcode {
             OP_RESET | OP_ACK_ON => self.acks.store(true, Ordering::Relaxed),
             OP_ACK_OFF => self.acks.store(false, Ordering::Relaxed),
             _ => {}
         }
-        if !handled {
+        if !res.handled {
             dprintf!("LED 15070: Unhandled command {opcode:02x}\n");
-        } else if cmd.reply {
-            let len = 3 + cmd.out.len() as u8;
+        } else if res.reply {
+            let len = 3 + res.out_len as u8;
             let mut body = vec![FRAME_SYNC, HOST_ADDR, BOARD_ADDR, len];
-            body.extend([cmd.status as u8, *opcode, REPORT_OK]);
-            body.extend(&cmd.out);
+            body.extend([res.status as u8, *opcode, REPORT_OK]);
+            body.extend(&out[..res.out_len]);
             encode_frame(tx, &body);
         }
     }
@@ -237,17 +243,14 @@ mod tests {
 
     #[test]
     fn acks_start_after_reset_and_bad_frames_do_not_stall() {
-        let bus = bus::Bus::default();
-        let board = Board::new(bus.add_device("led15070", Some(0), COMMANDS));
-        let plugin = bus.add_plugin("test", "test").unwrap();
-        let device = bus.device(&plugin, "led15070").unwrap();
-        device.on_command(
-            &plugin,
-            Arc::new(|cmd| match cmd.opcode {
-                0x10 | 0x31 | 0xF1 => bus::HookFlow::Stop,
-                _ => bus::HookFlow::Continue,
-            }),
-        );
+        let t = crate::host::test::TestBus::new("", "");
+        let (_, host) = t.plugin_with("proto", &["protocol.led15070"], &[]);
+        let ch = host.open(srs_plugin::ProvideHandle(1)).unwrap().command_channel("commands").unwrap();
+        let board = Board::new(ch, 0);
+        ch.on_command(|cmd| match cmd.opcode {
+            0x10 | 0x31 | 0xF1 => srs_plugin::Flow::Stop,
+            _ => srs_plugin::Flow::Continue,
+        }).unwrap();
         assert!(board.process(&mut request(0x31, &[0, 1, 2, 3])).is_empty());
         assert!(!board.process(&mut request(0x10, &[])).is_empty());
         assert!(!board.process(&mut request(0x31, &[0, 1, 2, 3])).is_empty());

@@ -1,5 +1,5 @@
 use srs_plugin::builtin::VfdState;
-use srs_plugin::{Config, Device, Event, Flow, Host, ProvideHandle, Request, Result, TypedService};
+use srs_plugin::{CommandChannel, Config, Event, Export, Flow, Host, Request, Result, TypedService};
 
 use super::handle_state;
 
@@ -101,19 +101,18 @@ impl Display {
 }
 
 pub fn init(
-    host: Host,
-    device: Device,
-    svc: ProvideHandle,
+    _host: Host,
+    device: CommandChannel,
+    iface: Export,
     _cfg: TypedService<Config>,
 ) -> Result<()> {
-    let export = svc.open(&host)?;
     handle_state(
         device,
         Display {
             vfd: initial(),
-            state_changed: export.event("vfd.state.changed")?,
-            text_written: export.event("vfd.text.written")?,
-            image_drawn: export.event("vfd.image.drawn")?,
+            state_changed: iface.event("vfd.state.changed")?,
+            text_written: iface.event("vfd.text.written")?,
+            image_drawn: iface.event("vfd.image.drawn")?,
         },
         Display::handle,
     )
@@ -126,8 +125,8 @@ mod tests {
 
     #[test]
     fn text_event_carries_the_state() {
-        let rig = Rig::new("", "SDEZ", |bus| {
-            crate::emulate::protocol::vfd::Display::new(bus.add_device("vfd", None, crate::emulate::protocol::vfd::COMMANDS))
+        let rig = Rig::new("vfd", "", "SDEZ", |ch| {
+            crate::emulate::protocol::vfd::Display::new(ch)
         });
         let log = rig.record("vfd", &["vfd.text.written"]);
         let reply = rig.device.process(&mut b"\x1B\x41\x09\x1B\x50\x02hi\x1B\x5B\x01".to_vec());

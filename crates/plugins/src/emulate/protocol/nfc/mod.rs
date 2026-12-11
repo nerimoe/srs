@@ -1,31 +1,26 @@
 mod sg;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
-use bus::{Command, CommandNames, Endpoint, RawDevice};
+use srs_plugin::{CommandChannel, RawDevice};
 use winhook::dprintf;
 
-
-// The reader is two units on one bus. Opcodes are `address << 8 | command`.
 const ADDR_NFC: u8 = 0x00;
 const ADDR_LED: u8 = 0x08;
 
 const OP_LED_RGB: u32 = 0x881;
 const OP_LED_THINCA: u32 = 0x882;
 
-/// The length byte also counts the 6 header bytes.
 const MAX_REPLY: usize = 249;
 
-/// SEGA `eResponceCode` values (from AiMeNFCRW.h).
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_INVALID_COMMAND: u8 = 3;
 
-/// SEGA `eNFCCommandList` (AiMeNFCRW.h). Opcodes are `address << 8 | command`.
-pub const COMMANDS: CommandNames = &[
+pub const COMMANDS: &[(u32, &str)] = &[
     (0x030, "get_fw_version"),
     (0x032, "get_hw_version"),
     (0x040, "start_polling"),
@@ -57,21 +52,20 @@ pub const COMMANDS: CommandNames = &[
 ];
 
 pub struct Reader {
-    device: Arc<dyn Endpoint>,
+    channel: CommandChannel,
     received: Mutex<Vec<u8>>,
     readable: Mutex<VecDeque<u8>>,
 }
 
 impl Reader {
-    pub fn new(device: Arc<dyn Endpoint>) -> Self {
+    pub fn new(channel: CommandChannel) -> Self {
         Self {
-            device,
+            channel,
             received: Mutex::default(),
             readable: Mutex::default(),
         }
     }
 
-    /// Streams all complete frames out of `received`, leaving any trailing partial frame buffered.
     pub fn process(&self, received: &mut Vec<u8>) -> Vec<u8> {
         let mut tx = Vec::new();
         loop {
@@ -88,51 +82,56 @@ impl Reader {
         tx
     }
 
-    /// Runs a decoded frame: length, address, sequence number, command, payload length, payload.
     pub fn run(&self, frame: &[u8]) -> Option<Vec<u8>> {
         let &[_, addr @ (ADDR_NFC | ADDR_LED), seq, code, len, ref payload @ ..] = frame else {
             return None;
         };
         let payload = &payload[..payload.len().min(len as usize)];
         let opcode = (addr as u32) << 8 | code as u32;
+        let preset_reply = !matches!(opcode, OP_LED_RGB | OP_LED_THINCA);
 
-        let mut cmd = Command::new(payload, MAX_REPLY);
-        cmd.reply = !matches!(opcode, OP_LED_RGB | OP_LED_THINCA);
-        cmd.status = STATUS_OK as u32;
-
-        let handled = self.device.dispatch(opcode, &mut cmd);
-        if !cmd.reply {
+        let mut out = [0u8; MAX_REPLY];
+        let res = self.channel.dispatch_into(
+            0,
+            opcode,
+            payload,
+            &mut out,
+            STATUS_OK as u32,
+            preset_reply,
+        );
+        if !res.reply {
             return None;
         }
-        let (status, out) = if handled {
-            (cmd.status as u8, &cmd.out[..])
+        let (status, slice) = if res.handled {
+            (res.status as u8, &out[..res.out_len])
         } else {
             dprintf!("NFC {addr:02x}: Unimplemented command {code:02x}\n");
             (STATUS_INVALID_COMMAND, &[][..])
         };
-        let n = out.len() as u8;
-        Some([&[6 + n, addr, seq, code, status, n], out].concat())
+        let n = slice.len() as u8;
+        Some([&[6 + n, addr, seq, code, status, n], slice].concat())
     }
 }
 
 impl RawDevice for Reader {
     fn on_write(&self, data: &[u8]) -> HRESULT {
-        let mut received = self.received.lock().unwrap();
-        received.extend_from_slice(data);
-        let reply = self.process(&mut received);
-        if !reply.is_empty() {
-            self.readable.lock().unwrap().extend(reply);
+        let tx = {
+            let mut received = self.received.lock().unwrap();
+            received.extend_from_slice(data);
+            self.process(&mut received)
+        };
+        if !tx.is_empty() {
+            self.readable.lock().unwrap().extend(tx);
         }
         S_OK
     }
 
     fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
         let mut readable = self.readable.lock().unwrap();
-        let n = out.len().min(readable.len());
+        let n = readable.len().min(out.len());
         for slot in &mut out[..n] {
             *slot = readable.pop_front().unwrap();
         }
         Ok(n)
     }
 }
-

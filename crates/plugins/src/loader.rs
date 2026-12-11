@@ -548,18 +548,18 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     }));
 
     plugins.push(collect_builtin(PluginOrder::builtin(0, 2), move |reg| {
-        devices::register(reg, bus, context);
+        devices::register(reg, context);
     }));
 
     plugins.push(collect_builtin(PluginOrder::builtin(0, 3), launch::register));
 
     // Tier 1: `emulate.protocol.*` wire-protocol codecs (`io4`, `nfc`, `led15070`, `vfd`)
     for (idx, &register) in emulate::protocol::REGISTERS.iter().enumerate() {
-        plugins.push(collect_builtin(PluginOrder::builtin(1, idx), move |reg| register(reg, bus)));
+        plugins.push(collect_builtin(PluginOrder::builtin(1, idx), register));
     }
 
     // Tier 2: `emulate.handler.*` default command executors & simple abstractions
-    for (idx, register) in emulate::handler::register_all(bus).into_iter().enumerate() {
+    for (idx, register) in emulate::handler::register_all().into_iter().enumerate() {
         plugins.push(collect_builtin(PluginOrder::builtin(2, idx), register));
     }
 

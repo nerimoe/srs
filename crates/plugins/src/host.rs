@@ -7,15 +7,15 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
-    DeviceHook,
-    Bus, Command, DeviceRef, Event, Hook, HookBuf, HookFlow, HookOutcome, Interface, MapFn,
-    Member, Plugin, RawDevice, State,
+    Bus, Command, CommandChannel, DeviceHook, DeviceRef, Event, Hook, HookBuf, HookFlow,
+    HookOutcome, Interface, MapFn, Member, Plugin, RawDevice, State, Transport,
 };
 use srs_plugin::abi::{
     DEV_HOOK_COMMAND, DEV_HOOK_REPLY,
     Api, CCommand, CRawDevice, CommandFn, DataFn, Handle, HookFn, LoaderFn, MapStateFn,
     SourceDataFn, SourcedDataFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
-    HOOK_STOP,
+    HOOK_STOP, TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL,
+    TRANSPORT_NET, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -107,7 +107,6 @@ static API: Api = Api {
     state_for_each,
     publish,
     get_device,
-    device_hook,
     claim_device,
     add_loader,
     plugin_id,
@@ -126,7 +125,13 @@ static API: Api = Api {
     get_event,
     event_subscribe_sourced,
     event_has_subscribers,
-    device_event,
+    register_transport,
+    add_command_channel,
+    get_command_channel,
+    set_command_name,
+    channel_hook,
+    channel_event,
+    channel_dispatch,
 };
 
 /// A handle together with what it stands for and whose it is.
@@ -186,6 +191,7 @@ type StateObject = Arc<State>;
 type EventObject = Arc<Event>;
 type HookObject = Arc<Hook>;
 type DeviceObject = DeviceRef;
+type CommandChannelObject = Arc<CommandChannel>;
 
 unsafe fn text<'a>(s: *const c_char) -> &'a str {
     match s.is_null() {
@@ -598,13 +604,78 @@ unsafe extern "C" fn get_device(iface: *mut Handle, name: *const c_char) -> *mut
     }
 }
 
-unsafe extern "C" fn device_hook(
-    device: *mut Handle,
+unsafe extern "C" fn register_transport(
+    host: *mut Handle,
+    id: *const c_char,
+    kind: u32,
+    path: *const c_char,
+    port: u32,
+    baud: u32,
+    flags: u32,
+) -> *mut Handle {
+    let host = get::<HostObject>(host);
+    let id = text(id);
+    if id.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let transport = match kind {
+        TRANSPORT_VIRTUAL => Transport::Virtual,
+        TRANSPORT_SERIAL => Transport::Serial {
+            port,
+            baud_rate: baud,
+            throttle_async_read: flags & TRANSPORT_FLAG_THROTTLE_ASYNC_READ != 0,
+        },
+        TRANSPORT_HID => Transport::Hid { path: text(path).to_string() },
+        TRANSPORT_IOCTL => Transport::Ioctl { path: text(path).to_string() },
+        TRANSPORT_NET => Transport::Net,
+        _ => return std::ptr::null_mut(),
+    };
+    host.inner.context.bus.register_device(id, transport);
+    match host.inner.context.bus.device(&host.plugin, id) {
+        Some(device) => make(&host.plugin, device),
+        None => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn add_command_channel(export: *mut Handle, name: *const c_char) -> *mut Handle {
+    let export = get::<InterfaceObject>(export);
+    let member_name = text(name);
+    let svc_short = export.inner.name.strip_prefix("protocol.").unwrap_or(&export.inner.name);
+    let ch_name = if member_name == "commands" {
+        svc_short.to_string()
+    } else {
+        format!("{svc_short}.{member_name}")
+    };
+    let ch = Arc::new(CommandChannel::new(&ch_name));
+    match export.inner.add(member_name, Member::Command(ch.clone())) {
+        true => make(&export.plugin, ch),
+        false => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn get_command_channel(
+    interface: *mut Handle,
+    name: *const c_char,
+) -> *mut Handle {
+    let (interface, name) = (get::<InterfaceObject>(interface), text(name));
+    if let Some(Member::Command(ch)) = interface.inner.member(name) {
+        return make(&interface.plugin, ch);
+    }
+    missing(interface, "command channel", name);
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn set_command_name(channel: *mut Handle, opcode: u32, name: *const c_char) {
+    get::<CommandChannelObject>(channel).inner.set_command_name(opcode, text(name));
+}
+
+unsafe extern "C" fn channel_hook(
+    channel: *mut Handle,
     which: u8,
     cb: Option<CommandFn>,
     ctx: *mut c_void,
 ) -> HRESULT {
-    let (device, ctx) = (get::<DeviceObject>(device), Ctx(ctx));
+    let (ch, ctx) = (get::<CommandChannelObject>(channel), Ctx(ctx));
     let Some(cb) = cb else {
         return E_INVALIDARG;
     };
@@ -614,15 +685,52 @@ unsafe extern "C" fn device_hook(
         _ => return E_INVALIDARG,
     };
     let handler = move |cmd: &mut Command| unsafe { call_command(cb, ctx.get(), cmd) };
-    device.inner.attach_hook(kind, &device.plugin, Arc::new(handler));
+    ch.inner.attach_hook(kind, &ch.plugin, Arc::new(handler));
     S_OK
 }
 
-unsafe extern "C" fn device_event(device: *mut Handle) -> *mut Handle {
-    let device = get::<DeviceObject>(device);
-    make(&device.plugin, device.inner.command_event())
+unsafe extern "C" fn channel_event(channel: *mut Handle) -> *mut Handle {
+    let ch = get::<CommandChannelObject>(channel);
+    make(&ch.plugin, ch.inner.command_event())
 }
 
+thread_local! {
+    static DISPATCH_BUF: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::with_capacity(256));
+}
+
+unsafe extern "C" fn channel_dispatch(channel: *mut Handle, c_cmd: *mut CCommand) -> i32 {
+    if c_cmd.is_null() {
+        return 0;
+    }
+    let ch = get::<CommandChannelObject>(channel);
+    let c = &mut *c_cmd;
+    let data = bytes(c.data, c.len);
+    let buf = DISPATCH_BUF
+        .with(|cell| cell.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)))
+        .unwrap_or_default();
+    let mut cmd = Command::with_buffer(data, c.out_cap, buf);
+    cmd.status = c.status;
+    cmd.reply = c.reply != 0;
+    let handled = ch.inner.dispatch(c.unit, c.opcode, &mut cmd);
+    c.status = cmd.status;
+    c.reply = cmd.reply as u32;
+    c.handled = handled as u32;
+    let n = cmd.out.len().min(c.out_cap);
+    if n > 0 && !c.out.is_null() {
+        std::ptr::copy_nonoverlapping(cmd.out.as_ptr(), c.out, n);
+    }
+    c.out_len = n;
+    let returned = cmd.into_out();
+    DISPATCH_BUF.with(|cell| {
+        if let Ok(mut v) = cell.try_borrow_mut() {
+            if returned.capacity() >= v.capacity() {
+                *v = returned;
+            }
+        }
+    });
+    handled as i32
+}
 unsafe fn call_command(cb: CommandFn, ctx: *mut c_void, cmd: &mut Command) -> HookFlow {
     let out_len = cmd.out.len();
     cmd.out.resize(cmd.out_cap, 0);
@@ -895,13 +1003,13 @@ mod tests {
     #[test]
     fn requests_go_through_the_c_interface() {
         let t = TestBus::new("", "");
-        let device = t.bus.add_device("x", None, &[(1, "echo"), (2, "base")]);
-        let (_, dev_host) = t.plugin_with("devices", &["devices"], &[]);
-        let _dev_svc = dev_host.open(srs_plugin::ProvideHandle(1)).unwrap();
-        let (_, base_host) = t.plugin_with("base", &[], &["devices"]);
-        srs_plugin::Devices::new(base_host.resolve(srs_plugin::ServiceHandle(1)).unwrap())
-            .unwrap()
-            .get("x")
+        let (_, proto_host) = t.plugin_with("proto", &["protocol.x"], &[]);
+        let proto_svc = proto_host.open(srs_plugin::ProvideHandle(1)).unwrap();
+        let ch = proto_svc.command_channel("commands").unwrap();
+        ch.set_command_names(&[(1, "echo"), (2, "base")]);
+
+        let (_, base_host) = t.plugin_with("base", &[], &["protocol.x"]);
+        srs_plugin::Protocol::new(base_host.resolve(srs_plugin::ServiceHandle(1)).unwrap())
             .unwrap()
             .on_command(|cmd| match cmd.opcode {
                 1 => {
@@ -916,10 +1024,8 @@ mod tests {
             })
             .unwrap();
 
-        let (_, host) = t.plugin_with("a", &[], &["devices"]);
-        let x = srs_plugin::Devices::new(host.resolve(srs_plugin::ServiceHandle(1)).unwrap())
-            .unwrap()
-            .get("x")
+        let (_, host) = t.plugin_with("a", &[], &["protocol.x"]);
+        let x = srs_plugin::Protocol::new(host.resolve(srs_plugin::ServiceHandle(1)).unwrap())
             .unwrap();
         x.on_command(|cmd| match cmd.opcode {
             1 if cmd.data.is_empty() => srs_plugin::Flow::Continue,
@@ -941,21 +1047,22 @@ mod tests {
         })
         .unwrap();
 
-        let mut cmd = Command::new(&[1, 2, 3], 2);
-        assert!(device.dispatch(1, &mut cmd));
-        assert_eq!((&cmd.out[..], cmd.status, cmd.reply), (&[1u8, 2][..], 5, false));
+        let mut out = [0u8; 2];
+        let res = ch.dispatch_into(0, 1, &[1, 2, 3], &mut out, 0, true);
+        assert!(res.handled);
+        assert_eq!((&out[..res.out_len], res.status, res.reply), (&[1u8, 2][..], 5, false));
 
-        let mut cmd = Command::new(&[], 2);
-        assert!(device.dispatch(1, &mut cmd));
-        assert_eq!(&cmd.out[..], &[0xE1]);
+        let res = ch.dispatch_into(0, 1, &[], &mut out, 0, true);
+        assert!(res.handled);
+        assert_eq!(&out[..res.out_len], &[0xE1]);
 
-        let mut cmd = Command::new(&[], 2);
-        assert!(device.dispatch(2, &mut cmd));
-        assert!(cmd.out.is_empty());
+        let res = ch.dispatch_into(0, 2, &[], &mut out, 0, true);
+        assert!(res.handled);
+        assert_eq!(res.out_len, 0);
 
-        assert!(!device.dispatch(3, &mut Command::new(&[], 0)));
+        let res = ch.dispatch_into(0, 3, &[], &mut [], 0, true);
+        assert!(!res.handled);
     }
-
     #[test]
     fn plugins_read_their_own_section() {
         let config = "[plugin.a]\nport = 'COM3'\nled = 1\n[plugin.a.sub]\nn = 5\n[plugin.b]\nx = 1";

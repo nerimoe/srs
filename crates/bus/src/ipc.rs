@@ -35,8 +35,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use winhook::dprintf;
 
-use crate::command::Command;
-use crate::device::{Device, Endpoint, RawDevice, Transport};
+use crate::device::{Device, RawDevice, Transport};
 use crate::Bus;
 
 /// Buffer size for the stack fast path. Larger messages fall back to the heap via `ERROR_MORE_DATA`.
@@ -50,7 +49,6 @@ const OP_USED_KEYS: u8 = 2;
 const OP_ATTACH: u8 = 3;
 
 // Device operations on an attached pipe.
-const MSG_DISPATCH: u8 = 10;
 const MSG_RAW_OPEN: u8 = 11;
 const MSG_RAW_CLOSE: u8 = 12;
 const MSG_RAW_WRITE: u8 = 13;
@@ -58,8 +56,6 @@ const MSG_RAW_READ: u8 = 14;
 const MSG_RAW_IOCTL: u8 = 15;
 
 // Flags in `MSG_DISPATCH` reply header.
-const FLAG_HANDLED: u8 = 1 << 0;
-const FLAG_REPLY: u8 = 1 << 1;
 
 // Flags in `OP_HELLO` device entries.
 pub const DEV_FLAG_CLAIMED: u8 = 1 << 0;
@@ -538,8 +534,6 @@ fn decode_used_keys(mut data: &[u8]) -> Option<Vec<String>> {
 
 fn serve_device(pipe: PipeHandle, device: &Device) {
     let mut reply_buf = [0u8; INLINE_BUF];
-    // Reused for every command, so a poll does not allocate.
-    let mut out = Vec::new();
     loop {
         let Ok(msg) = read_message(pipe.0) else {
             return;
@@ -549,7 +543,6 @@ fn serve_device(pipe: PipeHandle, device: &Device) {
             return;
         };
         let ok = match tag {
-            MSG_DISPATCH => handle_dispatch(pipe.0, device, &req[1..], &mut reply_buf, &mut out),
             MSG_RAW_OPEN => {
                 let hr = device.raw().map_or(S_OK, |r| r.on_open());
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
@@ -572,50 +565,6 @@ fn serve_device(pipe: PipeHandle, device: &Device) {
             return;
         }
     }
-}
-
-fn handle_dispatch(
-    pipe: HANDLE,
-    device: &Device,
-    req: &[u8],
-    reply_buf: &mut [u8; INLINE_BUF],
-    buffer: &mut Vec<u8>,
-) -> bool {
-    let (Some(opcode), Some(out_cap), Some(status), Some(&reply)) =
-        (le_u32(req, 0), le_u32(req, 4), le_u32(req, 8), req.get(12))
-    else {
-        return false;
-    };
-    let data = &req[13..];
-    let out_cap = (out_cap as usize).min(MAX_MESSAGE);
-    let mut cmd = Command::with_buffer(data, out_cap, std::mem::take(buffer));
-    cmd.status = status;
-    cmd.reply = reply != 0;
-
-    let handled = device.dispatch(opcode, &mut cmd);
-    let mut flags = 0u8;
-    if handled {
-        flags |= FLAG_HANDLED;
-    }
-    if cmd.reply {
-        flags |= FLAG_REPLY;
-    }
-
-    let total = 5 + cmd.out.len();
-    let ok = if total <= reply_buf.len() {
-        reply_buf[0] = flags;
-        reply_buf[1..5].copy_from_slice(&cmd.status.to_le_bytes());
-        reply_buf[5..total].copy_from_slice(&cmd.out);
-        write_message(pipe, &reply_buf[..total]).is_ok()
-    } else {
-        let mut out = Vec::with_capacity(total);
-        out.push(flags);
-        out.extend_from_slice(&cmd.status.to_le_bytes());
-        out.extend_from_slice(&cmd.out);
-        write_message(pipe, &out).is_ok()
-    };
-    *buffer = cmd.into_out();
-    ok
 }
 
 fn handle_raw_read(pipe: HANDLE, device: &Device, req: &[u8], reply_buf: &mut [u8; INLINE_BUF]) -> bool {
@@ -721,7 +670,7 @@ impl Client {
     }
 
     /// Opens a dedicated pipe channel for one device (`io4`, `nfc`, `led15070.0`, `com7`, ...).
-    pub fn attach(&self, id: &str) -> Result<Arc<RemoteDevice>, String> {
+    pub fn attach(&self, id: &str) -> Result<Arc<dyn RawDevice>, String> {
         let pipe = connect_pipe(&self.pipe_name_w)
             .map_err(|e| format!("cannot open device channel '{id}': Win32 error {e}"))?;
         let id_bytes = id.as_bytes();
@@ -736,10 +685,7 @@ impl Client {
         if rep.len() < 2 || rep[0] == 0 {
             return Err(format!("device '{id}' is not registered in srs.exe"));
         }
-        let claimed = rep[1] != 0;
-        let pipe = Arc::new(Mutex::new(pipe));
-        let raw = claimed.then(|| Arc::new(RemoteRaw { pipe: pipe.clone() }) as Arc<dyn RawDevice>);
-        Ok(Arc::new(RemoteDevice { pipe, raw }))
+        Ok(Arc::new(RemoteRaw { pipe: Arc::new(Mutex::new(pipe)) }))
     }
 }
 
@@ -779,65 +725,6 @@ fn decode_hello(mut data: &[u8]) -> Option<Vec<DeviceSummary>> {
         });
     }
     Some(devices)
-}
-
-/// Hook-side proxy for one device on `srs.exe`.
-pub struct RemoteDevice {
-    pipe: Arc<Mutex<PipeHandle>>,
-    raw: Option<Arc<dyn RawDevice>>,
-}
-
-impl Endpoint for RemoteDevice {
-    fn dispatch(&self, opcode: u32, cmd: &mut Command) -> bool {
-        let mut stack = [0u8; INLINE_BUF];
-        let total = 14 + cmd.data.len();
-        let pipe = self.pipe.lock().unwrap();
-        let reply = if total <= stack.len() {
-            stack[0] = MSG_DISPATCH;
-            stack[1..5].copy_from_slice(&opcode.to_le_bytes());
-            stack[5..9].copy_from_slice(&(cmd.out_cap as u32).to_le_bytes());
-            stack[9..13].copy_from_slice(&cmd.status.to_le_bytes());
-            stack[13] = u8::from(cmd.reply);
-            stack[14..total].copy_from_slice(cmd.data);
-            transact_message(pipe.0, &stack[..total])
-        } else {
-            let mut req = Vec::with_capacity(total);
-            req.push(MSG_DISPATCH);
-            req.extend_from_slice(&opcode.to_le_bytes());
-            req.extend_from_slice(&(cmd.out_cap as u32).to_le_bytes());
-            req.extend_from_slice(&cmd.status.to_le_bytes());
-            req.push(u8::from(cmd.reply));
-            req.extend_from_slice(cmd.data);
-            transact_message(pipe.0, &req)
-        };
-        drop(pipe);
-
-        let Ok(msg) = reply else {
-            cmd.status = windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
-            cmd.reply = false;
-            return false;
-        };
-        let rep = msg.as_slice();
-        if rep.len() < 5 {
-            cmd.status = windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
-            cmd.reply = false;
-            return false;
-        }
-        let flags = rep[0];
-        let Some(status) = le_u32(rep, 1) else {
-            return false;
-        };
-        cmd.status = status;
-        cmd.reply = flags & FLAG_REPLY != 0;
-        cmd.out.clear();
-        let out_bytes = &rep[5..];
-        cmd.out.extend_from_slice(&out_bytes[..out_bytes.len().min(cmd.out_cap)]);
-        flags & FLAG_HANDLED != 0
-    }
-
-    fn raw(&self) -> Option<Arc<dyn RawDevice>> {
-        self.raw.clone()
-    }
 }
 
 struct RemoteRaw {

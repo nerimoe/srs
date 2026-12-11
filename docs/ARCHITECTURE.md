@@ -11,18 +11,18 @@
   │  srs_hook.dll：平台钩子 + 纯原始 Win32 I/O 代理 (COM / HID / IOCTL) + Named Pipe IPC
   ▼
 srs.exe 总线 (bus)
-  ├─► RawDevice 认领层 (claim)
+  ├─► RawDevice 裸传输层 (纯 OS 通道：Serial / Hid / Ioctl / Net，仅支持 claim)
   │     ├─ 外部插件 claim（PluginOrder 更高，直接接管原始字节流 / IOCTL）
   │     ├─ 设备表 devices：从 [plugin.devices.*] 声明机台设备与 OS 通道映射
   │     ├─ 协议层 emulate.protocol.*：默认 claim 裸设备并编解码协议帧 (nfc / led15070 / vfd / io4)
   │     └─ 执行层 emulate.handler.*：命令默认实现与业务抽象 (io4 / nfc / led15070 / vfd / nusec / hwmon / net)
-  │           │  decode -> device.dispatch(opcode, cmd) -> encode
+  │           │  decode -> CommandChannel::dispatch_into(...) -> encode
   │           ▼
-  ├─► Device 命令层
+  ├─► Service CommandChannel 命令通道层 (如 protocol.<dev> / nusec / hwmon / net 的 "commands")
   │     ├─ on_command（执行前接管链，支持 Flow::Continue / Flow::Stop）
   │     │     └─ 链尾：内置硬件插件的默认命令处理器
   │     ├─ on_reply（执行后覆写链：拿到完整回复后修改字节，不破坏内置逻辑与广播）
-  │     └─ device.<kind>.command 调试广播（仅在 has_subscribers() 时触发）
+  │     └─ channel_event 调试广播（仅在 has_subscribers() 时触发）
   │
   ▼ (由内置或外部服务提供方驱动)
 Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec / hwmon / ...)
@@ -31,7 +31,7 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
   └─► Event : 三段式只读业务广播
 ```
 
-内置模块与第三方插件在总线上完全平权：硬件模拟插件向下向 `Device` 挂载默认命令处理器，向上提供一个全局 `Service`。
+内置模块与第三方插件在总线上完全平权：全部通过统一 ABI（`Host::register_transport`、`Devices::get`、`CommandChannel`、`State`、`Hook`、`Event`）协作，不存在内置 `&'static Bus` 后门。
 
 ## 2. 总线核心原语
 
@@ -82,7 +82,7 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 | :--- | :--- | :--- |
 | **`auto`** | `provides = ["auto"]` | 检测游戏目录并生成/无损补全 `srs.toml`；通过 `Hook("record_default")` / `Hook("flush_defaults")` 收集所有插件在 `Service("config")` 中未命中的非隐藏默认值并写回配置 |
 | **`config`** | `provides = ["config"]`, `optional = ["auto"]` | 读取 `srs.toml` 并通过 `Service("config")` 的 `Hook("get")` 提供键值查询；外部插件可挂 `Hook("get")` 覆盖单项或整体替换配置源 |
-| **`devices`** | `provides = ["devices"]`, `uses = ["config"]` | 按 `[plugin.devices.*]` 声明机台设备与 OS 通道映射（`serial` / `hid` / `ioctl` / `net`）；仅被 claim 或挂命令钩子的设备才通知 `hook` 拦截，其余直通真实硬件 |
+| **`devices`** | `provides = ["devices"]`, `uses = ["config"]` | 按 `[plugin.devices.*]` 声明机台设备与 OS 通道映射（`serial` / `hid` / `ioctl` / `net`）；通过 `Host::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`emulate.protocol.*`** | `provides = ["protocol.<dev>"]`, `uses = ["devices"]` | 4 个独立协议插件（`io4`、`nfc`、`led15070`、`vfd`），各自 `claim` 裸传输并将字节流/HID 报告编解码为同步 Command-Reply |
 | **`launch`** | `provides = ["launch"]`, `uses = ["config"]` | 只读生命周期事件服务，广播 `launch.config.resolved`、`launch.process.started`、`launch.process.exited` |
 | **`emulate.handler.*`（7 个）** | `provides = ["<dev>"]`；帧设备 `uses = ["protocol.<dev>"]`，直通设备 `uses = ["devices"]` | 独立的 `io4`、`nfc`、`net`、`led15070`、`vfd`、`nusec`、`hwmon` 执行层，各自管理 `[plugin.emulate.handler.<dev>.*]` 配置并提供扁平服务 |

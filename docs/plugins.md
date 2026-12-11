@@ -76,7 +76,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 - Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_optional_service`, `srs_reg_on_init`
 - Token-based service access in `init`: `srs_open_service(host, token)`, `srs_resolve_service(host, token)`
 - Primitives: `srs_state_*`, `srs_add_hook` / `srs_get_hook` / `srs_hook_attach`, `srs_subscribe` / `srs_event_has_subscribers`
-- Device hooks & takeover: `srs_get_device`, `srs_on_command`, `srs_on_reply`, `srs_device_hook`, `srs_device_event`, `srs_claim_device`
+- Raw devices & command channels: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_add_command_channel`, `srs_get_command_channel`, `srs_set_command_name`, `srs_on_command`, `srs_on_reply`, `srs_channel_event`, `srs_channel_dispatch`
 
 ## Built-in Services & Events
 
@@ -92,7 +92,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `auto` | `Hook`: `record_default`, `flush_defaults` *(replaceable via `provide("auto")`)* | — |
 | `config` | `Hook`: `get` *(replaceable via `provide("config")`)* | — |
 | `devices` | `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
-| `protocol.<dev>` | `State`: `device` (`Protocol::new(iface)` exposes `on_command`, `on_reply`, `command_event` for `io4`, `nfc`, `led15070`, `vfd`) | `device.<dev>.command` |
+| `protocol.<dev>` | `CommandChannel`: `commands` (`Protocol::new(iface)` exposes `on_command`, `on_reply`, `command_event`, `dispatch_into` for `io4`, `nfc`, `led15070`, `vfd`) | `cmd.<dev>.<op>` |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
 | `launch` | — | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
-| *(all devices)* | `Device`: `on_command`, `on_reply`, `claim` | `device.<kind>.command` |
+| *(raw devices)* | `Device`: `claim` (pure raw OS transport; command channels live on `protocol.<dev>` or direct device services) | — |

@@ -1,7 +1,7 @@
 //! Built-in `net` service: lets plugins inject/override DNS rules, hook dynamic DNS resolution,
 //! customize virtual LAN parameters, or replace the entire `net` service via `provides: ["net"]`.
 
-use srs_plugin::{Config, Device, Event, Flow, Hook, Host, ProvideHandle, Result, State, TypedService};
+use srs_plugin::{CommandChannel, Config, Event, Export, Flow, Hook, Host, Result, State, TypedService};
 
 const OP_DNS_RESOLVE: u32 = 0x01;
 const OP_GET_NETENV: u32 = 0x02;
@@ -55,12 +55,11 @@ fn emit_dns_event(ev: &Event, status: u8, host: &[u8], target: &[u8]) {
 }
 
 pub fn init(
-    host: Host,
-    device: Device,
-    svc: ProvideHandle,
+    _host: Host,
+    device: CommandChannel,
+    svc: Export,
     _cfg: TypedService<Config>,
 ) -> Result<()> {
-    let svc = svc.open(&host)?;
     let dns_rules: State = svc.state("dns_rules")?;
     let netenv_state: State = svc.state("netenv")?;
     let dns_resolve_hook: Hook = svc.hook("dns_resolve")?;
@@ -154,7 +153,7 @@ pub fn init(
 mod tests {
     use std::net::Ipv4Addr;
 
-    use super::super::net_wire::{query_netenv, resolve, COMMANDS};
+    use super::super::net_wire::{query_netenv, resolve};
     use srs_plugin::Flow;
     use winhook::dns::DnsDecision;
 
@@ -162,23 +161,23 @@ mod tests {
 
     #[test]
     fn dns_rules_state_hook_and_broadcasts_compose_cleanly() {
-        let rig = Rig::new("", "SDEZ", |bus| bus.add_device("net", None, COMMANDS));
+        let rig = Rig::new("net", "", "SDEZ", |ch| ch);
         let net = rig.service("net");
         let events = rig.record("net", &["net.dns.resolved", "net.netenv.queried"]);
 
         // Without any plugin rules, falls back to static `[dns]` config.
-        assert_eq!(resolve(rig.device.as_ref(), "naominet.jp"), DnsDecision::Fallback);
+        assert_eq!(resolve(rig.device, "naominet.jp"), DnsDecision::Fallback);
 
         // Simple State("dns_rules"): redirect, wildcard block, explicit passthrough.
         let rules = net.state("dns_rules").unwrap();
         rules.set(b"naominet.jp=10.0.0.5\n*.blocked.loc=\ndirect.test=*\n");
 
         assert_eq!(
-            resolve(rig.device.as_ref(), "naominet.jp"),
+            resolve(rig.device, "naominet.jp"),
             DnsDecision::Redirect("10.0.0.5".into())
         );
-        assert_eq!(resolve(rig.device.as_ref(), "foo.blocked.loc"), DnsDecision::Block);
-        assert_eq!(resolve(rig.device.as_ref(), "direct.test"), DnsDecision::Passthrough);
+        assert_eq!(resolve(rig.device, "foo.blocked.loc"), DnsDecision::Block);
+        assert_eq!(resolve(rig.device, "direct.test"), DnsDecision::Passthrough);
 
         // Dynamic Hook("dns_resolve") overrides State("dns_rules") for a specific host while
         // letting other hosts fall through to State("dns_rules").
@@ -195,10 +194,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            resolve(rig.device.as_ref(), "naominet.jp"),
+            resolve(rig.device, "naominet.jp"),
             DnsDecision::Redirect("192.168.1.99".into())
         );
-        assert_eq!(resolve(rig.device.as_ref(), "foo.blocked.loc"), DnsDecision::Block);
+        assert_eq!(resolve(rig.device, "foo.blocked.loc"), DnsDecision::Block);
 
         // Simple State("netenv") overrides virtual LAN parameters.
         let netenv = net.state("netenv").unwrap();
@@ -211,7 +210,7 @@ mod tests {
         raw_env[17..23].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
         netenv.set(&raw_env);
 
-        let ov = query_netenv(rig.device.as_ref()).unwrap();
+        let ov = query_netenv(rig.device).unwrap();
         assert_eq!(ov.local_ip, Ipv4Addr::new(10, 0, 1, 11));
         assert_eq!(ov.router_ip, Ipv4Addr::new(10, 0, 1, 254));
         assert_eq!(ov.broadcast, Some(Ipv4Addr::new(10, 0, 1, 255)));

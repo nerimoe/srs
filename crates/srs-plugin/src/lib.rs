@@ -197,11 +197,29 @@ impl Host {
     }
 
 
-    /// A device the game talks to, such as `nfc`, or an unused port such as `com5`.
-    pub fn device(&self, name: &str) -> Result<Device> {
-        let c_name = c_str(&name);
-        let handle = unsafe { (self.0.api().get_device)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("device '{name}'")).map(Device)
+    /// Registers a raw OS transport under logical `id` (e.g. `nfc`, `io4`, `led15070.0`, `com7`).
+    pub fn register_transport(&self, id: &str, transport: &Transport) -> Result<Device> {
+        let c_id = c_str(id);
+        let (kind, path, port, baud, flags) = match transport {
+            Transport::Virtual => (abi::TRANSPORT_VIRTUAL, None, 0, 0, 0),
+            Transport::Serial { port, baud_rate, throttle_async_read } => (
+                abi::TRANSPORT_SERIAL,
+                None,
+                *port,
+                *baud_rate,
+                if *throttle_async_read { abi::TRANSPORT_FLAG_THROTTLE_ASYNC_READ } else { 0 },
+            ),
+            Transport::Hid { path } => (abi::TRANSPORT_HID, Some(c_str(path)), 0, 0, 0),
+            Transport::Ioctl { path } => (abi::TRANSPORT_IOCTL, Some(c_str(path)), 0, 0, 0),
+            Transport::Net => (abi::TRANSPORT_NET, None, 0, 0, 0),
+        };
+        let path_ptr = path.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let handle = unsafe {
+            (self.0.api().register_transport)(
+                self.0 .0, c_id.as_ptr(), kind, path_ptr, port, baud, flags,
+            )
+        };
+        H::check(handle, format!("transport '{id}'")).map(Device)
     }
 
     /// Teaches srs to load another kind of plugin, such as scripts. `f` is asked about every file
@@ -571,6 +589,13 @@ impl Interface {
         H::check(handle, format!("event '{name}'")).map(Event)
     }
 
+    /// Gets a handle to a named command channel defined by this service.
+    pub fn command_channel(&self, name: &str) -> Result<CommandChannel> {
+        let c_name = c_str(&name);
+        let handle = unsafe { (self.0.api().get_command_channel)(self.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("command channel '{name}'")).map(CommandChannel)
+    }
+
     /// Sends a message to one of its inputs, without waiting for it to arrive.
     pub fn send(&self, input: &str, data: &[u8]) -> Result<()> {
         let name = c_str(input);
@@ -679,6 +704,13 @@ impl Export {
         let c_name = c_str(&name);
         let handle = unsafe { (self.0.api().add_hook)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("hook '{name}'")).map(Hook)
+    }
+
+    /// Defines a named command/reply channel on this service.
+    pub fn command_channel(&self, name: &str) -> Result<CommandChannel> {
+        let c_name = c_str(&name);
+        let handle = unsafe { (self.0.api().add_command_channel)(self.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("command channel '{name}'")).map(CommandChannel)
     }
 }
 
@@ -1045,69 +1077,46 @@ impl Devices {
     }
 }
 
-/// Handle to a `protocol.<dev>` service (e.g. `protocol.nfc`, `protocol.io4`, `protocol.led15070`, `protocol.vfd`).
-///
-/// Exposes the decoded command channel (`on_command`, `on_reply`, `command_event`) without
-/// requiring consumers to touch the raw `devices` registry.
-pub struct Protocol {
-    iface: Interface,
+/// Raw OS transport description passed to [`Host::register_transport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Virtual,
+    Serial { port: u32, baud_rate: u32, throttle_async_read: bool },
+    Hid { path: String },
+    Ioctl { path: String },
+    Net,
 }
 
-impl Protocol {
-    pub fn new(iface: Interface) -> Result<Self> {
-        Ok(Self { iface })
+/// Result of dispatching a command through a [`CommandChannel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchResult {
+    pub handled: bool,
+    pub status: u32,
+    pub reply: bool,
+    pub out_len: usize,
+}
+
+/// First-class command/reply pipeline exposed on a service (e.g. `protocol.nfc`'s `"commands"`).
+#[derive(Clone, Copy)]
+pub struct CommandChannel(H);
+
+impl CommandChannel {
+    pub fn set_command_name(&self, opcode: u32, name: &str) {
+        let c_name = c_str(name);
+        unsafe { (self.0.api().set_command_name)(self.0 .0, opcode, c_name.as_ptr()) }
     }
 
-    /// Underlying [`Device`] command endpoint published by this protocol plugin.
-    pub fn device(&self) -> Result<Device> {
-        let mut name = String::new();
-        self.iface.state("device")?.for_each(|bytes| {
-            if name.is_empty() {
-                if let Ok(s) = std::str::from_utf8(bytes) {
-                    name = s.trim().to_string();
-                }
-            }
-        });
-        if name.is_empty() {
-            return err("protocol service did not publish a device name");
+    pub fn set_command_names(&self, names: &[(u32, &str)]) {
+        for &(op, name) in names {
+            self.set_command_name(op, name);
         }
-        let c_name = c_str(&name);
-        let handle = unsafe { (self.iface.0.api().get_device)(self.iface.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("protocol device '{name}'")).map(Device)
     }
 
-    pub fn on_command<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
-    {
-        self.device()?.on_command(f)
-    }
-
-    pub fn on_reply<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
-    {
-        self.device()?.on_reply(f)
-    }
-
-    pub fn command_event(&self) -> Result<Event> {
-        self.device()?.command_event()
-    }
-
-    /// Raw [`Interface`] handle for this `protocol.<dev>` service.
-    pub fn interface(&self) -> &Interface {
-        &self.iface
-    }
-}
-
-pub struct Device(H);
-
-impl Device {
     fn attach_hook<F>(&self, which: u8, f: F) -> Result<()>
     where
-        F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
+        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
     {
-        unsafe extern "C" fn call<F: Fn(&mut Request) -> Flow>(
+        unsafe extern "C" fn call<F: Fn(&mut Request<'_>) -> Flow>(
             ctx: *mut c_void,
             cmd: *mut CCommand,
         ) -> i32 {
@@ -1123,37 +1132,109 @@ impl Device {
                 Flow::Stop => abi::HOOK_STOP,
             }
         }
-        let device_hook = self.0.api().device_hook;
-        match unsafe { device_hook(self.0 .0, which, Some(call::<F>), leak(f)) } {
-            hr if hr < 0 => err("failed to attach device hook"),
+        let channel_hook = self.0.api().channel_hook;
+        match unsafe { channel_hook(self.0 .0, which, Some(call::<F>), leak(f)) } {
+            hr if hr < 0 => err("failed to attach command channel hook"),
             _ => Ok(()),
         }
     }
 
-    /// Attaches a handler to this device's `command` hook. Return `Flow::Stop` to handle the
-    /// command (bypassing lower-priority handlers), or `Flow::Continue` to fall through.
     pub fn on_command<F>(&self, f: F) -> Result<()>
     where
-        F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
+        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
     {
         self.attach_hook(abi::DEV_HOOK_COMMAND, f)
     }
 
-    /// Attaches a post-execution handler to this device's `reply` hook, allowing single-opcode
-    /// reply patching without skipping built-in logic, simple `State`, or service `Event`s.
     pub fn on_reply<F>(&self, f: F) -> Result<()>
     where
-        F: Fn(&mut Request) -> Flow + Send + Sync + 'static,
+        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
     {
         self.attach_hook(abi::DEV_HOOK_REPLY, f)
     }
 
-    /// Event channel (`device.<kind>.command`) broadcasting command/reply snapshots when subscribed.
     pub fn command_event(&self) -> Result<Event> {
-        let handle = unsafe { (self.0.api().device_event)(self.0 .0) };
-        H::check(handle, "device command event").map(Event)
+        let handle = unsafe { (self.0.api().channel_event)(self.0 .0) };
+        H::check(handle, "command channel event").map(Event)
     }
 
+    pub fn dispatch_into(
+        &self,
+        unit: u32,
+        opcode: u32,
+        data: &[u8],
+        out: &mut [u8],
+        preset_status: u32,
+        preset_reply: bool,
+    ) -> DispatchResult {
+        let mut raw = CCommand {
+            struct_size: std::mem::size_of::<CCommand>() as u32,
+            opcode,
+            unit,
+            status: preset_status,
+            reply: preset_reply as u32,
+            handled: 0,
+            data: data.as_ptr(),
+            len: data.len(),
+            out: out.as_mut_ptr(),
+            out_cap: out.len(),
+            out_len: 0,
+        };
+        let handled = unsafe { (self.0.api().channel_dispatch)(self.0 .0, &mut raw) != 0 };
+        DispatchResult {
+            handled,
+            status: raw.status,
+            reply: raw.reply != 0,
+            out_len: raw.out_len.min(out.len()),
+        }
+    }
+}
+
+/// Handle to a `protocol.<dev>` service wrapping its `"commands"` [`CommandChannel`].
+#[derive(Clone, Copy)]
+pub struct Protocol {
+    iface: Interface,
+    commands: CommandChannel,
+}
+
+impl Protocol {
+    pub fn new(iface: Interface) -> Result<Self> {
+        let commands = iface.command_channel("commands")?;
+        Ok(Self { iface, commands })
+    }
+
+    pub fn channel(&self) -> CommandChannel {
+        self.commands
+    }
+
+    pub fn on_command<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
+    {
+        self.commands.on_command(f)
+    }
+
+    pub fn on_reply<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
+    {
+        self.commands.on_reply(f)
+    }
+
+    pub fn command_event(&self) -> Result<Event> {
+        self.commands.command_event()
+    }
+
+    pub fn interface(&self) -> &Interface {
+        &self.iface
+    }
+}
+
+/// Handle to a raw OS transport device (`Serial`, `Hid`, `Ioctl`, `Net`).
+#[derive(Clone, Copy)]
+pub struct Device(H);
+
+impl Device {
     /// Takes over the whole device. Of several plugins, the one loaded last gets it.
     pub fn claim<R: RawDevice>(&self, raw: R) -> Result<()> {
         unsafe extern "C" fn open<R: RawDevice>(ctx: *mut c_void) -> HResult {

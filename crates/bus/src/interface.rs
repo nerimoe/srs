@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::command::CommandChannel;
 use crate::plugin::Plugin;
 
 pub type DataFn = Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -376,6 +377,7 @@ pub enum Member {
     Input(DataFn),
     Event(Arc<Event>),
     Hook(Arc<Hook>),
+    Command(Arc<CommandChannel>),
 }
 
 pub struct Interface {
@@ -426,5 +428,12 @@ impl Interface {
                 _ => None,
             })
             .collect()
+    }
+
+    pub fn command_channels(&self) -> Vec<(String, Arc<CommandChannel>)> {
+        self.members.lock().unwrap().iter().filter_map(|(name, member)| match member {
+            Member::Command(c) => Some((name.clone(), c.clone())),
+            _ => None,
+        }).collect()
     }
 }

@@ -1,8 +1,8 @@
-//! Connects plugins with devices and with each other.
+//! Connects plugins with raw OS devices and with each other.
 //!
-//! Devices decode what the game sends into commands and expose two device-level hooks (`command`
-//! and `reply`) plus a `device.<kind>.command` event. Plugins handle commands and offer global
-//! global services (with states, inputs, events, and hooks).
+//! Raw `Device`s represent OS transports (`Serial`, `Hid`, `Ioctl`, `Net`) that plugins can
+//! `claim`. All structured command/reply pipelines (`CommandChannel`), declarative `State`,
+//! middleware `Hook`s, and async `Event`s live on global `Service` (`Interface`) objects.
 
 mod command;
 mod device;
@@ -15,74 +15,45 @@ use std::sync::{Arc, RwLock};
 
 use winhook::dprintf;
 
-pub use command::{Command, CommandFn};
-pub use device::{CommandNames, Device, DeviceHook, Endpoint, RawDevice, Transport};
+pub use command::{Command, CommandChannel, CommandFn, CommandNames, DeviceHook};
+pub use device::{Device, RawDevice, Transport};
 pub use interface::{
     DataFn, Event, Hook, HookBuf, HookFlow, HookFn, HookOutcome, Interface, MapFn, Member,
     SourcedDataFn, State,
 };
 pub use plugin::{Plugin, PluginOrder};
 
-use device::Kind;
-
 #[derive(Default)]
 pub struct Bus {
     plugins: RwLock<Vec<Arc<Plugin>>>,
     services: RwLock<BTreeMap<String, Arc<Interface>>>,
-    kinds: RwLock<BTreeMap<String, Arc<Kind>>>,
     devices: RwLock<BTreeMap<String, Arc<Device>>>,
 }
 
-/// A device as plugins see it.
-pub struct DeviceRef {
-    kind: Arc<Kind>,
-    /// `None` for all units of a kind.
-    device: Option<Arc<Device>>,
-}
+/// Handle to a raw OS device on the bus.
+pub struct DeviceRef(Arc<Device>);
 
 impl Bus {
     // ---- Devices ----
 
     /// Registers a bus-only (`Transport::Virtual`) device.
-    pub fn add_device(&self, kind: &str, unit: Option<u32>, names: CommandNames) -> Arc<Device> {
-        self.add_device_with_transport(kind, unit, names, Transport::Virtual)
+    pub fn add_device(&self, id: &str) -> Arc<Device> {
+        self.register_device(id, Transport::Virtual)
     }
 
-    /// Registers a device with the raw OS transport the game process should hook for it.
-    pub fn add_device_with_transport(
-        &self,
-        kind: &str,
-        unit: Option<u32>,
-        names: CommandNames,
-        transport: Transport,
-    ) -> Arc<Device> {
-        let mut kinds = self.kinds.write().unwrap();
-        let kind = kinds
-            .entry(kind.to_string())
-            .or_insert_with(|| Arc::new(Kind::new(kind, names)))
-            .clone();
-        let id = match unit {
-            Some(unit) => format!("{}.{unit}", kind.name),
-            None => kind.name.clone(),
-        };
-        let device = Arc::new(Device::new(id.clone(), kind, unit.unwrap_or(0), transport));
-        self.devices.write().unwrap().insert(id, device.clone());
+    /// Registers a raw OS transport under logical `id` (e.g. `nfc`, `io4`, `led15070.0`, `com7`).
+    pub fn register_device(&self, id: &str, transport: Transport) -> Arc<Device> {
+        let mut devices = self.devices.write().unwrap();
+        if let Some(existing) = devices.get(id) {
+            return existing.clone();
+        }
+        let device = Arc::new(Device::new(id.to_string(), transport));
+        devices.insert(id.to_string(), device.clone());
         device
     }
 
     pub fn find_device(&self, id: &str) -> Option<Arc<Device>> {
         self.devices.read().unwrap().get(id).cloned()
-    }
-
-    /// Returns all registered devices of a given `kind` (e.g. `led15070.0`, `led15070.1`).
-    pub fn device_units(&self, kind: &str) -> Vec<Arc<Device>> {
-        self.devices
-            .read()
-            .unwrap()
-            .values()
-            .filter(|d| d.kind.name == kind)
-            .cloned()
-            .collect()
     }
 
     pub fn device_summaries(&self) -> Vec<ipc::DeviceSummary> {
@@ -92,31 +63,24 @@ impl Bus {
             .filter(|(_, dev)| dev.is_active())
             .map(|(id, dev)| ipc::DeviceSummary {
                 id: id.clone(),
-                claimed: dev.raw().is_some(),
+                claimed: true,
                 transport: dev.transport.clone(),
             })
             .collect()
     }
 
-    /// Finds `nfc`, `led15070` (all boards), `led15070.0`, or any unused port like `com5`.
+    /// Looks up a registered raw device by ID (`nfc`, `io4`, `led15070.0`, `com7`, ...).
     pub fn device(&self, plugin: &Plugin, name: &str) -> Option<DeviceRef> {
-        let device = self.devices.read().unwrap().get(name).cloned();
-        if device.is_none() {
-            if let Some(kind) = self.kinds.read().unwrap().get(name).cloned() {
-                return Some(DeviceRef { kind, device: None });
-            }
-        }
-        let Some(device) = device else {
-            // Built-in device modules probe their matching device silently when disabled.
+        let Some(device) = self.devices.read().unwrap().get(name).cloned() else {
             if plugin.order.external {
-                dprintf!("Plugins: {}: there is no device '{name}', or it is disabled\n", plugin.file);
+                dprintf!(
+                    "Plugins: {}: there is no device '{name}', or it is disabled\n",
+                    plugin.file
+                );
             }
             return None;
         };
-        Some(DeviceRef {
-            kind: device.kind.clone(),
-            device: Some(device),
-        })
+        Some(DeviceRef(device))
     }
 
     // ---- Plugins ----
@@ -125,12 +89,10 @@ impl Bus {
         self.plugins.read().unwrap().iter().find(|p| p.name == name).cloned()
     }
 
-    /// `None` if the name is taken. Uses default external priority in load order.
     pub fn add_plugin(&self, name: &str, file: &str) -> Option<Arc<Plugin>> {
         self.add_plugin_inner(name, file, None)
     }
 
-    /// `None` if the name is taken. Assigns an explicit runtime priority independent of start order.
     pub fn add_plugin_ordered(
         &self,
         name: &str,
@@ -169,8 +131,6 @@ impl Bus {
 
     // ---- Global Services ----
 
-    /// Registers a global service under `name` (e.g. `"nfc"`, `"io4"`, `"hinata.remote"`).
-    /// Returns `None` if another alive plugin already provides `name`.
     pub fn provide_service(&self, plugin: &Arc<Plugin>, name: &str) -> Option<Arc<Interface>> {
         let mut services = self.services.write().unwrap();
         if let Some(existing) = services.get(name) {
@@ -188,17 +148,14 @@ impl Bus {
         Some(iface)
     }
 
-    /// Looks up a global service by `name`, regardless of which plugin provided it.
     pub fn service(&self, name: &str) -> Option<Arc<Interface>> {
         let services = self.services.read().unwrap();
         services.get(name).filter(|i| i.owner.alive()).cloned()
     }
 
-    /// Returns the name of the plugin currently providing global service `name`.
     pub fn service_provider(&self, name: &str) -> Option<String> {
         self.service(name).map(|i| i.owner.name.clone())
     }
-
 
     /// Logs who handles what, so users can see why two plugins don't mix.
     pub fn log_handlers(&self) {
@@ -213,6 +170,18 @@ impl Bus {
                     dprintf!("Plugins: hook.{name}.{hook_name} -> {}\n", handlers.join(" -> "));
                 }
             }
+            for (ch_name, ch) in svc.command_channels() {
+                let chain = ch.hooks_chain(DeviceHook::Command);
+                if chain.iter().any(|p| p.order.external) {
+                    let files: Vec<_> = chain.iter().map(|p| p.file.clone()).collect();
+                    dprintf!("Plugins: cmd.{name}.{ch_name} -> {}\n", files.join(" -> "));
+                }
+                let replies = ch.hooks_chain(DeviceHook::Reply);
+                if !replies.is_empty() {
+                    let files: Vec<_> = replies.iter().map(|p| p.file.clone()).collect();
+                    dprintf!("Plugins: reply.{name}.{ch_name} -> {}\n", files.join(" -> "));
+                }
+            }
         }
         for device in self.devices.read().unwrap().values() {
             let claimants = device.claimants();
@@ -225,78 +194,22 @@ impl Bus {
             dprintf!("Plugins: dev.{} -> {}\n", device.id, winner.file);
             for other in &claimants[1..] {
                 if other.order.external {
-                    dprintf!("Plugins: WARNING: {} also wants dev.{}, but {} has priority\n", other.file, device.id, winner.file);
+                    dprintf!(
+                        "Plugins: WARNING: {} also wants dev.{}, but {} has priority\n",
+                        other.file,
+                        device.id,
+                        winner.file
+                    );
                 }
-            }
-            for other in device.kind.hooks_chain(DeviceHook::Command) {
-                if other.order.external {
-                    dprintf!("Plugins: WARNING: {} gets no commands of dev.{}, because {} replaced the device\n", other.file, device.id, winner.file);
-                }
-            }
-        }
-        for kind in self.kinds.read().unwrap().values() {
-            let chain = kind.hooks_chain(DeviceHook::Command);
-            let external = chain.iter().filter(|p| p.order.external).count();
-            if external > 0 {
-                let files: Vec<_> = chain.iter().map(|p| p.file.clone()).collect();
-                dprintf!("Plugins: dev.{}.command -> {}\n", kind.name, files.join(" -> "));
-            }
-            if external > 1 {
-                dprintf!("Plugins: WARNING: several plugins hook commands of '{}'. {} runs first and takes over if it returns Stop\n", kind.name, chain[0].file);
-            }
-            let replies = kind.hooks_chain(DeviceHook::Reply);
-            if !replies.is_empty() {
-                let files: Vec<_> = replies.iter().map(|p| p.file.clone()).collect();
-                dprintf!("Plugins: dev.{}.reply -> {}\n", kind.name, files.join(" -> "));
             }
         }
     }
 }
 
 impl DeviceRef {
-    /// Attaches a handler to a device hook (`DeviceHook::Command` or `DeviceHook::Reply`).
-    /// Handlers run in descending `Plugin::priority_key` order (highest priority first).
-    pub fn attach_hook(&self, which: DeviceHook, plugin: &Arc<Plugin>, handler: CommandFn) {
-        let handler = match &self.device {
-            // All units share the hook chain, so filter when bound to a single unit.
-            Some(device) if device.id != self.kind.name => {
-                let unit = device.unit;
-                Arc::new(move |cmd: &mut Command| {
-                    if cmd.unit == unit {
-                        handler(cmd)
-                    } else {
-                        HookFlow::Continue
-                    }
-                })
-            }
-            _ => handler,
-        };
-        self.kind.attach_hook(which, plugin, handler);
-    }
-
-    /// Convenience: attaches a handler to the `command` hook.
-    pub fn on_command(&self, plugin: &Arc<Plugin>, handler: CommandFn) {
-        self.attach_hook(DeviceHook::Command, plugin, handler);
-    }
-
-    /// Convenience: attaches a post-execution handler to the `reply` hook.
-    pub fn on_reply(&self, plugin: &Arc<Plugin>, handler: CommandFn) {
-        self.attach_hook(DeviceHook::Reply, plugin, handler);
-    }
-
-    /// Broadcast channel (`device.<kind>.command`) emitting command/reply snapshots when subscribed.
-    pub fn command_event(&self) -> Arc<Event> {
-        self.kind.command_event()
-    }
-
-    /// Replaces the device, command parser included. False if this is several units.
+    /// Claims this raw OS channel. The highest-priority claimant wins.
     pub fn claim(&self, plugin: &Arc<Plugin>, raw: Arc<dyn RawDevice>) -> bool {
-        let Some(device) = &self.device else {
-            let kind = &self.kind.name;
-            dprintf!("Plugins: {}: there can be several '{kind}', claim '{kind}.0'\n", plugin.file);
-            return false;
-        };
-        device.claim(plugin, raw);
+        self.0.claim(plugin, raw);
         true
     }
 }
@@ -310,22 +223,19 @@ mod tests {
     struct DummyRaw;
     impl RawDevice for DummyRaw {}
 
-    const NAMES: CommandNames = &[(1, "a"), (2, "b")];
-
-    fn run(device: &Device, opcode: u32) -> Option<(Vec<u8>, u32)> {
+    fn run(ch: &CommandChannel, opcode: u32) -> Option<(Vec<u8>, u32)> {
         let mut cmd = Command::new(&[], 8);
-        device.dispatch(opcode, &mut cmd).then_some((cmd.out, cmd.status))
+        ch.dispatch(0, opcode, &mut cmd).then_some((cmd.out, cmd.status))
     }
 
     #[test]
     fn device_command_hook_chain_runs_plugins_then_default_with_flow_control() {
         let bus = Bus::default();
-        let x = bus.add_device("x", None, NAMES);
+        let x = bus.add_device("x"); let ch = Arc::new(CommandChannel::new("x"));
         let [base, a, b] = ["builtin", "a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
-        let dev = bus.device(&b, "x").unwrap();
+        let _ = &x;
 
-        dev.on_command(
-            &base,
+        ch.attach_hook(DeviceHook::Command, &base,
             Arc::new(|cmd| match cmd.opcode {
                 1 => {
                     cmd.out.push(1);
@@ -335,8 +245,7 @@ mod tests {
                 _ => HookFlow::Continue,
             }),
         );
-        dev.on_command(
-            &b,
+        ch.attach_hook(DeviceHook::Command, &b,
             Arc::new(|cmd| match cmd.opcode {
                 0x99 => {
                     cmd.out.push(99);
@@ -346,14 +255,13 @@ mod tests {
                 _ => HookFlow::Continue,
             }),
         );
-        assert_eq!(run(&x, 1), Some((vec![1], 1)));
-        assert_eq!(run(&x, 0x99), Some((vec![99], 9)));
-        assert_eq!(run(&x, 2), None);
+        assert_eq!(run(&ch, 1), Some((vec![1], 1)));
+        assert_eq!(run(&ch, 0x99), Some((vec![99], 9)));
+        assert_eq!(run(&ch, 2), None);
 
         // `a` returns Stop for everything (full takeover), even though `b` was loaded later
         // and runs first (returning Continue for opcode 1 and 2).
-        dev.on_command(
-            &a,
+        ch.attach_hook(DeviceHook::Command, &a,
             Arc::new(|cmd| {
                 match cmd.opcode {
                     1 => {
@@ -367,32 +275,28 @@ mod tests {
                 HookFlow::Stop
             }),
         );
-        assert_eq!(run(&x, 1), Some((vec![2], 2)));
-        assert_eq!(run(&x, 2), Some((vec![], 0xFF)));
+        assert_eq!(run(&ch, 1), Some((vec![2], 2)));
+        assert_eq!(run(&ch, 2), Some((vec![], 0xFF)));
 
         bus.remove_plugin(&a);
-        assert_eq!(run(&x, 1), Some((vec![1], 1)));
-        assert_eq!(run(&x, 2), None);
+        assert_eq!(run(&ch, 1), Some((vec![1], 1)));
+        assert_eq!(run(&ch, 2), None);
         assert!(bus.device(&b, "y").is_none());
     }
 
     #[test]
     fn the_last_claim_wins() {
         let bus = Bus::default();
-        let (x0, x1) = (bus.add_device("x", Some(0), NAMES), bus.add_device("x", Some(1), NAMES));
+        let (x0, x1) = (bus.add_device("x.0"), bus.add_device("x.1"));
         let [a, b] = ["a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
-        assert!(!bus.device(&a, "x").unwrap().claim(&a, Arc::new(DummyRaw)));
+        assert!(bus.device(&a, "x").is_none());
         let dev = bus.device(&a, "x.1").unwrap();
         assert!(dev.claim(&b, Arc::new(DummyRaw)));
         assert!(dev.claim(&a, Arc::new(DummyRaw)));
         assert_eq!(x1.claimants()[0].id, b.id);
         assert!(x0.raw().is_none());
 
-        dev.on_command(&a, Arc::new(|cmd| {
-            cmd.out.push(1);
-            HookFlow::Stop
-        }));
-        assert!(run(&x0, 1).is_none() && run(&x1, 1).is_some());
+        assert!(x1.is_active() && !x0.is_active());
     }
 
     #[test]
@@ -541,23 +445,21 @@ mod tests {
     #[test]
     fn device_reply_hook_tweaks_reply_without_bypassing_handler_and_broadcasts_command() {
         let bus = Bus::default();
-        let x = bus.add_device("x", None, NAMES);
+        let x = bus.add_device("x"); let ch = Arc::new(CommandChannel::new("x"));
         let [base, patcher, observer] =
             ["builtin", "patcher", "observer"].map(|n| bus.add_plugin(n, n).unwrap());
-        let dev = bus.device(&patcher, "x").unwrap();
+        let _ = &x;
 
         let ran_base = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = ran_base.clone();
-        dev.on_command(
-            &base,
+        ch.attach_hook(DeviceHook::Command, &base,
             Arc::new(move |cmd| {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 cmd.out.extend_from_slice(&[1, 2]);
                 HookFlow::Stop
             }),
         );
-        dev.on_reply(
-            &patcher,
+        ch.attach_hook(DeviceHook::Reply, &patcher,
             Arc::new(|cmd| {
                 if cmd.opcode == 1 && cmd.out.len() == 2 {
                     cmd.out[1] = 99;
@@ -568,11 +470,11 @@ mod tests {
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
-        dev.command_event().subscribe(&observer, Arc::new(move |data| {
+        ch.command_event().subscribe(&observer, Arc::new(move |data| {
             log.lock().unwrap().push(data.to_vec());
         }));
 
-        assert_eq!(run(&x, 1), Some((vec![1, 99], 0)));
+        assert_eq!(run(&ch, 1), Some((vec![1, 99], 0)));
         assert!(ran_base.load(std::sync::atomic::Ordering::Relaxed));
         observer.flush();
         let events = seen.lock().unwrap();
@@ -601,7 +503,7 @@ mod tests {
     #[test]
     fn runtime_priority_follows_plugin_order_not_startup_id() {
         let bus = Bus::default();
-        let x = bus.add_device("x", None, NAMES);
+        let x = bus.add_device("x"); let ch = Arc::new(CommandChannel::new("x"));
         // External high-priority provider starts FIRST (smallest id), followed by lower-priority
         // external plugin, followed by a built-in plugin (largest id).
         let ext_high = bus.add_plugin_ordered("ext_high", "ext_high.dll", PluginOrder::external(10, 0)).unwrap();
@@ -626,10 +528,10 @@ mod tests {
 
         // Device command hook & claim ordering: ext_high wins over ext_low and builtin_late
         let dev = bus.device(&ext_high, "x").unwrap();
-        dev.on_command(&builtin_late, Arc::new(|cmd| { cmd.out.push(1); HookFlow::Stop }));
-        dev.on_command(&ext_low, Arc::new(|cmd| { cmd.out.push(2); HookFlow::Stop }));
-        dev.on_command(&ext_high, Arc::new(|cmd| { cmd.out.push(3); HookFlow::Stop }));
-        assert_eq!(run(&x, 1), Some((vec![3], 0)));
+        ch.attach_hook(DeviceHook::Command, &builtin_late, Arc::new(|cmd| { cmd.out.push(1); HookFlow::Stop }));
+        ch.attach_hook(DeviceHook::Command, &ext_low, Arc::new(|cmd| { cmd.out.push(2); HookFlow::Stop }));
+        ch.attach_hook(DeviceHook::Command, &ext_high, Arc::new(|cmd| { cmd.out.push(3); HookFlow::Stop }));
+        assert_eq!(run(&ch, 1), Some((vec![3], 0)));
 
         assert!(dev.claim(&builtin_late, Arc::new(DummyRaw)));
         assert!(dev.claim(&ext_low, Arc::new(DummyRaw)));
