@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 /// Minimal, zero-dependency TOML subset parser for `srs.toml`.
@@ -18,6 +18,62 @@ pub enum TomlValue {
     Array(Vec<TomlValue>),
 }
 
+const TAG_BOOL: u8 = 1;
+const TAG_INT: u8 = 2;
+const TAG_STR: u8 = 3;
+const TAG_LIST: u8 = 4;
+
+impl TomlValue {
+    /// Tagged bytes, as `Service("config")` hands values to plugins:
+    /// - `0x01` + 1 byte (`0`/`1`): boolean
+    /// - `0x02` + 8 bytes LE: `i64`
+    /// - `0x03` + UTF-8 bytes: string
+    /// - `0x04` + for each item a `u32` LE length and the encoded item: list
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Bool(b) => vec![TAG_BOOL, *b as u8],
+            Self::Int(n) => [&[TAG_INT][..], &n.to_le_bytes()].concat(),
+            Self::Str(s) => [&[TAG_STR][..], s.as_bytes()].concat(),
+            Self::Array(items) => {
+                let mut out = vec![TAG_LIST];
+                for item in items {
+                    push_sized(&mut out, &item.encode());
+                }
+                out
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (&tag, mut rest) = bytes.split_first()?;
+        match tag {
+            TAG_BOOL => Some(Self::Bool(*rest.first()? != 0)),
+            TAG_INT => Some(Self::Int(i64::from_le_bytes(rest.try_into().ok()?))),
+            TAG_STR => Some(Self::Str(std::str::from_utf8(rest).ok()?.to_string())),
+            TAG_LIST => {
+                let mut items = Vec::new();
+                while !rest.is_empty() {
+                    items.push(Self::decode(take_sized(&mut rest)?)?);
+                }
+                Some(Self::Array(items))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn push_sized(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn take_sized<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (len, rest) = data.split_first_chunk::<4>()?;
+    let (item, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+    *data = rest;
+    Some(item)
+}
+
 #[derive(Debug, Default)]
 pub struct TomlDoc {
     entries: BTreeMap<String, TomlValue>,
@@ -26,14 +82,27 @@ pub struct TomlDoc {
 }
 
 impl TomlDoc {
-    pub fn load_default() -> Self {
-        let path = std::env::var_os("SRS_CONFIG")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("srs.toml"));
-        Self::load_file(&path).unwrap_or_else(|| {
-            crate::dprintf!("Config: cannot read {}, using defaults\n", path.display());
-            Self::default()
-        })
+    pub fn from_entries(entries: impl IntoIterator<Item = (String, TomlValue)>) -> Self {
+        Self { entries: entries.into_iter().collect(), used: Mutex::default() }
+    }
+
+    /// All settings, for sending them to another process.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (key, value) in &self.entries {
+            push_sized(&mut out, key.as_bytes());
+            push_sized(&mut out, &value.encode());
+        }
+        out
+    }
+
+    pub fn from_bytes(mut data: &[u8]) -> Option<Self> {
+        let mut entries = BTreeMap::new();
+        while !data.is_empty() {
+            let key = std::str::from_utf8(take_sized(&mut data)?).ok()?.to_string();
+            entries.insert(key, TomlValue::decode(take_sized(&mut data)?)?);
+        }
+        Some(Self::from_entries(entries))
     }
 
     pub fn load_file(path: &Path) -> Option<Self> {
@@ -404,5 +473,19 @@ mod tests {
         );
         assert_eq!(doc.unused_keys(), [] as [&str; 0]);
         assert_eq!(TomlDoc::parse("[a]\nb = 1").unused_keys(), ["a.b"]);
+    }
+
+    #[test]
+    fn documents_survive_the_trip_to_another_process() {
+        let doc = TomlDoc::parse("a = -5\nb = true\nc = 'x=1'\n[d]\ne = ['p', 'q']\nf = []\ng = ''");
+        let bytes = doc.to_bytes();
+        let copy = TomlDoc::from_bytes(&bytes).unwrap();
+        assert_eq!(copy.entries, doc.entries);
+        assert_eq!(TomlDoc::from_bytes(&[]).unwrap().entries.len(), 0);
+        for len in 1..bytes.len() {
+            TomlDoc::from_bytes(&bytes[..len]); // Must not panic
+        }
+        assert_eq!(TomlValue::decode(&[2, 0]), None);
+        assert_eq!(TomlValue::decode(&[9, 0]), None);
     }
 }

@@ -1,4 +1,4 @@
-/* Logs what the card reader does. Shows how to write a plugin in C (ABI v4) and listen to `nfc`.
+/* Logs what the card reader does. Shows how to write a plugin in C and listen to `nfc`.
 
    Build it with build.bat. */
 

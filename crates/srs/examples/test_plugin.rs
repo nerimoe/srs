@@ -1,7 +1,8 @@
 //! Minimal plugin DLL built for the `srs` integration tests.
 //!
 //! Claims `com7` as a raw echo/IOCTL device, optionally puts an Aime card on the reader, and
-//! optionally stalls `nfc.get_fw_version` to verify that a stuck device does not delay others.
+//! optionally stalls `nfc.get_fw_version` to verify that a stuck device does not delay others, or
+//! panics to verify that the game does not notice.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -80,6 +81,20 @@ fn register(reg: &mut Registrar) {
                 }
                 _ => srs_plugin::Flow::Continue,
             })?;
+        }
+
+        match cfg.string("panic_in", "").as_str() {
+            "init" => panic!("oops in init"),
+            "callbacks" => {
+                let nfc_dev = Protocol::new(nfc.interface)?;
+                nfc_dev.on_command(|cmd| {
+                    cmd.reply(b"half a rep");
+                    panic!("oops in on_command")
+                })?;
+                nfc_dev.on_reply(|_| panic!("oops in on_reply"))?;
+                nfc.on_polling_changed(|_| panic!("oops in a subscriber"))?;
+            }
+            _ => {}
         }
 
         Ok(())

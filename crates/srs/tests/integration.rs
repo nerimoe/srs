@@ -188,6 +188,17 @@ fn fake_game_devices() {
 
 #[test]
 #[ignore]
+fn fake_game_plain_nfc() {
+    let nfc = open_device(r"\\.\COM1");
+    for _ in 0..3 {
+        let (status, fw) = nfc_cmd(&nfc, 0x30, &[]);
+        assert_eq!((status, fw.as_slice()), (0, b"\x94".as_slice()));
+        assert_eq!(nfc_cmd(&nfc, 0x40, &[]).0, 0);
+    }
+}
+
+#[test]
+#[ignore]
 fn fake_game_stuck_nfc() {
     let nfc_thread = std::thread::spawn(|| {
         let nfc = open_device(r"\\.\COM1");
@@ -321,9 +332,33 @@ impl TestDir {
     }
 
     fn install_test_plugin(&self) {
-        let dll = test_plugin_dll();
-        std::fs::copy(&dll, self.0.join("plugins").join("test_plugin.dll"))
+        self.install("test_plugin");
+    }
+
+    fn install(&self, example: &str) {
+        let dll = example_dll(example);
+        std::fs::copy(&dll, self.0.join("plugins").join(format!("{example}.dll")))
             .unwrap_or_else(|e| panic!("copy {} failed: {e}", dll.display()));
+    }
+
+    /// Runs one of the fake games above in `srs.exe`, and returns the log.
+    fn run(&self, fake_game: &str) -> String {
+        let out = Command::new(srs_exe())
+            .current_dir(&self.0)
+            .env("SRS_PLUGINS", self.0.join("plugins"))
+            .env("SRS_LOG_STDERR", "1")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", fake_game, "--nocapture"])
+            .output()
+            .expect("run srs.exe");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "srs.exe failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status.code()
+        );
+        stderr
     }
 }
 
@@ -337,23 +372,23 @@ fn srs_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_srs"))
 }
 
-fn test_plugin_dll() -> PathBuf {
+fn example_dll(name: &str) -> PathBuf {
     let bin_dir = srs_exe().parent().expect("srs.exe parent").to_path_buf();
-    let candidate = bin_dir.join("examples").join("test_plugin.dll");
+    let candidate = bin_dir.join("examples").join(format!("{name}.dll"));
     if candidate.exists() {
         return candidate;
     }
     // Fallback when running `cargo test --test integration` without building examples first.
-    let target_dir = std::env::temp_dir().join(format!("srs_test_plugin_{}", std::process::id()));
+    let target_dir = std::env::temp_dir().join(format!("srs_{name}_{}", std::process::id()));
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let status = Command::new(env!("CARGO"))
         .current_dir(&manifest_dir)
-        .args(["build", "--example", "test_plugin", "--target-dir"])
+        .args(["build", "--example", name, "--target-dir"])
         .arg(&target_dir)
         .status()
-        .expect("build test_plugin example");
-    assert!(status.success(), "building test_plugin example failed");
-    target_dir.join("debug").join("examples").join("test_plugin.dll")
+        .expect("build example");
+    assert!(status.success(), "building {name} example failed");
+    target_dir.join("debug").join("examples").join(format!("{name}.dll"))
 }
 
 fn self_exe_quoted() -> String {
@@ -417,6 +452,75 @@ fn io4_nfc_and_claimed_com_port_work_over_ipc() {
     );
     assert!(stderr.contains("Plugins: dev.com7 -> test_plugin.dll"), "stderr:\n{stderr}");
     assert!(!stderr.contains("Config: WARNING"), "unexpected unused config warning:\n{stderr}");
+}
+
+#[test]
+fn a_replaced_config_service_reaches_devices_games_and_the_hook() {
+    let dir = TestDir::new("own_config");
+    dir.install_test_plugin();
+    dir.install("config_plugin");
+    // There is no srs.toml at all. SDGA rather than SDEZ, as that is the default.
+    let settings = r"platform.game_id SDGA
+platform.platform_id ACA1
+vfs.enable false
+plugin.devices.io4.type hid
+plugin.devices.io4.path $io4\vid_0ca3
+plugin.devices.nfc.type serial
+plugin.devices.nfc.port 1
+plugin.emulate.io4.keyboard.enable false
+plugin.game.mai2.keyboard.enable false
+plugin.emulate.nfc.card_file.enable false
+plugin.test_plugin.present_card true
+plugin.test_plugin.typo 1
+vfs.typo 1
+";
+    std::fs::write(dir.0.join("settings.txt"), settings).unwrap();
+
+    let log = dir.run("fake_game_devices");
+    assert!(log.contains("srs hook startup (game=SDGA, platform=ACA1)"), "{log}");
+    assert!(log.contains("game.mu3 is not used: it is only for SDDT"), "{log}");
+    assert!(!log.contains("has no hook"), "{log}");
+    // Nobody knows which plugin settings were read, so there is no guessing.
+    assert_eq!(log.matches("Config: WARNING").count(), 1, "{log}");
+    assert!(log.contains("nothing uses 'vfs.typo'"), "{log}");
+}
+
+#[test]
+fn panicking_plugins_do_not_take_the_game_with_them() {
+    let dir = TestDir::new("panic");
+    dir.install_test_plugin();
+
+    dir.write_config(&format!("{BASE_CONFIG}\n[plugin.test_plugin]\npanic_in = 'init'\n"));
+    let log = dir.run("fake_game_plain_nfc");
+    assert!(log.contains("test_plugin: cannot start: it panicked: oops in init"), "{log}");
+    assert!(log.contains("Plugins: test_plugin.dll is not used"), "{log}");
+
+    dir.write_config(&format!("{BASE_CONFIG}\n[plugin.test_plugin]\npanic_in = 'callbacks'\n"));
+    let log = dir.run("fake_game_plain_nfc");
+    for callback in ["on_command", "on_reply", "a subscriber"] {
+        let message = format!("test_plugin: a callback panicked: oops in {callback}");
+        assert_eq!(log.matches(&message).count(), 1, "{log}");
+    }
+}
+
+#[test]
+fn plugins_hear_about_missing_services_and_bad_settings() {
+    let dir = TestDir::new("disabled_io4");
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[plugin.emulate.io4]\nenable = false\n\
+         [plugin.emulate.nfc]\ngen = '3'\n"
+    ));
+    let log = dir.run("fake_game_plain_nfc");
+    assert!(
+        log.contains("game.mai2 is not used: it uses service 'io4', which no plugin provides"),
+        "{log}"
+    );
+    assert!(
+        log.contains("emulate.nfc: plugin.emulate.nfc.gen in the config should be a number"),
+        "{log}"
+    );
+    // Settings of plugins that are off are fine.
+    assert!(!log.contains("Config: WARNING"), "{log}");
 }
 
 #[test]

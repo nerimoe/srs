@@ -1,4 +1,4 @@
-/* srs plugin API, version 4.
+/* srs plugin API, version 5.
 
    A plugin is a 64-bit DLL in the `plugins` folder next to srs.exe. It exports one function:
 
@@ -17,7 +17,9 @@
    There are two ways to take part:
 
        srs_resolve_service  use a global service declared in `srs_plugin_register` (e.g. `nfc`, `io4`)
-       srs_get_device       be the hardware: answer commands, patch replies, or claim a raw device
+       srs_get_device       be the hardware: claim a raw device of the service `devices`
+
+   To answer single commands or patch replies, use srs_get_command_channel on the service.
 
    Built-in plugins and external DLLs start in topological order (`provides -> uses / optional`).
    At runtime, external plugins always outrank built-in plugins; among external plugins, later
@@ -27,6 +29,9 @@
    Subscribers and inputs run on a thread of the plugin's own. All functions may be called from
    any thread. Everything the host hands out stays valid for the life of the process.
 
+   srs only loads plugins made for its own API version. This header exports that version along with
+   your plugin, so there is nothing to do but to rebuild it when the version changes.
+
    Names and payloads are listed in docs/plugins.md. */
 
 #pragma once
@@ -35,8 +40,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
-#define SRS_ABI_VERSION 4
+#define SRS_ABI_VERSION 5
 
 /* Single-chain hook flow & outcome flags */
 #define SRS_HOOK_CONTINUE 0
@@ -141,13 +147,13 @@ typedef struct srs_registrar {
 /* Return S_OK after registering a plugin in `reg`, or S_FALSE if you don't know this file. */
 typedef HRESULT (*srs_loader_fn)(void *ctx, const srs_file *file, srs_registrar *reg);
 
-/* Use the functions below instead of this table. It only ever grows at the end. */
+/* Use the functions below instead of this table. */
 struct srs_api {
     uint32_t struct_size;
     uint32_t abi_version;
     uint32_t srs_version;
 
-    void (*log)(srs_host *, const char *message);
+    void (*log)(void *handle, const char *message); /* Any handle */
     const char *(*game_id)(srs_host *);
     const char *(*plugin_name)(srs_host *);
 
@@ -175,7 +181,7 @@ struct srs_api {
     srs_state *(*add_mapped_state)(
             srs_exported *, const char *name, srs_state *target, srs_map_state_fn, void *ctx);
 
-    /* ABI v4: Token-based Global Services, Single-Chain Hooks, Device Replies, and Open Events */
+    /* Token-based Global Services, Single-Chain Hooks, Device Replies, and Open Events */
     srs_exported *(*open_service)(srs_host *, uint32_t token);
     srs_interface *(*resolve_service)(srs_host *, uint32_t token);
     size_t (*service_provider)(srs_host *, const char *name, char *out, size_t cap);
@@ -205,6 +211,8 @@ struct srs_api {
     HRESULT (*channel_hook)(srs_command_channel *, uint8_t which, srs_command_fn, void *ctx);
     srs_event *(*channel_event)(srs_command_channel *);
     int32_t (*channel_dispatch)(srs_command_channel *, srs_command *cmd);
+
+    int32_t (*has_member)(srs_interface *, const char *name);
 };
 
 /* ---- Basics ---- */
@@ -242,13 +250,19 @@ static inline const char *srs_plugin_name(srs_host *host)
     return host->api->plugin_name(host);
 }
 
-/* Tagged value prefixes returned by Service("config") -> Hook("get"). */
-#define SRS_CONFIG_TAG_BOOL 1
-#define SRS_CONFIG_TAG_INT  2
-#define SRS_CONFIG_TAG_STR  3
+/* Tagged value prefixes returned by Service("config") -> Hook("get"). See srs_config_int etc. */
+#define SRS_CONFIG_TAG_BOOL 1 /* 1 byte */
+#define SRS_CONFIG_TAG_INT  2 /* 8 bytes, little endian */
+#define SRS_CONFIG_TAG_STR  3 /* UTF-8, not terminated */
+#define SRS_CONFIG_TAG_LIST 4 /* For each item: length (u32, little endian), tagged value */
 
 /* ---- Use what another plugin offers ---- */
 
+/* Whether the service has a state, input, event, hook or command channel of that name. */
+static inline int srs_has_member(srs_interface *from, const char *name)
+{
+    return from->api->has_member(from, name) != 0;
+}
 
 /* NULL if there is no such state. */
 static inline srs_state *srs_get_state(srs_interface *from, const char *name)
@@ -343,11 +357,11 @@ static inline HRESULT srs_add_loader(srs_host *host, srs_loader_fn callback, voi
 
 /* ---- Be the hardware ---- */
 
-/* "nfc", "io4", "led15070" (all boards), "led15070.0", ..., or an unused port like "com5".
-   NULL if there is no such device or it is disabled. */
-static inline srs_device *srs_get_device(srs_interface *service, const char *name)
+/* `devices` is the service of that name. Devices are those in [plugin.devices.*], such as "nfc",
+   "io4" or "led15070.0", or an unused port like "com5". NULL if there is no such device. */
+static inline srs_device *srs_get_device(srs_interface *devices, const char *name)
 {
-    return service->api->get_device(service, name);
+    return devices->api->get_device(devices, name);
 }
 
 static inline srs_device *srs_register_transport(
@@ -378,18 +392,23 @@ static inline HRESULT srs_channel_hook(
     return ch->api->channel_hook(ch, which, callback, ctx);
 }
 
+/* Answers commands instead of the plugins that come later. SRS_HOOK_CONTINUE means the command is
+   not yours: anything written to the reply so far is thrown away. */
 static inline HRESULT srs_on_command(
         srs_command_channel *ch, srs_command_fn callback, void *ctx)
 {
     return ch->api->channel_hook(ch, SRS_DEV_HOOK_COMMAND, callback, ctx);
 }
 
+/* Changes replies once they are complete. The changes stay, whatever is returned. */
 static inline HRESULT srs_on_reply(
         srs_command_channel *ch, srs_command_fn callback, void *ctx)
 {
     return ch->api->channel_hook(ch, SRS_DEV_HOOK_REPLY, callback, ctx);
 }
 
+/* Every command along with its reply: opcode, unit, status (u32 each), handled (u8), request length
+   (u16), request, reply. All little endian and without padding. */
 static inline srs_event *srs_channel_event(srs_command_channel *ch)
 {
     return ch->api->channel_event(ch);
@@ -430,7 +449,7 @@ static inline void srs_reply(srs_command *cmd, const void *data, size_t len)
     }
 }
 
-/* ---- ABI v4: Registration & Token-based Global Services ---- */
+/* ---- Registration & Token-based Global Services ---- */
 
 static inline void srs_reg_name(srs_registrar *reg, const char *name)
 {
@@ -497,11 +516,133 @@ static inline HRESULT srs_hook_attach(srs_hook *hook, srs_hook_fn callback, void
     return hook->api->hook_attach(hook, callback, ctx);
 }
 
+static inline int srs_hook_is_empty(srs_hook *hook)
+{
+    return hook->api->hook_is_empty(hook) != 0;
+}
+
+/* Runs all handlers on `input`. Returns SRS_HOOK_OUT_* flags. If there are any, `write_out` is
+   called with the result before this returns. `provider` gets the ID of the plugin that returned
+   SRS_HOOK_STOP, and may be NULL. */
+static inline int32_t srs_hook_run(
+        srs_hook *hook, const void *input, size_t len, uint32_t *provider,
+        srs_write_bytes_fn write_out, void *write_ctx)
+{
+    return hook->api->hook_run(
+            hook, (const uint8_t *) input, len, provider, write_out, write_ctx);
+}
+
+/* Same as srs_hook_run, but only runs the handlers of one plugin. */
+static inline int32_t srs_hook_call_provider(
+        srs_hook *hook, uint32_t provider, const void *input, size_t len,
+        srs_write_bytes_fn write_out, void *write_ctx)
+{
+    return hook->api->hook_call_provider(
+            hook, provider, (const uint8_t *) input, len, write_out, write_ctx);
+}
+
+/* To publish on an event of another plugin, or to subscribe with srs_subscribe_sourced. */
+static inline srs_event *srs_get_event(srs_interface *from, const char *name)
+{
+    return from->api->get_event(from, name);
+}
+
+/* Same as srs_subscribe, also passing the ID of the plugin that published. */
+static inline HRESULT srs_subscribe_sourced(
+        srs_event *event, srs_sourced_data_fn callback, void *ctx)
+{
+    return event->api->event_subscribe_sourced(event, callback, ctx);
+}
+
 static inline int srs_event_has_subscribers(srs_event *event)
 {
     return event->api->event_has_subscribers(event) != 0;
 }
 
+/* Name of the plugin that provides a service. Returns its length, or 0 if there is none. */
+static inline size_t srs_service_provider(
+        srs_host *host, const char *service, char *out, size_t cap)
+{
+    return host->api->service_provider(host, service, out, cap);
+}
+
+/* ---- Settings ---- */
+
+/* These take the service `config` and a full key, e.g. "plugin.example.port". They return the
+   default if the key is not set, or has another type. */
+
+typedef struct srs_config_value_ {
+    uint8_t *data;
+    size_t cap;
+    size_t len;
+} srs_config_value_;
+
+static inline void srs_config_store_(void *ctx, const uint8_t *data, size_t len)
+{
+    srs_config_value_ *value = (srs_config_value_ *) ctx;
+
+    value->len = len;
+    memcpy(value->data, data, len < value->cap ? len : value->cap);
+}
+
+/* Length of the value including its tag, or 0. Only `cap` bytes of it are stored. */
+static inline size_t srs_config_get_(
+        srs_interface *config, const char *key, uint8_t *data, size_t cap)
+{
+    srs_config_value_ value = { data, cap, 0 };
+    srs_hook *get = srs_get_hook(config, "get");
+    int32_t flags = 0;
+
+    if (get != NULL) {
+        flags = srs_hook_run(get, key, strlen(key), NULL, srs_config_store_, &value);
+    }
+
+    return (flags & SRS_HOOK_OUT_STOPPED) != 0 ? value.len : 0;
+}
+
+static inline int srs_config_bool(srs_interface *config, const char *key, int fallback)
+{
+    uint8_t data[2];
+
+    if (srs_config_get_(config, key, data, sizeof(data)) != 2 || data[0] != SRS_CONFIG_TAG_BOOL) {
+        return fallback;
+    }
+
+    return data[1] != 0;
+}
+
+static inline int64_t srs_config_int(srs_interface *config, const char *key, int64_t fallback)
+{
+    uint8_t data[9];
+    int64_t value;
+
+    if (srs_config_get_(config, key, data, sizeof(data)) != 9 || data[0] != SRS_CONFIG_TAG_INT) {
+        return fallback;
+    }
+
+    memcpy(&value, data + 1, sizeof(value));
+
+    return value;
+}
+
+/* Stores a terminated string. `cap` must be at least 1; what does not fit is cut off. */
+static inline void srs_config_string(
+        srs_interface *config, const char *key, const char *fallback, char *out, size_t cap)
+{
+    /* The terminator takes the place of the tag. */
+    size_t len = srs_config_get_(config, key, (uint8_t *) out, cap);
+
+    if (len > 0 && out[0] == SRS_CONFIG_TAG_STR) {
+        len = (len < cap ? len : cap) - 1;
+        memmove(out, out + 1, len);
+    } else {
+        len = strlen(fallback);
+        len = len < cap ? len : cap - 1;
+        memcpy(out, fallback, len);
+    }
+
+    out[len] = '\0';
+}
 
 /* Replaces a device, command parser included. `raw` is copied. */
 static inline HRESULT srs_claim_device(srs_device *device, const srs_raw_device *raw)
@@ -516,6 +657,10 @@ static inline HRESULT srs_claim_device(srs_device *device, const srs_raw_device 
 #else
 #define SRS_EXPORT __declspec(dllexport)
 #endif
+
+/* Tells srs which API version the plugin was made for. */
+SRS_EXPORT extern const uint32_t srs_plugin_abi;
+__declspec(selectany) const uint32_t srs_plugin_abi = SRS_ABI_VERSION;
 
 /* Export `srs_plugin_register(srs_registrar *reg)` from your DLL using `SRS_EXPORT`. */
 typedef HRESULT (*srs_register_fn)(srs_registrar *reg);

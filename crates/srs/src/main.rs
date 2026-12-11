@@ -441,14 +441,10 @@ fn warn_unused(doc: &TomlDoc, idle: &[String], host_only: bool) {
         {
             continue;
         }
-        let mut parts = key.split('.');
-        let unread = match (parts.next(), parts.next(), parts.next()) {
-            (Some("plugin"), Some(name), _) => {
-                idle.iter().any(|i| i == name)
-                    || !doc.get_bool(&format!("plugin.emulate.{name}.enable"), true)
-            }
-            _ => false,
-        };
+        // Plugin names may contain dots, e.g. `emulate.nfc`.
+        let unread = key.strip_prefix("plugin.").is_some_and(|key| {
+            idle.iter().any(|i| key.strip_prefix(i.as_str()).is_some_and(|k| k.starts_with('.')))
+        });
         if !unread {
             dprintf!("Config: WARNING: nothing uses '{key}'\n");
         }
@@ -569,7 +565,7 @@ fn main() {
         }
     });
 
-    let server = bus::ipc::Server::start(bus, Some(on_used_keys)).unwrap_or_else(|e| {
+    let server = bus::ipc::Server::start(bus, doc.to_bytes(), Some(on_used_keys)).unwrap_or_else(|e| {
         eprintln!("srs: cannot start IPC server: {e}");
         std::process::exit(1);
     });

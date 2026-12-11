@@ -67,5 +67,4 @@ srs-plugin = { path = "crates/srs-plugin" }
 opt-level = "s"
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = "symbols"

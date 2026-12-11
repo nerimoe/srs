@@ -1,6 +1,6 @@
 # srs 架构说明
 
-本文档描述 `segatools-rs` (`srs`) 当前的运行时架构、总线原语、插件生命周期（ABI v4）与配置模型。关于设计动机与历次重构脉络，见 [docs/HISTORY.md](./HISTORY.md)；插件开发接口见 [docs/plugins.md](./plugins.md)。
+本文档描述 `segatools-rs` (`srs`) 当前的运行时架构、总线原语、插件生命周期（ABI v5）与配置模型。关于设计动机与历次重构脉络，见 [docs/HISTORY.md](./HISTORY.md)；插件开发接口见 [docs/plugins.md](./plugins.md)。
 
 ## 1. 进程模型与分层边界
 
@@ -30,7 +30,7 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
   └─► Event : 三段式只读业务广播
 ```
 
-内置模块与第三方插件在总线上完全平权：全部通过统一 ABI（`Host::register_transport`、`Devices::get`、`CommandChannel`、`State`、`Hook`、`Event`）协作，不存在内置 `&'static Bus` 后门。
+内置模块与第三方插件在总线上完全平权：全部通过统一 ABI（`Host::register_transport`、`Devices::get`、`CommandChannel`、`State`、`Hook`、`Event`）协作，并受同样的启动检查约束。唯一的例外是内置 `config`：它额外把解析结果交给加载器，用于统计未使用的配置项。
 
 ## 2. 总线核心原语
 
@@ -49,14 +49,14 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 
 ## 3. 设备层与服务层的协同
 
-- **覆写单条命令回复**：挂载 `Device` 的 `on_reply`（或在 `on_command` 中先 `Flow::Continue` 再改 `cmd.out`）。内置逻辑完整执行，上层 `State` 抽象与 `Event` 广播保持正常。
+- **覆写单条命令回复**：在服务的 `CommandChannel` 上挂载 `on_reply`。注意 `on_command` 中返回 `Flow::Continue` 会丢弃已写入的回复，不能用来改写。内置逻辑完整执行，上层 `State` 抽象与 `Event` 广播保持正常。
 - **完整接管裸设备（硬件透传）**：通过 `claim` 接管 `RawDevice` 原始字节流，或在 `on_command` 中全命令截断处理（返回 `Flow::Stop`）。
 - **实机与简单抽象共存**：
   - `io4`：每帧先聚合所有 `State`（按钮 OR、摇杆覆盖、投币累加）生成栈上 64 字节 `Io4Frame`，再经 0-alloc 栈缓冲快路径执行 `Hook("poll")`。实体 IO4 钩子既可 OR 硬件按键返回 `Continue` 与键盘/手柄共存，也可覆写整帧返回 `Stop`。
   - `nfc`：`Hook("detect")` 与 `Hook("transact")` 链尾挂载内置 `SoftCardProvider`（读取 `State("card")` 并执行 `Hook("emulate")`）。实机插件有实体卡时返回 `Stop` 接管会话，无卡时返回 `Continue` 回落到软卡模拟；业务事件统一由 `nfc` 服务广播。
   - `net`：声明式规则写入 `State("dns_rules")`，动态拦截挂 `Hook("dns_resolve")`（改写后 `Continue` 或直接返回结果 `Stop`）。
 
-## 4. 插件生命周期、依赖解析与覆盖裁决（ABI v4）
+## 4. 插件生命周期、依赖解析与覆盖裁决（ABI v5）
 
 ### 两阶段模型：`register` 发令牌 + `on_init` 仅认令牌
 
@@ -66,8 +66,12 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
    - 加载器基于 `provides -> uses / optional` 构建 DAG 并拓扑排序，保证服务提供方的 `on_init` 严格先于消费方执行；若某插件 `uses` 的服务无任何提供方，加载期直接拒绝启动。
 2. **初始化期（`on_init`）**
    - `Host` 在 `on_init` 中**禁止按字符串注册或查找服务**，只能持登记期颁发的令牌调用 `open_service` / `resolve_service`，从编译期和 ABI 层杜绝未声明的隐式依赖。
-   - 外部插件若声明了 `provides` 但在 `on_init` 中未实际 `open`，加载器判定初始化失败并回滚，以允许内置版回退。
+   - 插件（内置与外部一致）若声明了 `provides` 但在 `on_init` 中未实际 `open`，加载器判定初始化失败并回滚，以允许内置版回退。
    - **只有服务提供方可以创建 `state` / `hook` / `event` 槽位**；消费方查找不存在的槽位立即返回错误，不会隐式创建幽灵槽位。
+
+### ABI 版本与故障隔离
+- 插件通过导出的 `srs_plugin_abi` 声明自己的 ABI 版本（Rust SDK 与 C 头文件自动导出），加载器在调用任何插件函数之前校验，**只接受与自身完全一致的版本**；不一致时在日志中说明插件过旧还是 `srs` 过旧。任何 `#[repr(C)]` 布局或回调签名变化都必须提升版本，由 `abi.rs` 中的测试守护（同时校验与 C 头文件的字段顺序一致）。
+- SDK 在每个回调边界捕获 panic：`on_init` 中的 panic 等同于初始化失败并回滚；其余回调记录一次日志后按 `Flow::Continue` 处理，裸设备回调则返回错误。C 插件的崩溃无法隔离。
 
 ### 服务覆盖与槽位缺失裁决
 - 当外部插件 `custom_nfc` 与内置 `nfc` 同时声明 `provides = ["nfc"]` 时，`custom_nfc` 整块覆盖内置 `nfc`（内置版不启动）；仅当 `custom_nfc` 初始化失败并回滚时，内置版作为 fallback 启动。
@@ -80,7 +84,7 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 | 插件 / 服务 | 依赖 | 职责 |
 | :--- | :--- | :--- |
 | **`auto`** | `provides = ["auto"]` | 检测游戏目录并生成/无损补全 `srs.toml`；通过 `Hook("record_default")` / `Hook("flush_defaults")` 收集所有插件在 `Service("config")` 中未命中的非隐藏默认值并写回配置 |
-| **`config`** | `provides = ["config"]`, `optional = ["auto"]` | 读取 `srs.toml` 并通过 `Service("config")` 的 `Hook("get")` 提供键值查询；外部插件可挂 `Hook("get")` 覆盖单项或整体替换配置源 |
+| **`config`** | `provides = ["config"]`, `optional = ["auto"]` | 读取 `srs.toml` 并通过 `Service("config")` 的 `Hook("get")` / `Hook("keys")` 提供键值查询与枚举；外部插件可挂钩覆盖单项或整体替换配置源 |
 | **`devices`** | `provides = ["devices"]`, `uses = ["config"]` | 按 `[plugin.devices.*]` 声明机台设备与 OS 通道映射（`serial` / `hid` / `ioctl` / `net`）；通过 `Host::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`launch`** | `provides = ["launch"]`, `uses = ["config"]` | 只读生命周期事件服务，广播 `launch.config.resolved`、`launch.process.started`、`launch.process.exited` |
 | **`emulate.*`（7 个）** | `provides = ["<dev>"]`, `uses = ["config", "devices"]` | 独立的 `io4`、`nfc`、`net`、`led15070`、`vfd`、`nusec`、`hwmon` 模拟插件，各自 `claim` 裸传输、在自身服务导出 `"commands"` `CommandChannel`、管理 `[plugin.emulate.<dev>.*]` 配置并提供业务抽象 |
@@ -89,6 +93,8 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 
 ### 配置命名空间与默认捕获
 - 顶层保留平台与启动段，所有内置与外部插件统一使用 `[plugin.<name>]`（如 `[plugin.auto]`、`[plugin.devices.*]`、`[plugin.emulate.*]`、`[plugin.game.*]`），支持点号命名空间 `enable` 级联覆盖。
+- `Service("config")` 是唯一的配置来源：插件全部启动后，`srs.exe` 对其做一次快照，并在 IPC 握手时下发给各游戏进程内的 `srs_hook.dll`，后者不再自行读取 `srs.toml`。
+- 配置值类型不符时使用默认值，并在日志中指出该键。
 - 插件通过 `Service("config")` 读取配置时，未命中的默认值会自动上报给 `auto` 并在启动收尾阶段无损补写进 `srs.toml`；不希望写入文件的内部/兼容键由插件调用 `Config::hidden()` 跳过捕获。
 
 ## 6. 全项目事件命名规范与性能红线
@@ -119,4 +125,4 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 **性能红线**：
 1. 禁止对高频无变化轮询帧（如 1000Hz 空 `io4` poll）无条件广播，仅广播状态边沿变化。
 2. 所有广播点在构造载荷前先检查 `has_subscribers()`（无锁原子计数），0 订阅者时零分配跳过。
-3. C ABI (`include/srs_plugin.h`) 与 Rust SDK (`crates/srs-plugin`) 暴露完全对等的原语与载荷布局。
+3. C ABI (`include/srs_plugin.h`) 与 Rust SDK (`crates/srs-plugin`) 暴露对等的原语与载荷布局，载荷格式见 [docs/plugins.md](./plugins.md#payloads)。

@@ -42,10 +42,13 @@ pub mod abi;
 pub mod builtin;
 pub mod games;
 
+use std::any::Any;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt::Display;
 use std::marker::PhantomData;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use abi::{Api, CCommand, CFile, CRawDevice, CRegistrar, HResult, Handle};
@@ -81,6 +84,11 @@ impl H {
         unsafe { &*(*self.0).api }
     }
 
+    fn log(&self, message: impl Display) {
+        let message = c_str(&message.to_string());
+        unsafe { (self.api().log)(self.0, message.as_ptr()) }
+    }
+
     fn check(handle: *mut Handle, what: impl Display) -> Result<Self> {
         match handle.is_null() {
             true => err(format!("{what} is not available")),
@@ -96,13 +104,64 @@ unsafe fn slice<'a>(data: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
+/// Something srs calls, and the handle it was registered with.
+struct Callback<F> {
+    f: F,
+    owner: H,
+    panicked: AtomicBool,
+}
+
 /// Registered callbacks live as long as the process.
-fn leak<F>(f: F) -> *mut c_void {
-    Box::into_raw(Box::new(f)).cast()
+fn leak<F>(owner: H, f: F) -> *mut c_void {
+    Box::into_raw(Box::new(Callback { f, owner, panicked: AtomicBool::new(false) })).cast()
+}
+
+/// Runs a callback made by [`leak`]. A panic must not get into srs, as it would end srs and the
+/// game. It is logged (once per callback) and `fallback` returned instead.
+unsafe fn guard<F, R>(ctx: *mut c_void, fallback: R, run: impl FnOnce(&F) -> R) -> R {
+    let callback = &*(ctx as *const Callback<F>);
+    match catch_unwind(AssertUnwindSafe(|| run(&callback.f))) {
+        Ok(result) => result,
+        Err(panic) => {
+            if !callback.panicked.swap(true, Ordering::Relaxed) {
+                callback.owner.log(format!("a callback panicked: {}", panic_message(&*panic)));
+            }
+            fallback
+        }
+    }
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    let text = panic.downcast_ref::<String>().map(String::as_str);
+    text.or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or("unknown reason")
+}
+
+/// For callbacks that only run during a call into srs: carries a panic across it.
+struct Visitor<F> {
+    f: F,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+impl<F> Visitor<F> {
+    fn new(f: F) -> Self {
+        Self { f, panic: None }
+    }
+
+    fn visit(&mut self, run: impl FnOnce(&mut F)) {
+        if self.panic.is_none() {
+            self.panic = catch_unwind(AssertUnwindSafe(|| run(&mut self.f))).err();
+        }
+    }
+
+    fn finish(self) {
+        if let Some(panic) = self.panic {
+            resume_unwind(panic);
+        }
+    }
 }
 
 unsafe extern "C" fn call_data<F: Fn(&[u8])>(ctx: *mut c_void, data: *const u8, len: usize) {
-    (*(ctx as *const F))(slice(data, len))
+    guard(ctx, (), |f: &F| f(slice(data, len)))
 }
 
 unsafe extern "C" fn call_sourced_data<F: Fn(u32, &[u8])>(
@@ -111,7 +170,7 @@ unsafe extern "C" fn call_sourced_data<F: Fn(u32, &[u8])>(
     data: *const u8,
     len: usize,
 ) {
-    (*(ctx as *const F))(sender, slice(data, len))
+    guard(ctx, (), |f: &F| f(sender, slice(data, len)))
 }
 
 unsafe extern "C" fn write_to_vec(ctx: *mut c_void, data: *const u8, len: usize) {
@@ -126,14 +185,13 @@ pub struct Host(H);
 
 impl Host {
     /// # Safety
-    /// `host` must be what `srs_plugin_init` was called with.
+    /// `host` must be what the `init` callback was called with.
     pub unsafe fn from_raw(host: *mut Handle) -> Self {
         Self(H(host))
     }
 
     pub fn log(&self, message: impl Display) {
-        let message = c_str(&message.to_string());
-        unsafe { (self.0.api().log)(self.0 .0, message.as_ptr()) }
+        self.0.log(message)
     }
 
     /// Version of srs, to work around its bugs. To find out whether a feature exists, just try
@@ -234,12 +292,12 @@ impl Host {
             reg: *mut CRegistrar,
         ) -> HResult {
             let mut registrar = Registrar(&mut *reg);
-            match (*(ctx as *const F))(&File(&*file), &mut registrar) {
+            match guard(ctx, false, |f: &F| f(&File(&*file), &mut registrar)) {
                 true => abi::S_OK,
                 false => abi::S_FALSE,
             }
         }
-        match unsafe { (self.0.api().add_loader)(self.0 .0, Some(call::<F>), leak(f)) } {
+        match unsafe { (self.0.api().add_loader)(self.0 .0, Some(call::<F>), leak(self.0, f)) } {
             hr if hr < 0 => err("cannot add a loader"),
             _ => Ok(()),
         }
@@ -397,7 +455,7 @@ impl Registrar<'_> {
             }
         }
         let boxed: Init = Box::new(init);
-        unsafe { (self.0.set_init)(self.0.ctx, Some(start), leak(Mutex::new(Some(boxed)))) };
+        unsafe { (self.0.set_init)(self.0.ctx, Some(start), Box::into_raw(Box::new(Mutex::new(Some(boxed)))).cast()) };
     }
 }
 
@@ -422,16 +480,19 @@ impl File<'_> {
     }
 }
 
-/// Wire tags for `Service("config")`'s `get` hook.
+/// Wire tags for `Service("config")`'s `get` hook: one byte (0/1), 8 bytes LE, UTF-8, and for
+/// lists each item as `u32` LE length and tagged value.
 pub const CONFIG_TAG_BOOL: u8 = 1;
 pub const CONFIG_TAG_INT: u8 = 2;
 pub const CONFIG_TAG_STR: u8 = 3;
+pub const CONFIG_TAG_LIST: u8 = 4;
 
 /// Typed wrapper for `Service("config")`.
 ///
 /// Declare via `let cfg = reg.uses_as::<Config>();` in `register` and resolve via `cfg.get(&host)?`.
 #[derive(Clone)]
 pub struct Config {
+    interface: Interface,
     get: Hook,
     default: Option<Hook>,
     prefix: String,
@@ -443,8 +504,10 @@ impl Import for Config {
 
     fn new(interface: Interface) -> Result<Self> {
         Ok(Self {
+            interface,
             get: interface.hook("get")?,
-            default: interface.hook("default").ok(),
+            // Other providers may not care about defaults.
+            default: if interface.has("default") { interface.hook("default").ok() } else { None },
             prefix: String::new(),
             hidden: false,
         })
@@ -455,6 +518,7 @@ impl Config {
     /// Scopes reads to `[plugin.<name>]`, e.g. `cfg.plugin(host.name())`.
     pub fn plugin(&self, name: &str) -> Self {
         Self {
+            interface: self.interface,
             get: self.get,
             default: self.default,
             prefix: format!("plugin.{name}."),
@@ -465,6 +529,7 @@ impl Config {
     /// Scopes reads to a nested table, e.g. `cfg.plugin(host.name()).section("keyboard")`.
     pub fn section(&self, name: &str) -> Self {
         Self {
+            interface: self.interface,
             get: self.get,
             default: self.default,
             prefix: format!("{}{name}.", self.prefix),
@@ -476,6 +541,7 @@ impl Config {
     /// but missing keys are not reported to `auto` for automatic generation.
     pub fn hidden(&self) -> Self {
         Self {
+            interface: self.interface,
             get: self.get,
             default: self.default,
             prefix: self.prefix.clone(),
@@ -511,40 +577,106 @@ impl Config {
         let _ = hook.run(&payload);
     }
 
-    pub fn bool(&self, key: &str, default: bool) -> bool {
-        match self.query(key).as_deref() {
-            Some([CONFIG_TAG_BOOL, b, ..]) => *b != 0,
-            Some(_) => default,
+    /// The settings in this section that are set, e.g. `port` or `keyboard.enable`.
+    pub fn keys(&self) -> Vec<String> {
+        let Ok(hook) = self.interface.hook("keys") else {
+            return Vec::new();
+        };
+        let (_, data) = hook.run(format!("{}\n", self.prefix).as_bytes());
+        let text = String::from_utf8_lossy(&data);
+        let keys = text.lines().skip(1).filter_map(|key| key.strip_prefix(&self.prefix));
+        let mut keys: Vec<String> = keys.filter(|k| !k.is_empty()).map(String::from).collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// A setting of the wrong type is as good as none, but the user should know.
+    fn read<T>(&self, key: &str, wanted: &str, parse: fn(&[u8]) -> Option<T>) -> Read<T> {
+        let Some(data) = self.query(key) else {
+            return Read::Missing;
+        };
+        match parse(&data) {
+            Some(value) => Read::Value(value),
             None => {
-                self.report_default(key, CONFIG_TAG_BOOL, &[default as u8]);
+                self.get.0.log(format!("{}{key} in the config should be {wanted}", self.prefix));
+                Read::Invalid
+            }
+        }
+    }
+
+    fn read_bool(&self, key: &str) -> Read<bool> {
+        self.read(key, "true or false", |data| match *data {
+            [CONFIG_TAG_BOOL, b] => Some(b != 0),
+            _ => None,
+        })
+    }
+
+    fn read_int(&self, key: &str) -> Read<i64> {
+        self.read(key, "a number", |data| match data {
+            [CONFIG_TAG_INT, rest @ ..] => rest.try_into().ok().map(i64::from_le_bytes),
+            _ => None,
+        })
+    }
+
+    fn read_string(&self, key: &str) -> Read<String> {
+        self.read(key, "a text in quotes", |data| match data {
+            [CONFIG_TAG_STR, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
+            _ => None,
+        })
+    }
+
+    fn or_default<T>(&self, key: &str, read: Read<T>, default: T, tag: u8, bytes: &[u8]) -> T {
+        match read {
+            Read::Value(value) => value,
+            Read::Invalid => default,
+            Read::Missing => {
+                self.report_default(key, tag, bytes);
                 default
             }
         }
+    }
+
+    pub fn bool(&self, key: &str, default: bool) -> bool {
+        self.or_default(key, self.read_bool(key), default, CONFIG_TAG_BOOL, &[default as u8])
     }
 
     pub fn int(&self, key: &str, default: i64) -> i64 {
-        match self.query(key).as_deref() {
-            Some([CONFIG_TAG_INT, rest @ ..]) if rest.len() == 8 => {
-                i64::from_le_bytes(rest.try_into().unwrap())
-            }
-            Some(_) => default,
-            None => {
-                self.report_default(key, CONFIG_TAG_INT, &default.to_le_bytes());
-                default
-            }
-        }
+        self.or_default(key, self.read_int(key), default, CONFIG_TAG_INT, &default.to_le_bytes())
     }
 
     pub fn string(&self, key: &str, default: &str) -> String {
-        match self.query(key).as_deref() {
-            Some([CONFIG_TAG_STR, rest @ ..]) => {
-                std::str::from_utf8(rest).unwrap_or(default).to_string()
-            }
-            Some(_) => default.to_string(),
-            None => {
-                self.report_default(key, CONFIG_TAG_STR, default.as_bytes());
-                default.to_string()
-            }
+        let read = self.read_string(key);
+        self.or_default(key, read, default.to_string(), CONFIG_TAG_STR, default.as_bytes())
+    }
+
+    /// `None` if it is not set.
+    pub fn opt_bool(&self, key: &str) -> Option<bool> {
+        self.read_bool(key).value()
+    }
+
+    /// `None` if it is not set.
+    pub fn opt_int(&self, key: &str) -> Option<i64> {
+        self.read_int(key).value()
+    }
+
+    /// `None` if it is not set.
+    pub fn opt_string(&self, key: &str) -> Option<String> {
+        self.read_string(key).value()
+    }
+}
+
+enum Read<T> {
+    Value(T),
+    Invalid,
+    Missing,
+}
+
+impl<T> Read<T> {
+    fn value(self) -> Option<T> {
+        match self {
+            Self::Value(value) => Some(value),
+            _ => None,
         }
     }
 }
@@ -560,6 +692,12 @@ pub trait Import: Sized {
 pub struct Interface(H);
 
 impl Interface {
+    /// Whether the service has a state, input, event, hook or command channel of that name.
+    pub fn has(&self, name: &str) -> bool {
+        let c_name = c_str(name);
+        unsafe { (self.0.api().has_member)(self.0 .0, c_name.as_ptr()) != 0 }
+    }
+
     pub fn state(&self, name: &str) -> Result<State> {
         let c_name = c_str(&name);
         let handle = unsafe { (self.0.api().get_state)(self.0 .0, c_name.as_ptr()) };
@@ -609,7 +747,7 @@ impl Interface {
     pub fn subscribe<F: Fn(&[u8]) + Send + Sync + 'static>(&self, event: &str, f: F) -> Result<()> {
         let name = c_str(event);
         let subscribe = self.0.api().subscribe;
-        match unsafe { subscribe(self.0 .0, name.as_ptr(), Some(call_data::<F>), leak(f)) } {
+        match unsafe { subscribe(self.0 .0, name.as_ptr(), Some(call_data::<F>), leak(self.0, f)) } {
             hr if hr < 0 => err(format!("event '{event}' does not exist")),
             _ => Ok(()),
         }
@@ -658,7 +796,7 @@ impl Export {
             out_cap: usize,
             out_len: *mut usize,
         ) -> i32 {
-            match (*(ctx as *const F))(slice(data, len)) {
+            match guard(ctx, None, |f: &F| f(slice(data, len))) {
                 Some(mapped) => {
                     let n = mapped.len().min(out_cap);
                     std::ptr::copy_nonoverlapping(mapped.as_ptr(), out, n);
@@ -675,7 +813,7 @@ impl Export {
                 c_name.as_ptr(),
                 target.0 .0,
                 Some(call::<F>),
-                leak(f),
+                leak(self.0, f),
             )
         };
         H::check(handle, format!("state '{name}'")).map(State)
@@ -685,7 +823,7 @@ impl Export {
     pub fn input<F: Fn(&[u8]) + Send + Sync + 'static>(&self, name: &str, f: F) -> Result<()> {
         let c_name = c_str(&name);
         let on_input = self.0.api().on_input;
-        match unsafe { on_input(self.0 .0, c_name.as_ptr(), Some(call_data::<F>), leak(f)) } {
+        match unsafe { on_input(self.0 .0, c_name.as_ptr(), Some(call_data::<F>), leak(self.0, f)) } {
             hr if hr < 0 => err(format!("input '{name}' is already taken")),
             _ => Ok(()),
         }
@@ -729,20 +867,22 @@ impl State {
     }
 
     /// What all plugins have set, the one loaded last first.
-    pub fn for_each(&self, mut f: impl FnMut(&[u8])) {
+    pub fn for_each(&self, f: impl FnMut(&[u8])) {
         unsafe extern "C" fn call<F: FnMut(&[u8])>(ctx: *mut c_void, data: *const u8, len: usize) {
-            (*(ctx as *mut F))(slice(data, len))
+            (*(ctx as *mut Visitor<F>)).visit(|f| f(slice(data, len)))
         }
-        fn thunk<F: FnMut(&[u8])>(_: &F) -> abi::DataFn {
+        fn thunk<F: FnMut(&[u8])>(_: &Visitor<F>) -> abi::DataFn {
             call::<F>
         }
-        let cb = thunk(&f);
-        let ctx = &mut f as *mut _ as *mut c_void;
+        let mut visitor = Visitor::new(f);
+        let cb = thunk(&visitor);
+        let ctx = &mut visitor as *mut _ as *mut c_void;
         unsafe { (self.0.api().state_for_each)(self.0 .0, Some(cb), ctx) }
+        visitor.finish();
     }
 
     /// What all plugins have set, with `(plugin_id, rev, data)`, the one loaded last first.
-    pub fn for_each_source(&self, mut f: impl FnMut(u32, u64, &[u8])) {
+    pub fn for_each_source(&self, f: impl FnMut(u32, u64, &[u8])) {
         unsafe extern "C" fn call<F: FnMut(u32, u64, &[u8])>(
             ctx: *mut c_void,
             source: u32,
@@ -750,14 +890,16 @@ impl State {
             data: *const u8,
             len: usize,
         ) {
-            (*(ctx as *mut F))(source, rev, slice(data, len))
+            (*(ctx as *mut Visitor<F>)).visit(|f| f(source, rev, slice(data, len)))
         }
-        fn thunk<F: FnMut(u32, u64, &[u8])>(_: &F) -> abi::SourceDataFn {
+        fn thunk<F: FnMut(u32, u64, &[u8])>(_: &Visitor<F>) -> abi::SourceDataFn {
             call::<F>
         }
-        let cb = thunk(&f);
-        let ctx = &mut f as *mut _ as *mut c_void;
+        let mut visitor = Visitor::new(f);
+        let cb = thunk(&visitor);
+        let ctx = &mut visitor as *mut _ as *mut c_void;
         unsafe { (self.0.api().state_for_each_source)(self.0 .0, Some(cb), ctx) }
+        visitor.finish();
     }
 }
 
@@ -780,7 +922,7 @@ impl Event {
 
     pub fn subscribe_sourced<F: Fn(u32, &[u8]) + Send + Sync + 'static>(&self, f: F) -> Result<()> {
         let cb = self.0.api().event_subscribe_sourced;
-        match unsafe { cb(self.0 .0, Some(call_sourced_data::<F>), leak(f)) } {
+        match unsafe { cb(self.0 .0, Some(call_sourced_data::<F>), leak(self.0, f)) } {
             hr if hr < 0 => err("failed to subscribe to event"),
             _ => Ok(()),
         }
@@ -841,7 +983,8 @@ unsafe extern "C" fn write_to_fixed(ctx: *mut c_void, data: *const u8, len: usiz
 pub struct Hook(H);
 
 impl Hook {
-    /// Attaches a handler to this hook chain (ordered by `srs.toml` priority & load order).
+    /// Attaches a handler to this hook chain (external plugins before built-in ones, among
+    /// them by file name with the last one first).
     pub fn attach<F>(&self, f: F) -> Result<()>
     where
         F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
@@ -858,10 +1001,10 @@ impl Hook {
                 write_out,
                 write_ctx,
             };
-            (*(ctx as *const F))(&mut hctx) as i32
+            guard(ctx, Flow::Continue, |f: &F| f(&mut hctx)) as i32
         }
         let attach = self.0.api().hook_attach;
-        match unsafe { attach(self.0 .0, Some(call::<F>), leak(f)) } {
+        match unsafe { attach(self.0 .0, Some(call::<F>), leak(self.0, f)) } {
             hr if hr < 0 => err("failed to attach hook handler"),
             _ => Ok(()),
         }
@@ -1024,40 +1167,28 @@ pub trait RawDevice: Send + Sync + 'static {
     }
 }
 
-#[derive(Clone, Copy)]
 /// Handle to the `devices` service (cabinet device registry & alias resolver).
 ///
 /// Plugins that need raw OS devices (for `claim` or direct-command IOCTLs) declare
 /// `reg.uses_as::<Devices>()` and look up devices through [`Devices::get`].
+#[derive(Clone, Copy)]
 pub struct Devices {
     iface: Interface,
-    resolve: Option<Hook>,
 }
 
 impl Import for Devices {
     const INTERFACE: &'static str = "devices";
 
     fn new(iface: Interface) -> Result<Self> {
-        let resolve = iface.hook("resolve").ok();
-        Ok(Self { iface, resolve })
+        Ok(Self { iface })
     }
 }
 
 impl Devices {
     /// Looks up a cabinet device (e.g. `"nfc"`, `"io4"`, `"nusec"`, or an unused `"com7"`).
-    /// Runs `devices`'s `Hook("resolve")` first so plugins can alias names or create ports on demand.
+    /// This runs `devices`'s `Hook("resolve")` first, so plugins can alias names or create ports on demand.
     pub fn get(&self, name: &str) -> Result<Device> {
-        let resolved = match &self.resolve {
-            Some(hook) => {
-                let (_outcome, out) = hook.run(name.as_bytes());
-                match std::str::from_utf8(&out) {
-                    Ok(s) if !s.is_empty() => s.to_string(),
-                    _ => name.to_string(),
-                }
-            }
-            None => name.to_string(),
-        };
-        let c_name = c_str(&resolved);
+        let c_name = c_str(name);
         let handle = unsafe { (self.iface.0.api().get_device)(self.iface.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("device '{name}'")).map(Device)
     }
@@ -1126,24 +1257,27 @@ impl CommandChannel {
                 data: slice(raw.data, raw.len),
                 raw,
             };
-            match (*(ctx as *const F))(&mut request) {
-                Flow::Continue => abi::HOOK_CONTINUE,
-                Flow::Stop => abi::HOOK_STOP,
-            }
+            guard(ctx, Flow::Continue, |f: &F| f(&mut request)) as i32
         }
         let channel_hook = self.0.api().channel_hook;
-        match unsafe { channel_hook(self.0 .0, which, Some(call::<F>), leak(f)) } {
+        match unsafe { channel_hook(self.0 .0, which, Some(call::<F>), leak(self.0, f)) } {
             hr if hr < 0 => err("failed to attach command channel hook"),
             _ => Ok(()),
         }
     }
 
+    /// Answers commands instead of the plugins that come later. `Flow::Continue` means the command
+    /// is not yours: anything written to the reply so far is thrown away. To change the reply of
+    /// somebody else, use [`Self::on_reply`].
     pub fn on_command<F>(&self, f: F) -> Result<()>
     where
         F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
     {
         self.attach_hook(abi::DEV_HOOK_COMMAND, f)
     }
+
+    /// Changes replies once they are complete. `Flow::Continue` keeps the changes and lets the
+    /// next plugin see them, `Flow::Stop` keeps them and skips the rest.
 
     pub fn on_reply<F>(&self, f: F) -> Result<()>
     where
@@ -1152,6 +1286,7 @@ impl CommandChannel {
         self.attach_hook(abi::DEV_HOOK_REPLY, f)
     }
 
+    /// Every command along with its reply. [`CommandRecord`] reads the payload.
     pub fn command_event(&self) -> Result<Event> {
         let handle = unsafe { (self.0.api().channel_event)(self.0 .0) };
         H::check(handle, "command channel event").map(Event)
@@ -1186,6 +1321,34 @@ impl CommandChannel {
             reply: raw.reply != 0,
             out_len: raw.out_len.min(out.len()),
         }
+    }
+}
+
+/// Payload of [`CommandChannel::command_event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandRecord<'a> {
+    pub opcode: u32,
+    pub unit: u32,
+    pub status: u32,
+    /// Whether anything answered the command.
+    pub handled: bool,
+    pub request: &'a [u8],
+    pub reply: &'a [u8],
+}
+
+impl<'a> CommandRecord<'a> {
+    pub fn from_bytes(data: &'a [u8]) -> Option<Self> {
+        let word = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+        let request_len = u16::from_le_bytes(data.get(13..15)?.try_into().ok()?) as usize;
+        let (request, reply) = data[15..].split_at_checked(request_len)?;
+        Some(Self {
+            opcode: word(0)?,
+            unit: word(4)?,
+            status: word(8)?,
+            handled: data[12] != 0,
+            request,
+            reply,
+        })
     }
 }
 
@@ -1237,17 +1400,17 @@ impl Device {
     /// Takes over the whole device. Of several plugins, the one loaded last gets it.
     pub fn claim<R: RawDevice>(&self, raw: R) -> Result<()> {
         unsafe extern "C" fn open<R: RawDevice>(ctx: *mut c_void) -> HResult {
-            (*(ctx as *const R)).on_open()
+            guard(ctx, abi::E_FAIL, |raw: &R| raw.on_open())
         }
         unsafe extern "C" fn close<R: RawDevice>(ctx: *mut c_void) {
-            (*(ctx as *const R)).on_close()
+            guard(ctx, (), |raw: &R| raw.on_close())
         }
         unsafe extern "C" fn write<R: RawDevice>(
             ctx: *mut c_void,
             data: *const u8,
             len: usize,
         ) -> HResult {
-            (*(ctx as *const R)).on_write(slice(data, len))
+            guard(ctx, abi::E_FAIL, |raw: &R| raw.on_write(slice(data, len)))
         }
         unsafe fn finish(
             result: std::result::Result<usize, HResult>,
@@ -1274,7 +1437,7 @@ impl Device {
             cap: usize,
             out_len: *mut usize,
         ) -> HResult {
-            finish((*(ctx as *const R)).on_read(out_slice(out, cap)), out_len)
+            finish(guard(ctx, Err(abi::E_FAIL), |raw: &R| raw.on_read(out_slice(out, cap))), out_len)
         }
         unsafe extern "C" fn ioctl<R: RawDevice>(
             ctx: *mut c_void,
@@ -1285,15 +1448,16 @@ impl Device {
             cap: usize,
             out_len: *mut usize,
         ) -> HResult {
-            let raw = &*(ctx as *const R);
-            match raw.on_ioctl(code, slice(data, len), out_slice(out, cap)) {
+            match guard(ctx, Some(Err(abi::E_FAIL)), |raw: &R| {
+                raw.on_ioctl(code, slice(data, len), out_slice(out, cap))
+            }) {
                 Some(result) => finish(result, out_len),
                 None => abi::S_FALSE,
             }
         }
         let raw = CRawDevice {
             struct_size: std::mem::size_of::<CRawDevice>() as u32,
-            ctx: leak(raw),
+            ctx: leak(self.0, raw),
             on_open: Some(open::<R>),
             on_close: Some(close::<R>),
             on_write: Some(write::<R>),
@@ -1310,10 +1474,12 @@ impl Device {
 /// Runs a plugin's `init` and logs why it failed.
 ///
 /// # Safety
-/// `host` must be what `srs_plugin_init` was called with.
+/// `host` must be what the `init` callback was called with.
 pub unsafe fn run_init(host: *mut Handle, init: impl FnOnce(Host) -> Result<()>) -> HResult {
     let host = Host::from_raw(host);
-    match init(host) {
+    let result = catch_unwind(AssertUnwindSafe(|| init(host)))
+        .unwrap_or_else(|panic| err(format!("it panicked: {}", panic_message(&*panic))));
+    match result {
         Ok(()) => abi::S_OK,
         Err(Error(why)) => {
             host.log(format!("cannot start: {why}"));
@@ -1334,18 +1500,20 @@ pub unsafe fn run_register(
     if reg.is_null() {
         return abi::E_FAIL;
     }
-    if (*reg).abi_version < abi::ABI_VERSION {
+    if (*reg).abi_version != abi::ABI_VERSION {
         return abi::E_NOTIMPL;
     }
     let mut registrar = Registrar(&mut *reg);
     if !default_version.is_empty() {
         registrar.version(default_version);
     }
-    register(&mut registrar);
-    abi::S_OK
+    match catch_unwind(AssertUnwindSafe(|| register(&mut registrar))) {
+        Ok(()) => abi::S_OK,
+        Err(_) => abi::E_FAIL,
+    }
 }
 
-/// Exports `srs_plugin_register` for a `cdylib` plugin.
+/// Exports `srs_plugin_register` and `srs_plugin_abi` for a `cdylib` plugin.
 ///
 /// ```ignore
 /// srs_plugin::export!(register);
@@ -1362,6 +1530,10 @@ pub unsafe fn run_register(
 #[macro_export]
 macro_rules! export {
     ($register:path) => {
+        #[unsafe(no_mangle)]
+        #[allow(non_upper_case_globals)]
+        pub static srs_plugin_abi: u32 = $crate::abi::ABI_VERSION;
+
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn srs_plugin_register(
             reg: *mut $crate::abi::CRegistrar,

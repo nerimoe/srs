@@ -176,7 +176,7 @@ fn collect_registration(
     let mut c_reg = make_c_registrar(&mut state);
     let hr = run(&mut c_reg);
     if hr == E_NOTIMPL {
-        return Err("it was made for a newer srs, please update srs".into());
+        return Err("it was made for another version of srs".into());
     }
     if hr != S_OK {
         return Err(format!("register returned 0x{:08x}", hr as u32));
@@ -210,9 +210,33 @@ fn collect_builtin(
     .expect("built-in plugin registration failed")
 }
 
+/// A `u32` that tells the plugin's ABI version before anything in it is called.
+const ABI_EXPORT: &str = "srs_plugin_abi";
+/// What plugins exported before there was `srs_plugin_abi`, that is up to ABI 4.
+const OLD_EXPORTS: [&str; 3] = ["srs_plugin_register", "srs_plugin_info", "srs_plugin_init"];
+
+fn wrong_abi(version: Option<u32>) -> String {
+    match version {
+        Some(v) if v > ABI_VERSION => format!(
+            "it was made for a newer srs (plugin ABI {v}, this srs has {ABI_VERSION}), please \
+             update srs"
+        ),
+        _ => format!(
+            "it was made for an older srs (plugin ABI {}, this srs has {ABI_VERSION}), please \
+             update the plugin",
+            version.map_or("4 or older".into(), |v| v.to_string())
+        ),
+    }
+}
+
 /// Loads a DLL that exports `srs_plugin_register`. `Err` says why it is not used.
 fn load_native(path: &Path) -> Result<Candidate<Entry>, String> {
     let lib = Library::load(path)?;
+    let version = unsafe { lib.symbol::<*const u32>(ABI_EXPORT) }.ok_or("it has no ABI version")?;
+    match unsafe { version.read_unaligned() } {
+        ABI_VERSION => {}
+        other => return Err(wrong_abi(Some(other))),
+    }
     let register =
         unsafe { lib.symbol::<RegisterFn>("srs_plugin_register") }.ok_or("it has no register")?;
     collect_registration(PluginOrder::external(0, 0), file_name(path), |c_reg| unsafe {
@@ -379,7 +403,7 @@ fn start(
     let declared_provides = provides.clone();
     let hr = init(make_host(&plugin, context, provides, imports));
     let mut ok = hr >= 0 && hr != S_FALSE;
-    if ok && order.external {
+    if ok {
         for svc in &declared_provides {
             if context.bus.service_provider(svc).as_deref() != Some(name) {
                 dprintf!(
@@ -439,8 +463,13 @@ impl Startup {
                 false => Dll::Exports(Vec::new()),
             };
             let result = match dll {
-                Dll::Exports(exports) if exports.iter().any(|e| e == "srs_plugin_register") => {
+                Dll::Exports(exports) if exports.iter().any(|e| e == ABI_EXPORT) => {
                     load_native(&path)
+                }
+                Dll::Exports(exports)
+                    if exports.iter().any(|e| OLD_EXPORTS.contains(&e.as_str())) =>
+                {
+                    Err(wrong_abi(None))
                 }
                 Dll::Exports(exports) => {
                     self.unknown.push((position, Unknown { path, exports }));
@@ -517,6 +546,14 @@ impl Startup {
             self.idle.push(name);
             return None;
         }
+        // The built-in `config` did this itself. With any other, everything below that reads
+        // settings on the host side (`games`, `min_srs`, `enable`) has to go through the service.
+        if order.external && self.context.bus.service_provider("config").as_deref() == Some(&name) {
+            self.context.set_doc(Arc::new(config::snapshot(self.context.bus)));
+            let doc = self.context.doc();
+            let game_id = config::query_str(self.context.bus, &doc, "platform.game_id", "SDEZ");
+            self.context.set_game_id(&game_id);
+        }
         Some(self.ask_loaders())
     }
 }
@@ -547,8 +584,8 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
         config::register(reg, &cfg_path, context);
     }));
 
-    plugins.push(collect_builtin(PluginOrder::builtin(0, 2), move |reg| {
-        devices::register(reg, context);
+    plugins.push(collect_builtin(PluginOrder::builtin(0, 2), |reg| {
+        devices::register(reg);
     }));
 
     plugins.push(collect_builtin(PluginOrder::builtin(0, 3), launch::register));
@@ -579,7 +616,20 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     }
 
     // Touch `[plugin.auto]` keys on the final doc so auto config never triggers unused warnings.
-    let doc = context.doc();
+    let loaded = context.doc();
+    let used = loaded.used_keys(); // Before the snapshot reads everything
+    let doc = Arc::new(config::snapshot(bus));
+    for key in used {
+        doc.mark_used(&key);
+    }
+    for key in doc.unused_keys() {
+        // Only the built-in `config` knows which settings plugins have read.
+        let untracked = context.bus.service_provider("config").as_deref() != Some("config")
+            && key.starts_with("plugin.");
+        if untracked || loaded.keys_with_prefix(key).first() != Some(&key) {
+            doc.mark_used(key);
+        }
+    }
     let _ = doc.get_bool("plugin.auto.enable", true);
     let _ = doc.get_bool("plugin.auto.write_file", true);
 

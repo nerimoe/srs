@@ -47,6 +47,7 @@ const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 const OP_HELLO: u8 = 1;
 const OP_USED_KEYS: u8 = 2;
 const OP_ATTACH: u8 = 3;
+const OP_CONFIG: u8 = 4;
 
 // Device operations on an attached pipe.
 const MSG_RAW_OPEN: u8 = 11;
@@ -380,7 +381,13 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn start(bus: &'static Bus, on_used_keys: Option<UsedKeysFn>) -> Result<Self, String> {
+    /// `config` is handed to the hooks as it is, see [`Client::config`].
+    pub fn start(
+        bus: &'static Bus,
+        config: Vec<u8>,
+        on_used_keys: Option<UsedKeysFn>,
+    ) -> Result<Self, String> {
+        let config: Arc<[u8]> = config.into();
         let pipe_name = random_pipe_name()?;
         let sec = UserSecurity::current_user()?;
         let name_w = to_wide(&pipe_name);
@@ -411,7 +418,8 @@ impl Server {
                     break;
                 }
                 let cb = on_used_keys.clone();
-                std::thread::spawn(move || serve_connection(pipe, bus, cb));
+                let config = config.clone();
+                std::thread::spawn(move || serve_connection(pipe, bus, &config, cb));
             }
         });
 
@@ -432,7 +440,12 @@ impl Drop for Server {
     }
 }
 
-fn serve_connection(pipe: PipeHandle, bus: &'static Bus, on_used_keys: Option<UsedKeysFn>) {
+fn serve_connection(
+    pipe: PipeHandle,
+    bus: &'static Bus,
+    config: &[u8],
+    on_used_keys: Option<UsedKeysFn>,
+) {
     let Ok(first) = read_message(pipe.0) else {
         return;
     };
@@ -449,13 +462,22 @@ fn serve_connection(pipe: PipeHandle, bus: &'static Bus, on_used_keys: Option<Us
             // Control pipe stays open so the hook can report used config keys after init.
             while let Ok(msg) = read_message(pipe.0) {
                 let data = msg.as_slice();
-                if data.first() == Some(&OP_USED_KEYS) {
-                    if let (Some(keys), Some(cb)) = (decode_used_keys(&data[1..]), &on_used_keys) {
-                        cb(keys);
+                match data.first() {
+                    Some(&OP_CONFIG) => {
+                        // Messages must not be empty, so there is a byte in front.
+                        if write_message(pipe.0, &[&[0], config].concat()).is_err() {
+                            break;
+                        }
                     }
-                    let _ = write_message(pipe.0, &[0]);
-                } else {
-                    break;
+                    Some(&OP_USED_KEYS) => {
+                        if let (Some(keys), Some(cb)) =
+                            (decode_used_keys(&data[1..]), &on_used_keys)
+                        {
+                            cb(keys);
+                        }
+                        let _ = write_message(pipe.0, &[0]);
+                    }
+                    _ => break,
                 }
             }
         }
@@ -652,6 +674,13 @@ impl Client {
 
     pub fn devices(&self) -> &[DeviceSummary] {
         &self.devices
+    }
+
+    /// The settings as `srs.exe` sees them, so a replaced `config` service counts here, too.
+    pub fn config(&self) -> Result<Vec<u8>, String> {
+        let reply = transact_message(self.control.0, &[OP_CONFIG])
+            .map_err(|e| format!("cannot get the settings: Win32 error {e}"))?;
+        Ok(reply.as_slice().get(1..).unwrap_or_default().to_vec())
     }
 
     /// Tells `srs.exe` which config keys the hook read, so unused-setting warnings cover both sides.

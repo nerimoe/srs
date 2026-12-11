@@ -1,12 +1,13 @@
 //! The C interface between host and plugins. Keep in sync with `include/srs_plugin.h`.
 //!
-//! [`Api`] only ever grows at the end, so plugins keep working with newer hosts.
+//! Plugins export their [`ABI_VERSION`] as `srs_plugin_abi`, and srs only loads those that match its
+//! own. Any change to a `#[repr(C)]` type or to a callback signature in here needs a new version.
 
 use std::ffi::{c_char, c_void};
 
 pub type HResult = i32;
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 pub const S_OK: HResult = 0;
 pub const S_FALSE: HResult = 1;
@@ -118,7 +119,8 @@ pub struct Api {
     /// Version of srs: major << 24 | minor << 16 | patch.
     pub srs_version: u32,
 
-    pub log: unsafe extern "C" fn(host: H, message: Str),
+    /// Takes any handle the plugin got, and logs under the plugin's name.
+    pub log: unsafe extern "C" fn(handle: H, message: Str),
     pub game_id: unsafe extern "C" fn(host: H) -> Str,
     pub plugin_name: unsafe extern "C" fn(host: H) -> Str,
 
@@ -137,7 +139,8 @@ pub struct Api {
     pub state_for_each: unsafe extern "C" fn(state: H, cb: Option<DataFn>, ctx: *mut c_void),
     pub publish: unsafe extern "C" fn(event: H, data: *const u8, len: usize),
 
-    pub get_device: unsafe extern "C" fn(host: H, name: Str) -> H,
+    /// `devices` is the interface of the `devices` service. Runs its `resolve` hook first.
+    pub get_device: unsafe extern "C" fn(devices: H, name: Str) -> H,
     pub claim_device: unsafe extern "C" fn(device: H, raw: *const CRawDevice) -> HResult,
 
     pub add_loader:
@@ -155,7 +158,7 @@ pub struct Api {
         ctx: *mut c_void,
     ) -> H,
 
-    // ---- ABI v4: Token-based Global Services, Single-Chain Hooks, Device Replies, Open Events ----
+    // ---- Token-based Global Services, Single-Chain Hooks, Device Replies, Open Events ----
     /// Opens a service declared via `CRegistrar::provide_service` using its 1-based token.
     pub open_service: unsafe extern "C" fn(host: H, token: u32) -> H,
     /// Resolves a service declared via `CRegistrar::use_service` or `optional_service` using its 1-based token.
@@ -214,6 +217,9 @@ pub struct Api {
     ) -> HResult,
     pub channel_event: unsafe extern "C" fn(channel: H) -> H,
     pub channel_dispatch: unsafe extern "C" fn(channel: H, cmd: *mut CCommand) -> i32,
+
+    /// Whether a service has a state, input, event, hook or command channel of that name.
+    pub has_member: unsafe extern "C" fn(interface: H, name: Str) -> i32,
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -259,3 +265,61 @@ pub type RegisterFn = unsafe extern "C" fn(reg: *mut CRegistrar) -> HResult;
 /// `S_OK` if it registered a plugin in `reg`, `S_FALSE` if it does not know this kind of file.
 pub type LoaderFn =
     unsafe extern "C" fn(ctx: *mut c_void, file: *const CFile, reg: *mut CRegistrar) -> HResult;
+
+#[cfg(test)]
+mod tests {
+    /// Names of the fields of a struct, in order.
+    fn fields(source: &str, start: &str, name: fn(&str) -> Option<&str>) -> Vec<String> {
+        let (_, body) = source.split_once(start).unwrap_or_else(|| panic!("no {start}"));
+        let body = body.split_once("\n}").unwrap().0;
+        body.lines().filter_map(|line| name(line.trim())).map(String::from).collect()
+    }
+
+    fn rust_name(line: &str) -> Option<&str> {
+        Some(line.strip_prefix("pub ")?.split_once(':')?.0)
+    }
+
+    fn c_name(line: &str) -> Option<&str> {
+        if let Some((_, rest)) = line.split_once("(*") {
+            return Some(rest.split_once(')')?.0);
+        }
+        let declaration = line.split_once(';')?.0;
+        if declaration.contains(['(', ')']) {
+            return None; // Last line of a longer function pointer
+        }
+        declaration.rsplit([' ', '*']).next()
+    }
+
+    #[test]
+    fn the_c_header_matches() {
+        let rust = &include_str!("abi.rs").replace("\r\n", "\n");
+        let header = &include_str!("../../../include/srs_plugin.h").replace("\r\n", "\n");
+        assert!(header.contains(&format!("#define SRS_ABI_VERSION {}\n", super::ABI_VERSION)));
+        for (rust_start, c_start) in [
+            ("pub struct Api {", "\nstruct srs_api {"),
+            ("pub struct CCommand {", "\nstruct srs_command {"),
+            ("pub struct CRawDevice {", "typedef struct srs_raw_device {"),
+            ("pub struct CRegistrar {", "typedef struct srs_registrar {"),
+            ("pub struct CFile {", "typedef struct srs_file {"),
+        ] {
+            let names = fields(rust, rust_start, rust_name);
+            assert!(names.len() > 3, "{rust_start}");
+            assert_eq!(names, fields(header, c_start, c_name), "{rust_start}");
+        }
+    }
+
+    /// If this fails, the layout has changed: increase `ABI_VERSION` (here and in the header), then
+    /// update the numbers.
+    #[test]
+    fn layout_changes_need_a_new_version() {
+        use std::mem::size_of;
+        let sizes = [
+            size_of::<super::Api>(),
+            size_of::<super::CCommand>(),
+            size_of::<super::CRawDevice>(),
+            size_of::<super::CRegistrar>(),
+            size_of::<super::CFile>(),
+        ];
+        assert_eq!((super::ABI_VERSION, sizes), (5, [336, 64, 56, 80, 32]));
+    }
+}

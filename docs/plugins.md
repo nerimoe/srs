@@ -1,7 +1,9 @@
-# Writing srs Plugins (ABI v4)
+# Writing srs Plugins (ABI v5)
 
-Plugins are 64-bit DLLs placed in `plugins/` (or the directory in `SRS_PLUGINS`) that export `srs_plugin_register`.
+Plugins are 64-bit DLLs placed in `plugins/` (or the directory in `SRS_PLUGINS`) that export `srs_plugin_register` and `srs_plugin_abi`.
 They run inside `srs.exe` (separate from the game process), communicate with emulated devices and other plugins over the `bus`, and can be written in Rust (`srs-plugin` crate) or C/C++ (`include/srs_plugin.h`).
+
+`srs_plugin_abi` is the plugin API version, and the SDK and the C header export it for you. srs only loads plugins made for its own version and says so in the log otherwise, so rebuild your plugin when the version changes.
 
 For the current runtime architecture, see [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md). For design history, see [`docs/HISTORY.md`](./HISTORY.md).
 
@@ -14,6 +16,14 @@ Everything in `srs` is built from **3 orthogonal primitives** shared across both
 | **`State`** | Multi-source slot (each plugin sets/releases its own value; merged by OR for buttons, or highest-priority / last-loaded wins for exclusive values like cards or analog axes). |
 | **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending `PluginOrder` (built-in plugins naturally sit at the tail). |
 | **`Event`** | Read-only broadcast with lock-free `has_subscribers()` fast path and three-segment names (`<domain>.<object>.<past_verb>`). |
+
+Commands from the game additionally go through a **`CommandChannel`**, which is made for requests with a reply:
+
+- `on_command` handlers answer commands. `Flow::Stop` means "answered"; `Flow::Continue` means "not mine", and **throws away** what the handler wrote to the reply. (This differs from `Hook`, where `Continue` keeps the changes.) The request cannot be changed.
+- `on_reply` handlers change the reply once it is complete. Changes stay either way; `Flow::Stop` skips the remaining handlers.
+- `command_event` publishes every command with its reply to whoever subscribes.
+
+A panic in a callback of a Rust plugin is logged once and then treated as `Flow::Continue` (an error for raw devices); a panic in `on_init` means the plugin is not used. This needs unwinding, so don't build plugins with `panic = "abort"`.
 
 ### Two Layers, One Model
 
@@ -75,14 +85,15 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 
 - Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_optional_service`, `srs_reg_on_init`
 - Token-based service access in `init`: `srs_open_service(host, token)`, `srs_resolve_service(host, token)`
-- Primitives: `srs_state_*`, `srs_add_hook` / `srs_get_hook` / `srs_hook_attach`, `srs_subscribe` / `srs_event_has_subscribers`
+- Settings: `srs_config_bool`, `srs_config_int`, `srs_config_string`
+- Primitives: `srs_state_*`, `srs_add_hook` / `srs_get_hook` / `srs_hook_attach` / `srs_hook_run`, `srs_subscribe` / `srs_get_event` / `srs_event_has_subscribers`, `srs_has_member`
 - Raw devices & command channels: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_add_command_channel`, `srs_get_command_channel`, `srs_set_command_name`, `srs_on_command`, `srs_on_reply`, `srs_channel_event`, `srs_channel_dispatch`
 
 ## Built-in Services & Events
 
 | Service | Key States / Hooks | Events |
 |---|---|---|
-| `io4` | `State`: `switch`, `adc.0..7`, `rotary.0..3`, `spinner.0..3`; `Hook`: `poll` (64B stack, 0-alloc) | `io4.button.changed`, `io4.coin.inserted`, `io4.gpio.changed`, `io4.pwm.changed`, `io4.unique.changed` |
+| `io4` | `State`: `switch.<group>.<bit>`, `switches`, `test`, `service`, `active_low`, `adc.0..7`, `spinner.0..3`, `unique`; `Input`: `coin`; `Hook`: `poll` | `io4.button.changed`, `io4.coin.inserted`, `io4.gpio.changed`, `io4.pwm.changed`, `io4.unique.changed` |
 | `nfc` | `State`: `card`; `Hook`: `detect`, `emulate`, `transact` | `nfc.polling.changed`, `nfc.card.detected`, `nfc.card.read`, `nfc.card.removed`, `nfc.led.changed`, `nfc.led.thinca`, `nfc.mode.normal` |
 | `net` | `State`: `dns_rules`, `netenv`; `Hook`: `dns_resolve`, `get_netenv` | `net.dns.resolved`, `net.netenv.queried` |
 | `led15070` | — | `led15070.fet.updated`, `led15070.dc.updated`, `led15070.gs.updated` |
@@ -90,8 +101,83 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
 | `auto` | `Hook`: `record_default`, `flush_defaults` *(replaceable via `provide("auto")`)* | — |
-| `config` | `Hook`: `get` *(replaceable via `provide("config")`)* | — |
+| `config` | `Hook`: `get`, `keys`, `default` *(replaceable via `provide("config")`, see below)* | — |
 | `devices` | `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
 | `launch` | — | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
 | *(raw devices)* | `Device`: `claim` (pure raw OS transport; each `emulate.*` service exports `CommandChannel("commands")` via `Protocol::new(iface)`) | — |
+
+## Payloads
+
+Everything is little endian and without padding unless noted. The Rust SDK has types for most of these in `srs_plugin::builtin`.
+
+**Card** (`State("card")` and `Hook("emulate")` of `nfc`):
+
+| Kind | Bytes |
+|---|---|
+| MIFARE | `0x10`, UID length `u8` (0 to 7, 0 for the default UID), UID, sector 0 (64 bytes, blocks 0 to 3). An Aime access code is 10 BCD bytes at offset 38 of sector 0. |
+| FeliCa | `0x20`, IDm (8 bytes), optionally PMm (8 bytes) |
+
+**States and inputs**
+
+| Name | Payload |
+|---|---|
+| `io4` `switch.<group>.<bit>`, `test`, `service`, and all buttons of `mai2` / `mu3` / `chusan` / `chuni` | `u8`: 1 = pressed |
+| `io4` `switches`, `active_low` | `[u16; 2]`: one bit per switch of each group |
+| `io4` `adc.<n>`, `spinner.<n>` | `u16` |
+| `io4` `unique` | Up to 29 raw bytes of the report |
+| `io4` input `coin` | chute `u8` (0 or 1), count `u16` |
+| `mu3` `lever` | `i16`: left to right |
+| `net` `dns_rules` | Text, one `from=to` per line. `from` may start with `*`; an empty `to` blocks, `*` leaves the name alone |
+| `net` `netenv` | 23 bytes: local, router and subnet IP (4 each), whether there is a broadcast IP `u8`, broadcast IP (4), MAC (6). IPs are in the usual order |
+| `hwmon` `cpu_temp` | `u32`, as the driver would return it |
+
+**Hooks**
+
+| Name | In | Out |
+|---|---|---|
+| `io4` `poll` | The 64-byte IN report | The same, changed |
+| `nfc` `detect` | Nothing | With `Stop`: source plugin ID `u32`, revision `u64`, length `u16` of the next part, reply to `card_detect` without the leading count, optionally the card |
+| `nfc` `transact` | Opcode `u32`, request data | With `Stop`: status `u32`, reply data |
+| `net` `dns_resolve` | Host name | With `Stop`: status `u8` (0 = use target, 1 = leave the name alone, 2 = use `[dns]`), target (empty blocks) |
+| `net` `get_netenv` | Nothing | With `Stop`: same as the state `netenv` |
+| `devices` `resolve` | Device name | Device name |
+
+**Events**
+
+| Name | Payload |
+|---|---|
+| `nfc.polling.changed` | `u8`: 1 = started |
+| `nfc.card.detected`, `nfc.card.read` | Source plugin ID `u32`, revision `u64`, card |
+| `nfc.card.removed`, `nfc.mode.normal` | None |
+| `nfc.led.changed` | R, G, B |
+| `nfc.led.thinca` | Request data of command `0x82` |
+| `io4.button.changed` | `[u16; 2]`: bits as the game sees them, so active-low ones are inverted |
+| `io4.coin.inserted` | chute `u8`, added `u16`, total `u16` |
+| `io4.gpio.changed`, `io4.pwm.changed`, `io4.unique.changed` | Report data after the opcode, up to 62 bytes |
+| `led15070.fet.updated` | Board `u8`, 3 values |
+| `led15070.dc.updated` | Board `u8`, R, G, B for each of 32 LEDs |
+| `led15070.gs.updated` | Board `u8`, R, G, B, fade speed (0 = at once) for each of 32 LEDs |
+| `vfd.state.changed` | 24-byte state, see `VfdState` in [builtin.rs](../crates/srs-plugin/src/builtin.rs) |
+| `vfd.text.written` | The same state, then the text in the encoding the state names |
+| `vfd.image.drawn` | x `u16`, first line `u8`, width `u16`, last line `u8`, pixels. **Big endian** |
+| `nusec.play_count.added` | added `u32`, total `u32` |
+| `net.dns.resolved` | status `u8` as above, host name, `0x00`, target |
+| `net.netenv.queried` | Same as the state `netenv` |
+| `launch.config.resolved` | Path |
+| `launch.process.started` / `launch.process.exited` | `daemon`, `game` or `single`, a tab, command line / exit code in decimal |
+| `command_event` of any `CommandChannel` | Opcode, unit, status (`u32` each), handled `u8`, request length `u16`, request, reply. See `CommandRecord` |
+
+## Replacing or Overriding the Config
+
+`config` values are tagged: `0x01` + `u8` for booleans, `0x02` + `i64` for numbers, `0x03` + UTF-8 for texts, `0x04` + (`u32` length, tagged value) per item for lists.
+
+| Hook | What it does |
+|---|---|
+| `get` | Full key such as `plugin.example.port` in, tagged value out with `Flow::Stop`. `Flow::Continue` if it is not set |
+| `keys` | Lists settings. The first line of the buffer is the prefix that is asked for; append one full key per line that starts with it, and return `Flow::Continue` |
+| `default` | Optional. Told about settings that were read but are not set: key length `u16`, key, tagged default |
+
+A plugin that provides `config` needs `get` and `keys`. Without `keys`, srs cannot find `[plugin.devices.*]`, nor pass `[platform]`, `[vfs]` and so on to the game process. [config_plugin.rs](../crates/srs/examples/config_plugin.rs) is a complete example.
+
+A plugin that only attaches to `get` runs after built-in plugins such as `devices` and `emulate.*` have already read their settings, so it reaches `[launch]`, the system settings and plugins that start later. Provide `config` to reach everything.

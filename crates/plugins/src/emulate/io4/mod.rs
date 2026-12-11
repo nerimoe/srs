@@ -76,12 +76,6 @@ fn or_words(state: &State) -> [u16; 2] {
     groups
 }
 
-fn opt_bool(cfg: &Config, key: &str) -> Option<bool> {
-    let if_false = cfg.bool(key, false);
-    let if_true = cfg.bool(key, true);
-    (if_false == if_true).then_some(if_false)
-}
-
 impl Panel {
     fn switches(&self) -> [u16; 2] {
         let mut groups = or_words(&self.switches);
@@ -209,7 +203,7 @@ pub fn init(
             if use_keyboard && k.0 != 0 {
                 switch_keys.push((group, bit, k));
             }
-            match opt_bool(&entry, "active_low") {
+            match entry.opt_bool("active_low") {
                 Some(true) => force_active_low[group] |= 1 << bit,
                 Some(false) => force_active_high[group] |= 1 << bit,
                 None => {}

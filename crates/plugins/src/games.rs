@@ -163,11 +163,9 @@ fn register_mai2(reg: &mut Registrar<'_>) {
     reg.name("game.mai2").games(&["SDEZ", "SDGA", "SDGB"]);
     let svc = reg.provides("mai2");
     let cfg = reg.uses_as::<Config>();
-    let io4 = reg.optional_as::<Io4>();
+    let io4 = reg.uses_as::<Io4>();
     reg.on_init(move |host| {
-        let Some(io4) = io4.get(&host) else {
-            return Ok(());
-        };
+        let io4 = io4.get(&host)?;
         let cfg = cfg.get(&host)?;
         init_mai2(host, svc, &cfg, io4)
     });
@@ -177,11 +175,9 @@ fn register_mu3(reg: &mut Registrar<'_>) {
     reg.name("game.mu3").games(&["SDDT"]);
     let svc = reg.provides("mu3");
     let cfg = reg.uses_as::<Config>();
-    let io4 = reg.optional_as::<Io4>();
+    let io4 = reg.uses_as::<Io4>();
     reg.on_init(move |host| {
-        let Some(io4) = io4.get(&host) else {
-            return Ok(());
-        };
+        let io4 = io4.get(&host)?;
         let cfg = cfg.get(&host)?;
         init_mu3(host, svc, &cfg, io4)
     });
@@ -191,11 +187,9 @@ fn register_chusan(reg: &mut Registrar<'_>) {
     reg.name("game.chusan").games(&["SDHD", "SDGS"]);
     let svc = reg.provides("chusan");
     let cfg = reg.uses_as::<Config>();
-    let io4 = reg.optional_as::<Io4>();
+    let io4 = reg.uses_as::<Io4>();
     reg.on_init(move |host| {
-        let Some(io4) = io4.get(&host) else {
-            return Ok(());
-        };
+        let io4 = io4.get(&host)?;
         let cfg = cfg.get(&host)?;
         init_chuni_ir(host, "chusan", svc, &cfg, io4)
     });
@@ -232,11 +226,9 @@ fn register_chuni(reg: &mut Registrar<'_>) {
     reg.name("game.chuni").games(&["SDBT"]);
     let svc = reg.provides("chuni");
     let cfg = reg.uses_as::<Config>();
-    let io4 = reg.optional_as::<Io4>();
+    let io4 = reg.uses_as::<Io4>();
     reg.on_init(move |host| {
-        let Some(io4) = io4.get(&host) else {
-            return Ok(());
-        };
+        let io4 = io4.get(&host)?;
         let cfg = cfg.get(&host)?;
         init_chuni_ir(host, "chuni", svc, &cfg, io4)
     });

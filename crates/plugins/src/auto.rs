@@ -299,6 +299,9 @@ fn format_toml_value(val: &ConfigValue) -> String {
         ConfigValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         ConfigValue::Int(n) => n.to_string(),
         ConfigValue::Str(s) => format!("\"{}\"", escape_basic_toml(s)),
+        ConfigValue::Array(items) => {
+            format!("[{}]", items.iter().map(format_toml_value).collect::<Vec<_>>().join(", "))
+        }
     }
 }
 

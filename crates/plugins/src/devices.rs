@@ -1,5 +1,5 @@
 //! Built-in `devices` plugin: reads declarative `[plugin.devices.<id>]`
-//! entries from `srs.toml` and registers their raw OS transports via `Host::register_transport`.
+//! entries from `Service("config")` and registers their raw OS transports via `Host::register_transport`.
 //!
 //! Exposes the `devices` service (`Hook("resolve")`), which resolves device names, allows
 //! external plugins to alias/redirect names, and creates unused `com<N>` serial ports on demand.
@@ -7,22 +7,17 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use srs_plugin::{Flow, Host, Registrar, Transport};
+use srs_plugin::{Config, Flow, Host, Registrar, Transport};
 use winhook::dprintf;
-use winhook::toml::TomlDoc;
 
-use crate::host::Context;
-
-const PREFIX: &str = "plugin.devices.";
-
-pub fn register(reg: &mut Registrar<'_>, context: &'static Context) {
+pub fn register(reg: &mut Registrar<'_>) {
     reg.name("devices");
     let svc = reg.provides("devices");
-    let _cfg = reg.uses("config");
+    let cfg = reg.uses_as::<Config>();
     reg.on_init(move |host| {
         let svc = svc.open(&host)?;
-        let doc = context.doc();
-        let (registered, used_ports) = register_from_doc(&doc, &host);
+        let cfg = cfg.get(&host)?.plugin("devices").hidden();
+        let (registered, used_ports) = register_declared(&cfg, &host);
         let registered = Mutex::new(registered);
         svc.hook("resolve")?.attach(move |h| {
             let Ok(name) = std::str::from_utf8(h.data()) else {
@@ -57,44 +52,37 @@ pub fn register(reg: &mut Registrar<'_>, context: &'static Context) {
     });
 }
 
-pub fn register_from_doc(doc: &TomlDoc, host: &Host) -> (BTreeSet<String>, Vec<u32>) {
+fn register_declared(cfg: &Config, host: &Host) -> (BTreeSet<String>, Vec<u32>) {
     let mut registered = BTreeSet::new();
     let mut used_ports = Vec::new();
-    let type_keys: Vec<String> = doc
-        .keys_with_prefix(PREFIX)
-        .into_iter()
-        .filter(|k| k.ends_with(".type"))
-        .map(String::from)
-        .collect();
 
-    for type_key in type_keys {
-        let id = &type_key[PREFIX.len()..type_key.len() - ".type".len()];
-        if id.is_empty() {
+    for type_key in cfg.keys() {
+        let Some(id) = type_key.strip_suffix(".type").filter(|id| !id.is_empty()) else {
             continue;
-        }
-        let base = format!("{PREFIX}{id}");
-        let kind_str = doc.get_str(&type_key, "");
+        };
+        let device = cfg.section(id);
+        let kind_str = device.string("type", "");
         let transport = match kind_str.as_str() {
             "serial" => {
-                let port = doc.get_u32(&format!("{base}.port"), 0);
+                let port = u32::try_from(device.int("port", 0)).unwrap_or(0);
                 if port == 0 {
                     continue;
                 }
-                let baud_rate = doc.get_u32(&format!("{base}.baud"), 115200);
+                let baud_rate = u32::try_from(device.int("baud", 115200)).unwrap_or(115200);
                 let throttle_async_read =
-                    doc.get_bool(&format!("{base}.throttle_async_read"), false);
+                    device.bool("throttle_async_read", false);
                 used_ports.push(port);
                 Transport::Serial { port, baud_rate, throttle_async_read }
             }
             "hid" => {
-                let path = doc.get_str(&format!("{base}.path"), "");
+                let path = device.string("path", "");
                 if path.is_empty() {
                     continue;
                 }
                 Transport::Hid { path }
             }
             "ioctl" => {
-                let path = doc.get_str(&format!("{base}.path"), "");
+                let path = device.string("path", "");
                 if path.is_empty() {
                     continue;
                 }

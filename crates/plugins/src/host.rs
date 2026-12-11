@@ -132,21 +132,34 @@ static API: Api = Api {
     channel_hook,
     channel_event,
     channel_dispatch,
+    has_member,
 };
 
 /// A handle together with what it stands for and whose it is.
 #[repr(C)]
 struct Object<T> {
+    owner: Owner,
+    inner: T,
+}
+
+/// How every handle starts, whatever it stands for.
+#[repr(C)]
+struct Owner {
     handle: Handle,
     plugin: Arc<Plugin>,
-    inner: T,
+}
+
+impl<T> std::ops::Deref for Object<T> {
+    type Target = Owner;
+    fn deref(&self) -> &Owner {
+        &self.owner
+    }
 }
 
 /// Plugins may keep handles forever, so they are never freed.
 fn make<T>(plugin: &Arc<Plugin>, inner: T) -> *mut Handle {
     let object = Object {
-        handle: Handle { api: &API },
-        plugin: plugin.clone(),
+        owner: Owner { handle: Handle { api: &API }, plugin: plugin.clone() },
         inner,
     };
     Box::into_raw(Box::new(object)).cast()
@@ -256,10 +269,11 @@ fn result(ok: bool) -> HRESULT {
     }
 }
 
-unsafe extern "C" fn log(host: *mut Handle, message: *const c_char) {
+unsafe extern "C" fn log(handle: *mut Handle, message: *const c_char) {
     if !message.is_null() {
         let message = CStr::from_ptr(message).to_string_lossy();
-        dprintf!("{}: {message}\n", get::<HostObject>(host).plugin.name);
+        let owner = &*handle.cast::<Owner>();
+        dprintf!("{}: {message}\n", owner.plugin.name);
     }
 }
 
@@ -597,8 +611,15 @@ unsafe extern "C" fn publish(event: *mut Handle, data: *const u8, len: usize) {
 }
 
 unsafe extern "C" fn get_device(iface: *mut Handle, name: *const c_char) -> *mut Handle {
-    let iface = get::<InterfaceObject>(iface);
-    match iface.inner.bus.device(&iface.plugin, text(name)) {
+    let (iface, mut name) = (get::<InterfaceObject>(iface), text(name).to_string());
+    // Plugins may alias names here, and `com<N>` ports only exist once somebody asks for them.
+    if let Some(Member::Hook(resolve)) = iface.inner.member("resolve") {
+        let (_, resolved) = resolve.run(name.as_bytes());
+        if let Some(resolved) = String::from_utf8(resolved).ok().filter(|r| !r.is_empty()) {
+            name = resolved;
+        }
+    }
+    match iface.inner.bus.device(&iface.plugin, &name) {
         Some(device) => make(&iface.plugin, device),
         None => std::ptr::null_mut(),
     }
@@ -635,6 +656,10 @@ unsafe extern "C" fn register_transport(
         Some(device) => make(&host.plugin, device),
         None => std::ptr::null_mut(),
     }
+}
+
+unsafe extern "C" fn has_member(interface: *mut Handle, name: *const c_char) -> i32 {
+    get::<InterfaceObject>(interface).inner.member(text(name)).is_some() as i32
 }
 
 unsafe extern "C" fn add_command_channel(export: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -1047,6 +1072,19 @@ mod tests {
         })
         .unwrap();
 
+        let (tx, rx) = std::sync::mpsc::channel();
+        x.command_event()
+            .unwrap()
+            .subscribe(move |data| {
+                let cmd = srs_plugin::CommandRecord::from_bytes(data).unwrap();
+                let (request, reply) = (cmd.request.to_vec(), cmd.reply.to_vec());
+                let _ = tx.send((cmd.opcode, cmd.unit, cmd.status, cmd.handled, request, reply));
+            })
+            .unwrap();
+        ch.dispatch_into(7, 1, &[1, 2, 3], &mut [0; 8], 0, true);
+        assert_eq!(rx.recv().unwrap(), (1, 7, 5, true, vec![1, 2, 3], vec![1, 2, 3]));
+        assert_eq!(srs_plugin::CommandRecord::from_bytes(&[0; 14]), None);
+
         let mut out = [0u8; 2];
         let res = ch.dispatch_into(0, 1, &[1, 2, 3], &mut out, 0, true);
         assert!(res.handled);
@@ -1078,6 +1116,9 @@ mod tests {
         assert_eq!(cfg.string("name", "茅"), "茅");
         assert!(!cfg.bool("led", false));
         assert_eq!(cfg.section("sub").int("n", 0), 5);
+        assert_eq!((cfg.opt_bool("led"), cfg.opt_int("led"), cfg.opt_int("gone")), (None, Some(1), None));
+        assert_eq!(cfg.keys(), ["led", "port", "sub.n"]);
+        assert_eq!(cfg.section("sub").keys(), ["n"]);
         assert_eq!(t.context.doc().unused_keys(), ["plugin.b.x"]);
     }
 }

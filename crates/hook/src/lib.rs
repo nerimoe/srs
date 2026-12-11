@@ -38,7 +38,11 @@ extern "system" fn pre_startup() -> u32 {
     };
 
     let self_mod = SELF_MOD.load(Ordering::Acquire) as HMODULE;
-    let doc = TomlDoc::load_default();
+    let doc = match client.config().map(|bytes| TomlDoc::from_bytes(&bytes)) {
+        Ok(Some(doc)) => doc,
+        Ok(None) => fatal("srs.exe sent malformed settings"),
+        Err(err) => fatal(&err),
+    };
     let game_id = doc.get_str("platform.game_id", "SDEZ");
     let platform_id = doc.get_str("platform.platform_id", "ACA1");
 
