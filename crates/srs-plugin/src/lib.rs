@@ -1,7 +1,7 @@
 //! Write srs plugins in Rust. A plugin is a `cdylib`:
 //!
 //! ```no_run
-//! use srs_plugin::{builtin::Nfc, config, export, Flow, Ctx, Plugin, Protocol, Result};
+//! use srs_plugin::{builtin::Nfc, config, export, Ctx, Flow, Mux, Plugin, Result};
 //!
 //! config! {
 //!     /// What is in [plugin.example] of srs.toml
@@ -17,9 +17,9 @@
 //! impl Plugin for Example {
 //!     const NAME: &'static str = "example";
 //!     type Config = Settings;
-//!     type Uses = Nfc;
+//!     type Uses = (Nfc, Mux<Nfc>);
 //!
-//!     fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
+//!     fn start(ctx: Ctx, config: Settings, (nfc, mux): (Nfc, Mux<Nfc>)) -> Result<Self> {
 //!         nfc.on_led_changed(|r, g, b| println!("{r} {g} {b}"))?;
 //!         ctx.spawn("reader", move |stop| {
 //!             println!("waiting for cards on {}", config.port);
@@ -28,7 +28,7 @@
 //!             }
 //!         })?;
 //!         // Patch the reply to a command
-//!         Protocol::new(nfc.interface)?.on_reply(|cmd| {
+//!         mux.on_reply(|cmd| {
 //!             if cmd.opcode == 0x032 {
 //!                 cmd.clear_reply();
 //!                 cmd.reply(b"837-15396");
@@ -50,10 +50,13 @@
 
 pub mod abi;
 pub mod builtin;
+pub mod command;
 pub mod games;
+mod mux;
 pub mod plugin;
 pub mod settings;
 
+pub use command::{Frame, Mux, Request};
 pub use plugin::{Plugin, Update};
 
 use std::any::Any;
@@ -67,7 +70,7 @@ use std::time::{Duration, Instant};
 
 use settings::{Setting, Settings};
 
-use abi::{Api, CCommand, CFile, CRawDevice, CRegistrar, HResult, Handle};
+use abi::{Api, CFile, CRawDevice, CRegistrar, HResult, Handle};
 
 /// Why a plugin cannot start. Anything that is an error converts into it.
 #[derive(Debug)]
@@ -373,6 +376,13 @@ impl Ctx {
             thread.join().is_ok()
         });
         Ok(())
+    }
+
+    /// If plugins are starting or stopping right now, waits until that is done. False if there is nothing
+    /// to wait for, or if it takes too long. For those that offer a service and find nobody to turn to.
+    pub fn wait_for_changes(&self, timeout: Duration) -> bool {
+        let timeout = timeout.as_millis().try_into().unwrap_or(u32::MAX);
+        unsafe { (self.0.api().wait_for_changes)(self.0 .0, timeout) != 0 }
     }
 
     /// Version of srs, to work around its bugs. To find out whether a feature exists, just try
@@ -796,13 +806,6 @@ impl Interface {
         H::check(handle, format!("event '{name}'")).map(Event)
     }
 
-    /// Gets a handle to a named command channel defined by this service.
-    pub fn command_channel(&self, name: &str) -> Result<CommandChannel> {
-        let c_name = c_str(&name);
-        let handle = unsafe { (self.0.api().get_command_channel)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("command channel '{name}'")).map(CommandChannel)
-    }
-
     /// Sends a message to one of its inputs, without waiting for it to arrive.
     pub fn send(&self, input: &str, data: &[u8]) -> Result<()> {
         let name = c_str(input);
@@ -913,11 +916,12 @@ impl Export {
         H::check(handle, format!("hook '{name}'")).map(Hook)
     }
 
-    /// Defines a named command/reply channel on this service.
-    pub fn command_channel(&self, name: &str) -> Result<CommandChannel> {
+    /// Same as [`Self::hook`], but it belongs to the first handler alone. A plugin that only has others in
+    /// front of it stops until it gets its turn.
+    pub fn exclusive_hook(&self, name: &str) -> Result<Hook> {
         let c_name = c_str(&name);
-        let handle = unsafe { (self.0.api().add_command_channel)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("command channel '{name}'")).map(CommandChannel)
+        let handle = unsafe { (self.0.api().add_exclusive_hook)(self.0 .0, c_name.as_ptr()) };
+        H::check(handle, format!("hook '{name}'")).map(Hook)
     }
 }
 
@@ -1093,6 +1097,7 @@ impl Hook {
         let flags = unsafe {
             (self.0.api().hook_run)(
                 self.0 .0,
+                abi::NOBODY,
                 sink.buf.as_ptr(),
                 in_len,
                 &mut provider,
@@ -1108,11 +1113,17 @@ impl Hook {
 
     /// Runs the hook chain and returns `(outcome, output_bytes)`.
     pub fn run(&self, input: &[u8]) -> (HookOutcome, Vec<u8>) {
+        self.run_from(abi::NOBODY, input)
+    }
+
+    /// Same as [`Self::run`], but the handlers of the plugin with the ID `first` come before all others.
+    pub fn run_from(&self, first: u32, input: &[u8]) -> (HookOutcome, Vec<u8>) {
         let mut provider = 0u32;
         let mut out = Vec::new();
         let flags = unsafe {
             (self.0.api().hook_run)(
                 self.0 .0,
+                first,
                 input.as_ptr(),
                 input.len(),
                 &mut provider,
@@ -1125,94 +1136,6 @@ impl Hook {
             modified: flags & abi::HOOK_OUT_MODIFIED != 0,
         };
         (outcome, out)
-    }
-
-    /// Invokes only handlers registered by `provider` (for stateful follow-up routing).
-    pub fn call_provider(&self, provider: u32, input: &[u8]) -> (HookOutcome, Vec<u8>) {
-        let mut out = Vec::new();
-        let flags = unsafe {
-            (self.0.api().hook_call_provider)(
-                self.0 .0,
-                provider,
-                input.as_ptr(),
-                input.len(),
-                write_to_vec,
-                &mut out as *mut Vec<u8> as *mut c_void,
-            )
-        };
-        let outcome = HookOutcome {
-            stopped_by: (flags & abi::HOOK_OUT_STOPPED != 0).then_some(provider),
-            modified: flags & abi::HOOK_OUT_MODIFIED != 0,
-        };
-        (outcome, out)
-    }
-}
-
-/// A command from the game. Framing, escaping and checksums are already handled.
-pub struct Request<'a> {
-    pub opcode: u32,
-    /// LED board index; 0 for everything else.
-    pub unit: u32,
-    pub data: &'a [u8],
-    raw: &'a mut CCommand,
-}
-
-impl Request<'_> {
-    /// Appends to the reply. What does not fit is cut off.
-    pub fn reply(&mut self, data: &[u8]) {
-        self.raw.handled = 1;
-        let n = data.len().min(self.capacity());
-        unsafe {
-            let end = self.raw.out.add(self.raw.out_len);
-            std::ptr::copy_nonoverlapping(data.as_ptr(), end, n);
-        }
-        self.raw.out_len += n;
-    }
-
-    /// Bytes written to the reply so far.
-    pub fn out(&self) -> &[u8] {
-        unsafe { slice(self.raw.out, self.raw.out_len) }
-    }
-
-    /// Mutable view of the bytes written to the reply so far (e.g. to tweak after `fallback()`).
-    pub fn out_mut(&mut self) -> &mut [u8] {
-        self.raw.handled = 1;
-        match self.raw.out.is_null() || self.raw.out_len == 0 {
-            true => &mut [],
-            false => unsafe { std::slice::from_raw_parts_mut(self.raw.out, self.raw.out_len) },
-        }
-    }
-
-    /// Clears any reply bytes written so far.
-    pub fn clear_reply(&mut self) {
-        self.raw.out_len = 0;
-    }
-
-    /// How much more fits into the reply.
-    pub fn capacity(&self) -> usize {
-        self.raw.out_cap - self.raw.out_len
-    }
-
-    /// Protocol status byte (serial devices) or Win32 error code (IOCTL devices).
-    pub fn status(&self) -> u32 {
-        self.raw.status
-    }
-
-    /// Protocol status byte of the reply (nfc, led15070) or Win32 error code (nusec, hwmon).
-    pub fn set_status(&mut self, status: impl Into<u32>) {
-        self.raw.handled = 1;
-        self.raw.status = status.into();
-    }
-
-    /// Whether to reply at all. Preset to what the hardware does.
-    pub fn set_reply(&mut self, reply: bool) {
-        self.raw.handled = 1;
-        self.raw.reply = reply as u32;
-    }
-
-    /// Whether a command handler has handled this command.
-    pub fn handled(&self) -> bool {
-        self.raw.handled != 0
     }
 }
 
@@ -1287,187 +1210,13 @@ pub enum Transport {
     Net,
 }
 
-/// Result of dispatching a command through a [`CommandChannel`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DispatchResult {
-    pub handled: bool,
-    pub status: u32,
-    pub reply: bool,
-    pub out_len: usize,
-}
-
-/// First-class command/reply pipeline exposed on a service (e.g. `nfc`'s `"commands"`).
-#[derive(Clone, Copy)]
-pub struct CommandChannel(H);
-
-impl CommandChannel {
-    pub fn set_command_name(&self, opcode: u32, name: &str) {
-        let c_name = c_str(name);
-        unsafe { (self.0.api().set_command_name)(self.0 .0, opcode, c_name.as_ptr()) }
-    }
-
-    pub fn set_command_names(&self, names: &[(u32, &str)]) {
-        for &(op, name) in names {
-            self.set_command_name(op, name);
-        }
-    }
-
-    fn attach_hook<F>(&self, which: u8, f: F) -> Result<()>
-    where
-        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
-    {
-        unsafe extern "C" fn call<F: Fn(&mut Request<'_>) -> Flow>(
-            user_data: *mut c_void,
-            cmd: *mut CCommand,
-        ) -> i32 {
-            let raw = &mut *cmd;
-            let mut request = Request {
-                opcode: raw.opcode,
-                unit: raw.unit,
-                data: slice(raw.data, raw.len),
-                raw,
-            };
-            guard(user_data, Flow::Continue, |f: &F| f(&mut request)) as i32
-        }
-        let channel_hook = self.0.api().channel_hook;
-        match unsafe { channel_hook(self.0 .0, which, Some(call::<F>), leak(self.0, f)) } {
-            hr if hr < 0 => err("failed to attach command channel hook"),
-            _ => Ok(()),
-        }
-    }
-
-    /// Answers commands instead of the plugins that come later. `Flow::Continue` means the command
-    /// is not yours: anything written to the reply so far is thrown away. To change the reply of
-    /// somebody else, use [`Self::on_reply`].
-    pub fn on_command<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
-    {
-        self.attach_hook(abi::DEV_HOOK_COMMAND, f)
-    }
-
-    /// Changes replies once they are complete. `Flow::Continue` keeps the changes and lets the
-    /// next plugin see them, `Flow::Stop` keeps them and skips the rest.
-
-    pub fn on_reply<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
-    {
-        self.attach_hook(abi::DEV_HOOK_REPLY, f)
-    }
-
-    /// Every command along with its reply. [`CommandRecord`] reads the payload.
-    pub fn command_event(&self) -> Result<Event> {
-        let handle = unsafe { (self.0.api().channel_event)(self.0 .0) };
-        H::check(handle, "command channel event").map(Event)
-    }
-
-    pub fn dispatch_into(
-        &self,
-        unit: u32,
-        opcode: u32,
-        data: &[u8],
-        out: &mut [u8],
-        preset_status: u32,
-        preset_reply: bool,
-    ) -> DispatchResult {
-        let mut raw = CCommand {
-            struct_size: std::mem::size_of::<CCommand>() as u32,
-            opcode,
-            unit,
-            status: preset_status,
-            reply: preset_reply as u32,
-            handled: 0,
-            data: data.as_ptr(),
-            len: data.len(),
-            out: out.as_mut_ptr(),
-            out_cap: out.len(),
-            out_len: 0,
-        };
-        let handled = unsafe { (self.0.api().channel_dispatch)(self.0 .0, &mut raw) != 0 };
-        DispatchResult {
-            handled,
-            status: raw.status,
-            reply: raw.reply != 0,
-            out_len: raw.out_len.min(out.len()),
-        }
-    }
-}
-
-/// Payload of [`CommandChannel::command_event`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CommandRecord<'a> {
-    pub opcode: u32,
-    pub unit: u32,
-    pub status: u32,
-    /// Whether anything answered the command.
-    pub handled: bool,
-    pub request: &'a [u8],
-    pub reply: &'a [u8],
-}
-
-impl<'a> CommandRecord<'a> {
-    pub fn from_bytes(data: &'a [u8]) -> Option<Self> {
-        let word = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
-        let request_len = u16::from_le_bytes(data.get(13..15)?.try_into().ok()?) as usize;
-        let (request, reply) = data[15..].split_at_checked(request_len)?;
-        Some(Self {
-            opcode: word(0)?,
-            unit: word(4)?,
-            status: word(8)?,
-            handled: data[12] != 0,
-            request,
-            reply,
-        })
-    }
-}
-
-/// Handle to a service wrapping its `"commands"` [`CommandChannel`].
-#[derive(Clone, Copy)]
-pub struct Protocol {
-    iface: Interface,
-    commands: CommandChannel,
-}
-
-impl Protocol {
-    pub fn new(iface: Interface) -> Result<Self> {
-        let commands = iface.command_channel("commands")?;
-        Ok(Self { iface, commands })
-    }
-
-    pub fn channel(&self) -> CommandChannel {
-        self.commands
-    }
-
-    pub fn on_command<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
-    {
-        self.commands.on_command(f)
-    }
-
-    pub fn on_reply<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
-    {
-        self.commands.on_reply(f)
-    }
-
-    pub fn command_event(&self) -> Result<Event> {
-        self.commands.command_event()
-    }
-
-    pub fn interface(&self) -> &Interface {
-        &self.iface
-    }
-}
-
 /// Handle to a raw OS transport device (`Serial`, `Hid`, `Ioctl`, `Net`).
 #[derive(Clone, Copy)]
 pub struct Device(H);
 
 impl Device {
-    /// Takes over the whole device. Of several plugins, the one loaded last gets it.
+    /// Takes over the whole device. Of several plugins, the one loaded last gets it, and the others stop.
+    /// Games don't forgive a device that does not answer within 2 seconds, so do this once you can.
     pub fn claim<R: RawDevice>(&self, raw: R) -> Result<()> {
         unsafe extern "C" fn open<R: RawDevice>(user_data: *mut c_void) -> HResult {
             guard(user_data, abi::E_FAIL, |raw: &R| raw.on_open())
@@ -1538,6 +1287,12 @@ impl Device {
             hr if hr < 0 => err("this device cannot be claimed"),
             _ => Ok(()),
         }
+    }
+
+    /// Ends [`Self::claim`], so that whoever else wants it can go on, such as the built-in emulation. For
+    /// hardware that has been unplugged.
+    pub fn release(&self) {
+        unsafe { (self.0.api().release_device)(self.0 .0) }
     }
 }
 

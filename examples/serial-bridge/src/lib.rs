@@ -2,6 +2,9 @@
 //! or one elsewhere on the network behind e.g. ser2net. Shows how to replace a device altogether,
 //! and how to deal with hardware that may be plugged in later, or unplugged.
 //!
+//! While the real device is not there, the built-in emulation goes on. Devices without one have to be
+//! connected when the game starts, or it does not get to know about them.
+//!
 //! ```toml
 //! [plugin.serial_bridge]
 //! device = "nfc"
@@ -21,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
-use srs_plugin::{config, export, Ctx, Devices, Error, Plugin, RawDevice, Result};
+use srs_plugin::{config, export, Ctx, Device, Devices, Error, Plugin, RawDevice, Result};
 use windows_sys::Win32::Devices::Communication::{
     GetCommState, SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB, NOPARITY, ONESTOPBIT,
 };
@@ -45,7 +48,7 @@ impl Port {
     fn open(port: &str, baud: u32) -> std::io::Result<Self> {
         if port.contains(':') {
             let address = port.to_socket_addrs()?.next().ok_or(ErrorKind::NotFound)?;
-            let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
+            let stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))?;
             stream.set_nodelay(true)?;
             stream.set_nonblocking(true)?;
             return Ok(Self::Network(stream));
@@ -96,10 +99,12 @@ fn set_up(port: &File, baud: u32) -> std::io::Result<()> {
     }
 }
 
-/// `None` while the real device is not there. The game then finds one that does not answer.
+/// `None` while the real device is not there. The built-in emulation has it then, so that the game does not
+/// notice.
 #[derive(Clone)]
 struct Bridge {
     ctx: Ctx,
+    device: Device,
     port: Arc<Mutex<Option<Port>>>,
 }
 
@@ -111,6 +116,7 @@ impl Bridge {
             Some(Err(e)) => {
                 self.ctx.log(format!("disconnected: {e}"));
                 *port = None;
+                self.device.release();
                 T::default()
             }
             None => T::default(),
@@ -142,9 +148,7 @@ impl Plugin for SerialBridge {
         if port.is_empty() {
             return Err(Error("no port in srs.toml".into()));
         }
-        // From now on the built-in emulation of this device gets nothing to do.
-        let bridge = Bridge { ctx, port: Arc::default() };
-        devices.get(&device)?.claim(bridge.clone())?;
+        let bridge = Bridge { ctx, device: devices.get(&device)?, port: Arc::default() };
 
         // Not having the device is nothing unusual, so wait for it, again and again.
         ctx.spawn("connect", move |stop| {
@@ -159,6 +163,10 @@ impl Plugin for SerialBridge {
                     Ok(open) => {
                         *bridge.port.lock().unwrap() = Some(open);
                         waiting = false;
+                        // From now on the built-in emulation of this device stands by.
+                        if bridge.device.claim(bridge.clone()).is_err() {
+                            return;
+                        }
                         ctx.log(format!("{device} is connected to {port}"));
                     }
                     Err(e) if !waiting => {

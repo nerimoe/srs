@@ -207,15 +207,15 @@ fn fake_game_live_config() {
         std::fs::write("srs.toml", text.replace(from, to)).unwrap();
     };
     let nfc = open_device(r"\\.\COM1");
-    // `None` if nobody answers
+    // The game must always get an answer, or it gives up on the reader.
     let version = || {
-        write_bytes(&nfc, &sg_encode(0, 1, 0x30, &[]));
-        let reply = read_bytes(&nfc, 256);
-        (!reply.is_empty()).then(|| sg_decode(&reply).1)
+        let (status, version) = nfc_cmd(&nfc, 0x30, &[]);
+        assert_eq!(status, 0);
+        version
     };
-    let wait_for = |what: Option<&[u8]>| {
+    let wait_for = |what: &[u8]| {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while version().as_deref() != what {
+        while version() != what {
             assert!(Instant::now() < deadline, "still not {what:02x?}");
         }
     };
@@ -231,20 +231,23 @@ fn fake_game_live_config() {
         slowest
     });
 
-    assert_eq!(version().unwrap(), b"\x94");
+    assert_eq!(version(), b"\x94");
     edit("gen = 3", "gen = 1");
-    wait_for(Some(b"TN32MSEC003S F/W Ver1.2"));
+    wait_for(b"TN32MSEC003S F/W Ver1.2");
+    let detect = || nfc_cmd(&nfc, 0x42, &[]);
+    assert_eq!((nfc_cmd(&nfc, 0x40, &[]).0, detect()), (0, (0, vec![0])));
     edit("gen = 1", "gen = 1\nenable = false");
-    wait_for(None);
-    assert_eq!(version(), None); // This may wait for somebody to take over.
+    // Without any plugin, it is still a reader that has no card.
     let begin = Instant::now();
-    assert_eq!(version(), None);
-    assert!(begin.elapsed() < Duration::from_millis(200), "the game has to wait every time");
+    while begin.elapsed() < Duration::from_secs(1) {
+        assert_eq!(version(), b"TN32MSEC003S F/W Ver1.2");
+        assert_eq!(detect(), (0, vec![0]));
+    }
     edit("gen = 1\nenable = false", "gen = 3");
-    wait_for(Some(b"\x94"));
+    wait_for(b"\x94");
     edit("baud = 38400", "baud = 115200");
     std::thread::sleep(Duration::from_millis(700));
-    wait_for(Some(b"\x94"));
+    wait_for(b"\x94");
 
     let slowest = io4.join().unwrap();
     assert!(slowest < Duration::from_millis(300), "io4 was held up: {slowest:?}");
@@ -278,8 +281,8 @@ fn fake_game_stuck_nfc() {
 
     let nfc_elapsed = nfc_thread.join().expect("nfc thread panicked");
     assert!(
-        nfc_elapsed >= Duration::from_millis(1200),
-        "expected nfc stall >= 1200ms, got {nfc_elapsed:?}"
+        nfc_elapsed >= Duration::from_millis(700),
+        "expected nfc stall >= 700ms, got {nfc_elapsed:?}"
     );
 }
 
@@ -587,8 +590,8 @@ fn launch_game_hook_false_and_log_commands() {
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(7), "stderr:\n{stderr}");
-    assert!(stderr.contains("cmd.io4.poll[0]"), "missing command log:\n{stderr}");
-    assert!(stderr.contains("cmd.nfc.get_fw_version[0]"), "missing command log:\n{stderr}");
+    assert!(stderr.contains("frame.io4: poll[0]"), "missing command log:\n{stderr}");
+    assert!(stderr.contains("frame.nfc: get_fw_version[0]"), "missing command log:\n{stderr}");
 }
 
 #[test]
@@ -596,7 +599,7 @@ fn stuck_nfc_handler_does_not_delay_io4() {
     let dir = TestDir::new("stuck_nfc");
     dir.install_test_plugin();
     dir.write_config(&format!(
-        "{BASE_CONFIG}\n[plugin.test_plugin]\nstall_nfc_ms = 1500\n"
+        "{BASE_CONFIG}\n[plugin.test_plugin]\nstall_nfc_ms = 1000\n"
     ));
 
     let out = Command::new(srs_exe())

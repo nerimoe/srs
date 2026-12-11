@@ -4,8 +4,10 @@
 //! name, or else of the one that `use` says.
 //!
 //! A plugin runs while all services it uses are there. Of several plugins that provide the same
-//! service, the one with the highest [`PluginOrder`] runs; the others stand by. Whenever something
-//! changes, [`Instances::settle`] takes one step after the other until that is the case again.
+//! service, the one with the highest [`PluginOrder`] runs; the others stand by. The same goes for
+//! devices and exclusive hooks: whoever gets nothing of what it has claimed stops until it would.
+//! Whenever something changes, [`Instances::settle`] takes one step after the other until that is the
+//! case again.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -52,6 +54,8 @@ enum State {
     Failed,
     /// It did not stop, so there must not be a second one.
     Stuck,
+    /// Others have all that it wants to have for itself.
+    Displaced(String),
     /// The user does not want it, or it is not for this game.
     Off(String),
 }
@@ -63,6 +67,8 @@ struct Unit {
     state: State,
     run: Option<Arc<Plugin>>,
     live: Option<Arc<Live>>,
+    /// Who has what it wants, if it is `Displaced`
+    displaced_by: Vec<(String, Arc<Plugin>)>,
     /// Last reported reason for not running.
     told: Option<String>,
 }
@@ -184,7 +190,7 @@ impl Plan<'_> {
     fn obstacle(&self, unit: &Unit) -> Option<String> {
         match &unit.state {
             State::Running | State::Failed | State::Stuck => None,
-            State::Off(why) => Some(why.clone()),
+            State::Off(why) | State::Displaced(why) => Some(why.clone()),
             State::Waiting if matches!(unit.parent, Some(Parent::Scope(_))) => None,
             State::Waiting => {
                 let missing = unit.spec.uses.iter().find(|s| self.provider(s).is_none());
@@ -203,6 +209,11 @@ impl Plan<'_> {
 }
 
 impl Unit {
+    fn gets_something_back(&self, context: &Context) -> bool {
+        let gone = |(what, by): &(String, Arc<Plugin>)| !context.bus.still_has(by, what);
+        matches!(self.state, State::Displaced(_)) && self.displaced_by.iter().any(gone)
+    }
+
     fn provides(&self, service: &str) -> bool {
         self.spec.provides.iter().any(|s| s == service)
     }
@@ -246,8 +257,14 @@ impl Instances {
         self.scopes.lock().unwrap().push((owner.clone(), spec));
     }
 
-    fn has_new_scopes(&self) -> bool {
+    /// Plugins may call `when` or claim something at any time.
+    fn needs_to_settle(&self, context: &Context) -> bool {
+        let displaced = |d: &bus::Displaced| {
+            self.running_as(&d.plugin).is_some_and(|id| !self.with(id, |u| u.spec.resident))
+        };
         !self.scopes.lock().unwrap().is_empty()
+            || context.bus.displaced().iter().any(displaced)
+            || self.units.lock().unwrap().iter().any(|u| u.gets_something_back(context))
     }
 
     fn add_unit(&self, spec: Spec, parent: Option<Parent>) -> bool {
@@ -275,7 +292,7 @@ impl Instances {
         } else {
             State::Waiting
         };
-        units.push(Unit { id: *next_id, spec: Arc::new(spec), parent, state, run: None, live: None, told: None });
+        units.push(Unit { id: *next_id, spec: Arc::new(spec), parent, state, run: None, live: None, displaced_by: Vec::new(), told: None });
         true
     }
 
@@ -287,8 +304,18 @@ impl Instances {
     }
 
     fn settle_locked(&self, context: &'static Context) {
+        // Commands of the game can wait for this.
+        let _changing = context.bus.changing();
         loop {
             self.take_scopes();
+            for unit in self.units.lock().unwrap().iter_mut() {
+                if unit.gets_something_back(context) {
+                    unit.state = State::Waiting;
+                }
+            }
+            if self.displace(context) {
+                continue;
+            }
             let step = Plan(&self.units.lock().unwrap()).next();
             match step {
                 Some(Step::Start(id)) => self.start(context, id),
@@ -303,14 +330,50 @@ impl Instances {
         self.report(context);
     }
 
+    fn running_as(&self, plugin: &Arc<Plugin>) -> Option<usize> {
+        let units = self.units.lock().unwrap();
+        units.iter().find(|u| u.run.as_ref().is_some_and(|p| Arc::ptr_eq(p, plugin))).map(|u| u.id)
+    }
+
+    /// Stops one of those that have lost what they have claimed. False if there are none.
+    fn displace(&self, context: &'static Context) -> bool {
+        for bus::Displaced { plugin, lost } in context.bus.displaced() {
+            let Some(id) = self.running_as(&plugin) else { continue };
+            if self.with(id, |u| u.spec.resident) {
+                continue;
+            }
+            let dependents = Plan(&self.units.lock().unwrap()).tree(id);
+            let culprit = lost.iter().find_map(|(what, by)| {
+                let by = self.running_as(by).filter(|by| dependents.contains(by))?;
+                Some((what, by))
+            });
+            if let Some((what, by)) = culprit {
+                // It would stop itself that way, over and over again.
+                let name = self.with(by, |u| u.spec.name.clone());
+                let why = format!("it takes {what}, but needs '{}', which then stops", plugin.name);
+                dprintf!("Plugins: WARNING: {name} is not used: {why}\n");
+                self.stop_tree(context, by);
+                self.with(by, |u| u.state = State::Failed);
+                return true;
+            }
+            let why: Vec<_> =
+                lost.iter().map(|(what, by)| format!("{what} belongs to '{}'", by.name)).collect();
+            self.stop_tree(context, id);
+            self.with(id, |u| {
+                if u.state == State::Waiting {
+                    u.state = State::Displaced(why.join(", "));
+                    u.displaced_by = lost;
+                }
+            });
+            return true;
+        }
+        false
+    }
+
     fn take_scopes(&self) {
         for (owner, spec) in std::mem::take(&mut *self.scopes.lock().unwrap()) {
-            let parent = {
-                let units = self.units.lock().unwrap();
-                units.iter().find(|u| u.run.as_ref().is_some_and(|p| Arc::ptr_eq(p, &owner))).map(|u| u.id)
-            };
             // It may have stopped in the meantime.
-            if let Some(parent) = parent {
+            if let Some(parent) = self.running_as(&owner) {
                 self.add_unit(spec, Some(Parent::Scope(parent)));
             }
         }
@@ -395,11 +458,7 @@ impl Instances {
     fn ask_loaders(&self, context: &'static Context) {
         let loaders = context.loaders.lock().unwrap().clone();
         for loader in loaders {
-            let parent = {
-                let units = self.units.lock().unwrap();
-                units.iter().find(|u| u.run.as_ref().is_some_and(|p| Arc::ptr_eq(p, &loader.plugin))).map(|u| u.id)
-            };
-            let Some(parent) = parent else { continue };
+            let Some(parent) = self.running_as(&loader.plugin) else { continue };
             let files = std::mem::take(&mut *self.unknown.lock().unwrap());
             for file in files {
                 match loader::load_hosted(&loader, &file) {
@@ -481,6 +540,7 @@ impl Instances {
     /// Follows the config: which plugins the user wants, how often, and with which settings.
     pub fn configure(&self, context: &'static Context) {
         let _busy = self.busy.lock().unwrap();
+        let _changing = context.bus.changing();
         self.configure_copies(context);
         let ids: Vec<usize> = {
             let units = self.units.lock().unwrap();
@@ -670,8 +730,7 @@ pub fn watch(context: &'static Context, path: PathBuf) {
     let mut last = stamp();
     std::thread::spawn(move || loop {
         std::thread::sleep(WATCH_INTERVAL);
-        // Plugins may call `when` at any time.
-        if context.instances.has_new_scopes() {
+        if context.instances.needs_to_settle(context) {
             context.instances.settle(context);
         }
         let now = stamp();
@@ -695,7 +754,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use srs_plugin::{config, Flow, Ctx, Interface, Registrar, Result, Transport, Update};
+    use srs_plugin::command::{serve_mux, Commands, Dispatcher, Handlers};
+    use srs_plugin::{config, Ctx, Flow, Interface, Registrar, Request, Result, Transport, Update};
 
     use super::*;
     use crate::host::test::TestBus;
@@ -1032,13 +1092,16 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = Mutex::new(tx);
         add(c, None, |reg| {
-            reg.name("base").provides("svc");
-            reg.on_init(move |ctx| Ok(tx.lock().unwrap().send(ctx.provide("svc")?)?));
+            reg.name("base").provides("svc").provides("commands");
+            reg.on_init(move |ctx| {
+                let commands = Dispatcher::provide(ctx, "commands", &[])?;
+                Ok(tx.lock().unwrap().send((ctx.provide("svc")?, commands))?)
+            });
         });
         c.instances.settle(c);
-        let svc = rx.recv().unwrap();
+        let (svc, commands) = rx.recv().unwrap();
         let (hook, event) = (svc.hook("hook").unwrap(), svc.event("event").unwrap());
-        let (state, channel) = (svc.state("state").unwrap(), svc.command_channel("commands").unwrap());
+        let state = svc.state("state").unwrap();
         t.bus.register_device("dev", bus::Transport::Net);
 
         struct Echo(Arc<()>);
@@ -1055,7 +1118,7 @@ mod tests {
         let sentinel = Arc::new(());
         let calls = Arc::new([const { AtomicUsize::new(0) }; 5]);
         add(c, None, |reg| {
-            reg.name("restless").uses("svc");
+            reg.name("restless").uses("svc").uses("commands");
             let (sentinel, calls) = (sentinel.clone(), calls.clone());
             reg.on_init(move |ctx| {
                 let count = |i: usize| {
@@ -1075,7 +1138,7 @@ mod tests {
                     Flow::Stop
                 })?;
                 svc.subscribe("event", move |_| seen())?;
-                svc.command_channel("commands")?.on_command(move |cmd| {
+                Commands::new(ctx.service("commands")?)?.claim(move |cmd| {
                     answered();
                     cmd.reply(&[4]);
                     Flow::Stop
@@ -1113,8 +1176,8 @@ mod tests {
             })),
             load(Box::new(move || {
                 let mut out = [0];
-                let result = channel.dispatch_into(0, 1, &[], &mut out, 0, true);
-                assert_eq!(out[0], if result.handled { 4 } else { 0 });
+                let result = commands.dispatch(0, 1, &[], &mut out, 0, true);
+                assert_eq!(out[0], if result.answered { 4 } else { 0 });
             })),
             load(Box::new(move || {
                 if let Some(raw) = dev.raw() {
@@ -1145,6 +1208,171 @@ mod tests {
         // Only ours and that of the plugin's init are left: every closure was freed.
         assert_eq!(Arc::strong_count(&sentinel), 2);
         assert!(calls.iter().all(|n| n.load(Ordering::Relaxed) > 0), "{calls:?}");
+    }
+
+    /// The device `x` with all that usually belongs to it. Answers are the name of who gave them.
+    mod layers {
+        use super::*;
+
+        pub struct Ioctls(Dispatcher);
+        impl srs_plugin::RawDevice for Ioctls {
+            fn on_write(&self, _: &[u8]) -> i32 {
+                0
+            }
+            fn on_read(&self, _: &mut [u8]) -> std::result::Result<usize, i32> {
+                Ok(0)
+            }
+            fn on_ioctl(&self, code: u32, data: &[u8], out: &mut [u8]) -> Option<std::result::Result<usize, i32>> {
+                let answer = self.0.dispatch(0, code, data, out, 0, true);
+                answer.answered.then_some(Ok(answer.len))
+            }
+        }
+
+        pub fn parse(ctx: Ctx) -> Result<()> {
+            let commands = Dispatcher::provide(ctx, "frame.x", &[])?;
+            ctx.register_transport("x", &Transport::Net)?.claim(Ioctls(commands))
+        }
+
+        pub fn multiplex(ctx: Ctx) -> Result<()> {
+            serve_mux(ctx, "mux.x", Commands::new(ctx.service("frame.x")?)?)
+        }
+
+        pub fn answer(ctx: Ctx) -> impl Fn(&mut Request<'_>) -> Flow {
+            move |cmd| {
+                cmd.reply(ctx.name().as_bytes());
+                Flow::Stop
+            }
+        }
+
+        pub fn context() -> &'static Context {
+            let c = super::context();
+            c.bus.register_device("x", bus::Transport::Net);
+            add(c, None, |reg| {
+                reg.name("frame.x").provides("frame.x").on_init(parse);
+            });
+            add(c, None, |reg| {
+                reg.name("mux.x").provides("mux.x").uses("frame.x").on_init(multiplex);
+            });
+            add(c, None, |reg| {
+                reg.name("emulate.x").provides("x").uses("mux.x").on_init(|ctx| {
+                    ctx.provide("x")?.state("state")?;
+                    Handlers::new(ctx.service("mux.x")?)?.on_command(answer(ctx))
+                });
+            });
+            add(c, Some(0), |reg| {
+                reg.name("user").uses("x").on_init(|_| Ok(()));
+            });
+            c.instances.settle(c);
+            c
+        }
+
+        /// What the game gets to hear.
+        pub fn ask(c: &Context, data: &[u8]) -> String {
+            let mut out = [0; 32];
+            let raw = c.bus.find_device("x").unwrap().raw().expect("somebody has the device");
+            let n = raw.on_ioctl(1, data, &mut out).unwrap_or(0);
+            String::from_utf8_lossy(&out[..n]).into_owned()
+        }
+    }
+
+    #[test]
+    fn plugins_can_take_the_place_of_any_layer() {
+        let c = layers::context();
+        let running = || c.instances.running().join(" ");
+        let all = "emulate.x frame.x mux.x user";
+        assert_eq!((running().as_str(), layers::ask(c, &[]).as_str()), (all, "emulate.x"));
+
+        // Side by side with the built-in one, which gets what the other does not want
+        add(c, Some(1), |reg| {
+            reg.name("beside").uses("mux.x").on_init(|ctx| {
+                let answer = layers::answer(ctx);
+                Handlers::new(ctx.service("mux.x")?)?.on_command(move |cmd| match cmd.data {
+                    b"mine" => answer(cmd),
+                    _ => Flow::Continue,
+                })
+            });
+        });
+        c.instances.settle(c);
+        assert_eq!((layers::ask(c, b"mine"), layers::ask(c, b"")), ("beside".into(), "emulate.x".into()));
+        c.instances.switch(c, "emulate.x", false);
+        assert_eq!(running(), "beside frame.x mux.x");
+        assert_eq!((layers::ask(c, b"mine"), layers::ask(c, b"")), ("beside".into(), "".into()));
+        c.instances.switch(c, "emulate.x", true);
+        c.instances.switch(c, "beside", false);
+        assert_eq!((running().as_str(), layers::ask(c, &[]).as_str()), (all, "emulate.x"));
+
+        // All commands for itself
+        add(c, Some(2), |reg| {
+            reg.name("greedy").uses("frame.x").on_init(|ctx| {
+                Commands::new(ctx.service("frame.x")?)?.claim(layers::answer(ctx))
+            });
+        });
+        c.instances.settle(c);
+        assert_eq!((running().as_str(), layers::ask(c, &[]).as_str()), ("frame.x greedy", "greedy"));
+        let why = |name: &str| {
+            let units = c.instances.units.lock().unwrap();
+            units.iter().find(|u| u.spec.name == name).unwrap().told.clone().unwrap_or_default()
+        };
+        assert_eq!(why("mux.x"), "commands of 'frame.x' belongs to 'greedy'");
+        assert_eq!(why("emulate.x"), "it needs service 'mux.x', which is not running");
+        c.instances.switch(c, "greedy", false);
+        assert_eq!((running().as_str(), layers::ask(c, &[]).as_str()), (all, "emulate.x"));
+
+        // Another multiplexer, for those that need one
+        add(c, Some(3), |reg| {
+            reg.name("other_mux").provides("mux.x").uses("frame.x").on_init(layers::multiplex);
+        });
+        c.instances.settle(c);
+        assert_eq!(running(), "emulate.x frame.x other_mux user");
+        assert_eq!(layers::ask(c, &[]), "emulate.x");
+        c.instances.switch(c, "other_mux", false);
+
+        // The device for itself
+        struct Raw;
+        impl srs_plugin::RawDevice for Raw {
+            fn on_write(&self, _: &[u8]) -> i32 {
+                0
+            }
+            fn on_read(&self, _: &mut [u8]) -> std::result::Result<usize, i32> {
+                Ok(0)
+            }
+            fn on_ioctl(&self, _: u32, _: &[u8], out: &mut [u8]) -> Option<std::result::Result<usize, i32>> {
+                out[..3].copy_from_slice(b"raw");
+                Some(Ok(3))
+            }
+        }
+        add(c, Some(4), |reg| {
+            reg.name("raw").on_init(|ctx| ctx.register_transport("x", &Transport::Net)?.claim(Raw));
+        });
+        c.instances.settle(c);
+        assert_eq!((running().as_str(), layers::ask(c, &[]).as_str()), ("raw", "raw"));
+        assert_eq!(why("frame.x"), "device 'x' belongs to 'raw'");
+        c.instances.switch(c, "raw", false);
+
+        // Another parser, for all others
+        add(c, Some(5), |reg| {
+            reg.name("other_frame").provides("frame.x").on_init(layers::parse);
+        });
+        c.instances.settle(c);
+        assert_eq!(running(), "emulate.x mux.x other_frame user");
+        assert_eq!(layers::ask(c, &[]), "emulate.x");
+        c.instances.switch(c, "other_frame", false);
+        assert_eq!((running().as_str(), layers::ask(c, &[]).as_str()), (all, "emulate.x"));
+        c.instances.stop_all(c);
+        assert_eq!(registrations(c), []);
+    }
+
+    #[test]
+    fn nobody_can_saw_off_the_branch_they_sit_on() {
+        let c = layers::context();
+        add(c, Some(6), |reg| {
+            reg.name("silly").uses("frame.x").uses("mux.x").on_init(|ctx| {
+                Commands::new(ctx.service("frame.x")?)?.claim(layers::answer(ctx))
+            });
+        });
+        c.instances.settle(c);
+        assert_eq!(c.instances.running(), ["emulate.x", "frame.x", "mux.x", "user"]);
+        assert_eq!(layers::ask(c, &[]), "emulate.x");
     }
 
     #[test]

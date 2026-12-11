@@ -13,27 +13,46 @@ Everything in `srs` is built from **3 orthogonal primitives** shared across both
 
 | Primitive | Semantics |
 |---|---|
-| **`State`** | Multi-source slot (each plugin sets/releases its own value; merged by OR for buttons, or highest-priority / last-loaded wins for exclusive values like cards or analog axes). |
+| **`State`** | Multi-source slot (each plugin sets/releases its own value; what that means is up to the plugin that reads it: buttons are merged by OR, of analog axes the one that has changed last applies, of cards that of the plugin loaded last). |
 | **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending `PluginOrder` (built-in plugins naturally sit at the tail). |
 | **`Event`** | Read-only broadcast with lock-free `has_subscribers()` fast path and three-segment names (`<domain>.<object>.<past_verb>`). |
 
-Commands from the game additionally go through a **`CommandChannel`**, which is made for requests with a reply:
-
-- `on_command` handlers answer commands. `Flow::Stop` means "answered"; `Flow::Continue` means "not mine", and **throws away** what the handler wrote to the reply. (This differs from `Hook`, where `Continue` keeps the changes.) The request cannot be changed.
-- `on_reply` handlers change the reply once it is complete. Changes stay either way; `Flow::Stop` skips the remaining handlers.
-- `command_event` publishes every command with its reply to whoever subscribes.
-
 A panic in a callback of a Rust plugin is logged once and then treated as `Flow::Continue` (an error for raw devices); a panic in `start` means the plugin is not used. This needs unwinding, so don't build plugins with `panic = "abort"`.
 
-### Two Layers, One Model
+### From the Device to Your Plugin
 
-- **`Service` layer (semantic + protocol)**: Global capabilities (`devices`, `io4`, `nfc`, `net`, `led15070`, `vfd`, `nusec`, `hwmon`, `mai2`, `mu3`, `chusan`, `chuni`, `auto`, `launch`, plus custom plugin services). Plugin names carry namespaces (e.g. `emulate.nfc`) for TOML config and cascading `enable`, while service names stay flat contracts carrying both high-level `State`/`Hook`/`Event` slots and their `CommandChannel("commands")`. Provided by built-in plugins by default, or completely replaced by any plugin declaring `provide("<name>")`.
-- **`Device` layer (pure raw transport)**: Every registered device in `devices` exposes `claim(raw)` for full raw Win32 I/O takeover (built-in `emulate.*` plugins use `claim` to run their wire codecs and dispatch decoded commands into their own service's `CommandChannel("commands")`).
+All of these are plugins on an equal footing that only know each other's services, and any of them can be replaced:
+
+```text
+devices ──── frame.nfc ──── mux.nfc ─┬─ emulate.nfc ──── nfc ──── other plugins
+ bytes        commands                └─ yours, if it answers commands
+```
+
+| What you want | Use | What it means |
+|---|---|---|
+| Put a card on the reader, press a button, listen to events | `Nfc`, `Io4`, ... | Works along with everybody else |
+| Answer some of the commands, or change a reply | `Mux<Nfc>` | Side by side with the built-in emulation, which gets what you don't want |
+| Answer all commands alone | `Frame<Nfc>`, `claim` | `mux.nfc` and all that depends on it stop until you do |
+| Speak to the game in bytes | `Devices`, `claim` | `frame.nfc` and all that depends on it stop |
+
+If you also provide the service of what you replace, e.g. `mux.nfc` with `serve_mux` or `frame.nfc` with `Dispatcher` (see `srs_plugin::command`), the plugins that need it go on with yours.
+
+**Answering commands.** `mux.on_command` handlers are asked one after the other, external plugins first:
+
+- `Flow::Stop`: that is the answer, even if you have not written anything.
+- `Flow::Continue` after `cmd.reply`, `cmd.answer` and the like: that is the answer unless somebody behind you has another one. For what others should know about, too.
+- `Flow::Continue` otherwise: not yours.
+
+If commands belong together, call `cmd.hold()` with the first one. From then on you are asked before everybody else, until `cmd.release()`, or until somebody else does the same. Unanswered commands are errors for the game, so never answer what you did not do.
+
+**Games give up on a device that does not answer for 2 seconds**, often for good. So commands wait while plugins start and stop, and a handler that takes more than 1.5 seconds is given up on. While there is nobody to answer, the game gets the last answer that was marked with `cmd.keep()`. Mark what the device says when it has nothing to do, such as "no card", but nothing that depends on a card being there.
+
+`mux.on_reply` changes replies once they are complete, and `mux.on_done` shows every command with its reply.
 
 ## Writing a Plugin in Rust
 
 ```rust
-use srs_plugin::{builtin::Nfc, config, export, Ctx, Flow, Plugin, Protocol, Result};
+use srs_plugin::{builtin::Nfc, config, export, Ctx, Flow, Mux, Plugin, Result};
 
 config! {
     /// What is in [plugin.my_plugin] of srs.toml
@@ -49,14 +68,14 @@ export!(MyPlugin);
 impl Plugin for MyPlugin {
     const NAME: &'static str = "my_plugin";
     type Config = Settings;
-    type Uses = Nfc;
+    type Uses = (Nfc, Mux<Nfc>);
 
-    fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
+    fn start(ctx: Ctx, config: Settings, (nfc, mux): (Nfc, Mux<Nfc>)) -> Result<Self> {
         // Listen to an event
         nfc.on_led_changed(move |r, g, b| ctx.log(format!("light: {r},{g},{b}")))?;
 
         // Patch the reply to one command without breaking anything else
-        Protocol::new(nfc.interface)?.on_reply(move |cmd| {
+        mux.on_reply(move |cmd| {
             if cmd.opcode == 0x30 {
                 cmd.clear_reply();
                 cmd.reply(config.version.as_bytes());
@@ -166,7 +185,7 @@ srs follows `srs.toml`. Plugins get their new settings, `enable` starts and stop
 
 - `[launch]`, `[platform]` and everything else outside `[plugin.*]` needs a restart of srs, as do resident plugins that cannot apply new settings.
 - The game only gets to know its devices when it starts. New or changed ones in `[plugin.devices.*]` need a restart of the game; the log says so.
-- While a device is without a plugin, the game waits for up to half a second, and then gets no answer.
+- The game does not notice when plugins that answer commands come and go, see [above](#from-the-device-to-your-plugin).
 
 ## Stopping
 
@@ -174,7 +193,7 @@ Plugins can be stopped at any time, and `start` may run again afterwards.
 
 - Whatever you register through a handle (hooks, subscriptions, states, claims, services) belongs to your plugin and is undone for you. A value you have `set` is released.
 - Start threads with `ctx.spawn("name", |stop| ...)` instead of `std::thread::spawn`. Use `stop.sleep(...)` to pause; it returns false once the thread has to return. Don't block without a timeout: make sockets non-blocking, and use `recv_timeout` for channels.
-- Hardware that is missing or unplugged is no reason to fail. Keep running, look for it on a thread, and take back what it has set, e.g. the card. `start` returns an error only for what the user has to change, such as a missing setting. See [serial-bridge](../examples/serial-bridge/src/lib.rs).
+- Hardware that is missing or unplugged is no reason to fail. Keep running, look for it on a thread, and take back what it has set, e.g. the card. Claim a device only once you can answer for it, and `release` it when you cannot any more. `start` returns an error only for what the user has to change, such as a missing setting. See [serial-bridge](../examples/serial-bridge/src/lib.rs).
 - `ctx.on_stop(|| ...)` is for everything else, such as turning off lights. It runs once nothing calls into the plugin any more; the last one added runs first. Services you use still work then, as plugins stop before those they depend on.
 - A callback or thread that has not returned after 5 seconds is reported and given up on.
 - Handles that are used too late do nothing, or return an error.
@@ -191,14 +210,15 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 - Primitives: `srs_state_*`, `srs_add_hook` / `srs_get_hook` / `srs_hook_attach` / `srs_hook_run`, `srs_subscribe` / `srs_get_event` / `srs_event_has_subscribers`, `srs_has_member`
 - Services that come and go: `srs_when`
 - Cleanup: `srs_on_stop`, `srs_is_stopping`
-- Raw devices & command channels: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_add_command_channel`, `srs_get_command_channel`, `srs_set_command_name`, `srs_on_command`, `srs_on_reply`, `srs_channel_event`, `srs_channel_dispatch`
+- Commands: `srs_on_command`, `srs_on_reply`, `srs_claim_commands`, `srs_reply`, `srs_answer`, `srs_set_status`, `srs_hold`, `srs_release`, `srs_keep`
+- Raw devices: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_release_device`
 
 ## Built-in Services & Events
 
 | Service | Key States / Hooks | Events |
 |---|---|---|
 | `io4` | `State`: `switch.<group>.<bit>`, `switches`, `test`, `service`, `active_low`, `adc.0..7`, `spinner.0..3`, `unique`; `Input`: `coin`; `Hook`: `poll` | `io4.button.changed`, `io4.coin.inserted`, `io4.gpio.changed`, `io4.pwm.changed`, `io4.unique.changed` |
-| `nfc` | `State`: `card`; `Hook`: `detect`, `emulate`, `transact` | `nfc.polling.changed`, `nfc.card.detected`, `nfc.card.read`, `nfc.card.removed`, `nfc.led.changed`, `nfc.led.thinca`, `nfc.mode.normal` |
+| `nfc` | `State`: `card`; `Hook`: `emulate` | `nfc.polling.changed`, `nfc.card.detected`, `nfc.card.read`, `nfc.card.removed`, `nfc.led.changed`, `nfc.led.thinca`, `nfc.mode.normal` |
 | `net` | `State`: `dns_rules`, `netenv`; `Hook`: `dns_resolve`, `get_netenv` | `net.dns.resolved`, `net.netenv.queried` |
 | `led15070` | — | `led15070.fet.updated`, `led15070.dc.updated`, `led15070.gs.updated` |
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
@@ -208,7 +228,8 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `devices` | `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
 | `launch` | — | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
-| *(raw devices)* | `Device`: `claim` (pure raw OS transport; each `emulate.*` service exports `CommandChannel("commands")` via `Protocol::new(iface)`) | — |
+| `mux.<device>` | `Hook`: `command`, `reply`. Use `Mux` or `srs_on_command` | `commands` |
+| `frame.<device>` | `Hook`: `commands`, for one plugin alone. Use `Frame` or `srs_claim_commands` | — |
 
 ## Payloads
 
@@ -240,8 +261,6 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 | Name | In | Out |
 |---|---|---|
 | `io4` `poll` | The 64-byte IN report | The same, changed |
-| `nfc` `detect` | Nothing | With `Stop`: source plugin ID `u32`, revision `u64`, length `u16` of the next part, reply to `card_detect` without the leading count, optionally the card |
-| `nfc` `transact` | Opcode `u32`, request data | With `Stop`: status `u32`, reply data |
 | `net` `dns_resolve` | Host name | With `Stop`: status `u8` (0 = use target, 1 = leave the name alone, 2 = use `[dns]`), target (empty blocks) |
 | `net` `get_netenv` | Nothing | With `Stop`: same as the state `netenv` |
 | `devices` `resolve` | Device name | Device name |
@@ -269,6 +288,6 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 | `net.netenv.queried` | Same as the state `netenv` |
 | `launch.config.resolved` | Path |
 | `launch.process.started` / `launch.process.exited` | `daemon`, `game` or `single`, a tab, command line / exit code in decimal |
-| `command_event` of any `CommandChannel` | Opcode, unit, status (`u32` each), handled `u8`, request length `u16`, request, reply. See `CommandRecord` |
+| `commands` of `mux.<device>` | Opcode, unit, status (`u32` each), answered `u8`, request length `u16`, request, reply. See `CommandRecord` |
 
 **Values of settings**, as `write_defaults` gets them in a list of `[key, value, comment]`: `0x01` + `u8` for booleans, `0x02` + `i64` for numbers, `0x03` + UTF-8 for texts, and `0x04` + (`u32` length, value) per item for lists.

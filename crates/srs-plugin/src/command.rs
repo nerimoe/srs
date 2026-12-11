@@ -1,0 +1,470 @@
+//! Commands of a device, on their way from the game to whoever answers them.
+//!
+//! ```text
+//! device ── frame.nfc ── mux.nfc ─┬─ emulate.nfc
+//!  bytes     commands             └─ other plugins
+//! ```
+//!
+//! - A *frame parser* turns the bytes of a device into commands, and answers into bytes. It offers the
+//!   service `frame.<device>`. Its commands belong to one plugin alone, see [`Commands::claim`].
+//! - Usually that is the *multiplexer*, which offers `mux.<device>`, where any number of plugins can
+//!   answer commands, see [`Handlers`].
+//!
+//! Whoever claims the device or its commands takes the place of everything behind it. It can offer the
+//! service of what it replaces, with [`Dispatcher`] and [`serve_mux`], and then plugins that use this
+//! service go on as before.
+//!
+//! Both sides run in srs.exe, so a command travels as the address of a [`CCommand`] in the payload of a
+//! hook: the exclusive hook `commands` of a frame parser, and the hooks `command` and `reply` of a
+//! multiplexer.
+
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use crate::abi::{self, CCommand, NOBODY};
+pub use crate::mux::serve_mux;
+use crate::mux::TIMEOUT;
+use crate::{err, guard, leak, slice, Callback, Ctx, Event, Flow, Hook, Import, Interface, Result, H};
+
+/// The game has opened the device. Like [`OP_CLOSE`], the same for all devices, and there is nothing to
+/// answer.
+pub const OP_OPEN: u32 = 0xFFFF_FF01;
+pub const OP_CLOSE: u32 = 0xFFFF_FF02;
+
+/// A device with commands. Its name is that of the service of its built-in emulation.
+pub trait HasCommands: 'static {
+    const FRAME: &'static str;
+    const MUX: &'static str;
+}
+
+/// Implements [`HasCommands`], for `Frame<MyDevice>` and `Mux<MyDevice>`.
+#[macro_export]
+macro_rules! commands {
+    ($($name:ident = $device:literal),+ $(,)?) => {$(
+        impl $crate::command::HasCommands for $name {
+            const FRAME: &'static str = concat!("frame.", $device);
+            const MUX: &'static str = concat!("mux.", $device);
+        }
+    )+};
+}
+
+/// The commands of a device as its frame parser offers them: `Frame<Nfc>`
+pub struct Frame<D>(Commands, PhantomData<fn() -> D>);
+
+/// The commands of a device as the multiplexer offers them: `Mux<Nfc>`
+pub struct Mux<D>(Handlers, PhantomData<fn() -> D>);
+
+macro_rules! typed {
+    ($name:ident, $inner:ident, $service:ident) => {
+        impl<D> Clone for $name<D> {
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+        impl<D> Copy for $name<D> {}
+        impl<D> Deref for $name<D> {
+            type Target = $inner;
+            fn deref(&self) -> &$inner {
+                &self.0
+            }
+        }
+        impl<D: HasCommands> Import for $name<D> {
+            const INTERFACE: &'static str = D::$service;
+            fn new(interface: Interface) -> Result<Self> {
+                Ok(Self($inner::new(interface)?, PhantomData))
+            }
+        }
+    };
+}
+typed!(Frame, Commands, FRAME);
+typed!(Mux, Handlers, MUX);
+
+/// See [`Frame`].
+#[derive(Clone, Copy)]
+pub struct Commands(Hook);
+
+impl Commands {
+    pub fn new(frame: Interface) -> Result<Self> {
+        frame.hook("commands").map(Self)
+    }
+
+    /// Answers all commands. The multiplexer stops along with all plugins that depend on it, unless you
+    /// [offer one yourself](serve_mux). What you don't answer is an error for the game.
+    pub fn claim<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
+    {
+        attach(&self.0, f)
+    }
+}
+
+/// See [`Mux`]. For every command, plugins are asked one after the other, external ones before built-in
+/// ones:
+///
+/// - `Flow::Stop`: that is the answer.
+/// - `Flow::Continue` after something like [`Request::reply`] or [`Request::answer`]: that is the answer
+///   unless somebody behind you has another one. For what others should know about, too.
+/// - `Flow::Continue` otherwise: not yours.
+///
+/// Commands that belong together should not be answered by different plugins. [`Request::hold`] makes
+/// sure that you are asked first from then on.
+#[derive(Clone, Copy)]
+pub struct Handlers {
+    command: Hook,
+    reply: Hook,
+    log: Event,
+}
+
+impl Handlers {
+    pub fn new(mux: Interface) -> Result<Self> {
+        Ok(Self { command: mux.hook("command")?, reply: mux.hook("reply")?, log: mux.event("commands")? })
+    }
+
+    pub fn on_command<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
+    {
+        attach(&self.command, f)
+    }
+
+    /// Changes replies once they are complete. `Flow::Continue` keeps the changes and lets the next
+    /// plugin see them, `Flow::Stop` keeps them and skips the rest.
+    pub fn on_reply<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
+    {
+        self.reply.attach(move |h| {
+            let Some(raw) = command_in(h.data()) else { return Flow::Continue };
+            f(&mut Request::new(raw, NOBODY))
+        })
+    }
+
+    /// Every command along with its reply, afterwards
+    pub fn on_done(&self, f: impl Fn(CommandRecord<'_>) + Send + Sync + 'static) -> Result<()> {
+        self.log.subscribe(move |data| {
+            if let Some(record) = CommandRecord::from_bytes(data) {
+                f(record);
+            }
+        })
+    }
+}
+
+fn command_in<'a>(payload: &[u8]) -> Option<&'a mut CCommand> {
+    let address = usize::from_ne_bytes(payload.try_into().ok()?);
+    unsafe { (address as *mut CCommand).as_mut() }
+}
+
+/// Lets `f` answer the commands that arrive at `hook`.
+fn attach<F>(hook: &Hook, f: F) -> Result<()>
+where
+    F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
+{
+    unsafe extern "C" fn call<F: Fn(&mut Request<'_>) -> Flow>(
+        user_data: *mut std::ffi::c_void,
+        input: *const u8,
+        input_len: usize,
+        _: abi::WriteBytesFn,
+        _: *mut std::ffi::c_void,
+    ) -> i32 {
+        let Some(raw) = command_in(slice(input, input_len)) else { return abi::HOOK_CONTINUE };
+        let owner: H = (*(user_data as *const Callback<F>)).owner;
+        let me = (owner.api().plugin_id)(owner.0);
+        // Somebody before us may have an answer, which stays unless we have one.
+        let before = (raw.status, raw.reply, raw.out_len, raw.handled, raw.keep);
+        (raw.status, raw.reply) = (raw.default_status, raw.default_reply);
+        (raw.out_len, raw.handled, raw.keep) = (0, 0, 0);
+        let flow = guard(user_data, None, |f: &F| Some(f(&mut Request::new(raw, me))));
+        match flow {
+            Some(Flow::Stop) => raw.handled = 1,
+            Some(Flow::Continue) if raw.handled != 0 => {}
+            // It may have written over parts of an earlier answer.
+            None if raw.out_len > 0 => (raw.out_len, raw.handled, raw.keep) = (0, 0, 0),
+            Some(Flow::Continue) | None => {
+                (raw.status, raw.reply, raw.out_len, raw.handled, raw.keep) = before
+            }
+        }
+        flow.unwrap_or(Flow::Continue) as i32
+    }
+    let attach = hook.0.api().hook_attach;
+    match unsafe { attach(hook.0 .0, Some(call::<F>), leak(hook.0, f)) } {
+        hr if hr < 0 => err("failed to attach a command handler"),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn run(hook: &Hook, first: u32, raw: &mut CCommand) {
+    unsafe extern "C" fn ignore(_: *mut std::ffi::c_void, _: *const u8, _: usize) {}
+    let address = (raw as *mut CCommand as usize).to_ne_bytes();
+    let nothing: *mut std::ffi::c_void = std::ptr::null_mut();
+    let run = hook.0.api().hook_run;
+    unsafe { run(hook.0 .0, first, address.as_ptr(), address.len(), nothing.cast(), ignore, nothing) };
+}
+
+/// A command from the game. Framing, escaping and checksums are already handled.
+pub struct Request<'a> {
+    pub opcode: u32,
+    /// LED board index; 0 for everything else.
+    pub unit: u32,
+    pub data: &'a [u8],
+    pub(crate) raw: &'a mut CCommand,
+    me: u32,
+}
+
+impl<'a> Request<'a> {
+    fn new(raw: &'a mut CCommand, me: u32) -> Self {
+        let data = unsafe { slice(raw.data, raw.len) };
+        Self { opcode: raw.opcode, unit: raw.unit, data, raw, me }
+    }
+
+    /// Answers the command, if there is nothing else to say.
+    pub fn answer(&mut self) {
+        self.raw.handled = 1;
+    }
+
+    /// Answers the command, and appends to the reply. What does not fit is cut off.
+    pub fn reply(&mut self, data: &[u8]) {
+        self.answer();
+        let n = data.len().min(self.capacity());
+        if n > 0 {
+            unsafe {
+                let end = self.raw.out.add(self.raw.out_len);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), end, n);
+            }
+        }
+        self.raw.out_len += n;
+    }
+
+    /// Bytes written to the reply so far.
+    pub fn out(&self) -> &[u8] {
+        unsafe { slice(self.raw.out, self.raw.out_len) }
+    }
+
+    /// Mutable view of the bytes written to the reply so far.
+    pub fn out_mut(&mut self) -> &mut [u8] {
+        match self.raw.out.is_null() || self.raw.out_len == 0 {
+            true => &mut [],
+            false => unsafe { std::slice::from_raw_parts_mut(self.raw.out, self.raw.out_len) },
+        }
+    }
+
+    /// Clears any reply bytes written so far.
+    pub fn clear_reply(&mut self) {
+        self.raw.out_len = 0;
+    }
+
+    /// How much more fits into the reply.
+    pub fn capacity(&self) -> usize {
+        self.raw.out_cap - self.raw.out_len
+    }
+
+    /// Protocol status byte (serial devices) or Win32 error code (IOCTL devices).
+    pub fn status(&self) -> u32 {
+        self.raw.status
+    }
+
+    /// Answers the command with a protocol status byte (nfc, led15070) or Win32 error code (nusec,
+    /// hwmon).
+    pub fn set_status(&mut self, status: impl Into<u32>) {
+        self.answer();
+        self.raw.status = status.into();
+    }
+
+    /// Whether to reply at all. Preset to what the hardware does.
+    pub fn set_reply(&mut self, reply: bool) {
+        self.answer();
+        self.raw.reply = reply as u32;
+    }
+
+    /// Whether anything has answered the command, for those that look at it afterwards.
+    pub fn answered(&self) -> bool {
+        self.raw.handled != 0
+    }
+
+    /// This answer is also what the game gets while nobody is there to give one, e.g. because you have
+    /// stopped, until you give another one to the same command. Meant for what a device says that has
+    /// nothing to do: games don't forgive it if a device is gone for a while.
+    pub fn keep(&mut self) {
+        self.raw.keep = 1;
+    }
+
+    /// From now on you are asked first, for this unit: when a command starts something that only you can
+    /// go on with. Ends with [`Self::release`], when somebody else does the same, and when the device is
+    /// opened or closed.
+    pub fn hold(&mut self) {
+        self.raw.holder = self.me;
+    }
+
+    /// Ends [`Self::hold`], if it is yours.
+    pub fn release(&mut self) {
+        if self.held() {
+            self.raw.holder = NOBODY;
+        }
+    }
+
+    /// Whether you are the one who holds it.
+    pub fn held(&self) -> bool {
+        self.raw.holder == self.me
+    }
+}
+
+/// A command and what became of it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandRecord<'a> {
+    pub opcode: u32,
+    pub unit: u32,
+    pub status: u32,
+    pub answered: bool,
+    pub request: &'a [u8],
+    pub reply: &'a [u8],
+}
+
+impl<'a> CommandRecord<'a> {
+    pub fn from_bytes(data: &'a [u8]) -> Option<Self> {
+        let word = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+        let request_len = u16::from_le_bytes(data.get(13..15)?.try_into().ok()?) as usize;
+        let (request, reply) = data[15..].split_at_checked(request_len)?;
+        Some(Self {
+            opcode: word(0)?,
+            unit: word(4)?,
+            status: word(8)?,
+            answered: data[12] != 0,
+            request,
+            reply,
+        })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let request = &self.request[..self.request.len().min(u16::MAX as usize)];
+        let mut out = Vec::with_capacity(15 + request.len() + self.reply.len());
+        for word in [self.opcode, self.unit, self.status] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.push(self.answered as u8);
+        out.extend_from_slice(&(request.len() as u16).to_le_bytes());
+        out.extend_from_slice(request);
+        out.extend_from_slice(self.reply);
+        out
+    }
+}
+
+/// What became of a command
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// Otherwise say so to the game in the way the device would.
+    pub answered: bool,
+    pub status: u32,
+    pub reply: bool,
+    pub len: usize,
+}
+
+/// The side of the frame parser
+#[derive(Clone, Copy)]
+pub struct Dispatcher {
+    ctx: Ctx,
+    commands: Hook,
+    names: &'static [(u32, &'static str)],
+}
+
+impl Dispatcher {
+    /// Offers the commands of a device as `service`. `names` are for the log.
+    pub fn provide(
+        ctx: Ctx,
+        service: &str,
+        names: &'static [(u32, &'static str)],
+    ) -> Result<Self> {
+        let commands = ctx.provide(service)?.exclusive_hook("commands")?;
+        Ok(Self { ctx, commands, names })
+    }
+
+    /// Gets a command answered. `status` and `reply` are what applies unless somebody says otherwise.
+    pub fn dispatch(
+        &self,
+        unit: u32,
+        opcode: u32,
+        data: &[u8],
+        out: &mut [u8],
+        status: u32,
+        reply: bool,
+    ) -> Answer {
+        let start = Instant::now();
+        let mut answer = self.ask(unit, opcode, data, out, status, reply);
+        // Whoever is going to answer it may just be starting.
+        if !answer.answered && self.ctx.wait_for_changes(TIMEOUT.saturating_sub(start.elapsed())) {
+            answer = self.ask(unit, opcode, data, out, status, reply);
+        }
+        if log_commands() {
+            let name = match self.names.iter().find(|(op, _)| *op == opcode) {
+                Some((_, name)) => name.to_string(),
+                None => format!("0x{opcode:02x}"),
+            };
+            match answer.answered {
+                true => self.ctx.log(format!(
+                    "{name}[{unit}] {data:02x?} -> status={} {:02x?}",
+                    answer.status,
+                    &out[..answer.len]
+                )),
+                false => self.ctx.log(format!("{name}[{unit}] {data:02x?} -> nobody answers")),
+            }
+        }
+        answer
+    }
+
+    /// The game has opened or closed the device.
+    pub fn opened(&self, unit: u32, open: bool) {
+        let opcode = if open { OP_OPEN } else { OP_CLOSE };
+        self.ask(unit, opcode, &[], &mut [], 0, false);
+    }
+
+    fn ask(
+        &self,
+        unit: u32,
+        opcode: u32,
+        data: &[u8],
+        out: &mut [u8],
+        status: u32,
+        reply: bool,
+    ) -> Answer {
+        let mut raw = raw_command(unit, opcode, data, out, status, reply);
+        run(&self.commands, NOBODY, &mut raw);
+        Answer {
+            answered: raw.handled != 0,
+            status: raw.status,
+            reply: raw.reply != 0,
+            len: raw.out_len.min(out.len()),
+        }
+    }
+}
+
+pub(crate) fn raw_command(
+    unit: u32,
+    opcode: u32,
+    data: &[u8],
+    out: &mut [u8],
+    status: u32,
+    reply: bool,
+) -> CCommand {
+    CCommand {
+        struct_size: size_of::<CCommand>() as u32,
+        opcode,
+        unit,
+        status,
+        reply: reply as u32,
+        handled: 0,
+        holder: NOBODY,
+        default_status: status,
+        default_reply: reply as u32,
+        keep: 0,
+        data: data.as_ptr(),
+        len: data.len(),
+        out: out.as_mut_ptr(),
+        out_cap: out.len(),
+        out_len: 0,
+    }
+}
+
+fn log_commands() -> bool {
+    static LOG: OnceLock<bool> = OnceLock::new();
+    *LOG.get_or_init(|| std::env::var("SRS_LOG_COMMANDS").is_ok_and(|v| v != "0"))
+}

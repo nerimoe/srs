@@ -1,10 +1,10 @@
-use srs_plugin::builtin::VfdState;
-use srs_plugin::{CommandChannel, Ctx, Event, Export, Flow, Request, Result};
+use srs_plugin::builtin::{self, VfdState};
+use srs_plugin::command::{Handlers, OP_OPEN};
+use srs_plugin::{Ctx, Event, Export, Flow, Request, Result};
 
-use super::{handle_state, wire, Emulator};
+use super::{handle_state, Emulator};
 
 const ENC_SHIFT_JIS: u8 = 2;
-const OP_OPEN: u32 = 0x100;
 
 struct Display {
     vfd: VfdState,
@@ -96,6 +96,7 @@ impl Display {
             0xA3 | 0xA4 => {}
             _ => return Flow::Continue,
         }
+        cmd.keep();
         Flow::Stop
     }
 }
@@ -105,27 +106,22 @@ pub struct Vfd;
 impl Emulator for Vfd {
     const NAME: &'static str = "vfd";
     const PLUGIN: &'static str = "emulate.vfd";
-    const COMMANDS: &'static [(u32, &'static str)] = wire::vfd::COMMANDS;
+    type Device = builtin::Vfd;
     type Config = ();
-    type Raw = wire::vfd::Display;
 
-    fn raw(commands: CommandChannel, _unit: u32) -> wire::vfd::Display {
-        wire::vfd::Display::new(commands)
-    }
-
-    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: ()) -> Result<()> {
+    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: ()) -> Result<()> {
         init(ctx, commands, svc, config)
     }
 }
 
 fn init(
     _ctx: Ctx,
-    device: CommandChannel,
+    commands: Handlers,
     iface: Export,
     (): (),
 ) -> Result<()> {
     handle_state(
-        device,
+        commands,
         Display {
             vfd: initial(),
             state_changed: iface.event("vfd.state.changed")?,
@@ -144,7 +140,7 @@ mod tests {
     #[test]
     fn text_event_carries_the_state() {
         let rig = Rig::new("vfd", "", "SDEZ", |ch| {
-            crate::emulate::wire::vfd::Display::new(ch)
+            crate::frame::Display::new(ch)
         });
         let log = rig.record("vfd", &["vfd.text.written"]);
         let reply = rig.device.process(&mut b"\x1B\x41\x09\x1B\x50\x02hi\x1B\x5B\x01".to_vec());

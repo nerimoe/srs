@@ -556,8 +556,8 @@ fn decode_used_keys(mut data: &[u8]) -> Option<Vec<String>> {
     Some(keys)
 }
 
-/// How long the game may have to wait while a device changes hands.
-const HANDOVER_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long the game may have to wait while a device changes hands. Games give up after 2 seconds.
+const HANDOVER_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Who answers for a device. The game keeps it open while the plugins behind it come and go.
 struct Handler<'a> {

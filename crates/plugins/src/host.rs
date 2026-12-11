@@ -2,18 +2,18 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
-    Bus, Command, CommandChannel, DeviceHook, DeviceRef, Event, Hook, HookBuf, HookFlow,
+    Bus, DeviceRef, Event, Hook, HookBuf, HookFlow,
     HookOutcome, Interface, MapFn, Member, Plugin, RawDevice, State, Transport,
 };
 use srs_plugin::abi::{
-    DEV_HOOK_COMMAND, DEV_HOOK_REPLY,
-    Api, CCommand, CRawDevice, CommandFn, DataFn, Handle, HookFn, InitFn, LoaderFn, MapStateFn,
-    SourceDataFn, SourcedDataFn, StopFn, UpdateFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
+    Api, CRawDevice, DataFn, Handle, HookFn, InitFn, LoaderFn, MapStateFn,
+    SourceDataFn, SourcedDataFn, StopFn, UpdateFn, WriteBytesFn, ABI_VERSION, NOBODY, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
     HOOK_STOP, TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL,
     TRANSPORT_NET, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
@@ -139,6 +139,7 @@ static API: Api = Api {
     publish,
     get_device,
     claim_device,
+    release_device,
     add_loader,
     plugin_id,
     state_set_rev,
@@ -148,21 +149,15 @@ static API: Api = Api {
     resolve_service,
     service_provider,
     add_hook,
+    add_exclusive_hook,
     get_hook,
     hook_attach,
     hook_is_empty,
     hook_run,
-    hook_call_provider,
     get_event,
     event_subscribe_sourced,
     event_has_subscribers,
     register_transport,
-    add_command_channel,
-    get_command_channel,
-    set_command_name,
-    channel_hook,
-    channel_event,
-    channel_dispatch,
     has_member,
     on_stop,
     is_stopping,
@@ -170,6 +165,7 @@ static API: Api = Api {
     get_setting,
     setting_keys,
     on_update,
+    wait_for_changes,
 };
 
 /// A handle together with what it stands for and whose it is.
@@ -291,7 +287,6 @@ type StateObject = Arc<State>;
 type EventObject = Arc<Event>;
 type HookObject = Arc<Hook>;
 type DeviceObject = DeviceRef;
-type CommandChannelObject = Arc<CommandChannel>;
 
 unsafe fn text<'a>(s: *const c_char) -> &'a str {
     match s.is_null() {
@@ -526,7 +521,19 @@ unsafe extern "C" fn add_state(export: *mut Handle, name: *const c_char) -> *mut
 }
 
 unsafe extern "C" fn add_hook(export: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (export, hook) = (live!(InterfaceObject, export), HookObject::default());
+    add_hook_object(export, name, HookObject::default())
+}
+
+unsafe extern "C" fn add_exclusive_hook(export: *mut Handle, name: *const c_char) -> *mut Handle {
+    add_hook_object(export, name, Arc::new(Hook::exclusive()))
+}
+
+unsafe fn add_hook_object(
+    export: *mut Handle,
+    name: *const c_char,
+    hook: HookObject,
+) -> *mut Handle {
+    let export = live!(InterfaceObject, export);
     match export.inner.add(text(name), Member::Hook(hook.clone())) {
         true => make(&export.plugin, hook),
         false => std::ptr::null_mut(),
@@ -581,6 +588,7 @@ unsafe extern "C" fn hook_is_empty(hook: *mut Handle) -> i32 {
 
 unsafe extern "C" fn hook_run(
     hook: *mut Handle,
+    first: u32,
     input: *const u8,
     input_len: usize,
     out_provider: *mut u32,
@@ -589,28 +597,12 @@ unsafe extern "C" fn hook_run(
 ) -> i32 {
     let hook = live!(HookObject, hook);
     let mut buf = HookBuf::small(bytes(input, input_len));
-    let outcome = hook.inner.run_buf(&mut buf);
+    let outcome = hook.inner.run_from((first != NOBODY).then_some(first), &mut buf);
     if outcome.modified || outcome.stopped_by.is_some() {
         let out = buf.as_slice();
         write_out(write_data, out.as_ptr(), out.len());
     }
     encode_outcome(outcome, out_provider)
-}
-
-unsafe extern "C" fn hook_call_provider(
-    hook: *mut Handle,
-    provider: u32,
-    input: *const u8,
-    input_len: usize,
-    write_out: WriteBytesFn,
-    write_data: *mut c_void,
-) -> i32 {
-    let hook = live!(HookObject, hook);
-    let (outcome, out) = hook.inner.call_provider(provider, bytes(input, input_len));
-    if outcome.modified || outcome.stopped_by.is_some() {
-        write_out(write_data, out.as_ptr(), out.len());
-    }
-    encode_outcome(outcome, std::ptr::null_mut())
 }
 
 unsafe extern "C" fn on_input(
@@ -760,129 +752,17 @@ unsafe extern "C" fn has_member(interface: *mut Handle, name: *const c_char) -> 
     live!(InterfaceObject, interface).inner.member(text(name)).is_some() as i32
 }
 
-unsafe extern "C" fn add_command_channel(export: *mut Handle, name: *const c_char) -> *mut Handle {
-    let export = live!(InterfaceObject, export);
-    let member_name = text(name);
-    let svc_short = &export.inner.name;
-    let ch_name = if member_name == "commands" {
-        svc_short.to_string()
-    } else {
-        format!("{svc_short}.{member_name}")
-    };
-    let ch = Arc::new(CommandChannel::new(&ch_name));
-    match export.inner.add(member_name, Member::Command(ch.clone())) {
-        true => make(&export.plugin, ch),
-        false => std::ptr::null_mut(),
-    }
-}
-
-unsafe extern "C" fn get_command_channel(
-    interface: *mut Handle,
-    name: *const c_char,
-) -> *mut Handle {
-    let (interface, name) = (live!(InterfaceObject, interface), text(name));
-    if let Some(Member::Command(ch)) = interface.inner.member(name) {
-        return make(&interface.plugin, ch);
-    }
-    missing(&interface, "command channel", name);
-    std::ptr::null_mut()
-}
-
-unsafe extern "C" fn set_command_name(channel: *mut Handle, opcode: u32, name: *const c_char) {
-    live!(CommandChannelObject, channel).inner.set_command_name(opcode, text(name));
-}
-
-unsafe extern "C" fn channel_hook(
-    channel: *mut Handle,
-    which: u8,
-    cb: Option<CommandFn>,
-    user_data: *mut c_void,
-) -> HRESULT {
-    let (ch, user_data) = (live!(CommandChannelObject, channel, E_HANDLE), UserData(user_data));
-    let Some(cb) = cb else {
-        return E_INVALIDARG;
-    };
-    let kind = match which {
-        DEV_HOOK_COMMAND => DeviceHook::Command,
-        DEV_HOOK_REPLY => DeviceHook::Reply,
-        _ => return E_INVALIDARG,
-    };
-    let handler = move |cmd: &mut Command| unsafe { call_command(cb, user_data.get(), cmd) };
-    ch.inner.attach_hook(kind, &ch.plugin, Arc::new(handler));
-    S_OK
-}
-
-unsafe extern "C" fn channel_event(channel: *mut Handle) -> *mut Handle {
-    let ch = live!(CommandChannelObject, channel);
-    make(&ch.plugin, ch.inner.command_event())
-}
-
-thread_local! {
-    static DISPATCH_BUF: std::cell::RefCell<Vec<u8>> =
-        std::cell::RefCell::new(Vec::with_capacity(256));
-}
-
-unsafe extern "C" fn channel_dispatch(channel: *mut Handle, c_cmd: *mut CCommand) -> i32 {
-    if c_cmd.is_null() {
-        return 0;
-    }
-    let ch = live!(CommandChannelObject, channel);
-    let c = &mut *c_cmd;
-    let data = bytes(c.data, c.len);
-    let buf = DISPATCH_BUF
-        .with(|cell| cell.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)))
-        .unwrap_or_default();
-    let mut cmd = Command::with_buffer(data, c.out_cap, buf);
-    cmd.status = c.status;
-    cmd.reply = c.reply != 0;
-    let handled = ch.inner.dispatch(c.unit, c.opcode, &mut cmd);
-    c.status = cmd.status;
-    c.reply = cmd.reply as u32;
-    c.handled = handled as u32;
-    let n = cmd.out.len().min(c.out_cap);
-    if n > 0 && !c.out.is_null() {
-        std::ptr::copy_nonoverlapping(cmd.out.as_ptr(), c.out, n);
-    }
-    c.out_len = n;
-    let returned = cmd.into_out();
-    DISPATCH_BUF.with(|cell| {
-        if let Ok(mut v) = cell.try_borrow_mut() {
-            if returned.capacity() >= v.capacity() {
-                *v = returned;
-            }
-        }
-    });
-    handled as i32
-}
-unsafe fn call_command(cb: CommandFn, user_data: *mut c_void, cmd: &mut Command) -> HookFlow {
-    let out_len = cmd.out.len();
-    cmd.out.resize(cmd.out_cap, 0);
-    let mut c = CCommand {
-        struct_size: std::mem::size_of::<CCommand>() as u32,
-        opcode: cmd.opcode,
-        unit: cmd.unit,
-        status: cmd.status,
-        reply: cmd.reply as u32,
-        handled: cmd.handled() as u32,
-        data: cmd.data.as_ptr(),
-        len: cmd.data.len(),
-        out: cmd.out.as_mut_ptr(),
-        out_cap: cmd.out_cap,
-        out_len,
-    };
-    let flow = cb(user_data, &mut c);
-    cmd.out.truncate(c.out_len.min(cmd.out_cap));
-    cmd.status = c.status;
-    cmd.reply = c.reply != 0;
-    if flow == HOOK_STOP { HookFlow::Stop } else { HookFlow::Continue }
-}
-
 unsafe extern "C" fn claim_device(device: *mut Handle, raw: *const CRawDevice) -> HRESULT {
     if raw.is_null() || ((*raw).struct_size as usize) < std::mem::size_of::<CRawDevice>() {
         return E_INVALIDARG;
     }
     let device = live!(DeviceObject, device, E_HANDLE);
     result(device.inner.claim(&device.plugin, Arc::new(Raw(*raw))))
+}
+
+unsafe extern "C" fn release_device(device: *mut Handle) {
+    let device = live!(DeviceObject, device);
+    device.inner.release(device.plugin);
 }
 
 unsafe extern "C" fn add_loader(
@@ -993,6 +873,12 @@ unsafe extern "C" fn is_stopping(handle: *mut Handle) -> i32 {
     handle.cast::<Owner>().as_ref().is_none_or(|owner| !owner.plugin.alive()) as i32
 }
 
+unsafe extern "C" fn wait_for_changes(ctx: *mut Handle, timeout_ms: u32) -> i32 {
+    let ctx = live!(CtxObject, ctx);
+    let timeout = Duration::from_millis(timeout_ms as u64);
+    ctx.inner.context.bus.wait_for_changes(ctx.plugin, timeout) as i32
+}
+
 struct Raw(CRawDevice);
 
 // The plugin promises that `ctx` and the callbacks may be used from any thread.
@@ -1100,6 +986,7 @@ pub mod test {
 mod tests {
     use super::test::TestBus;
     use super::*;
+    use srs_plugin::command::{serve_mux, CommandRecord, Commands, Dispatcher, Handlers, Request};
     use srs_plugin::{Flow as SdkFlow, HookOutcome as SdkOutcome};
 
     #[test]
@@ -1189,7 +1076,7 @@ mod tests {
         owner.flush();
         assert_eq!(*seen.lock().unwrap(), vec![(p1_ctx.id(), b"from-p1".to_vec())]);
 
-        // Single-chain hook across C ABI (p2 -> p1 -> default) with call_provider.
+        // Single-chain hook across C ABI (p2 -> p1 -> default) and one of them asked first.
         work.attach(|h| {
             let out: Vec<u8> = h.data().iter().map(|b| b + 10).collect();
             h.set(&out);
@@ -1219,88 +1106,208 @@ mod tests {
             (SdkOutcome { stopped_by: Some(owner_ctx.id()), modified: true }, vec![13, 15, 17])
         );
         assert_eq!(
-            work.call_provider(owner_ctx.id(), &[9, 9]),
+            work.run_from(owner_ctx.id(), &[9, 9]),
             (SdkOutcome { stopped_by: Some(owner_ctx.id()), modified: true }, vec![19, 19])
         );
         let _ = (p1, p2);
     }
 
     #[test]
-    fn requests_go_through_the_c_interface() {
+    fn commands_find_whoever_answers_them() {
         let t = TestBus::new("", "");
-        let (_, proto_ctx) = t.plugin_with("proto", &["protocol.x"], &[]);
-        let proto_svc = proto_ctx.provide("protocol.x").unwrap();
-        let ch = proto_svc.command_channel("commands").unwrap();
-        ch.set_command_names(&[(1, "echo"), (2, "base")]);
+        let provide = |ctx| Dispatcher::provide(ctx, "frame.x", &[]).unwrap();
+        let x = provide(t.plugin_with("frame", &["frame.x"], &[]).1);
+        let (_, mux) = t.plugin_with("mux", &["mux.x"], &["frame.x"]);
+        serve_mux(mux, "mux.x", Commands::new(mux.service("frame.x").unwrap()).unwrap()).unwrap();
+        let handlers = |name| {
+            let (_, ctx) = t.plugin_with(name, &[], &["mux.x"]);
+            Handlers::new(ctx.service("mux.x").unwrap()).unwrap()
+        };
+        let ask = |opcode, data: &[u8]| {
+            let mut out = [0; 2];
+            let answer = x.dispatch(7, opcode, data, &mut out, 1, true);
+            answer.answered.then(|| (out[..answer.len].to_vec(), answer.status, answer.reply))
+        };
 
-        let (_, base_ctx) = t.plugin_with("base", &[], &["protocol.x"]);
-        srs_plugin::Protocol::new(base_ctx.service("protocol.x").unwrap())
-            .unwrap()
-            .on_command(|cmd| match cmd.opcode {
-                1 => {
-                    cmd.reply(&[0xEE]);
-                    srs_plugin::Flow::Stop
-                }
-                2 => {
-                    cmd.reply(&[0xBB]);
-                    srs_plugin::Flow::Stop
-                }
-                _ => srs_plugin::Flow::Continue,
-            })
-            .unwrap();
-
-        let (_, ctx) = t.plugin_with("a", &[], &["protocol.x"]);
-        let x = srs_plugin::Protocol::new(ctx.service("protocol.x").unwrap())
-            .unwrap();
-        x.on_command(|cmd| match cmd.opcode {
-            1 if cmd.data.is_empty() => srs_plugin::Flow::Continue,
-            1 => {
+        // The one added last is asked first.
+        let base = handlers("base");
+        base.on_command(|cmd| {
+            match cmd.opcode {
+                1 => cmd.reply(&[0xEE]),
+                // Nothing to say about it, but that is an answer, too.
+                2 => {}
+                5 => panic!("oops"),
+                _ => return SdkFlow::Continue,
+            }
+            SdkFlow::Stop
+        })
+        .unwrap();
+        let last = handlers("last");
+        last.on_command(|cmd| match cmd.opcode {
+            1 if !cmd.data.is_empty() => {
                 cmd.reply(cmd.data);
                 cmd.set_status(5u8);
                 cmd.set_reply(false);
-                srs_plugin::Flow::Stop
+                SdkFlow::Stop
             }
-            3 => srs_plugin::Flow::Continue,
-            _ => srs_plugin::Flow::Stop,
+            // These are only valid unless somebody else has a better one.
+            1 | 4 | 5 => {
+                cmd.reply(&[0xAA, 0xAA]);
+                cmd.set_status(9u8);
+                SdkFlow::Continue
+            }
+            _ => SdkFlow::Continue,
         })
         .unwrap();
-        x.on_reply(|cmd| {
-            if cmd.opcode == 1 && cmd.data.is_empty() && !cmd.out().is_empty() {
+        assert_eq!(ask(1, &[1, 2, 3]), Some((vec![1, 2], 5, false)));
+        assert_eq!(ask(1, &[]), Some((vec![0xEE], 1, true)));
+        assert_eq!(ask(2, &[]), Some((vec![], 1, true)));
+        assert_eq!(ask(3, &[]), None);
+        assert_eq!(ask(4, &[]), Some((vec![0xAA; 2], 9, true)));
+        assert_eq!(ask(5, &[]), Some((vec![0xAA; 2], 9, true)), "a panic is no answer");
+
+        last.on_reply(|cmd| {
+            if cmd.opcode == 1 && cmd.data.is_empty() {
                 cmd.out_mut()[0] ^= 0x0F;
             }
-            srs_plugin::Flow::Continue
+            SdkFlow::Continue
         })
         .unwrap();
+        assert_eq!(ask(1, &[]), Some((vec![0xE1], 1, true)));
 
         let (tx, rx) = std::sync::mpsc::channel();
-        x.command_event()
-            .unwrap()
-            .subscribe(move |data| {
-                let cmd = srs_plugin::CommandRecord::from_bytes(data).unwrap();
-                let (request, reply) = (cmd.request.to_vec(), cmd.reply.to_vec());
-                let _ = tx.send((cmd.opcode, cmd.unit, cmd.status, cmd.handled, request, reply));
-            })
-            .unwrap();
-        ch.dispatch_into(7, 1, &[1, 2, 3], &mut [0; 8], 0, true);
-        assert_eq!(rx.recv().unwrap(), (1, 7, 5, true, vec![1, 2, 3], vec![1, 2, 3]));
-        assert_eq!(srs_plugin::CommandRecord::from_bytes(&[0; 14]), None);
-
-        let mut out = [0u8; 2];
-        let res = ch.dispatch_into(0, 1, &[1, 2, 3], &mut out, 0, true);
-        assert!(res.handled);
-        assert_eq!((&out[..res.out_len], res.status, res.reply), (&[1u8, 2][..], 5, false));
-
-        let res = ch.dispatch_into(0, 1, &[], &mut out, 0, true);
-        assert!(res.handled);
-        assert_eq!(&out[..res.out_len], &[0xE1]);
-
-        let res = ch.dispatch_into(0, 2, &[], &mut out, 0, true);
-        assert!(res.handled);
-        assert_eq!(res.out_len, 0);
-
-        let res = ch.dispatch_into(0, 3, &[], &mut [], 0, true);
-        assert!(!res.handled);
+        last.on_done(move |r| {
+            let record = (r.opcode, r.unit, r.status, r.answered, r.request.to_vec(), r.reply.to_vec());
+            let _ = tx.send(record);
+        })
+        .unwrap();
+        ask(1, &[1, 2, 3]);
+        assert_eq!(rx.recv().unwrap(), (1, 7, 5, true, vec![1, 2, 3], vec![1, 2]));
+        ask(3, &[]);
+        assert_eq!(rx.recv().unwrap(), (3, 7, 1, false, vec![], vec![]));
+        assert_eq!(CommandRecord::from_bytes(&[0; 14]), None);
     }
+
+    #[test]
+    fn the_game_gets_answers_while_nobody_is_there() {
+        let t = TestBus::new("", "");
+        let x = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[]).unwrap();
+        let (mux_plugin, mux) = t.plugin_with("mux", &["mux.x"], &["frame.x"]);
+        serve_mux(mux, "mux.x", Commands::new(mux.service("frame.x").unwrap()).unwrap()).unwrap();
+        const LOOK: u32 = 1;
+        const HANG: u32 = 2;
+        let start = |name| {
+            let (plugin, ctx) = t.plugin_with(name, &[], &["mux.x"]);
+            let handlers = Handlers::new(ctx.service("mux.x").unwrap()).unwrap();
+            let hang = |cmd: &mut Request| {
+                if cmd.data == [1] {
+                    std::thread::sleep(Duration::from_millis(2000));
+                }
+                cmd.reply(&[7]);
+                cmd.keep();
+                SdkFlow::Stop
+            };
+            handlers
+                .on_command(move |cmd| match cmd.opcode {
+                    // There is something on it, or not.
+                    LOOK if cmd.data.is_empty() => {
+                        cmd.reply(&[0]);
+                        cmd.keep();
+                        SdkFlow::Stop
+                    }
+                    LOOK => {
+                        cmd.reply(&[1, 2, 3]);
+                        SdkFlow::Stop
+                    }
+                    HANG => hang(cmd),
+                    _ => SdkFlow::Continue,
+                })
+                .unwrap();
+            plugin
+        };
+        let ask = |opcode, data: &[u8]| {
+            let mut out = [0; 4];
+            let answer = x.dispatch(0, opcode, data, &mut out, 0, true);
+            answer.answered.then(|| out[..answer.len].to_vec())
+        };
+        assert_eq!(ask(LOOK, &[]), None, "there has never been an answer");
+        let first = start("first");
+        assert_eq!(ask(LOOK, &[]), Some(vec![0]));
+        assert_eq!(ask(LOOK, &[1]), Some(vec![1, 2, 3]));
+        t.bus.remove_plugin(&first);
+        assert_eq!(ask(LOOK, &[1]), Some(vec![0]), "what is not there must not appear to be");
+        assert_eq!(ask(HANG, &[]), None);
+
+        start("second");
+        assert_eq!(ask(LOOK, &[1]), Some(vec![1, 2, 3]));
+        assert_eq!(ask(HANG, &[]), Some(vec![7]));
+        let begin = std::time::Instant::now();
+        assert_eq!(ask(HANG, &[1]), Some(vec![7]));
+        assert_eq!(ask(LOOK, &[1]), Some(vec![0]), "there is no point in waiting again");
+        assert!(begin.elapsed() < Duration::from_millis(1900), "{:?}", begin.elapsed());
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(ask(LOOK, &[1]), Some(vec![1, 2, 3]), "it is back");
+        assert!(t.bus.remove_plugin(&mux_plugin));
+    }
+
+    #[test]
+    fn holding_a_command_keeps_others_out_until_it_is_over() {
+        let t = TestBus::new("", "");
+        let x = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[]).unwrap();
+        let (_, mux) = t.plugin_with("mux", &["mux.x"], &["frame.x"]);
+        serve_mux(mux, "mux.x", Commands::new(mux.service("frame.x").unwrap()).unwrap()).unwrap();
+        const BEGIN: u32 = 1;
+        const GO_ON: u32 = 2;
+        const END: u32 = 3;
+        // Both do the same, except that they begin with different things.
+        let add = |name: &'static str, mine: u8| {
+            let (plugin, ctx) = t.plugin_with(name, &[], &["mux.x"]);
+            let handler = move |cmd: &mut Request| match cmd.opcode {
+                BEGIN if cmd.data == [mine] => {
+                    cmd.hold();
+                    cmd.reply(&[mine]);
+                    SdkFlow::Stop
+                }
+                GO_ON => {
+                    cmd.reply(&[mine, cmd.held() as u8]);
+                    SdkFlow::Stop
+                }
+                END => {
+                    cmd.release();
+                    SdkFlow::Continue
+                }
+                _ => SdkFlow::Continue,
+            };
+            Handlers::new(ctx.service("mux.x").unwrap()).unwrap().on_command(handler).unwrap();
+            plugin
+        };
+        let low = add("low", 1);
+        let _high = add("high", 2);
+        let ask = |unit, opcode, data: &[u8]| {
+            let mut out = [0; 2];
+            let answer = x.dispatch(unit, opcode, data, &mut out, 0, true);
+            out[..answer.len].to_vec()
+        };
+        assert_eq!(ask(0, GO_ON, &[]), [2, 0], "the usual order");
+        assert_eq!(ask(0, BEGIN, &[1]), [1]);
+        assert_eq!(ask(0, GO_ON, &[]), [1, 1], "it goes on with what it has begun");
+        assert_eq!(ask(1, GO_ON, &[]), [2, 0], "another unit has nothing to do with it");
+        ask(0, END, &[]);
+        assert_eq!(ask(0, GO_ON, &[]), [2, 0]);
+        // It also ends when somebody else begins something,
+        ask(0, BEGIN, &[1]);
+        assert_eq!(ask(0, BEGIN, &[2]), [2]);
+        assert_eq!(ask(0, GO_ON, &[]), [2, 1]);
+        // when the game opens the device again,
+        ask(0, BEGIN, &[1]);
+        x.opened(0, true);
+        assert_eq!(ask(0, GO_ON, &[]), [2, 0]);
+        // and when the plugin stops.
+        ask(0, BEGIN, &[1]);
+        t.bus.remove_plugin(&low);
+        assert_eq!(ask(0, GO_ON, &[]), [2, 0]);
+    }
+
     #[test]
     fn plugins_read_their_own_section() {
         let config = "[plugin.a]\nport = 'COM3'\nled = 1\n[plugin.a.sub]\nn = 5\n[plugin.b]\nx = 1";

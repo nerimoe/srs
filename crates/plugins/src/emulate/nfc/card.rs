@@ -30,6 +30,12 @@ impl MifareCard {
         let start = (block_no as usize).checked_mul(16)?;
         self.sector0.get(start..start + 16)?.try_into().ok()
     }
+
+    pub fn write_block(&mut self, block_no: u8, data: [u8; 16]) -> Option<()> {
+        let start = (block_no as usize).checked_mul(16)?;
+        self.sector0.get_mut(start..start + 16)?.copy_from_slice(&data);
+        Some(())
+    }
 }
 
 /// Virtual FeliCa / Amusement IC card state machine.

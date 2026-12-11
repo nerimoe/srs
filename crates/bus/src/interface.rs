@@ -3,13 +3,13 @@
 //! - state: others set it, the owner reads the latest values whenever it likes
 //! - input: others send one-off async messages to the owner
 //! - event: any plugin with the handle can publish, anyone can subscribe
-//! - hook: single ordered chain (`Flow::Continue` / `Flow::Stop`), ordered by plugin priority
+//! - hook: single ordered chain (`Flow::Continue` / `Flow::Stop`), ordered by plugin priority. Of an
+//!   exclusive one, only the first handler is ever called
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::command::CommandChannel;
 use crate::plugin::Plugin;
 
 /// Removes everything of `plugin` from a copy-on-write list.
@@ -313,6 +313,7 @@ type HookEntry = (Arc<Plugin>, HookFn);
 pub struct Hook {
     entries: Mutex<Arc<[HookEntry]>>,
     count: AtomicUsize,
+    exclusive: bool,
 }
 
 impl Default for Hook {
@@ -320,11 +321,22 @@ impl Default for Hook {
         Self {
             entries: Mutex::new(Arc::from(Vec::new())),
             count: AtomicUsize::new(0),
+            exclusive: false,
         }
     }
 }
 
 impl Hook {
+    /// Belongs to the first handler alone. The plugins behind the others get nothing to do, see
+    /// [`Bus::displaced`](crate::Bus::displaced).
+    pub fn exclusive() -> Self {
+        Self { exclusive: true, ..Self::default() }
+    }
+
+    pub fn is_exclusive(&self) -> bool {
+        self.exclusive
+    }
+
     pub fn attach(self: &Arc<Self>, plugin: &Arc<Plugin>, handler: HookFn) {
         let mut guard = self.entries.lock().unwrap();
         let mut entries: Vec<HookEntry> = guard.iter().cloned().collect();
@@ -343,6 +355,7 @@ impl Hook {
         self.count.store(entries.len(), Ordering::Relaxed);
     }
 
+    /// In the order in which they are called
     pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
         self.entries.lock().unwrap().iter().map(|(p, _)| p.clone()).collect()
     }
@@ -354,17 +367,28 @@ impl Hook {
 
     /// Runs the chain in-place on `buf`. Zero heap allocations when `buf` is `HookBuf::fixed`.
     pub fn run_buf(&self, buf: &mut HookBuf<'_>) -> HookOutcome {
+        self.run_from(None, buf)
+    }
+
+    /// Same, but the handlers of the plugin with the ID `first`, if there are any, come before all
+    /// others.
+    pub fn run_from(&self, first: Option<u32>, buf: &mut HookBuf<'_>) -> HookOutcome {
         if self.is_empty() {
             return HookOutcome { stopped_by: None, modified: false };
         }
         let entries = self.entries.lock().unwrap().clone();
+        let is_first = |entry: &&HookEntry| first == Some(entry.0.id as u32);
+        let ordered = entries.iter().filter(is_first).chain(entries.iter().filter(|e| !is_first(e)));
         let mut stopped_by = None;
-        for (plugin, handler) in entries.iter() {
+        for (plugin, handler) in ordered {
             let Some(_entered) = plugin.enter() else {
                 continue;
             };
             if handler(buf) == HookFlow::Stop {
                 stopped_by = Some(plugin.id as u32);
+                break;
+            }
+            if self.exclusive {
                 break;
             }
         }
@@ -376,36 +400,6 @@ impl Hook {
         let mut data = input.to_vec();
         let mut buf = HookBuf::dynamic(&mut data);
         let outcome = self.run_buf(&mut buf);
-        (outcome, data)
-    }
-
-    /// Invokes only handlers registered by `provider_id` in-place on `buf`.
-    /// Used for stateful follow-up operations routed to the plugin that stopped an earlier hook.
-    pub fn call_provider_buf(&self, provider_id: u32, buf: &mut HookBuf<'_>) -> HookOutcome {
-        if self.is_empty() {
-            return HookOutcome { stopped_by: None, modified: false };
-        }
-        let entries = self.entries.lock().unwrap().clone();
-        let mut stopped_by = None;
-        for (plugin, handler) in entries.iter() {
-            if plugin.id as u32 != provider_id {
-                continue;
-            }
-            let Some(_entered) = plugin.enter() else {
-                continue;
-            };
-            if handler(buf) == HookFlow::Stop {
-                stopped_by = Some(provider_id);
-                break;
-            }
-        }
-        HookOutcome { stopped_by, modified: buf.is_modified() }
-    }
-
-    pub fn call_provider(&self, provider_id: u32, input: &[u8]) -> (HookOutcome, Vec<u8>) {
-        let mut data = input.to_vec();
-        let mut buf = HookBuf::dynamic(&mut data);
-        let outcome = self.call_provider_buf(provider_id, &mut buf);
         (outcome, data)
     }
 
@@ -425,7 +419,6 @@ pub enum Member {
     Input(DataFn),
     Event(Arc<Event>),
     Hook(Arc<Hook>),
-    Command(Arc<CommandChannel>),
 }
 
 pub struct Interface {
@@ -476,7 +469,6 @@ impl Interface {
                 Member::Input(_) => Vec::new(),
                 Member::Event(event) => event.owners(),
                 Member::Hook(hook) => hook.owners(),
-                Member::Command(channel) => channel.owners(),
             };
             all.extend(owners.into_iter().map(|p| (format!("{}.{name}", self.name), p)));
         }
@@ -493,12 +485,5 @@ impl Interface {
                 _ => None,
             })
             .collect()
-    }
-
-    pub fn command_channels(&self) -> Vec<(String, Arc<CommandChannel>)> {
-        self.members.lock().unwrap().iter().filter_map(|(name, member)| match member {
-            Member::Command(c) => Some((name.clone(), c.clone())),
-            _ => None,
-        }).collect()
     }
 }

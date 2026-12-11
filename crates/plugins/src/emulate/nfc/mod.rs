@@ -1,16 +1,15 @@
 mod card;
 mod card_file;
 
-use std::sync::{Arc, Mutex};
-
 use srs_plugin::builtin::{
-    Card, CardEvent, DetectResult, TransactReq, TransactResp, CARD_TYPE_FELICA, CARD_TYPE_MIFARE,
+    Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFARE,
 };
 use srs_plugin::settings::Section;
-use srs_plugin::{config, CommandChannel, Ctx, Event, Export, Flow, Hook, Request, Result, State};
+use srs_plugin::command::Handlers;
+use srs_plugin::{config, Ctx, Event, Export, Flow, Hook, Request, Result, State};
 use winhook::iobuf::{failed, ConstIoBuf, IoBuf};
 
-use super::{handle_state, wire, Emulator};
+use super::{handle_state, Emulator};
 use card::{FeliCaCard, MifareCard};
 use card_file::CardFile;
 
@@ -24,20 +23,29 @@ const STATUS_INVALID_DATA: u8 = 4;
 const STATUS_SEND_FIN: u8 = 8;
 const STATUS_NEW_READER3: u8 = 0x20;
 
-/// Agnostic NFC protocol shell.
-///
-/// Knows nothing about physical readers vs software cards. It owns the SEGA serial command
-/// dispatch (`0x30..0x8F5`), tracks `polling` and `active_provider`, and delegates:
-/// - `0x42` (`CARD_DETECT`) -> `detect` pipeline
-/// - `0x43`/`0x44`/`0x51`/`0x52`/`0x55`/`0x71` -> `transact.call_provider(active_provider, ...)`
-/// - `0x50`/`0x54` (`SET_KEY_A`/`SET_KEY_B`) -> `transact.run(...)` so all providers can cache keys
-struct NfcShell {
+/// The reader, with a virtual card on it that consists of what the state `card` or the files say.
+struct Reader {
+    ctx: Ctx,
     gen: u8,
+    mobile_felica: bool,
+    proxy_flag: u8,
+    authdata_path: String,
     polling: bool,
-    active_provider: Option<u32>,
-    last_card: Option<(u32, Card)>,
-    detect: Hook,
-    transact: Hook,
+    /// What the game has found on the reader, until it looks again.
+    card: Option<CardEvent>,
+
+    cards: State,
+    card_file: CardFile,
+    /// Plugins may change a card before it gets onto the reader.
+    emulate: Hook,
+    mifare: MifareCard,
+    felica: FeliCaCard,
+    /// Sector 0 key capabilities derived from the active software MIFARE card's blocks:
+    /// - `allow_key_a`: Block 1 is non-zero (single-key or dual-key Banapassport).
+    /// - `allow_key_b`: Block 2 is non-zero (Aime or dual-key Banapassport).
+    allow_key_a: bool,
+    allow_key_b: bool,
+
     polling_changed: Event,
     card_detected: Event,
     card_removed: Event,
@@ -47,71 +55,7 @@ struct NfcShell {
     to_normal_mode: Event,
 }
 
-impl NfcShell {
-    fn card_detect(&mut self, cmd: &mut Request) {
-        if !self.polling {
-            cmd.set_status(STATUS_NO_ACCEPT);
-            return;
-        }
-        let (outcome, data) = self.detect.run(&[]);
-        if let Some(provider) = outcome.stopped_by {
-            let Some(hit) = DetectResult::from_bytes(&data) else {
-                self.active_provider = None;
-                cmd.set_status(STATUS_CARD_ERROR);
-                return;
-            };
-            self.active_provider = Some(provider);
-            cmd.reply(&[1]);
-            cmd.reply(&hit.detect_payload);
-            if let Some(card) = hit.card {
-                let ev = CardEvent { source: hit.source, rev: hit.rev, card };
-                let key = Some((ev.source, ev.card));
-                let changed = key != self.last_card;
-                if changed {
-                    self.last_card = key;
-                }
-                if self.card_read.has_subscribers() || (changed && self.card_detected.has_subscribers()) {
-                    let bytes = ev.to_bytes();
-                    if self.card_read.has_subscribers() {
-                        self.card_read.publish(&bytes);
-                    }
-                    if changed && self.card_detected.has_subscribers() {
-                        self.card_detected.publish(&bytes);
-                    }
-                }
-            }
-        } else {
-            self.active_provider = None;
-            cmd.reply(&[0]);
-            if self.last_card.take().is_some() && self.card_removed.has_subscribers() {
-                self.card_removed.publish(&[]);
-            }
-        }
-    }
-
-    fn route_transact(&mut self, cmd: &mut Request, default_ok_when_unhandled: bool) {
-        let Some(provider) = self.active_provider else {
-            if !default_ok_when_unhandled {
-                cmd.set_status(STATUS_CARD_ERROR);
-            }
-            return;
-        };
-        let req = TransactReq::encode(cmd.opcode, cmd.data);
-        let (outcome, data) = self.transact.call_provider(provider, &req);
-        if outcome.stopped_by.is_some() {
-            let Some(resp) = TransactResp::from_bytes(&data) else {
-                cmd.set_status(STATUS_CARD_ERROR);
-                return;
-            };
-            cmd.set_status(resp.status);
-            if !resp.data.is_empty() {
-                cmd.reply(&resp.data);
-            }
-        } else if !default_ok_when_unhandled {
-            cmd.set_status(STATUS_CARD_ERROR);
-        }
-    }
-
+impl Reader {
     fn handle(&mut self, cmd: &mut Request) -> Flow {
         match cmd.opcode {
             0x030 => cmd.reply(match self.gen {
@@ -123,41 +67,32 @@ impl NfcShell {
                 2 => b"837-15286",
                 _ => b"837-15396",
             }),
-            0x040 => {
-                self.polling = true;
-                self.polling_changed.publish(&[1]);
+            // Others may want to know about these, too.
+            0x040 | 0x041 => {
+                self.polling = cmd.opcode == 0x040;
+                self.polling_changed.publish(&[self.polling as u8]);
+                cmd.release();
+                cmd.answer();
+                cmd.keep();
+                return Flow::Continue;
             }
-            0x041 => {
-                self.polling = false;
-                self.active_provider = None;
-                self.polling_changed.publish(&[0]);
-            }
-            0x042 => self.card_detect(cmd),
-            // Key setup may arrive before any card is detected; broadcast across `transact`
-            // so all providers can cache keys and return `Pass`.
             0x050 | 0x054 => {
-                let req = TransactReq::encode(cmd.opcode, cmd.data);
-                let (outcome, data) = self.transact.run(&req);
-                if outcome.stopped_by.is_some() {
-                    if let Some(resp) = TransactResp::from_bytes(&data) {
-                        cmd.set_status(resp.status);
-                        if !resp.data.is_empty() {
-                            cmd.reply(&resp.data);
-                        }
-                    }
-                }
+                cmd.answer();
+                cmd.keep();
+                return Flow::Continue;
             }
-            // Stateful card session commands: routed strictly to the `active_provider` that won 0x42.
-            0x043 => {
-                if !matches!(cmd.data.len(), 4 | 7) {
-                    cmd.set_status(STATUS_CARD_ERROR);
-                    return Flow::Stop;
-                }
-                self.route_transact(cmd, true);
+            0x042 => {
+                self.card_detect(cmd);
+                return Flow::Stop;
             }
-            0x044 | 0x051 | 0x055 => self.route_transact(cmd, true),
-            0x052 | 0x071 => self.route_transact(cmd, false),
-            0x053 | 0x060 | 0x063 | 0x070 | 0x880 => {}
+            0x043 | 0x044 | 0x051 | 0x052 | 0x053 | 0x055 | 0x071 => {
+                match self.card {
+                    Some(_) => self.card_command(cmd),
+                    None => cmd.set_status(STATUS_CARD_ERROR),
+                }
+                return Flow::Stop;
+            }
+            0x060 | 0x063 | 0x070 | 0x880 => {}
             0x061 => {
                 // Tells the updater that the 3rd-gen reader already has this firmware.
                 if cmd.data.len() == 0x2B {
@@ -187,34 +122,48 @@ impl NfcShell {
             0x8F5 => cmd.reply(&[0]),
             _ => return Flow::Continue,
         }
+        // None of this depends on a card.
+        cmd.keep();
         Flow::Stop
     }
-}
 
-/// Default software card provider registered on `detect` and `transact` (`default` stage).
-///
-/// Reads `state("card")` (falling back to `card_file`), passes the card through the `emulate`
-/// hook right before loading it into the virtual reader (so external plugins like `hinata` can
-/// expand 3-prefix Aime cards into Banapass without duplicating software emulation), and serves
-/// `0x43..0x71`.
-struct SoftCardProvider {
-    ctx: Ctx,
-    mobile_felica: bool,
-    proxy_flag: u8,
-    authdata_path: String,
-    cards: State,
-    card_file: CardFile,
-    emulate: Hook,
-    mifare: MifareCard,
-    felica: FeliCaCard,
-    /// Sector 0 key capabilities derived from the active software MIFARE card's blocks:
-    /// - `allow_key_a`: Block 1 is non-zero (single-key or dual-key Banapassport).
-    /// - `allow_key_b`: Block 2 is non-zero (Aime or dual-key Banapassport).
-    allow_key_a: bool,
-    allow_key_b: bool,
-}
+    fn card_detect(&mut self, cmd: &mut Request) {
+        if !self.polling {
+            cmd.set_status(STATUS_NO_ACCEPT);
+            return;
+        }
+        let last = self.card.take();
+        let Some(mut found) = self.find_card() else {
+            cmd.release();
+            cmd.reply(&[0]);
+            cmd.keep();
+            if last.is_some() {
+                self.card_removed.publish(&[]);
+            }
+            return;
+        };
+        found.card = self.before_emulate(found.card);
+        // What the game does with it from now on concerns nobody else.
+        cmd.hold();
+        cmd.reply(&[1]);
+        cmd.reply(&self.present(found.card));
+        self.card_read.publish(&found.to_bytes());
+        if last.is_none_or(|last| (last.source, last.card) != (found.source, found.card)) {
+            self.card_detected.publish(&found.to_bytes());
+        }
+        self.card = Some(found);
+    }
 
-impl SoftCardProvider {
+    fn find_card(&self) -> Option<CardEvent> {
+        let mut found: Option<CardEvent> = None;
+        self.cards.for_each_source(|source, rev, data| {
+            if found.is_none() {
+                found = Card::from_bytes(data).map(|card| CardEvent { source, rev, card });
+            }
+        });
+        found.or_else(|| Some(CardEvent { source: 0, rev: 0, card: self.card_file.read()? }))
+    }
+
     fn before_emulate(&self, card: Card) -> Card {
         if self.emulate.is_empty() {
             return card;
@@ -226,31 +175,6 @@ impl SoftCardProvider {
         } else {
             card
         }
-    }
-
-    fn detect(&mut self) -> Option<DetectResult> {
-        let mut found: Option<CardEvent> = None;
-        self.cards.for_each_source(|source, rev, data| {
-            if found.is_none() {
-                if let Some(card) = Card::from_bytes(data) {
-                    found = Some(CardEvent { source, rev, card });
-                }
-            }
-        });
-        if found.is_none() {
-            if let Some(card) = self.card_file.read() {
-                found = Some(CardEvent { source: 0, rev: 0, card });
-            }
-        }
-        let mut ev = found?;
-        ev.card = self.before_emulate(ev.card);
-        let detect_payload = self.present(ev.card);
-        Some(DetectResult {
-            source: ev.source,
-            rev: ev.rev,
-            detect_payload,
-            card: Some(ev.card),
-        })
     }
 
     fn present(&mut self, card: Card) -> Vec<u8> {
@@ -311,13 +235,11 @@ impl SoftCardProvider {
         Some(data)
     }
 
-    fn nfc_through(&mut self, data: &[u8]) -> TransactResp {
+    fn nfc_through(&mut self, data: &[u8]) -> Option<Vec<u8>> {
         let packet = data.get(8..).unwrap_or_default();
-        let Some((&len, request)) = packet.split_first() else {
-            return TransactResp::err(STATUS_CARD_ERROR as u32);
-        };
+        let (&len, request) = packet.split_first()?;
         if len as usize != packet.len() {
-            return TransactResp::err(STATUS_CARD_ERROR as u32);
+            return None;
         }
         let mut reply = vec![0u8; 256];
         let mut out = IoBuf::new(&mut reply);
@@ -325,51 +247,38 @@ impl SoftCardProvider {
         let hr = self.felica.transact(&mut ConstIoBuf::new(request), &mut out);
         let out_len = out.pos;
         if failed(hr) {
-            return TransactResp::err(STATUS_CARD_ERROR as u32);
+            return None;
         }
         reply[0] = out_len as u8;
         reply.truncate(out_len);
-        TransactResp::ok(reply)
+        Some(reply)
     }
 
-    fn transact(&mut self, req: TransactReq<'_>) -> Option<TransactResp> {
-        match req.opcode {
-            0x050 | 0x054 => None, // Let all providers see key updates via Pass.
-            0x043 | 0x044 => Some(TransactResp::ok(Vec::new())),
-            0x051 | 0x055 => {
-                if req.data.len() < 5 {
-                    return Some(TransactResp::err(STATUS_INVALID_DATA as u32));
-                }
-                let Some(&block) = req.data.last() else {
-                    return Some(TransactResp::err(STATUS_INVALID_DATA as u32));
-                };
-                // Sector >= 1 (e-money blocks) allows authentication directly.
-                // On Sector 0:
-                // - Aime (Block 2 only): Key B (0x55) only
-                // - Single-key Banapass (Block 1 only): Key A (0x51) only
-                // - Dual-key Banapass (Blocks 1 & 2): both Key A (0x51) and Key B (0x55)
-                let ok = if block >= 4 {
-                    true
-                } else if req.opcode == 0x055 {
-                    self.allow_key_b
-                } else {
-                    self.allow_key_a
-                };
-                if ok {
-                    Some(TransactResp::ok(Vec::new()))
-                } else {
-                    Some(TransactResp::err(STATUS_CARD_ERROR as u32))
-                }
+    /// Anything that needs a card
+    fn card_command(&mut self, cmd: &mut Request) {
+        let reply = match (cmd.opcode, cmd.data) {
+            (0x043, uid) => matches!(uid.len(), 4 | 7).then(Vec::new),
+            (0x044, _) => Some(Vec::new()),
+            // Sector >= 1 (e-money blocks) allows authentication directly.
+            // On Sector 0:
+            // - Aime (Block 2 only): Key B (0x55) only
+            // - Single-key Banapass (Block 1 only): Key A (0x51) only
+            // - Dual-key Banapass (Blocks 1 & 2): both Key A (0x51) and Key B (0x55)
+            (0x051 | 0x055, &[_, _, _, _, .., block]) => {
+                let allowed = if cmd.opcode == 0x055 { self.allow_key_b } else { self.allow_key_a };
+                (block >= 4 || allowed).then(Vec::new)
             }
-            0x052 => match *req.data {
-                [_, _, _, _, block] => match self.read_block(block) {
-                    Some(data) => Some(TransactResp::ok(data.to_vec())),
-                    None => Some(TransactResp::err(STATUS_CARD_ERROR as u32)),
-                },
-                _ => Some(TransactResp::err(STATUS_CARD_ERROR as u32)),
-            },
-            0x071 => Some(self.nfc_through(req.data)),
+            (0x051 | 0x055, _) => return cmd.set_status(STATUS_INVALID_DATA),
+            (0x052, &[_, _, _, _, block]) => self.read_block(block).map(Vec::from),
+            (0x053, &[_, _, _, _, block, ref data @ ..]) => {
+                data.try_into().ok().and_then(|data| self.mifare.write_block(block, data)).map(|_| Vec::new())
+            }
+            (0x071, data) => self.nfc_through(data),
             _ => None,
+        };
+        match reply {
+            Some(reply) => cmd.reply(&reply),
+            None => cmd.set_status(STATUS_CARD_ERROR),
         }
     }
 }
@@ -391,101 +300,53 @@ pub struct NfcReader;
 impl Emulator for NfcReader {
     const NAME: &'static str = "nfc";
     const PLUGIN: &'static str = "emulate.nfc";
-    const COMMANDS: &'static [(u32, &'static str)] = wire::nfc::COMMANDS;
+    type Device = Nfc;
     type Config = Settings;
-    type Raw = wire::nfc::Reader;
 
-    fn raw(commands: CommandChannel, _unit: u32) -> wire::nfc::Reader {
-        wire::nfc::Reader::new(commands)
-    }
-
-    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
         init(ctx, commands, svc, config)
     }
 }
 
-fn init(
-    ctx: Ctx,
-    device: CommandChannel,
-    svc: Export,
-    config: Settings,
-) -> Result<()> {
-    let cards = svc.state("card")?;
-    let detect = svc.hook("detect")?;
-    let emulate = svc.hook("emulate")?;
-    let transact = svc.hook("transact")?;
-
-    let soft = Arc::new(Mutex::new(SoftCardProvider {
+fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
+    let Settings { gen, mobile_felica, proxy_flag, authdata_path, card_file } = config;
+    let reader = Reader {
         ctx,
-        mobile_felica: config.mobile_felica,
-        proxy_flag: config.proxy_flag,
-        authdata_path: config.authdata_path,
-        cards,
-        card_file: CardFile::new(ctx, config.card_file.0),
-        emulate,
+        card_file: CardFile::new(ctx, card_file.0),
+        gen,
+        mobile_felica,
+        proxy_flag,
+        authdata_path,
+        polling: false,
+        card: None,
+        cards: svc.state("card")?,
+        emulate: svc.hook("emulate")?,
         mifare: MifareCard::default(),
         felica: FeliCaCard::default(),
         allow_key_a: false,
         allow_key_b: false,
-    }));
-
-    let soft_detect = soft.clone();
-    detect.attach(move |h| match soft_detect.lock().unwrap().detect() {
-        Some(res) => {
-            h.set(&res.to_bytes());
-            Flow::Stop
-        }
-        None => Flow::Continue,
-    })?;
-
-    let soft_transact = soft;
-    transact.attach(move |h| {
-        let Some(req) = TransactReq::decode(h.data()) else {
-            return Flow::Continue;
-        };
-        match soft_transact.lock().unwrap().transact(req) {
-            Some(resp) => {
-                h.set(&resp.to_bytes());
-                Flow::Stop
-            }
-            None => Flow::Continue,
-        }
-    })?;
-
-    handle_state(
-        device,
-        NfcShell {
-            gen: config.gen,
-            polling: false,
-            active_provider: None,
-            last_card: None,
-            detect,
-            transact,
-            polling_changed: svc.event("nfc.polling.changed")?,
-            card_detected: svc.event("nfc.card.detected")?,
-            card_removed: svc.event("nfc.card.removed")?,
-            card_read: svc.event("nfc.card.read")?,
-            led_changed: svc.event("nfc.led.changed")?,
-            led_thinca: svc.event("nfc.led.thinca")?,
-            to_normal_mode: svc.event("nfc.mode.normal")?,
-        },
-        NfcShell::handle,
-    )
+        polling_changed: svc.event("nfc.polling.changed")?,
+        card_detected: svc.event("nfc.card.detected")?,
+        card_removed: svc.event("nfc.card.removed")?,
+        card_read: svc.event("nfc.card.read")?,
+        led_changed: svc.event("nfc.led.changed")?,
+        led_thinca: svc.event("nfc.led.thinca")?,
+        to_normal_mode: svc.event("nfc.mode.normal")?,
+    };
+    handle_state(commands, reader, Reader::handle)
 }
 
 #[cfg(test)]
 mod tests {
-    use srs_plugin::builtin::Nfc;
-
     use super::*;
     use crate::emulate::test::Rig;
 
-    type NfcRig = Rig<crate::emulate::wire::nfc::Reader>;
+    type NfcRig = Rig<crate::frame::Reader>;
 
     fn rig() -> (NfcRig, Nfc) {
         let config = "[plugin.emulate.nfc.card_file]\nenable = false";
         let rig = Rig::new("nfc", config, "SDEZ", |ch| {
-            crate::emulate::wire::nfc::Reader::new(ch)
+            crate::frame::Reader::new(ch)
         });
         let nfc = rig.service_as::<Nfc>();
         (rig, nfc)
@@ -600,6 +461,31 @@ mod tests {
             assert_eq!(status, 0);
             assert_eq!(data, sector0[block as usize * 16..(block as usize + 1) * 16]);
         }
+    }
+
+    #[test]
+    fn without_a_card_nothing_pretends_that_there_is_one() {
+        let (rig, nfc) = rig();
+        run(&rig, 0, 0x40, &[]);
+        let uid = [1, 2, 3, 4];
+        let write = [&uid[..], &[2], &[7; 16]].concat();
+        let fails = |code, data: &[u8]| run(&rig, 0, code, data) == Some((STATUS_CARD_ERROR, vec![]));
+        let all = || {
+            fails(0x43, &uid) && fails(0x44, &uid) && fails(0x55, &[1, 2, 3, 4, 2])
+                && fails(0x52, &[1, 2, 3, 4, 2]) && fails(0x53, &write)
+        };
+        assert!(all());
+        nfc.set_card(Some(Card::aime([1; 10])));
+        assert!(all(), "the game has not found it yet");
+        run(&rig, 0, 0x42, &[]);
+        // Stopping to look for cards does not remove this one.
+        run(&rig, 0, 0x41, &[]);
+        nfc.set_card(None);
+        assert_eq!(run(&rig, 0, 0x53, &write), Some((0, vec![])));
+        assert_eq!(run(&rig, 0, 0x52, &[1, 2, 3, 4, 2]), Some((0, vec![7; 16])));
+        run(&rig, 0, 0x40, &[]);
+        run(&rig, 0, 0x42, &[]);
+        assert!(all());
     }
 
     #[test]

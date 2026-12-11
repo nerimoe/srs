@@ -18,13 +18,12 @@ pub const E_NOTIMPL: HResult = 0x8000_4001_u32 as i32;
 pub const HOOK_CONTINUE: i32 = 0;
 pub const HOOK_STOP: i32 = 1;
 
-/// Device hook kinds for `device_hook`.
-pub const DEV_HOOK_COMMAND: u8 = 0;
-pub const DEV_HOOK_REPLY: u8 = 1;
-
-/// Bitflags returned by `hook_run` / `hook_call_provider`.
+/// Bitflags returned by `hook_run`.
 pub const HOOK_OUT_STOPPED: i32 = 1;
 pub const HOOK_OUT_MODIFIED: i32 = 2;
+
+/// No plugin has this ID.
+pub const NOBODY: u32 = u32::MAX;
 
 /// Transport kinds for `register_transport`.
 pub const TRANSPORT_VIRTUAL: u32 = 0;
@@ -55,6 +54,7 @@ pub struct Handle {
     pub api: *const Api,
 }
 
+/// A command on its way through plugins. Not used by srs itself, see [`crate::command`].
 #[repr(C)]
 pub struct CCommand {
     pub struct_size: u32,
@@ -62,7 +62,15 @@ pub struct CCommand {
     pub unit: u32,
     pub status: u32,
     pub reply: u32,
+    /// Whether somebody has answered it
     pub handled: u32,
+    /// ID of the plugin that is asked first, or `NOBODY`. Handlers may change it.
+    pub holder: u32,
+    /// What `status` and `reply` are unless somebody says otherwise
+    pub default_status: u32,
+    pub default_reply: u32,
+    /// Whether the answer may be repeated while nobody is there to give one
+    pub keep: u32,
     pub data: *const u8,
     pub len: usize,
     pub out: *mut u8,
@@ -105,7 +113,6 @@ pub type MapStateFn = unsafe extern "C" fn(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32;
-pub type CommandFn = unsafe extern "C" fn(user_data: *mut c_void, cmd: *mut CCommand) -> i32;
 
 /// Cleans up. Returns a failure if parts of the plugin are still running.
 pub type StopFn = unsafe extern "C" fn(user_data: *mut c_void) -> HResult;
@@ -160,6 +167,7 @@ pub struct Api {
     /// `devices` is the interface of the `devices` service. Runs its `resolve` hook first.
     pub get_device: unsafe extern "C" fn(devices: H, name: Str) -> H,
     pub claim_device: unsafe extern "C" fn(device: H, raw: *const CRawDevice) -> HResult,
+    pub release_device: unsafe extern "C" fn(device: H),
 
     pub add_loader:
         unsafe extern "C" fn(ctx: H, cb: Option<LoaderFn>, user_data: *mut c_void) -> HResult,
@@ -185,6 +193,8 @@ pub struct Api {
         unsafe extern "C" fn(ctx: H, name: Str, out: *mut c_char, cap: usize) -> usize,
 
     pub add_hook: unsafe extern "C" fn(export: H, name: Str) -> H,
+    /// Only its first handler is ever called.
+    pub add_exclusive_hook: unsafe extern "C" fn(export: H, name: Str) -> H,
     pub get_hook: unsafe extern "C" fn(interface: H, name: Str) -> H,
     pub hook_attach: unsafe extern "C" fn(
         hook: H,
@@ -192,19 +202,13 @@ pub struct Api {
         user_data: *mut c_void,
     ) -> HResult,
     pub hook_is_empty: unsafe extern "C" fn(hook: H) -> i32,
+    /// `first` is the ID of the plugin whose handlers come before all others, or `NOBODY`.
     pub hook_run: unsafe extern "C" fn(
         hook: H,
+        first: u32,
         input: *const u8,
         input_len: usize,
         out_provider: *mut u32,
-        write_out: WriteBytesFn,
-        write_data: *mut c_void,
-    ) -> i32,
-    pub hook_call_provider: unsafe extern "C" fn(
-        hook: H,
-        provider: u32,
-        input: *const u8,
-        input_len: usize,
         write_out: WriteBytesFn,
         write_data: *mut c_void,
     ) -> i32,
@@ -224,19 +228,7 @@ pub struct Api {
         flags: u32,
     ) -> H,
 
-    pub add_command_channel: unsafe extern "C" fn(export: H, name: Str) -> H,
-    pub get_command_channel: unsafe extern "C" fn(interface: H, name: Str) -> H,
-    pub set_command_name: unsafe extern "C" fn(channel: H, opcode: u32, name: Str),
-    pub channel_hook: unsafe extern "C" fn(
-        channel: H,
-        which: u8,
-        cb: Option<CommandFn>,
-        user_data: *mut c_void,
-    ) -> HResult,
-    pub channel_event: unsafe extern "C" fn(channel: H) -> H,
-    pub channel_dispatch: unsafe extern "C" fn(channel: H, cmd: *mut CCommand) -> i32,
-
-    /// Whether a service has a state, input, event, hook or command channel of that name.
+    /// Whether a service has a state, input, event or hook of that name.
     pub has_member: unsafe extern "C" fn(interface: H, name: Str) -> i32,
 
     /// Takes any handle. Runs `cb` when the plugin stops, once nothing calls into it any more. The
@@ -269,6 +261,8 @@ pub struct Api {
     /// Calls `cb` when the plugin's settings have changed.
     pub on_update:
         unsafe extern "C" fn(ctx: H, cb: Option<UpdateFn>, user_data: *mut c_void) -> HResult,
+    /// If plugins are starting or stopping, waits until that is done and returns 1.
+    pub wait_for_changes: unsafe extern "C" fn(ctx: H, timeout_ms: u32) -> i32,
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -392,6 +386,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (6, [384, 64, 56, 88, 32, 64]));
+        assert_eq!((super::ABI_VERSION, sizes), (6, [352, 80, 56, 88, 32, 64]));
     }
 }

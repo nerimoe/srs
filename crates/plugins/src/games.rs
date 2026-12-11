@@ -237,7 +237,7 @@ mod tests {
         [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
     }
 
-    fn setup<G: Plugin<Uses = Io4>>(game_id: &str) -> (TestBus, crate::emulate::wire::io4::Board) {
+    fn setup<G: Plugin<Uses = Io4>>(game_id: &str) -> (TestBus, crate::frame::Io4Board) {
         let config = format!(
             "[plugin.emulate.io4.keyboard]\nenable = false\n\
              [plugin.{}.keyboard]\nenable = false\n",
@@ -245,7 +245,7 @@ mod tests {
         );
         let t = TestBus::new(game_id, &config);
         let ch = crate::emulate::test::init_io4_for_test(&t);
-        let board = crate::emulate::wire::io4::Board::new(ch);
+        let board = crate::frame::Io4Board::new(ch);
         let (_, ctx) = t.plugin_with(G::NAME, G::PROVIDES, &["io4"]);
         G::start(ctx, G::Config::read(&ctx.settings()), ctx.service_as().unwrap()).unwrap();
         (t, board)

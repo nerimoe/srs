@@ -1,14 +1,16 @@
 use srs_plugin::Flow;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
+use srs_plugin::builtin;
+use srs_plugin::command::Handlers;
 use srs_plugin::settings::{Config, Section, Setting, Value};
-use srs_plugin::{config, CommandChannel, Ctx, Event, Export, Hook, Request, Result, State};
+use srs_plugin::{config, Ctx, Event, Export, Hook, Request, Result, State};
 
 use super::keys::Key;
-use super::{wire, Emulator};
+use super::Emulator;
 
 const IOCTL_HID_GET_MANUFACTURER_STRING: u32 = (0x0B << 16) | (110 << 2) | 2;
 const IOCTL_HID_GET_PRODUCT_STRING: u32 = (0x0B << 16) | (111 << 2) | 2;
@@ -45,9 +47,9 @@ struct Panel {
     force_active_high: [u16; 2],
     /// Optional per-bit keyboard bindings from `[plugin.emulate.io4.switch]`.
     switch_keys: Vec<(usize, u8, Key)>,
-    adcs: [State; 8],
-    spinners: [State; 4],
-    unique: State,
+    adcs: [(State, Latest); 8],
+    spinners: [(State, Latest); 4],
+    unique: (State, Latest),
     coins: Arc<[AtomicU16; 2]>,
     poll_hook: Hook,
     button_changed: Event,
@@ -60,11 +62,55 @@ struct Panel {
     coin_key_down: AtomicBool,
 }
 
-/// The value of the plugin loaded last, skipping malformed ones.
-fn latest<const N: usize>(state: &State) -> Option<[u8; N]> {
-    let mut value = None;
-    state.for_each(|data| value = value.or(data.try_into().ok()));
-    value
+/// For values that cannot be merged: whatever has changed last applies, so a controller that lies
+/// around does not keep others from working.
+#[derive(Default)]
+struct Latest {
+    /// For each plugin, its value and when that has changed
+    seen: Mutex<Vec<(u32, Vec<u8>, u64)>>,
+}
+
+impl Latest {
+    /// Calls `f` with the value, if there is one. Others are ignored if `valid` says so.
+    fn with<T>(
+        &self,
+        state: &State,
+        valid: impl Fn(&[u8]) -> bool,
+        f: impl FnOnce(&[u8]) -> T,
+    ) -> Option<T> {
+        let mut seen = self.seen.lock().unwrap();
+        let mut present = 0u64;
+        state.for_each_source(|source, rev, data| {
+            if !valid(data) {
+                return;
+            }
+            let at = match seen.iter().position(|(s, ..)| *s == source) {
+                Some(at) => at,
+                None => {
+                    seen.push((source, Vec::new(), 0));
+                    seen.len() - 1
+                }
+            };
+            let (_, value, changed) = &mut seen[at];
+            if *changed == 0 || value != data {
+                value.clear();
+                value.extend_from_slice(data);
+                *changed = rev;
+            }
+            present |= 1 << at.min(63);
+        });
+        let mut at = 0;
+        seen.retain(|_| {
+            at += 1;
+            present & 1 << (at - 1).min(63) != 0
+        });
+        seen.iter().max_by_key(|(_, _, changed)| *changed).map(|(_, value, _)| f(value))
+    }
+
+    fn word(&self, state: &State) -> u16 {
+        let word = |data: &[u8]| u16::from_le_bytes([data[0], data[1]]);
+        self.with(state, |data| data.len() == 2, word).unwrap_or(0)
+    }
 }
 
 fn or_words(state: &State) -> [u16; 2] {
@@ -79,7 +125,8 @@ fn or_words(state: &State) -> [u16; 2] {
 }
 
 impl Panel {
-    fn switches(&self) -> [u16; 2] {
+    /// As bits, and whether any are pressed
+    fn switches(&self) -> ([u16; 2], bool) {
         let mut groups = or_words(&self.switches);
         if self.test_key.down() {
             groups[0] |= 1 << 9;
@@ -106,15 +153,15 @@ impl Panel {
             (plugin_active_low[0] | self.force_active_low[0]) & !self.force_active_high[0],
             (plugin_active_low[1] | self.force_active_low[1]) & !self.force_active_high[1],
         ];
-        [groups[0] ^ active_low[0], groups[1] ^ active_low[1]]
+        ([groups[0] ^ active_low[0], groups[1] ^ active_low[1]], groups != [0, 0])
     }
 
     fn adcs(&self) -> [u16; 8] {
-        std::array::from_fn(|i| latest(&self.adcs[i]).map_or(0, u16::from_le_bytes))
+        self.adcs.each_ref().map(|(state, latest)| latest.word(state))
     }
 
     fn spinners(&self) -> [u16; 4] {
-        std::array::from_fn(|i| latest(&self.spinners[i]).map_or(0, u16::from_le_bytes))
+        self.spinners.each_ref().map(|(state, latest)| latest.word(state))
     }
 
     fn chutes(&self) -> [u16; 2] {
@@ -135,11 +182,12 @@ impl Panel {
         let mut buf = [0u8; 64];
         buf[0] = 0x01;
         let mut pos = 1;
+        let (switches, pressed) = self.switches();
         let words = [
             &self.adcs()[..],
             &self.spinners()[..],
             &self.chutes()[..],
-            &self.switches()[..],
+            &switches[..],
         ];
         for word in words.into_iter().flatten() {
             buf[pos..pos + 2].copy_from_slice(&word.to_le_bytes());
@@ -148,13 +196,10 @@ impl Panel {
         buf[pos] = cmd.data.first().copied().unwrap_or(0);
         buf[pos + 1] = 0;
         pos += 2;
-        let mut unique = false;
-        self.unique.for_each(|data| {
-            if !std::mem::replace(&mut unique, true) {
-                let n = data.len().min(buf.len() - pos);
-                buf[pos..pos + n].copy_from_slice(&data[..n]);
-                pos += n;
-            }
+        let (unique, latest) = &self.unique;
+        latest.with(unique, |_| true, |data| {
+            let n = data.len().min(buf.len() - pos);
+            buf[pos..pos + n].copy_from_slice(&data[..n]);
         });
         let mut len = buf.len();
         if !self.poll_hook.is_empty() {
@@ -169,6 +214,10 @@ impl Panel {
             self.button_changed.publish(&buf[29..33]);
         }
         cmd.reply(&buf[..len]);
+        // No button must get stuck.
+        if !pressed {
+            cmd.keep();
+        }
     }
 }
 
@@ -231,22 +280,17 @@ pub struct Io4Board;
 impl Emulator for Io4Board {
     const NAME: &'static str = "io4";
     const PLUGIN: &'static str = "emulate.io4";
-    const COMMANDS: &'static [(u32, &'static str)] = wire::io4::COMMANDS;
+    type Device = builtin::Io4;
     type Config = Settings;
-    type Raw = wire::io4::Board;
 
-    fn raw(commands: CommandChannel, _unit: u32) -> wire::io4::Board {
-        wire::io4::Board::new(commands)
-    }
-
-    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
         init(ctx, commands, svc, config)
     }
 }
 
 fn init(
     _ctx: Ctx,
-    device: CommandChannel,
+    commands: Handlers,
     iface: Export,
     config: Settings,
 ) -> Result<()> {
@@ -305,11 +349,11 @@ fn init(
 
     let mut adcs = Vec::with_capacity(8);
     for i in 0..8 {
-        adcs.push(iface.state(&format!("adc.{i}"))?);
+        adcs.push((iface.state(&format!("adc.{i}"))?, Latest::default()));
     }
     let mut spinners = Vec::with_capacity(4);
     for i in 0..4 {
-        spinners.push(iface.state(&format!("spinner.{i}"))?);
+        spinners.push((iface.state(&format!("spinner.{i}"))?, Latest::default()));
     }
 
     let panel = Panel {
@@ -321,7 +365,7 @@ fn init(
         switch_keys,
         adcs: adcs.try_into().ok().unwrap(),
         spinners: spinners.try_into().ok().unwrap(),
-        unique: iface.state("unique")?,
+        unique: (iface.state("unique")?, Latest::default()),
         coins,
         poll_hook,
         button_changed,
@@ -334,7 +378,7 @@ fn init(
         coin_key_down: AtomicBool::new(false),
     };
 
-    device.on_command(move |cmd| {
+    commands.on_command(move |cmd| {
         match cmd.opcode {
             OP_POLL => panel.poll(cmd),
             0x01 | 0x02 | 0x03 => {}
@@ -344,6 +388,10 @@ fn init(
             IOCTL_HID_GET_MANUFACTURER_STRING => reply_utf16(cmd, MANUFACTURER),
             IOCTL_HID_GET_PRODUCT_STRING => reply_utf16(cmd, PRODUCT),
             _ => return Flow::Continue,
+        }
+        // A poll says for itself whether it may be repeated.
+        if cmd.opcode != OP_POLL {
+            cmd.keep();
         }
         Flow::Stop
     })
@@ -358,10 +406,10 @@ mod tests {
     use super::*;
     use crate::emulate::test::Rig;
 
-    fn rig(game_id: &str, config: &str) -> (Rig<crate::emulate::wire::io4::Board>, Io4) {
+    fn rig(game_id: &str, config: &str) -> (Rig<crate::frame::Io4Board>, Io4) {
         let config = format!("[plugin.emulate.io4.keyboard]\nenable = false\n{config}");
         let rig = Rig::new("io4", &config, game_id, |ch| {
-            crate::emulate::wire::io4::Board::new(ch)
+            crate::frame::Io4Board::new(ch)
         });
         let io4 = rig.service_as();
         (rig, io4)
@@ -471,6 +519,33 @@ mod tests {
     }
 
     #[test]
+    fn whoever_moves_the_lever_has_it() {
+        let t = crate::host::test::TestBus::new("", "");
+        let state = t.plugin_with("io4", &["x"], &[]).1.provide("x").unwrap().state("adc").unwrap();
+        let source = |name| t.plugin_with(name, &[], &["x"]).1.service("x").unwrap().state("adc").unwrap();
+        let (mouse, pad) = (source("mouse"), source("pad"));
+        let latest = Latest::default();
+        assert_eq!(latest.word(&state), 0);
+        mouse.set(&[1, 0]);
+        pad.set(&[9, 0]);
+        assert_eq!(latest.word(&state), 9);
+        mouse.set(&[2, 0]);
+        for _ in 0..3 {
+            // It reports its position all the time, without being touched.
+            pad.set(&[9, 0]);
+            assert_eq!(latest.word(&state), 2);
+        }
+        pad.set(&[8, 0]);
+        assert_eq!(latest.word(&state), 8);
+        pad.release();
+        assert_eq!(latest.word(&state), 2);
+        pad.set(&[8, 0]);
+        assert_eq!(latest.word(&state), 8, "it is back");
+        mouse.set(&[3]);
+        assert_eq!(latest.word(&state), 8, "not a value");
+    }
+
+    #[test]
     fn coins_add_up_and_reports_reach_subscribers() {
         let (rig, io4) = rig("SDEZ", "");
         let log = rig.record("io4", &["io4.gpio.changed"]);
@@ -493,8 +568,7 @@ mod tests {
     #[test]
     fn a_plugin_can_replace_poll() {
         let (rig, _) = rig("SDEZ", "");
-        let device = srs_plugin::Protocol::new(rig.service("io4")).unwrap();
-        device
+        rig.service_as::<srs_plugin::Mux<Io4>>()
             .on_command(|cmd| match cmd.opcode {
                 OP_POLL => {
                     cmd.reply(&[1, 0xAB]);

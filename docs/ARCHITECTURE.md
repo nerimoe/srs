@@ -10,27 +10,21 @@
 游戏进程 (amdaemon / game)
   │  srs_hook.dll：平台钩子 + 纯原始 Win32 I/O 代理 (COM / HID / IOCTL) + Named Pipe IPC
   ▼
-srs.exe 总线 (bus)
-  ├─► RawDevice 裸传输层 (纯 OS 通道：Serial / Hid / Ioctl / Net，仅支持 claim)
-  │     ├─ 外部插件 claim（PluginOrder 更高，直接接管原始字节流 / IOCTL）
-  │     ├─ 设备表 devices：从 [plugin.devices.*] 声明机台设备与 OS 通道映射
-  │     └─ 内置模拟 emulate.*（7 个）：claim 裸设备、编解码协议帧并在自身 Service 上提供命令通道与业务抽象
-  │           │  decode -> CommandChannel::dispatch_into(...) -> encode
-  │           ▼
-  ├─► Service CommandChannel 命令通道层 (各设备服务 io4 / nfc / led15070 / vfd / nusec / hwmon / net 的 "commands")
-  │     ├─ on_command（执行前接管链，支持 Flow::Continue / Flow::Stop）
-  │     │     └─ 链尾：内置硬件插件的默认命令处理器
-  │     ├─ on_reply（执行后覆写链：拿到完整回复后修改字节，不破坏内置逻辑与广播）
-  │     └─ channel_event 调试广播（仅在 has_subscribers() 时触发）
+srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服务相连
   │
-  ▼ (由内置或外部服务提供方驱动)
-Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec / hwmon / ...)
-  ├─► State : 声明式多源状态槽（合并 / 覆盖）
-  ├─► Hook  : 业务级单链拦截/接管（Flow::Continue / Flow::Stop）
-  └─► Event : 三段式只读业务广播
+  ├─ devices          声明机台有哪些设备，以及它们在 Windows 里的样子
+  │     │ 独占
+  ├─ frame.<设备>     帧解析：字节 ↔ 命令。懂怎么说话，不懂命令的含义
+  │     │ 独占
+  ├─ mux.<设备>       复用器：一条命令分给多个处理器，收回一个回复。不认识任何设备
+  │     │ 共享
+  ├─ emulate.<设备>   内置处理器，同时以服务 <设备> 提供简单抽象（State / Hook / Event）
+  ├─ 外部处理器       与 emulate 平级，接口完全相同
+  │     │
+  └─ 其余插件         只使用简单抽象，例如按下按钮、放一张卡
 ```
 
-内置模块与第三方插件在总线上完全平权：全部通过统一 ABI（`Ctx::register_transport`、`Devices::get`、`CommandChannel`、`State`、`Hook`、`Event`）协作，并受同样的启动检查约束。配置由内核解析，不属于任何插件。
+内置模块与第三方插件在总线上完全平权：全部通过统一 ABI（`Ctx::register_transport`、`Devices::get`、`State`、`Hook`、`Event`）协作，并受同样的启动检查约束。配置由内核解析，不属于任何插件。
 
 ## 2. 总线核心原语
 
@@ -39,22 +33,39 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 | 原语 | 语义 | 典型用途 |
 | :--- | :--- | :--- |
 | **`State`** | 多源状态槽：每个插件写入独立槽位并支持 `release` 让位；读取方按字段语义做按位 OR 合并或取最高优先级活跃值 | `io4` 按钮/摇杆、`nfc` 虚拟卡片 `card`、`net` `dns_rules` |
-| **`Hook`** | 单条有序链：回调返回 `Flow::Continue`（传递/改写）或 `Flow::Stop`（接管截断）；服务默认实现排在链尾 | `nfc` 的 `detect`/`emulate`/`transact`、`io4` 的 `poll`、`net` 的 `dns_resolve` |
-| **`Event`** | 只读异步广播：统一三段式命名；仅在状态边沿或离散节点触发；发送前无锁检查 `has_subscribers()`，无订阅者零分配跳过 | `nfc.card.detected`、`io4.button.changed`、`net.dns.resolved`、`device.nfc.command` |
+| **`Hook`** | 单条有序链：回调返回 `Flow::Continue`（传递/改写）或 `Flow::Stop`（接管截断）；服务默认实现排在链尾 | `mux.<设备>` 的 `command`、`nfc` 的 `emulate`、`io4` 的 `poll`、`net` 的 `dns_resolve` |
+| **`Event`** | 只读异步广播：统一三段式命名；仅在状态边沿或离散节点触发；发送前无锁检查 `has_subscribers()`，无订阅者零分配跳过 | `nfc.card.detected`、`io4.button.changed`、`net.dns.resolved` |
 
 ### 排序规则（`PluginOrder`）
 - 运行时钩子与状态优先级由 `PluginOrder` 决定，与拓扑启动顺序解耦，不暴露手写数字优先级。
 - 同一条 `Hook` 链内严格按 `PluginOrder` 倒序执行：外部插件永远优先于所有内置插件；多个外部插件按 `plugins/` 目录文件名顺序，后加载者先执行；内置插件天然排在链尾兜底。
-- 启动时总线打印完整链条日志（如 `hook.nfc.detect -> my_reader.dll -> nfc`），便于排查执行顺序。
+- 启动时总线打印完整链条日志（如 `hook.mux.nfc.command -> my_reader.dll -> emulate.nfc`），便于排查执行顺序。
 
-## 3. 设备层与服务层的协同
+## 3. 设备的四层与接管
 
-- **覆写单条命令回复**：在服务的 `CommandChannel` 上挂载 `on_reply`。注意 `on_command` 中返回 `Flow::Continue` 会丢弃已写入的回复，不能用来改写。内置逻辑完整执行，上层 `State` 抽象与 `Event` 广播保持正常。
-- **完整接管裸设备（硬件透传）**：通过 `claim` 接管 `RawDevice` 原始字节流，或在 `on_command` 中全命令截断处理（返回 `Flow::Stop`）。
-- **实机与简单抽象共存**：
-  - `io4`：每帧先聚合所有 `State`（按钮 OR、摇杆覆盖、投币累加）生成栈上 64 字节 `Io4Frame`，再经 0-alloc 栈缓冲快路径执行 `Hook("poll")`。实体 IO4 钩子既可 OR 硬件按键返回 `Continue` 与键盘/手柄共存，也可覆写整帧返回 `Stop`。
-  - `nfc`：`Hook("detect")` 与 `Hook("transact")` 链尾挂载内置 `SoftCardProvider`（读取 `State("card")` 并执行 `Hook("emulate")`）。实机插件有实体卡时返回 `Stop` 接管会话，无卡时返回 `Continue` 回落到软卡模拟；业务事件统一由 `nfc` 服务广播。
-  - `net`：声明式规则写入 `State("dns_rules")`，动态拦截挂 `Hook("dns_resolve")`（改写后 `Continue` 或直接返回结果 `Stop`）。
+### 每层的输出只有一个主人
+设备和“独占 `Hook`”（`Export::exclusive_hook`）同一时刻只属于 `PluginOrder` 最高的申请者。申请的东西一样都没得到的插件会停下待命，依赖它的插件随之停止；占用者停止或归还（`Device::release`）后依次恢复。只有复用器把一份命令变成多份。
+
+| 想做什么 | 接到哪里 | 结果 |
+| :--- | :--- | :--- |
+| 放一张卡、按一个按钮 | `emulate.*` 的服务 | 互不影响 |
+| 回答一部分命令，或只改某条回复 | `mux.<设备>` | 与内置处理器并存 |
+| 独自回答全部命令 | `frame.<设备>` | 复用器及其上的插件停止 |
+| 自己解析字节，或直通真实硬件 | `devices` | 帧解析及其上的插件停止 |
+
+替换者若同时提供被替换的服务（`provides = ["frame.nfc"]`、`["mux.nfc"]` 等），依赖这个服务的插件会自动恢复。帧解析与复用器的约定在 SDK 的 `command` 模块里：`Dispatcher` 是帧解析一侧，`Commands::claim` 独占全部命令，`Handlers` 是复用器一侧，`serve_mux` 是复用器本身。
+
+### 复用器的规则
+- **回复与传递是两回事**：`Flow::Stop` 表示到此为止；先回复再 `Flow::Continue` 表示“后面的也看看，有更好的答案就用它的”；什么都没做就 `Continue` 表示与自己无关。
+- **接管**（`Request::hold`）：之后的命令先问接管者，直到它放手、别人接管、设备重新打开或插件停止。连续的流程因此不会中途被别人插进来，无论优先级多高。
+- **没人回答就是错误**：由帧解析按自己的协议告诉游戏，不会假装成功。
+- **游戏不应察觉插件来去**：游戏在设备 2 秒没有回应后就可能放弃它，而且之后恢复了也没用。所以有插件正在启停时命令会等待；没人回答或处理器卡死（1.5 秒）时，重复处理器用 `Request::keep` 标记过的上一个回复，即设备空闲时的样子（没有卡、没有按钮按下）。处理器在复用器自己的线程上运行，卡死的不会拖住游戏。
+
+### 简单抽象
+属于 `emulate.*` 自己，其他层都不知道它的存在：
+- `io4`：按钮按位 OR，投币累加；摇杆等不能合并的值采用**最后变化**的那个，重复写入相同的值不算变化。生成 64 字节 `Io4Frame` 后再执行 `Hook("poll")`。
+- `nfc`：`State("card")` 或 `card_file` 给出一张卡，经 `Hook("emulate")` 改写后模拟成完整的卡。因此提供改写的插件对所有只给卡号的插件都有效。
+- `net`：声明式规则写入 `State("dns_rules")`，动态拦截挂 `Hook("dns_resolve")`（改写后 `Continue` 或直接返回结果 `Stop`）。
 
 ## 4. 插件生命周期、依赖解析与覆盖裁决（ABI v6）
 
@@ -80,7 +91,7 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 - 服务消失或换了提供者，使用它的插件随之停止，条件恢复后重新启动；`Ctx::when` 里的部分只影响它自己。
 - 同一服务有多个提供者时，`PluginOrder` 最高的运行，其余候补；它停止或失败时自动接手。开机时低优先级的先等高优先级的出结果，避免来回切换。
 - 替换自己所依赖的服务、相互等待等情况不会反复切换，只会停在等待状态。
-- 设备换手期间，写入与 IOCTL 最多等 500 毫秒；新的接管者会补收到一次 `on_open`。
+- 设备换手期间，写入与 IOCTL 最多等 1.5 秒；新的接管者会补收到一次 `on_open`。
 
 ### 服务覆盖与槽位缺失裁决
 - 当外部插件 `custom_nfc` 与内置 `nfc` 同时声明 `provides = ["nfc"]` 时，`custom_nfc` 整块覆盖内置 `nfc`（内置版不启动）；仅当 `custom_nfc` 初始化失败并回滚时，内置版作为 fallback 启动。
@@ -95,7 +106,9 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 | **`auto`** | `provides = ["auto"]` | 在读取配置之前检测游戏目录并生成/无损补全 `srs.toml`；经 `Hook("write_defaults")` 写回缺少的默认值及其注释 |
 | **`devices`** | `provides = ["devices"]` | 按 `[plugin.devices.*]` 声明机台设备与 OS 通道映射（`serial` / `hid` / `ioctl` / `net`）；通过 `Ctx::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`launch`** | `provides = ["launch"]` | 只读生命周期事件服务，广播 `launch.config.resolved`、`launch.process.started`、`launch.process.exited` |
-| **`emulate.*`（7 个）** | `provides = ["<dev>"]`, `uses = ["devices"]` | 独立的 `io4`、`nfc`、`net`、`led15070`、`vfd`、`nusec`、`hwmon` 模拟插件，各自 `claim` 裸传输、在自身服务导出 `"commands"` `CommandChannel`、管理 `[plugin.emulate.<dev>.*]` 配置并提供业务抽象 |
+| **`frame.*`（7 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
+| **`mux.*`（7 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |
+| **`emulate.*`（7 个）** | `provides = ["<dev>"]`, `uses = ["mux.<dev>"]` | 内置处理器，管理 `[plugin.emulate.<dev>.*]` 配置并提供简单抽象 |
 | **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]` | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`，提供机种按键/摇杆语义映射与默认键位 |
 | **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载传统 `aimeio.dll` / `mai2io.dll` 的 `legacy` 插件 |
 

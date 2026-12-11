@@ -4,7 +4,8 @@ use std::sync::Mutex;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
-use srs_plugin::{CommandChannel, RawDevice};
+use srs_plugin::command::Dispatcher;
+use srs_plugin::RawDevice;
 use winhook::dprintf;
 
 
@@ -16,8 +17,6 @@ const OP_WRITE_TEXT: u8 = 0x50;
 const OP_GET_VERSION: u8 = 0x5B;
 
 const MAX_BRIGHTNESS: u8 = 4;
-/// Not sent by the game: it opened the port.
-const OP_OPEN: u32 = 0x100;
 
 pub const COMMANDS: &[(u32, &str)] = &[
     (OP_WRITE_STATIC as u32, "write_static"),
@@ -38,7 +37,6 @@ pub const COMMANDS: &[(u32, &str)] = &[
     (0x5D, "rotate"),
     (0xA3, "create_char"),
     (0xA4, "create_char2"),
-    (OP_OPEN, "open"),
 ];
 
 fn is_sync(b: u8) -> bool {
@@ -86,22 +84,18 @@ fn next_command<'a>(data: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
 }
 
 pub struct Display {
-    channel: CommandChannel,
+    commands: Dispatcher,
     received: Mutex<Vec<u8>>,
     readable: Mutex<VecDeque<u8>>,
 }
 
 impl Display {
-    pub fn new(channel: CommandChannel) -> Self {
+    pub fn new(commands: Dispatcher) -> Self {
         Self {
-            channel,
+            commands,
             received: Mutex::new(Vec::new()),
             readable: Mutex::new(VecDeque::new()),
         }
-    }
-
-    pub fn opened(&self) {
-        self.channel.dispatch_into(0, OP_OPEN, &[], &mut [], 0, true);
     }
 
     pub fn process(&self, received: &mut Vec<u8>) -> Vec<u8> {
@@ -109,11 +103,11 @@ impl Display {
         let (mut rest, mut tx) = (&received[..], Vec::new());
         let mut out = [0u8; 256];
         while let Some((opcode, args)) = next_command(&mut rest) {
-            let res = self.channel.dispatch_into(0, opcode as u32, args, &mut out, 0, true);
-            if !res.handled {
+            let answer = self.commands.dispatch(0, opcode as u32, args, &mut out, 0, true);
+            if !answer.answered {
                 dprintf!("VFD: Unknown command 0x{opcode:02x}\n");
-            } else if res.reply {
-                tx.extend_from_slice(&out[..res.out_len]);
+            } else if answer.reply {
+                tx.extend_from_slice(&out[..answer.len]);
             }
         }
         tx
@@ -124,8 +118,12 @@ impl RawDevice for Display {
     fn on_open(&self) -> HRESULT {
         self.received.lock().unwrap().clear();
         self.readable.lock().unwrap().clear();
-        self.opened();
+        self.commands.opened(0, true);
         S_OK
+    }
+
+    fn on_close(&self) {
+        self.commands.opened(0, false);
     }
 
     fn on_write(&self, data: &[u8]) -> HRESULT {

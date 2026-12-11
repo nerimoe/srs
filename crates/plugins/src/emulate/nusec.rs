@@ -1,35 +1,14 @@
 //! Security functions of the keychip: billing files, play counts and the trace log.
 
-const fn nusec_ioctl(function: u32, access: u32) -> u32 {
-    (0x22 << 16) | (access << 14) | (function << 2)
-}
-
-pub const COMMANDS: &[(u32, &str)] = &[
-    (nusec_ioctl(0x845, 2), "ping"),
-    (nusec_ioctl(0x854, 3), "get_play_count"),
-    (nusec_ioctl(0x855, 3), "add_play_count"),
-    (nusec_ioctl(0x862, 3), "erase_trace_log"),
-    (nusec_ioctl(0x863, 3), "td_erase_used"),
-    (nusec_ioctl(0x864, 3), "put_trace_log"),
-    (nusec_ioctl(0x865, 3), "get_trace_log"),
-    (nusec_ioctl(0x866, 3), "get_trace_log_state"),
-    (nusec_ioctl(0x867, 3), "get_nvram_available"),
-    (nusec_ioctl(0x871, 3), "get_billing_ca_cert"),
-    (nusec_ioctl(0x872, 3), "get_billing_pubkey"),
-    (nusec_ioctl(0x881, 3), "get_play_limit"),
-    (nusec_ioctl(0x882, 3), "put_play_limit"),
-    (nusec_ioctl(0x883, 3), "get_nearfull"),
-    (nusec_ioctl(0x884, 3), "put_nearfull"),
-    (nusec_ioctl(0x893, 3), "get_nvram_geometry"),
-];
-
 use windows_sys::Win32::Foundation::{
     ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
 };
 
-use srs_plugin::{config, CommandChannel, Ctx, Event, Export, Flow, Request, Result};
+use srs_plugin::builtin;
+use srs_plugin::command::Handlers;
+use srs_plugin::{config, Ctx, Event, Export, Flow, Request, Result};
 
-use super::{handle_state, Emulator, IoctlChannelRaw};
+use super::{handle_state, Emulator};
 
 const LOG_CAP: usize = 7154;
 const LOG_RECORD_SIZE: usize = 60;
@@ -167,6 +146,9 @@ impl Keychip {
             },
             _ => return Flow::Continue,
         }
+        if matches!(cmd.opcode, IOCTL_PING | IOCTL_GET_NEARFULL | IOCTL_GET_NVRAM_GEOMETRY) {
+            cmd.keep();
+        }
         Flow::Stop
     }
 }
@@ -184,27 +166,22 @@ pub struct Nusec;
 impl Emulator for Nusec {
     const NAME: &'static str = "nusec";
     const PLUGIN: &'static str = "emulate.nusec";
-    const COMMANDS: &'static [(u32, &'static str)] = COMMANDS;
+    type Device = builtin::Nusec;
     type Config = Settings;
-    type Raw = IoctlChannelRaw;
 
-    fn raw(commands: CommandChannel, _unit: u32) -> IoctlChannelRaw {
-        IoctlChannelRaw(commands)
-    }
-
-    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
         init(ctx, commands, svc, config)
     }
 }
 
 fn init(
     ctx: Ctx,
-    device: CommandChannel,
+    commands: Handlers,
     iface: Export,
     config: Settings,
 ) -> Result<()> {
     handle_state(
-        device,
+        commands,
         Keychip {
             ctx,
             billing_ca: config.billing_ca,

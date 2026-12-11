@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
-use srs_plugin::{config, CommandChannel, Ctx, Event, Export, Flow, Request, Result};
+use srs_plugin::builtin;
+use srs_plugin::command::Handlers;
+use srs_plugin::{config, Ctx, Event, Export, Flow, Request, Result};
 
-use super::{handle_state, wire, Emulator};
+use super::{handle_state, Emulator};
 
 const NLEDS: usize = 32;
 
@@ -162,6 +164,7 @@ impl Boards {
             }
             _ => return Flow::Continue,
         }
+        cmd.keep();
         Flow::Stop
     }
 }
@@ -179,28 +182,22 @@ pub struct Led15070;
 impl Emulator for Led15070 {
     const NAME: &'static str = "led15070";
     const PLUGIN: &'static str = "emulate.led15070";
-    const COMMANDS: &'static [(u32, &'static str)] = wire::led15070::COMMANDS;
-    const UNITS: bool = true;
+    type Device = builtin::Led15070;
     type Config = Settings;
-    type Raw = wire::led15070::Board;
 
-    fn raw(commands: CommandChannel, unit: u32) -> wire::led15070::Board {
-        wire::led15070::Board::new(commands, unit)
-    }
-
-    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
         init(ctx, commands, svc, config)
     }
 }
 
 fn init(
     _ctx: Ctx,
-    device: CommandChannel,
+    commands: Handlers,
     iface: Export,
     config: Settings,
 ) -> Result<()> {
     handle_state(
-        device,
+        commands,
         Boards {
             boards: BTreeMap::new(),
             board_number: board_number(&config.board_number),
@@ -216,7 +213,7 @@ fn init(
 
 #[cfg(test)]
 mod tests {
-    use crate::emulate::wire::led15070::{request, Board};
+    use crate::frame::led15070::{request, Board};
 
     use super::*;
     use crate::emulate::test::Rig;

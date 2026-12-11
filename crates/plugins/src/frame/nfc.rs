@@ -1,4 +1,3 @@
-mod sg;
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -6,8 +5,11 @@ use std::sync::Mutex;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
-use srs_plugin::{CommandChannel, RawDevice};
+use srs_plugin::command::Dispatcher;
+use srs_plugin::RawDevice;
 use winhook::dprintf;
+
+use super::sg;
 
 const ADDR_NFC: u8 = 0x00;
 const ADDR_LED: u8 = 0x08;
@@ -52,15 +54,15 @@ pub const COMMANDS: &[(u32, &str)] = &[
 ];
 
 pub struct Reader {
-    channel: CommandChannel,
+    commands: Dispatcher,
     received: Mutex<Vec<u8>>,
     readable: Mutex<VecDeque<u8>>,
 }
 
 impl Reader {
-    pub fn new(channel: CommandChannel) -> Self {
+    pub fn new(commands: Dispatcher) -> Self {
         Self {
-            channel,
+            commands,
             received: Mutex::default(),
             readable: Mutex::default(),
         }
@@ -91,7 +93,7 @@ impl Reader {
         let preset_reply = !matches!(opcode, OP_LED_RGB | OP_LED_THINCA);
 
         let mut out = [0u8; MAX_REPLY];
-        let res = self.channel.dispatch_into(
+        let answer = self.commands.dispatch(
             0,
             opcode,
             payload,
@@ -99,11 +101,11 @@ impl Reader {
             STATUS_OK as u32,
             preset_reply,
         );
-        if !res.reply {
+        if !answer.reply {
             return None;
         }
-        let (status, slice) = if res.handled {
-            (res.status as u8, &out[..res.out_len])
+        let (status, slice) = if answer.answered {
+            (answer.status as u8, &out[..answer.len])
         } else {
             dprintf!("NFC {addr:02x}: Unimplemented command {code:02x}\n");
             (STATUS_INVALID_COMMAND, &[][..])
@@ -114,6 +116,17 @@ impl Reader {
 }
 
 impl RawDevice for Reader {
+    fn on_open(&self) -> HRESULT {
+        self.received.lock().unwrap().clear();
+        self.readable.lock().unwrap().clear();
+        self.commands.opened(0, true);
+        S_OK
+    }
+
+    fn on_close(&self) {
+        self.commands.opened(0, false);
+    }
+
     fn on_write(&self, data: &[u8]) -> HRESULT {
         let tx = {
             let mut received = self.received.lock().unwrap();

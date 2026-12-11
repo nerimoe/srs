@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{config, export, Ctx, Devices, Plugin, Protocol, RawDevice, Result};
+use srs_plugin::{config, export, Ctx, Devices, Mux, Plugin, RawDevice, Result};
 
 const TEST_IOCTL: u32 = 0x8000_2000;
 
@@ -63,9 +63,9 @@ impl RawDevice for EchoPort {
 impl Plugin for TestPlugin {
     const NAME: &'static str = "test_plugin";
     type Config = Settings;
-    type Uses = (Devices, Nfc);
+    type Uses = (Devices, Nfc, Mux<Nfc>);
 
-    fn start(ctx: Ctx, config: Settings, (devices, nfc): (Devices, Nfc)) -> Result<Self> {
+    fn start(ctx: Ctx, config: Settings, (devices, nfc, mux): (Devices, Nfc, Mux<Nfc>)) -> Result<Self> {
         // Claim an otherwise unused COM port.
         let com7 = devices.get("com7")?;
         com7.claim(EchoPort { buf: Mutex::default() })?;
@@ -76,8 +76,7 @@ impl Plugin for TestPlugin {
 
         let stall_ms = config.stall_nfc_ms;
         if stall_ms > 0 {
-            let nfc_dev = Protocol::new(nfc.interface)?;
-            nfc_dev.on_command(move |cmd| match cmd.opcode {
+            mux.on_command(move |cmd| match cmd.opcode {
                 0x030 => {
                     std::thread::sleep(Duration::from_millis(stall_ms));
                     cmd.reply(b"STALLED");
@@ -92,12 +91,11 @@ impl Plugin for TestPlugin {
         match config.panic_in.as_str() {
             "init" => panic!("oops in init"),
             "callbacks" => {
-                let nfc_dev = Protocol::new(nfc.interface)?;
-                nfc_dev.on_command(|cmd| {
+                mux.on_command(|cmd| {
                     cmd.reply(b"half a rep");
                     panic!("oops in on_command")
                 })?;
-                nfc_dev.on_reply(|_| panic!("oops in on_reply"))?;
+                mux.on_reply(|_| panic!("oops in on_reply"))?;
                 nfc.on_polling_changed(|_| panic!("oops in a subscriber"))?;
             }
             _ => {}

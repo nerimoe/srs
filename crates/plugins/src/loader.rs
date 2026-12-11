@@ -20,7 +20,7 @@ use crate::exports::{inspect, Dll};
 use crate::config::Setting;
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
-use crate::{auto, config, devices, emulate, games, launch, legacy};
+use crate::{auto, config, devices, emulate, frame, games, launch, legacy, mux};
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
 pub struct Library(HMODULE);
@@ -362,9 +362,8 @@ impl LoadedPlugins {
     }
 }
 
-/// Loads all built-in plugins (`auto`, `config`, `emulate`, `launch`, 7 hardware device plugins,
-/// game plugins, `legacy`) and all external plugins, and starts those that can run. From then on
-/// they follow changes of `config_path`.
+/// Loads all built-in plugins and those in the plugins folder, and starts those that can run. From then
+/// on they follow changes of `config_path`.
 pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     let context: &'static Context =
         Box::leak(Box::new(Context::new(bus, Arc::new(TomlDoc::default()), "")));
@@ -375,16 +374,18 @@ pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
     };
 
     let (mut plugins, unknown) = scan();
-    plugins.push(collect_builtin(PluginOrder::builtin(0, 0), register::<auto::Auto>));
-    plugins.push(collect_builtin(PluginOrder::builtin(0, 1), register::<devices::DeviceTable>));
-    plugins.push(collect_builtin(PluginOrder::builtin(0, 2), register::<launch::Launch>));
-    for (idx, register) in emulate::ALL.iter().enumerate() {
-        plugins.push(collect_builtin(PluginOrder::builtin(1, idx), register));
+    // In no particular order: what starts when is only a matter of the services they use.
+    let builtin: [&[fn(&mut Registrar<'_>)]; 6] = [
+        &[register::<auto::Auto>, register::<devices::DeviceTable>, register::<launch::Launch>],
+        frame::ALL,
+        mux::ALL,
+        &emulate::ALL,
+        &games::ALL,
+        &[legacy::register],
+    ];
+    for (position, register) in builtin.into_iter().flatten().enumerate() {
+        plugins.push(collect_builtin(PluginOrder::builtin(0, position), register));
     }
-    for (idx, register) in games::ALL.iter().enumerate() {
-        plugins.push(collect_builtin(PluginOrder::builtin(2, idx), register));
-    }
-    plugins.push(collect_builtin(PluginOrder::builtin(3, 0), legacy::register));
 
     // This may write the file, so it goes first. It has settings of its own, though.
     let early = |spec: &Spec| spec.uses.is_empty() && spec.provides.iter().any(|s| s == "auto");

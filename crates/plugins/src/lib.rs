@@ -1,12 +1,12 @@
-//! Plugins: how they are loaded, and the built-in plugins (`auto`, `devices`, `emulate`, `launch`,
-//! hardware device plugins, game plugins `mai2`/`mu3`/`chusan`/`chuni`, and `legacy` for old IO
-//! DLLs). They all use the same plugin interface.
+//! Plugins: how they are loaded, and the built-in plugins. They all use the same plugin interface
+//! as any other plugin.
 
 mod auto;
 mod config;
 mod devices;
 mod emulate;
 mod exports;
+mod frame;
 mod games;
 mod host;
 mod icf;
@@ -14,6 +14,7 @@ mod instances;
 pub mod launch;
 mod legacy;
 mod loader;
+mod mux;
 
 pub use host::test::TestBus;
 pub use loader::{load_plugins, LoadedPlugins};

@@ -1,47 +1,39 @@
 //! Built-in `emulate.*` plugins (`hwmon`, `io4`, `led15070`, `net`, `nfc`, `nusec`, `vfd`).
 //!
-//! Each plugin claims its raw OS transport(s) from `devices`, decodes the wire protocol into a
-//! `"commands"` [`CommandChannel`] on its own flat service (`provides("<dev>")`), and attaches
-//! its default command handler plus simple `State`/`Input`/`Hook`/`Event` abstractions.
+//! Each answers the commands of one device, and offers a service through which other plugins can
+//! take part without knowing any of them, e.g. by pressing a button. To `mux.*` they are like any
+//! other plugin.
 
 mod hwmon;
 mod io4;
 pub(crate) mod keys;
 mod led15070;
 mod net;
+#[cfg(test)]
 mod net_wire;
 mod nfc;
 mod nusec;
 mod vfd;
-pub mod wire;
 
 use std::marker::PhantomData;
 use std::sync::Mutex;
 
-use srs_plugin::abi::HResult;
+use srs_plugin::command::{Handlers, HasCommands};
 use srs_plugin::plugin::register;
 use srs_plugin::settings::Config;
-use srs_plugin::{
-    CommandChannel, Devices, Export, Flow, Ctx, Plugin, RawDevice, Registrar, Request, Result,
-};
+use srs_plugin::{Ctx, Export, Flow, Mux, Plugin, Registrar, Request, Result};
 
 /// A device of the cabinet. Becomes a plugin as [`Emulate`].
 pub trait Emulator: 'static {
-    /// Name of the service, and of the device
+    /// Name of the service
     const NAME: &'static str;
     /// `emulate.<NAME>`
     const PLUGIN: &'static str;
-    const COMMANDS: &'static [(u32, &'static str)];
-    /// Whether there may be several, called `<NAME>.0` and so on.
-    const UNITS: bool = false;
+    type Device: HasCommands;
     type Config: Config;
-    type Raw: RawDevice;
-
-    /// Translates between what the game reads and writes, and commands.
-    fn raw(commands: CommandChannel, unit: u32) -> Self::Raw;
 
     /// Handles the commands, and offers the rest of the service.
-    fn init(ctx: Ctx, commands: CommandChannel, svc: Export, config: Self::Config) -> Result<()>;
+    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Self::Config) -> Result<()>;
 }
 
 pub struct Emulate<E>(PhantomData<fn() -> E>);
@@ -50,22 +42,10 @@ impl<E: Emulator> Plugin for Emulate<E> {
     const NAME: &'static str = E::PLUGIN;
     const PROVIDES: &'static [&'static str] = &[E::NAME];
     type Config = E::Config;
-    type Uses = Devices;
+    type Uses = Mux<E::Device>;
 
-    fn start(ctx: Ctx, config: E::Config, devices: Devices) -> Result<Self> {
-        let svc = ctx.provide(E::NAME)?;
-        let commands = svc.command_channel("commands")?;
-        commands.set_command_names(E::COMMANDS);
-        E::init(ctx, commands, svc, config)?;
-        let names = match E::UNITS {
-            true => (0..8).map(|unit| format!("{}.{unit}", E::NAME)).collect(),
-            false => vec![E::NAME.to_string()],
-        };
-        for (unit, name) in names.iter().enumerate() {
-            if let Ok(device) = devices.get(name) {
-                device.claim(E::raw(commands, unit as u32))?;
-            }
-        }
+    fn start(ctx: Ctx, config: E::Config, commands: Mux<E::Device>) -> Result<Self> {
+        E::init(ctx, *commands, ctx.provide(E::NAME)?, config)?;
         Ok(Self(PhantomData))
     }
 }
@@ -80,42 +60,13 @@ pub const ALL: [fn(&mut Registrar<'_>); 7] = [
     register::<Emulate<vfd::Vfd>>,
 ];
 
-/// Claims a direct IOCTL/Net raw device and forwards `on_ioctl` into a service's `CommandChannel`.
-pub struct IoctlChannelRaw(CommandChannel);
-
-impl RawDevice for IoctlChannelRaw {
-    fn on_write(&self, _data: &[u8]) -> HResult {
-        srs_plugin::abi::S_OK
-    }
-
-    fn on_read(&self, _out: &mut [u8]) -> std::result::Result<usize, HResult> {
-        Ok(0)
-    }
-
-    fn on_ioctl(
-        &self,
-        code: u32,
-        data: &[u8],
-        out: &mut [u8],
-    ) -> Option<std::result::Result<usize, HResult>> {
-        let res = self.0.dispatch_into(0, code, data, out, 0, true);
-        if !res.handled {
-            return None;
-        }
-        if res.status != 0 {
-            return Some(Err(winhook::hr_from_win32(res.status)));
-        }
-        Some(Ok(res.out_len))
-    }
-}
-
 fn handle_state<S: Send + 'static>(
-    channel: CommandChannel,
+    commands: Handlers,
     state: S,
     f: fn(&mut S, &mut Request) -> Flow,
 ) -> Result<()> {
     let state = Mutex::new(state);
-    channel.on_command(move |cmd| f(&mut state.lock().unwrap(), cmd))
+    commands.on_command(move |cmd| f(&mut state.lock().unwrap(), cmd))
 }
 
 #[cfg(test)]
@@ -124,13 +75,14 @@ pub mod test {
 
     use bus::Plugin;
     use srs_plugin::settings::Config;
-    use srs_plugin::{CommandChannel, Ctx, Import, Interface, Result};
+    use srs_plugin::command::{serve_mux, Commands, Dispatcher, HasCommands};
+    use srs_plugin::{Ctx, Import, Interface, Mux, Result};
 
     use super::Emulator;
     use crate::host::test::TestBus;
 
     const ALL_SERVICES: &[&str] = &[
-        "devices", "hwmon", "io4", "led15070", "net", "nfc", "nusec", "vfd",
+        "hwmon", "io4", "led15070", "net", "nfc", "nusec", "vfd", "mux.io4", "mux.nfc",
     ];
 
     pub struct Rig<D> {
@@ -143,15 +95,18 @@ pub mod test {
     pub type Log = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
     /// Starts a device without a game that has it.
-    fn init<E: Emulator>(t: &TestBus) -> Result<(Arc<Plugin>, CommandChannel)> {
-        let (plugin, ctx) = t.plugin_with(E::PLUGIN, &[E::NAME], &[]);
-        let svc = ctx.provide(E::NAME)?;
-        let commands = svc.command_channel("commands")?;
-        E::init(ctx, commands, svc, E::Config::read(&ctx.settings()))?;
-        Ok((plugin, commands))
+    fn init<E: Emulator>(t: &TestBus) -> Result<(Arc<Plugin>, Dispatcher)> {
+        let (frame, mux) = (E::Device::FRAME, E::Device::MUX);
+        let device = Dispatcher::provide(t.plugin_with(frame, &[frame], &[]).1, frame, &[])?;
+        let (_, ctx) = t.plugin_with(mux, &[mux], &[frame]);
+        serve_mux(ctx, mux, Commands::new(ctx.service(frame)?)?)?;
+        let (plugin, ctx) = t.plugin_with(E::PLUGIN, &[E::NAME], &[mux]);
+        let commands = ctx.service_as::<Mux<E::Device>>()?;
+        E::init(ctx, *commands, ctx.provide(E::NAME)?, E::Config::read(&ctx.settings()))?;
+        Ok((plugin, device))
     }
 
-    pub(crate) fn init_io4_for_test(t: &TestBus) -> CommandChannel {
+    pub(crate) fn init_io4_for_test(t: &TestBus) -> Dispatcher {
         init::<super::io4::Io4Board>(t).unwrap().1
     }
 
@@ -160,7 +115,7 @@ pub mod test {
             dev_name: &str,
             config: &str,
             game_id: &str,
-            make_device: impl FnOnce(CommandChannel) -> D,
+            make_device: impl FnOnce(Dispatcher) -> D,
         ) -> Self {
             let t = TestBus::new(game_id, config);
             let init = match dev_name {

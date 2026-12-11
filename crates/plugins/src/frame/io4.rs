@@ -3,7 +3,8 @@ use std::sync::Mutex;
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, E_FAIL, S_OK};
-use srs_plugin::{CommandChannel, RawDevice};
+use srs_plugin::command::Dispatcher;
+use srs_plugin::RawDevice;
 use winhook::iobuf::failed;
 use winhook::{dprintf, hr_from_win32};
 
@@ -34,15 +35,15 @@ pub const COMMANDS: &[(u32, &str)] = &[
 ];
 
 pub struct Board {
-    channel: CommandChannel,
+    commands: Dispatcher,
     system_status: AtomicU8,
     poll_buf: Mutex<[u8; REPORT_LEN]>,
 }
 
 impl Board {
-    pub fn new(channel: CommandChannel) -> Self {
+    pub fn new(commands: Dispatcher) -> Self {
         Self {
-            channel,
+            commands,
             system_status: AtomicU8::new(0x02),
             poll_buf: Mutex::new([0u8; REPORT_LEN]),
         }
@@ -59,17 +60,18 @@ impl Board {
     #[cfg(test)]
     pub fn poll_into(&self, report: &mut Vec<u8>) -> Result<(), HRESULT> {
         report.resize(REPORT_LEN, 0);
-        self.poll_slice(&mut report[..REPORT_LEN])
+        self.poll_slice(&mut report[..REPORT_LEN]).map(|_| ())
     }
 
-    fn poll_slice(&self, out: &mut [u8]) -> Result<(), HRESULT> {
+    /// False if there is none.
+    fn poll_slice(&self, out: &mut [u8]) -> Result<bool, HRESULT> {
         let status = [self.system_status.load(Ordering::Relaxed)];
-        let res = self.channel.dispatch_into(0, OP_POLL, &status, out, 0, true);
-        if !res.handled && res.status != 0 {
-            return Err(hr_from_win32(res.status));
+        let answer = self.commands.dispatch(0, OP_POLL, &status, out, 0, true);
+        if answer.status != 0 {
+            return Err(hr_from_win32(answer.status));
         }
-        out[res.out_len..].fill(0);
-        Ok(())
+        out[answer.len..].fill(0);
+        Ok(answer.answered)
     }
 
     pub fn write_report(&self, data: &[u8]) -> HRESULT {
@@ -78,7 +80,7 @@ impl Board {
             return E_FAIL;
         };
         let payload = &payload[..payload.len().min(REPORT_LEN - 2)];
-        let res = self.channel.dispatch_into(0, opcode as u32, payload, &mut [], 0, true);
+        let answer = self.commands.dispatch(0, opcode as u32, payload, &mut [], 0, true);
         match opcode {
             OP_SET_COMM_TIMEOUT | OP_SET_SAMPLING_COUNT => {
                 self.system_status.store(0x30, Ordering::Relaxed)
@@ -86,24 +88,35 @@ impl Board {
             OP_CLEAR_BOARD_STATUS => self.system_status.store(0, Ordering::Relaxed),
             _ => {}
         }
-        if !res.handled {
+        if !answer.answered {
             dprintf!("USB I/O(IO4): Unknown command 0x{opcode:02x}\n");
             return E_FAIL;
         }
-        if res.status != 0 {
-            return hr_from_win32(res.status);
+        if answer.status != 0 {
+            return hr_from_win32(answer.status);
         }
         S_OK
     }
 }
 
 impl RawDevice for Board {
+    fn on_open(&self) -> HRESULT {
+        self.commands.opened(0, true);
+        S_OK
+    }
+
+    fn on_close(&self) {
+        self.commands.opened(0, false);
+    }
+
     fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
         if out.len() < REPORT_LEN {
             return Err(hr_from_win32(ERROR_INSUFFICIENT_BUFFER));
         }
         let mut buf = self.poll_buf.lock().unwrap();
-        self.poll_slice(&mut buf[..])?;
+        if !self.poll_slice(&mut buf[..])? {
+            return Ok(0);
+        }
         out[..REPORT_LEN].copy_from_slice(&buf[..]);
         Ok(REPORT_LEN)
     }
@@ -120,14 +133,14 @@ impl RawDevice for Board {
                 _ => Ok(0),
             }),
             _ => {
-                let res = self.channel.dispatch_into(0, code, input, out, 0, true);
-                if !res.handled {
+                let answer = self.commands.dispatch(0, code, input, out, 0, true);
+                if !answer.answered {
                     return Some(Err(hr_from_win32(ERROR_INVALID_FUNCTION)));
                 }
-                if res.status != 0 {
-                    return Some(Err(hr_from_win32(res.status)));
+                if answer.status != 0 {
+                    return Some(Err(hr_from_win32(answer.status)));
                 }
-                Some(Ok(res.out_len))
+                Some(Ok(answer.len))
             }
         }
     }

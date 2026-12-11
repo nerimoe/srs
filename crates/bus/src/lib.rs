@@ -1,10 +1,9 @@
 //! Connects plugins with raw OS devices and with each other.
 //!
 //! Raw `Device`s represent OS transports (`Serial`, `Hid`, `Ioctl`, `Net`) that plugins can
-//! `claim`. All structured command/reply pipelines (`CommandChannel`), declarative `State`,
-//! middleware `Hook`s, and async `Event`s live on global `Service` (`Interface`) objects.
+//! `claim`. Declarative `State`, middleware `Hook`s, and async `Event`s live on global `Service`
+//! (`Interface`) objects. Nothing in here knows what any of it means.
 
-mod command;
 mod device;
 mod interface;
 pub mod ipc;
@@ -12,11 +11,11 @@ mod plugin;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use winhook::dprintf;
 
-pub use command::{Command, CommandChannel, CommandFn, CommandNames, DeviceHook};
 pub use device::{Claimed, Device, RawDevice, Transport};
 pub use interface::{
     DataFn, Event, Hook, HookBuf, HookFlow, HookFn, HookOutcome, Interface, MapFn, Member,
@@ -32,6 +31,25 @@ pub struct Bus {
     devices: Arc<RwLock<BTreeMap<String, Arc<Device>>>>,
     /// What running games were told they have. They cannot get more devices later.
     announced: RwLock<Option<BTreeMap<String, Transport>>>,
+    /// How many are starting and stopping plugins right now
+    changing: (Mutex<usize>, Condvar),
+}
+
+/// A plugin that has got nothing of what it has claimed for itself, as others take precedence.
+pub struct Displaced {
+    pub plugin: Arc<Plugin>,
+    /// What it wanted, and who has it
+    pub lost: Vec<(String, Arc<Plugin>)>,
+}
+
+/// While this exists, plugins are starting and stopping.
+pub struct Changing<'a>(&'a Bus);
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        *self.0.changing.0.lock().unwrap() -= 1;
+        self.0.changing.1.notify_all();
+    }
 }
 
 /// Handle to a raw OS device on the bus.
@@ -184,6 +202,76 @@ impl Bus {
         all
     }
 
+    /// Plugins that have claimed devices or exclusive hooks and got none of them. They may as well
+    /// stop.
+    pub fn displaced(&self) -> Vec<Displaced> {
+        let claims = self.claims();
+        let same = |a: &Arc<Plugin>, b: &Arc<Plugin>| Arc::ptr_eq(a, b);
+        let winners: Vec<_> = claims.iter().filter_map(|(_, owners)| owners.first().cloned()).collect();
+        let mut displaced: Vec<Displaced> = Vec::new();
+        for (what, owners) in &claims {
+            for plugin in owners.iter().skip(1) {
+                if winners.iter().any(|w| same(w, plugin)) {
+                    continue;
+                }
+                let lost = (what.clone(), owners[0].clone());
+                match displaced.iter_mut().find(|d| same(&d.plugin, plugin)) {
+                    Some(known) => known.lost.push(lost),
+                    None => displaced.push(Displaced { plugin: plugin.clone(), lost: vec![lost] }),
+                }
+            }
+        }
+        displaced
+    }
+
+    /// Whether `plugin` still has what it has kept from another, see [`Displaced::lost`].
+    pub fn still_has(&self, plugin: &Arc<Plugin>, what: &str) -> bool {
+        let claims = self.claims();
+        let owner = claims.iter().find(|(name, _)| name == what).and_then(|(_, owners)| owners.first());
+        owner.is_some_and(|owner| Arc::ptr_eq(owner, plugin))
+    }
+
+    /// Everything that belongs to one plugin alone, and who wants it, the one that has it first
+    fn claims(&self) -> Vec<(String, Vec<Arc<Plugin>>)> {
+        let mut claims = Vec::new();
+        for (id, device) in self.devices.read().unwrap().iter() {
+            claims.push((format!("device '{id}'"), device.claimants()));
+        }
+        for service in self.services.read().unwrap().values() {
+            for (name, hook) in service.hooks() {
+                if hook.is_exclusive() {
+                    let what = format!("{name} of '{}'", service.name);
+                    claims.push((what, hook.owners().into_iter().filter(|p| p.alive()).collect()));
+                }
+            }
+        }
+        claims
+    }
+
+    /// Tells others that plugins are starting and stopping, so it may be worthwhile to wait.
+    pub fn changing(&self) -> Changing<'_> {
+        *self.changing.0.lock().unwrap() += 1;
+        Changing(self)
+    }
+
+    /// If plugins are starting or stopping, waits until that is done, and returns true. Returns
+    /// false if there is nothing to wait for, if it takes too long, or if `plugin`, which is calling
+    /// this, has to stop itself.
+    pub fn wait_for_changes(&self, plugin: &Plugin, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut changing = self.changing.0.lock().unwrap();
+        if *changing == 0 {
+            return false;
+        }
+        while *changing > 0 {
+            if Instant::now() > deadline || !plugin.alive() {
+                return false;
+            }
+            changing = self.changing.1.wait_timeout(changing, Duration::from_millis(5)).unwrap().0;
+        }
+        true
+    }
+
     pub fn has_plugin(&self, name: &str) -> bool {
         self.plugins.read().unwrap().iter().any(|p| p.alive() && p.name == name)
     }
@@ -234,18 +322,6 @@ impl Bus {
                     dprintf!("Plugins: hook.{name}.{hook_name} -> {}\n", handlers.join(" -> "));
                 }
             }
-            for (ch_name, ch) in svc.command_channels() {
-                let chain = ch.hooks_chain(DeviceHook::Command);
-                if chain.iter().any(|p| p.order.external) {
-                    let files: Vec<_> = chain.iter().map(|p| p.file.clone()).collect();
-                    dprintf!("Plugins: cmd.{name}.{ch_name} -> {}\n", files.join(" -> "));
-                }
-                let replies = ch.hooks_chain(DeviceHook::Reply);
-                if !replies.is_empty() {
-                    let files: Vec<_> = replies.iter().map(|p| p.file.clone()).collect();
-                    dprintf!("Plugins: reply.{name}.{ch_name} -> {}\n", files.join(" -> "));
-                }
-            }
         }
         for device in self.devices.read().unwrap().values() {
             let claimants = device.claimants();
@@ -282,6 +358,11 @@ impl DeviceRef {
         self.device.claim(plugin, raw);
         true
     }
+
+    /// Gives the device back to whoever else wants it.
+    pub fn release(&self, plugin: &Arc<Plugin>) {
+        self.device.unclaim(plugin);
+    }
 }
 
 #[cfg(test)]
@@ -293,65 +374,57 @@ mod tests {
     struct DummyRaw;
     impl RawDevice for DummyRaw {}
 
-    fn run(ch: &CommandChannel, opcode: u32) -> Option<(Vec<u8>, u32)> {
-        let mut cmd = Command::new(&[], 8);
-        ch.dispatch(0, opcode, &mut cmd).then_some((cmd.out, cmd.status))
+    #[test]
+    fn only_those_who_lose_everything_are_displaced() {
+        let bus = Bus::default();
+        bus.add_device("x");
+        let [low, high, other] = ["low", "high", "other"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&other, "svc").unwrap();
+        let port = Arc::new(Hook::exclusive());
+        svc.add("port", Member::Hook(port.clone()));
+        let displaced = || -> Vec<(String, Vec<String>)> {
+            let what = |(what, by): (String, Arc<Plugin>)| format!("{what} {}", by.name);
+            let all = bus.displaced().into_iter();
+            all.map(|d| (d.plugin.name.clone(), d.lost.into_iter().map(what).collect())).collect()
+        };
+
+        bus.device(&low, "x").unwrap().claim(&low, Arc::new(DummyRaw));
+        port.attach(&low, Arc::new(|buf| { buf.set(b"low"); HookFlow::Continue }));
+        assert!(displaced().is_empty());
+        assert_eq!(port.run(&[]).1, b"low");
+
+        port.attach(&high, Arc::new(|buf| { buf.set(b"high"); HookFlow::Continue }));
+        assert_eq!(port.run(&[]).1, b"high", "nobody else is asked");
+        assert!(displaced().is_empty(), "it still has the device");
+        bus.device(&high, "x").unwrap().claim(&high, Arc::new(DummyRaw));
+        let lost = vec!["device 'x' high".to_string(), "port of 'svc' high".to_string()];
+        assert_eq!(displaced(), [("low".to_string(), lost)]);
+
+        assert!(bus.still_has(&high, "device 'x'") && !bus.still_has(&low, "device 'x'"));
+        bus.device(&high, "x").unwrap().release(&high);
+        assert!(displaced().is_empty() && bus.still_has(&low, "device 'x'"));
+
+        bus.remove_plugin(&high);
+        assert!(displaced().is_empty());
+        assert_eq!(port.run(&[]).1, b"low");
     }
 
     #[test]
-    fn device_command_hook_chain_runs_plugins_then_default_with_flow_control() {
+    fn waiting_for_changes() {
         let bus = Bus::default();
-        let x = bus.add_device("x"); let ch = Arc::new(CommandChannel::new("x"));
-        let [base, a, b] = ["builtin", "a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
-        let _ = &x;
-
-        ch.attach_hook(DeviceHook::Command, &base,
-            Arc::new(|cmd| match cmd.opcode {
-                1 => {
-                    cmd.out.push(1);
-                    cmd.status = 1;
-                    HookFlow::Stop
-                }
-                _ => HookFlow::Continue,
-            }),
-        );
-        ch.attach_hook(DeviceHook::Command, &b,
-            Arc::new(|cmd| match cmd.opcode {
-                0x99 => {
-                    cmd.out.push(99);
-                    cmd.status = 9;
-                    HookFlow::Stop
-                }
-                _ => HookFlow::Continue,
-            }),
-        );
-        assert_eq!(run(&ch, 1), Some((vec![1], 1)));
-        assert_eq!(run(&ch, 0x99), Some((vec![99], 9)));
-        assert_eq!(run(&ch, 2), None);
-
-        // `a` returns Stop for everything (full takeover), even though `b` was loaded later
-        // and runs first (returning Continue for opcode 1 and 2).
-        ch.attach_hook(DeviceHook::Command, &a,
-            Arc::new(|cmd| {
-                match cmd.opcode {
-                    1 => {
-                        cmd.out.push(2);
-                        cmd.status = 2;
-                    }
-                    _ => {
-                        cmd.status = 0xFF;
-                    }
-                }
-                HookFlow::Stop
-            }),
-        );
-        assert_eq!(run(&ch, 1), Some((vec![2], 2)));
-        assert_eq!(run(&ch, 2), Some((vec![], 0xFF)));
-
-        bus.remove_plugin(&a);
-        assert_eq!(run(&ch, 1), Some((vec![1], 1)));
-        assert_eq!(run(&ch, 2), None);
-        assert!(bus.device(&b, "y").is_none());
+        let [a, b] = ["a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
+        let (short, long) = (Duration::from_millis(20), Duration::from_secs(10));
+        assert!(!bus.wait_for_changes(&a, long));
+        std::thread::scope(|s| {
+            let changing = bus.changing();
+            assert!(!bus.wait_for_changes(&a, short));
+            bus.remove_plugin(&b);
+            assert!(!bus.wait_for_changes(&b, long), "it has to stop");
+            let waiting = s.spawn(|| bus.wait_for_changes(&a, long));
+            std::thread::sleep(short);
+            drop(changing);
+            assert!(waiting.join().unwrap());
+        });
     }
 
     #[test]
@@ -499,10 +572,10 @@ mod tests {
             hook.run(&[98]),
             (HookOutcome { stopped_by: None, modified: true }, vec![99])
         );
-        assert_eq!(
-            hook.call_provider(sw.id as u32, &[9]),
-            (HookOutcome { stopped_by: Some(sw.id as u32), modified: true }, vec![b'S', 9])
-        );
+        let mut data = vec![9];
+        let outcome = hook.run_from(Some(sw.id as u32), &mut HookBuf::dynamic(&mut data));
+        assert_eq!(outcome.stopped_by, Some(sw.id as u32), "it is asked before all others");
+        assert_eq!(data, [b'S', 9]);
 
         let mut stack = [0u8; 8];
         stack[0] = 5;
@@ -510,47 +583,6 @@ mod tests {
         let outcome = hook.run_buf(&mut HookBuf::fixed(&mut stack, &mut len));
         assert_eq!(outcome, HookOutcome { stopped_by: Some(hw.id as u32), modified: true });
         assert_eq!(&stack[..len], &[b'H', 6]);
-    }
-
-    #[test]
-    fn device_reply_hook_tweaks_reply_without_bypassing_handler_and_broadcasts_command() {
-        let bus = Bus::default();
-        let x = bus.add_device("x"); let ch = Arc::new(CommandChannel::new("x"));
-        let [base, patcher, observer] =
-            ["builtin", "patcher", "observer"].map(|n| bus.add_plugin(n, n).unwrap());
-        let _ = &x;
-
-        let ran_base = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = ran_base.clone();
-        ch.attach_hook(DeviceHook::Command, &base,
-            Arc::new(move |cmd| {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                cmd.out.extend_from_slice(&[1, 2]);
-                HookFlow::Stop
-            }),
-        );
-        ch.attach_hook(DeviceHook::Reply, &patcher,
-            Arc::new(|cmd| {
-                if cmd.opcode == 1 && cmd.out.len() == 2 {
-                    cmd.out[1] = 99;
-                }
-                HookFlow::Continue
-            }),
-        );
-
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        ch.command_event().subscribe(&observer, Arc::new(move |data| {
-            log.lock().unwrap().push(data.to_vec());
-        }));
-
-        assert_eq!(run(&ch, 1), Some((vec![1, 99], 0)));
-        assert!(ran_base.load(std::sync::atomic::Ordering::Relaxed));
-        observer.flush();
-        let events = seen.lock().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(&events[0][0..4], &1u32.to_le_bytes());
-        assert_eq!(&events[0][15..], &[1, 99]);
     }
 
     #[test]
@@ -645,7 +677,7 @@ mod tests {
     #[test]
     fn runtime_priority_follows_plugin_order_not_startup_id() {
         let bus = Bus::default();
-        let x = bus.add_device("x"); let ch = Arc::new(CommandChannel::new("x"));
+        let x = bus.add_device("x");
         // External high-priority provider starts FIRST (smallest id), followed by lower-priority
         // external plugin, followed by a built-in plugin (largest id).
         let ext_high = bus.add_plugin_ordered("ext_high", "ext_high.dll", PluginOrder::external(10, 0)).unwrap();
@@ -668,13 +700,7 @@ mod tests {
         hook.attach(&ext_high, Arc::new(|buf| { let mut v = buf.as_slice().to_vec(); v.push(3); buf.set(&v); HookFlow::Continue }));
         assert_eq!(hook.run(&[]).1, vec![3, 2, 1]);
 
-        // Device command hook & claim ordering: ext_high wins over ext_low and builtin_late
         let dev = bus.device(&ext_high, "x").unwrap();
-        ch.attach_hook(DeviceHook::Command, &builtin_late, Arc::new(|cmd| { cmd.out.push(1); HookFlow::Stop }));
-        ch.attach_hook(DeviceHook::Command, &ext_low, Arc::new(|cmd| { cmd.out.push(2); HookFlow::Stop }));
-        ch.attach_hook(DeviceHook::Command, &ext_high, Arc::new(|cmd| { cmd.out.push(3); HookFlow::Stop }));
-        assert_eq!(run(&ch, 1), Some((vec![3], 0)));
-
         assert!(dev.claim(&builtin_late, Arc::new(DummyRaw)));
         assert!(dev.claim(&ext_low, Arc::new(DummyRaw)));
         assert!(dev.claim(&ext_high, Arc::new(DummyRaw)));

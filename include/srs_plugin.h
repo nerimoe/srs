@@ -14,12 +14,12 @@
    A plugin describes its services and settings in `srs_plugin_register`. `init` can only use those.
    If `init` returns anything but S_OK, what it registered is undone.
 
-   There are two ways to take part:
+   There are several ways to take part, here for the card reader:
 
-       srs_resolve_service  use a global service declared in `srs_plugin_register` (e.g. `nfc`, `io4`)
-       srs_get_device       be the hardware: claim a raw device of the service `devices`
-
-   To answer single commands or patch replies, use srs_get_command_channel on the service.
+       srs_subscribe, srs_state_set, ...  use what the service `nfc` offers
+       srs_on_command, srs_on_reply       answer commands of the game along with others: `mux.nfc`
+       srs_claim_commands                 answer all of them alone: `frame.nfc`
+       srs_claim_device                   be the hardware: the device `nfc` of the service `devices`
 
    Built-in plugins and external DLLs start in topological order (`provides -> uses`).
    At runtime, external plugins always outrank built-in plugins; among external plugins, later
@@ -44,6 +44,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define SRS_ABI_VERSION 6
@@ -52,10 +53,14 @@
 #define SRS_HOOK_CONTINUE 0
 #define SRS_HOOK_STOP 1
 
-#define SRS_DEV_HOOK_COMMAND 0
-#define SRS_DEV_HOOK_REPLY 1
 #define SRS_HOOK_OUT_STOPPED 1
 #define SRS_HOOK_OUT_MODIFIED 2
+
+#define SRS_NOBODY UINT32_MAX /* No plugin has this ID */
+
+/* Commands that every device has: the game has opened or closed it. There is nothing to answer. */
+#define SRS_OP_OPEN  0xFFFFFF01u
+#define SRS_OP_CLOSE 0xFFFFFF02u
 
 #define SRS_TRANSPORT_VIRTUAL 0
 #define SRS_TRANSPORT_SERIAL  1
@@ -86,7 +91,6 @@ typedef struct srs_state { const srs_api *api; } srs_state;
 typedef struct srs_event { const srs_api *api; } srs_event;
 typedef struct srs_device { const srs_api *api; } srs_device;
 typedef struct srs_hook { const srs_api *api; } srs_hook;
-typedef struct srs_command_channel { const srs_api *api; } srs_command_channel;
 
 /* One command. Framing, escaping and checksums are already handled. */
 typedef struct srs_command srs_command;
@@ -96,7 +100,11 @@ struct srs_command {
     uint32_t unit;       /* LED board index; 0 for everything else */
     uint32_t status;     /* Protocol status byte (serial) or Win32 error code (IOCTL), preset 0 */
     uint32_t reply;      /* Whether to send a reply. Preset to what the hardware does */
-    uint32_t handled;    /* Nonzero when a command hook returned SRS_HOOK_STOP */
+    uint32_t handled;    /* Whether it has been answered, see srs_answer */
+    uint32_t holder;     /* ID of the plugin that is asked first or SRS_NOBODY, see srs_hold */
+    uint32_t default_status; /* What status and reply are unless somebody says otherwise */
+    uint32_t default_reply;
+    uint32_t keep;       /* See srs_keep */
     const uint8_t *data; /* Request payload */
     size_t len;
     uint8_t *out;        /* Reply payload, see srs_reply */
@@ -205,6 +213,7 @@ struct srs_api {
 
     srs_device *(*get_device)(srs_interface *, const char *name);
     HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
+    void (*release_device)(srs_device *);
 
     HRESULT (*add_loader)(srs_ctx *, srs_loader_fn, void *user_data);
 
@@ -220,15 +229,13 @@ struct srs_api {
     size_t (*service_provider)(srs_ctx *, const char *name, char *out, size_t cap);
 
     srs_hook *(*add_hook)(srs_exported *, const char *name);
+    srs_hook *(*add_exclusive_hook)(srs_exported *, const char *name);
     srs_hook *(*get_hook)(srs_interface *, const char *name);
     HRESULT (*hook_attach)(srs_hook *, srs_hook_fn, void *user_data);
     int32_t (*hook_is_empty)(srs_hook *);
     int32_t (*hook_run)(
-            srs_hook *, const uint8_t *input, size_t input_len, uint32_t *out_provider,
-            srs_write_bytes_fn write_out, void *write_data);
-    int32_t (*hook_call_provider)(
-            srs_hook *, uint32_t provider, const uint8_t *input, size_t input_len,
-            srs_write_bytes_fn write_out, void *write_data);
+            srs_hook *, uint32_t first, const uint8_t *input, size_t input_len,
+            uint32_t *out_provider, srs_write_bytes_fn write_out, void *write_data);
 
     srs_event *(*get_event)(srs_interface *, const char *name);
     HRESULT (*event_subscribe_sourced)(srs_event *, srs_sourced_data_fn, void *user_data);
@@ -237,13 +244,6 @@ struct srs_api {
     srs_device *(*register_transport)(
             srs_ctx *, const char *id, uint32_t kind, const char *path,
             uint32_t port, uint32_t baud, uint32_t flags);
-
-    srs_command_channel *(*add_command_channel)(srs_exported *, const char *name);
-    srs_command_channel *(*get_command_channel)(srs_interface *, const char *name);
-    void (*set_command_name)(srs_command_channel *, uint32_t opcode, const char *name);
-    HRESULT (*channel_hook)(srs_command_channel *, uint8_t which, srs_command_fn, void *user_data);
-    srs_event *(*channel_event)(srs_command_channel *);
-    int32_t (*channel_dispatch)(srs_command_channel *, srs_command *cmd);
 
     int32_t (*has_member)(srs_interface *, const char *name);
 
@@ -256,6 +256,7 @@ struct srs_api {
             srs_ctx *, const char *key, srs_write_bytes_fn write_out, void *write_data);
     void (*setting_keys)(srs_ctx *, srs_write_bytes_fn write_out, void *write_data);
     HRESULT (*on_update)(srs_ctx *, srs_update_fn, void *user_data);
+    int32_t (*wait_for_changes)(srs_ctx *, uint32_t timeout_ms);
 };
 
 /* ---- Basics ---- */
@@ -429,52 +430,171 @@ static inline srs_device *srs_register_transport(
     return ctx->api->register_transport(ctx, id, kind, path, port, baud, flags);
 }
 
-static inline srs_command_channel *srs_add_command_channel(srs_exported *exported, const char *name)
+/* ---- Commands ----
+
+   The bytes of a device become commands in the service frame.<device>, and mux.<device> hands these to
+   any number of plugins. A command travels as the address of a srs_command in the payload of a hook. */
+
+/* Called with every command. Plugins are asked one after the other, external ones before built-in ones:
+
+   SRS_HOOK_STOP      that is the answer, even if there is no more to it.
+   SRS_HOOK_CONTINUE  after srs_answer, srs_reply and the like: that is the answer unless somebody
+                      behind you has another one. Otherwise: not yours. */
+typedef struct srs_command_handler {
+    srs_command_fn callback;
+    void *user_data;
+} srs_command_handler;
+
+static inline srs_command *srs_command_of(const uint8_t *input, size_t len)
 {
-    return exported->api->add_command_channel(exported, name);
+    srs_command *cmd = NULL;
+
+    if (len == sizeof(cmd)) {
+        memcpy(&cmd, input, sizeof(cmd));
+    }
+
+    return cmd;
 }
 
-static inline srs_command_channel *srs_get_command_channel(srs_interface *from, const char *name)
+static inline int32_t srs_call_command_handler(
+        void *user_data, const uint8_t *input, size_t len, srs_write_bytes_fn write, void *write_data)
 {
-    return from->api->get_command_channel(from, name);
+    const srs_command_handler *handler = (const srs_command_handler *) user_data;
+    srs_command *cmd = srs_command_of(input, len);
+    uint32_t status, reply, handled, keep;
+    size_t out_len;
+    int32_t flow;
+
+    (void) write;
+    (void) write_data;
+
+    if (cmd == NULL) {
+        return SRS_HOOK_CONTINUE;
+    }
+
+    /* Somebody before us may have an answer, which stays unless we have one. */
+    status = cmd->status;
+    reply = cmd->reply;
+    out_len = cmd->out_len;
+    handled = cmd->handled;
+    keep = cmd->keep;
+    cmd->status = cmd->default_status;
+    cmd->reply = cmd->default_reply;
+    cmd->out_len = 0;
+    cmd->handled = 0;
+    cmd->keep = 0;
+    flow = handler->callback(handler->user_data, cmd);
+
+    if (flow == SRS_HOOK_STOP) {
+        cmd->handled = 1;
+    } else if (!cmd->handled) {
+        cmd->status = status;
+        cmd->reply = reply;
+        cmd->out_len = out_len;
+        cmd->handled = handled;
+        cmd->keep = keep;
+    }
+
+    return flow;
 }
 
-static inline void srs_set_command_name(srs_command_channel *ch, uint32_t opcode, const char *name)
+static inline int32_t srs_call_reply_handler(
+        void *user_data, const uint8_t *input, size_t len, srs_write_bytes_fn write, void *write_data)
 {
-    ch->api->set_command_name(ch, opcode, name);
+    const srs_command_handler *handler = (const srs_command_handler *) user_data;
+    srs_command *cmd = srs_command_of(input, len);
+
+    (void) write;
+    (void) write_data;
+
+    return cmd != NULL ? handler->callback(handler->user_data, cmd) : SRS_HOOK_CONTINUE;
 }
 
-static inline HRESULT srs_channel_hook(
-        srs_command_channel *ch, uint8_t which, srs_command_fn callback, void *user_data)
+static inline HRESULT srs_free_command_handler(void *user_data)
 {
-    return ch->api->channel_hook(ch, which, callback, user_data);
+    free(user_data);
+
+    return S_OK;
 }
 
-/* Answers commands instead of the plugins that come later. SRS_HOOK_CONTINUE means the command is
-   not yours: anything written to the reply so far is thrown away. */
-static inline HRESULT srs_on_command(
-        srs_command_channel *ch, srs_command_fn callback, void *user_data)
+static inline HRESULT srs_attach_command_handler(
+        srs_interface *from, const char *name, srs_hook_fn call, srs_command_fn callback,
+        void *user_data)
 {
-    return ch->api->channel_hook(ch, SRS_DEV_HOOK_COMMAND, callback, user_data);
+    srs_hook *hook = from->api->get_hook(from, name);
+    srs_command_handler *handler;
+
+    if (hook == NULL) {
+        return E_INVALIDARG;
+    }
+
+    handler = (srs_command_handler *) malloc(sizeof(*handler));
+
+    if (handler == NULL) {
+        return E_OUTOFMEMORY;
+    }
+
+    handler->callback = callback;
+    handler->user_data = user_data;
+    from->api->on_stop(from, srs_free_command_handler, handler);
+
+    return hook->api->hook_attach(hook, call, handler);
+}
+
+/* Takes part in answering commands. `mux` is a service such as mux.nfc. */
+static inline HRESULT srs_on_command(srs_interface *mux, srs_command_fn callback, void *user_data)
+{
+    return srs_attach_command_handler(
+            mux, "command", srs_call_command_handler, callback, user_data);
 }
 
 /* Changes replies once they are complete. The changes stay, whatever is returned. */
-static inline HRESULT srs_on_reply(
-        srs_command_channel *ch, srs_command_fn callback, void *user_data)
+static inline HRESULT srs_on_reply(srs_interface *mux, srs_command_fn callback, void *user_data)
 {
-    return ch->api->channel_hook(ch, SRS_DEV_HOOK_REPLY, callback, user_data);
+    return srs_attach_command_handler(mux, "reply", srs_call_reply_handler, callback, user_data);
 }
 
-/* Every command along with its reply: opcode, unit, status (u32 each), handled (u8), request length
-   (u16), request, reply. All little endian and without padding. */
-static inline srs_event *srs_channel_event(srs_command_channel *ch)
+/* Answers all commands alone. `frame` is a service such as frame.nfc. Its multiplexer stops along with
+   all plugins that depend on it. */
+static inline HRESULT srs_claim_commands(
+        srs_interface *frame, srs_command_fn callback, void *user_data)
 {
-    return ch->api->channel_event(ch);
+    return srs_attach_command_handler(
+            frame, "commands", srs_call_command_handler, callback, user_data);
 }
 
-static inline int srs_channel_dispatch(srs_command_channel *ch, srs_command *cmd)
+/* From now on you are asked first, for this unit: when a command starts something that only you can go
+   on with. Ends with srs_release, when somebody else does the same, and when the device is opened or
+   closed. */
+static inline void srs_hold(srs_ctx *ctx, srs_command *cmd)
 {
-    return ch->api->channel_dispatch(ch, cmd) != 0;
+    cmd->holder = ctx->api->plugin_id(ctx);
+}
+
+static inline int srs_is_held(srs_ctx *ctx, const srs_command *cmd)
+{
+    return cmd->holder == ctx->api->plugin_id(ctx);
+}
+
+static inline void srs_release(srs_ctx *ctx, srs_command *cmd)
+{
+    if (srs_is_held(ctx, cmd)) {
+        cmd->holder = SRS_NOBODY;
+    }
+}
+
+/* This answer is also what the game gets while nobody is there to give one, e.g. because you have stopped,
+   until you give another one to the same command. Meant for what a device says that has nothing to do:
+   games don't forgive it if a device is gone for a while. */
+static inline void srs_keep(srs_command *cmd)
+{
+    cmd->keep = 1;
+}
+
+/* Answers the command, if there is nothing else to say. */
+static inline void srs_answer(srs_command *cmd)
+{
+    cmd->handled = 1;
 }
 
 /* Sets the protocol status byte (serial) or Win32 error code (IOCTL). */
@@ -566,6 +686,13 @@ static inline srs_hook *srs_add_hook(srs_exported *exported, const char *name)
     return exported->api->add_hook(exported, name);
 }
 
+/* Same, but it belongs to the first handler alone. A plugin that only has others in front of it stops
+   until it gets its turn. */
+static inline srs_hook *srs_add_exclusive_hook(srs_exported *exported, const char *name)
+{
+    return exported->api->add_exclusive_hook(exported, name);
+}
+
 static inline srs_hook *srs_get_hook(srs_interface *from, const char *name)
 {
     return from->api->get_hook(from, name);
@@ -589,16 +716,23 @@ static inline int32_t srs_hook_run(
         srs_write_bytes_fn write_out, void *write_data)
 {
     return hook->api->hook_run(
-            hook, (const uint8_t *) input, len, provider, write_out, write_data);
+            hook, SRS_NOBODY, (const uint8_t *) input, len, provider, write_out, write_data);
 }
 
-/* Same as srs_hook_run, but only runs the handlers of one plugin. */
-static inline int32_t srs_hook_call_provider(
-        srs_hook *hook, uint32_t provider, const void *input, size_t len,
+/* Same as srs_hook_run, but the handlers of the plugin with the ID `first` come before all others. */
+static inline int32_t srs_hook_run_from(
+        srs_hook *hook, uint32_t first, const void *input, size_t len, uint32_t *provider,
         srs_write_bytes_fn write_out, void *write_data)
 {
-    return hook->api->hook_call_provider(
-            hook, provider, (const uint8_t *) input, len, write_out, write_data);
+    return hook->api->hook_run(
+            hook, first, (const uint8_t *) input, len, provider, write_out, write_data);
+}
+
+/* If plugins are starting or stopping right now, waits until that is done and returns nonzero. For those
+   that offer a service and find nobody to turn to. */
+static inline int srs_wait_for_changes(srs_ctx *ctx, uint32_t timeout_ms)
+{
+    return ctx->api->wait_for_changes(ctx, timeout_ms) != 0;
 }
 
 /* To publish on an event of another plugin, or to subscribe with srs_subscribe_sourced. */
@@ -753,10 +887,17 @@ static inline void srs_reg_setting_string(
     srs_reg_setting(reg, key, SRS_VALUE_STR, data, len + 1, doc);
 }
 
-/* Replaces a device, command parser included. `raw` is copied. */
+/* Replaces a device, command parser included. `raw` is copied. Games don't forgive a device that does not
+   answer within 2 seconds, so do this once you can. */
 static inline HRESULT srs_claim_device(srs_device *device, const srs_raw_device *raw)
 {
     return device->api->claim_device(device, raw);
+}
+
+/* Gives it back to whoever else wants it, such as the built-in emulation. */
+static inline void srs_release_device(srs_device *device)
+{
+    device->api->release_device(device);
 }
 
 /* ---- Entry points ---- */

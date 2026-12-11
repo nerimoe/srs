@@ -70,8 +70,7 @@ pub enum Transport {
 /// A pure raw OS channel on the bus.
 ///
 /// Only claimed channels are announced to the hook DLL; unclaimed channels pass straight through
-/// to real Windows hardware. All structured command/reply pipelines live on `CommandChannel`
-/// members of `Service` (`Interface`).
+/// to real Windows hardware. What the bytes mean is up to plugins.
 pub struct Device {
     /// Logical ID, e.g. `nfc`, `io4`, `led15070.0`, `com7`.
     pub id: String,
@@ -93,7 +92,7 @@ impl Device {
         plugin.own(move || device.unclaim(&owner));
     }
 
-    fn unclaim(&self, plugin: &Arc<Plugin>) {
+    pub(crate) fn unclaim(&self, plugin: &Arc<Plugin>) {
         self.claims.write().unwrap().retain(|(p, _)| !Arc::ptr_eq(p, plugin));
     }
 
@@ -111,7 +110,7 @@ impl Device {
     }
 
     /// Live plugins claiming this channel, effective one first.
-    pub(crate) fn claimants(&self) -> Vec<Arc<Plugin>> {
+    pub fn claimants(&self) -> Vec<Arc<Plugin>> {
         let claims = self.claims.read().unwrap();
         claims.iter().rev().map(|(p, _)| p.clone()).filter(|p| p.alive()).collect()
     }

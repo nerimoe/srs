@@ -168,90 +168,6 @@ impl CardEvent {
     }
 }
 
-/// Wire payload returned by a `nfc` `detect` hook handler (`Handled`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetectResult {
-    pub source: u32,
-    pub rev: u64,
-    /// Exact SEGA `0x42` entry bytes (after the count byte).
-    pub detect_payload: Vec<u8>,
-    /// Optional card metadata used to emit `card_read` / `card_detected` events.
-    pub card: Option<Card>,
-}
-
-impl DetectResult {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let card_bytes = self.card.map(Card::to_bytes).unwrap_or_default();
-        let mut out = Vec::with_capacity(14 + self.detect_payload.len() + card_bytes.len());
-        out.extend_from_slice(&self.source.to_le_bytes());
-        out.extend_from_slice(&self.rev.to_le_bytes());
-        out.extend_from_slice(&(self.detect_payload.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.detect_payload);
-        out.extend_from_slice(&card_bytes);
-        out
-    }
-
-    pub fn from_bytes(data: &[u8]) -> Option<Self> {
-        let source = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?);
-        let rev = u64::from_le_bytes(data.get(4..12)?.try_into().ok()?);
-        let plen = u16::from_le_bytes(data.get(12..14)?.try_into().ok()?) as usize;
-        let detect_payload = data.get(14..14 + plen)?.to_vec();
-        let tail = data.get(14 + plen..)?;
-        let card = if tail.is_empty() { None } else { Some(Card::from_bytes(tail)?) };
-        Some(Self { source, rev, detect_payload, card })
-    }
-}
-
-/// Wire request passed into `nfc` `transact` hook handlers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransactReq<'a> {
-    pub opcode: u32,
-    pub data: &'a [u8],
-}
-
-impl<'a> TransactReq<'a> {
-    pub fn encode(opcode: u32, data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + data.len());
-        out.extend_from_slice(&opcode.to_le_bytes());
-        out.extend_from_slice(data);
-        out
-    }
-
-    pub fn decode(bytes: &'a [u8]) -> Option<Self> {
-        let opcode = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
-        Some(Self { opcode, data: &bytes[4..] })
-    }
-}
-
-/// Wire response returned by `nfc` `transact` pipeline handlers (`Handled`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransactResp {
-    pub status: u32,
-    pub data: Vec<u8>,
-}
-
-impl TransactResp {
-    pub fn ok(data: impl Into<Vec<u8>>) -> Self {
-        Self { status: 0, data: data.into() }
-    }
-
-    pub fn err(status: u32) -> Self {
-        Self { status, data: Vec::new() }
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + self.data.len());
-        out.extend_from_slice(&self.status.to_le_bytes());
-        out.extend_from_slice(&self.data);
-        out
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let status = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
-        Some(Self { status, data: bytes[4..].to_vec() })
-    }
-}
-
 /// The card reader service (`"nfc"`).
 #[derive(Clone, Copy)]
 pub struct Nfc {
@@ -498,6 +414,20 @@ crate::service! {
     pub struct Vfd("vfd");
     /// The LED boards
     pub struct Led15070("led15070");
+    /// The keychip, as far as it counts credits
+    pub struct Nusec("nusec");
+    /// Temperatures
+    pub struct Hwmon("hwmon");
+}
+
+crate::commands! {
+    Hwmon = "hwmon",
+    Io4 = "io4",
+    Led15070 = "led15070",
+    Net = "net",
+    Nfc = "nfc",
+    Nusec = "nusec",
+    Vfd = "vfd",
 }
 
 /// VFD display state, as carried by the events of interface `vfd`. Padding is spelled out
@@ -614,13 +544,6 @@ mod tests {
             assert_eq!(Card::from_bytes(&card.to_bytes()), Some(card));
             let ev = CardEvent { source: 2, rev: 42, card };
             assert_eq!(CardEvent::from_bytes(&ev.to_bytes()), Some(ev));
-            let dr = DetectResult {
-                source: 3,
-                rev: 7,
-                detect_payload: card.to_detect_payload(&[1, 2, 3, 4], &[0xAA; 8]),
-                card: Some(card),
-            };
-            assert_eq!(DetectResult::from_bytes(&dr.to_bytes()), Some(dr));
         }
         assert_eq!(Card::from_bytes(&[CARD_TYPE_MIFARE, 8, 0, 0]), None);
         assert_eq!(Card::from_bytes(&[CARD_TYPE_MIFARE, 0, 1, 2]), None);
@@ -628,13 +551,6 @@ mod tests {
         assert_eq!(Card::from_bytes(&[0x99; 11]), None);
         assert_eq!(CardEvent::from_bytes(&[0; 11]), None);
 
-        let req_bytes = TransactReq::encode(0x52, &[1, 2, 3]);
-        let req = TransactReq::decode(&req_bytes).unwrap();
-        assert_eq!(req.opcode, 0x52);
-        assert_eq!(req.data, &[1, 2, 3]);
-
-        let resp = TransactResp::ok(vec![9, 8, 7]);
-        assert_eq!(TransactResp::from_bytes(&resp.to_bytes()), Some(resp));
     }
 
     #[test]

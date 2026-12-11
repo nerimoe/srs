@@ -5,7 +5,8 @@ use std::sync::Mutex;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{ERROR_CRC, S_OK};
 
-use srs_plugin::{CommandChannel, RawDevice};
+use srs_plugin::command::Dispatcher;
+use srs_plugin::RawDevice;
 use winhook::{dprintf, hr_from_win32};
 
 
@@ -128,7 +129,7 @@ fn ack_is_optional(opcode: u8) -> bool {
 }
 
 pub struct Board {
-    channel: CommandChannel,
+    commands: Dispatcher,
     unit: u32,
     acks: AtomicBool,
     received: Mutex<Vec<u8>>,
@@ -136,9 +137,9 @@ pub struct Board {
 }
 
 impl Board {
-    pub fn new(channel: CommandChannel, unit: u32) -> Self {
+    pub fn new(commands: Dispatcher, unit: u32) -> Self {
         Self {
-            channel,
+            commands,
             unit,
             acks: AtomicBool::new(false),
             received: Mutex::new(Vec::new()),
@@ -163,7 +164,7 @@ impl Board {
         };
         let preset_reply = !ack_is_optional(*opcode) || self.acks.load(Ordering::Relaxed);
         let mut out = [0u8; MAX_REPLY];
-        let res = self.channel.dispatch_into(
+        let answer = self.commands.dispatch(
             self.unit,
             *opcode as u32,
             payload,
@@ -176,13 +177,13 @@ impl Board {
             OP_ACK_OFF => self.acks.store(false, Ordering::Relaxed),
             _ => {}
         }
-        if !res.handled {
+        if !answer.answered {
             dprintf!("LED 15070: Unhandled command {opcode:02x}\n");
-        } else if res.reply {
-            let len = 3 + res.out_len as u8;
+        } else if answer.reply {
+            let len = 3 + answer.len as u8;
             let mut body = vec![FRAME_SYNC, HOST_ADDR, BOARD_ADDR, len];
-            body.extend([res.status as u8, *opcode, REPORT_OK]);
-            body.extend(&out[..res.out_len]);
+            body.extend([answer.status as u8, *opcode, REPORT_OK]);
+            body.extend(&out[..answer.len]);
             encode_frame(tx, &body);
         }
     }
@@ -192,7 +193,12 @@ impl RawDevice for Board {
     fn on_open(&self) -> HRESULT {
         self.received.lock().unwrap().clear();
         self.readable.lock().unwrap().clear();
+        self.commands.opened(self.unit, true);
         S_OK
+    }
+
+    fn on_close(&self) {
+        self.commands.opened(self.unit, false);
     }
 
     fn on_write(&self, data: &[u8]) -> HRESULT {
@@ -244,10 +250,11 @@ mod tests {
     #[test]
     fn acks_start_after_reset_and_bad_frames_do_not_stall() {
         let t = crate::host::test::TestBus::new("", "");
-        let (_, ctx) = t.plugin_with("emulate.led15070", &["led15070"], &[]);
-        let ch = ctx.provide("led15070").unwrap().command_channel("commands").unwrap();
-        let board = Board::new(ch, 0);
-        ch.on_command(|cmd| match cmd.opcode {
+        let (_, ctx) = t.plugin_with("frame", &["frame"], &[]);
+        let board = Board::new(Dispatcher::provide(ctx, "frame", COMMANDS).unwrap(), 0);
+        let (_, ctx) = t.plugin_with("handler", &[], &["frame"]);
+        let commands = srs_plugin::command::Commands::new(ctx.service("frame").unwrap()).unwrap();
+        commands.claim(|cmd| match cmd.opcode {
             0x10 | 0x31 | 0xF1 => srs_plugin::Flow::Stop,
             _ => srs_plugin::Flow::Continue,
         }).unwrap();
