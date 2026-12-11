@@ -144,6 +144,18 @@ ctx.when(|ctx, (mai2, io4): (Mai2, Io4)| watch(ctx, mai2, io4))?; // all of them
 ctx.when_service("my.service", |ctx, svc| { /* ... */ Ok(()) })?;  // without a type
 ```
 
+What the closure returns is kept for as long as the services are there, so the rest of the plugin can use it, too:
+
+```rust
+let nfc = ctx.when(|_, nfc: Nfc| Ok(nfc))?;
+ctx.spawn("scan", move |stop| {
+    // ...
+    if let Some(nfc) = nfc.get() {
+        nfc.set_card(Some(card));
+    }
+})?;
+```
+
 Use the `ctx` and the services the closure gets, not those from outside, or what you register stays and piles up. In C this is `srs_when`.
 
 Of several plugins that provide the same service, the one with the highest precedence runs, and the others stand by in case it stops or fails.
@@ -162,6 +174,7 @@ Plugins can be stopped at any time, and `start` may run again afterwards.
 
 - Whatever you register through a handle (hooks, subscriptions, states, claims, services) belongs to your plugin and is undone for you. A value you have `set` is released.
 - Start threads with `ctx.spawn("name", |stop| ...)` instead of `std::thread::spawn`. Use `stop.sleep(...)` to pause; it returns false once the thread has to return. Don't block without a timeout: make sockets non-blocking, and use `recv_timeout` for channels.
+- Hardware that is missing or unplugged is no reason to fail. Keep running, look for it on a thread, and take back what it has set, e.g. the card. `start` returns an error only for what the user has to change, such as a missing setting. See [serial-bridge](../examples/serial-bridge/src/lib.rs).
 - `ctx.on_stop(|| ...)` is for everything else, such as turning off lights. It runs once nothing calls into the plugin any more; the last one added runs first. Services you use still work then, as plugins stop before those they depend on.
 - A callback or thread that has not returned after 5 seconds is reported and given up on.
 - Handles that are used too late do nothing, or return an error.

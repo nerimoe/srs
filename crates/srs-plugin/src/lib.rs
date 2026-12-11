@@ -268,24 +268,57 @@ impl Ctx {
     /// ctx.when(|_, nfc: Nfc| nfc.on_led_changed(show))?;
     /// ctx.when(|ctx, (mai2, io4): (Mai2, Io4)| watch(ctx, mai2, io4))?;
     /// ```
-    pub fn when<U: Uses>(
+    ///
+    /// What `f` returns is kept until then, for the rest of the plugin to use:
+    ///
+    /// ```ignore
+    /// let nfc = ctx.when(|_, nfc: Nfc| Ok(nfc))?;
+    /// ctx.spawn("scan", move |stop| {
+    ///     // ...
+    ///     if let Some(nfc) = nfc.get() {
+    ///         nfc.set_card(Some(card));
+    ///     }
+    /// })?;
+    /// ```
+    pub fn when<U: Uses, T: Send + 'static>(
         &self,
-        f: impl Fn(Ctx, U) -> Result<()> + Send + Sync + 'static,
-    ) -> Result<()> {
+        f: impl Fn(Ctx, U) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<When<T>> {
         self.when_names(&U::names(), move |ctx| f(ctx, U::get(ctx)?))
     }
 
     /// Same as [`Self::when`], for a service without a type of its own.
-    pub fn when_service(
+    pub fn when_service<T: Send + 'static>(
         &self,
         name: &str,
-        f: impl Fn(Ctx, Interface) -> Result<()> + Send + Sync + 'static,
-    ) -> Result<()> {
+        f: impl Fn(Ctx, Interface) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<When<T>> {
         let service = name.to_string();
         self.when_names(&[name], move |ctx| f(ctx, ctx.service(&service)?))
     }
 
-    fn when_names<F>(&self, names: &[&str], f: F) -> Result<()>
+    fn when_names<T: Send + 'static>(
+        &self,
+        names: &[&str],
+        f: impl Fn(Ctx) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<When<T>> {
+        let kept = When(Arc::new(Mutex::new(None)));
+        let slot = kept.0.clone();
+        self.when_started(names, move |ctx| {
+            // The first one added runs last.
+            let last = slot.clone();
+            ctx.on_stop(move || {
+                let value = last.lock().unwrap().take();
+                drop(value);
+            });
+            let value = f(ctx)?;
+            *slot.lock().unwrap() = Some(value);
+            Ok(())
+        })?;
+        Ok(kept)
+    }
+
+    fn when_started<F>(&self, names: &[&str], f: F) -> Result<()>
     where
         F: Fn(Ctx) -> Result<()> + Send + Sync + 'static,
     {
@@ -480,6 +513,23 @@ impl Ctx {
             hr if hr < 0 => err("cannot add a loader"),
             _ => Ok(()),
         }
+    }
+}
+
+/// What the closure of [`Ctx::when`] has returned, as long as its services are there.
+pub struct When<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Clone for When<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: Clone> When<T> {
+    /// `None` while a service is missing, and always during [`Plugin::start`]. Ask again each time
+    /// rather than keeping it.
+    pub fn get(&self) -> Option<T> {
+        self.0.lock().unwrap().clone()
     }
 }
 

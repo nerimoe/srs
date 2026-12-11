@@ -1,5 +1,6 @@
 //! Connects a device of the cabinet to a real one, such as an original card reader on a COM port,
-//! or one elsewhere on the network behind e.g. ser2net. Shows how to replace a device altogether.
+//! or one elsewhere on the network behind e.g. ser2net. Shows how to replace a device altogether,
+//! and how to deal with hardware that may be plugged in later, or unplugged.
 //!
 //! ```toml
 //! [plugin.serial_bridge]
@@ -14,11 +15,12 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::windows::io::AsRawHandle;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use srs_plugin::abi::{HResult, E_FAIL, S_OK};
+use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::{config, export, Ctx, Devices, Error, Plugin, RawDevice, Result};
 use windows_sys::Win32::Devices::Communication::{
     GetCommState, SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB, NOPARITY, ONESTOPBIT,
@@ -34,20 +36,43 @@ config! {
     }
 }
 
-trait Port: Read + Write + Send {}
-impl<T: Read + Write + Send> Port for T {}
+enum Port {
+    Serial(File),
+    Network(TcpStream),
+}
 
-/// Reading never waits.
-fn open(port: &str, baud: u32) -> Result<Box<dyn Port>> {
-    if port.contains(':') {
-        let stream = TcpStream::connect(port)?;
-        stream.set_nodelay(true)?;
-        stream.set_nonblocking(true)?;
-        return Ok(Box::new(stream));
+impl Port {
+    fn open(port: &str, baud: u32) -> std::io::Result<Self> {
+        if port.contains(':') {
+            let address = port.to_socket_addrs()?.next().ok_or(ErrorKind::NotFound)?;
+            let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
+            stream.set_nodelay(true)?;
+            stream.set_nonblocking(true)?;
+            return Ok(Self::Network(stream));
+        }
+        let file = OpenOptions::new().read(true).write(true).open(format!(r"\\.\{port}"))?;
+        set_up(&file, baud)?;
+        Ok(Self::Serial(file))
     }
-    let file = OpenOptions::new().read(true).write(true).open(format!(r"\\.\{port}"))?;
-    set_up(&file, baud)?;
-    Ok(Box::new(file))
+
+    /// What has arrived so far, without waiting for more
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Serial(file) => file.read(out),
+            Self::Network(stream) => match stream.read(out) {
+                Ok(0) if !out.is_empty() => Err(ErrorKind::ConnectionAborted.into()),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(0),
+                result => result,
+            },
+        }
+    }
+
+    fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Serial(file) => file.write_all(data),
+            Self::Network(stream) => stream.write_all(data),
+        }
+    }
 }
 
 fn set_up(port: &File, baud: u32) -> std::io::Result<()> {
@@ -71,32 +96,36 @@ fn set_up(port: &File, baud: u32) -> std::io::Result<()> {
     }
 }
 
+/// `None` while the real device is not there. The game then finds one that does not answer.
+#[derive(Clone)]
 struct Bridge {
     ctx: Ctx,
-    port: Mutex<Box<dyn Port>>,
+    port: Arc<Mutex<Option<Port>>>,
 }
 
 impl Bridge {
-    fn failed(&self, e: std::io::Error) -> HResult {
-        self.ctx.log(format!("connection lost: {e}"));
-        E_FAIL
+    fn with<T: Default>(&self, f: impl FnOnce(&mut Port) -> std::io::Result<T>) -> T {
+        let mut port = self.port.lock().unwrap();
+        match port.as_mut().map(f) {
+            Some(Ok(value)) => value,
+            Some(Err(e)) => {
+                self.ctx.log(format!("disconnected: {e}"));
+                *port = None;
+                T::default()
+            }
+            None => T::default(),
+        }
     }
 }
 
 impl RawDevice for Bridge {
     fn on_write(&self, data: &[u8]) -> HResult {
-        match self.port.lock().unwrap().write_all(data) {
-            Ok(()) => S_OK,
-            Err(e) => self.failed(e),
-        }
+        self.with(|port| port.write(data));
+        S_OK
     }
 
     fn on_read(&self, out: &mut [u8]) -> std::result::Result<usize, HResult> {
-        match self.port.lock().unwrap().read(out) {
-            Ok(n) => Ok(n),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(0),
-            Err(e) => Err(self.failed(e)),
-        }
+        Ok(self.with(|port| port.read(out)))
     }
 }
 
@@ -113,10 +142,33 @@ impl Plugin for SerialBridge {
         if port.is_empty() {
             return Err(Error("no port in srs.toml".into()));
         }
-        let connection = open(&port, baud).map_err(|e| Error(format!("{port}: {e}")))?;
         // From now on the built-in emulation of this device gets nothing to do.
-        devices.get(&device)?.claim(Bridge { ctx, port: Mutex::new(connection) })?;
-        ctx.log(format!("{device} is now {port}"));
+        let bridge = Bridge { ctx, port: Arc::default() };
+        devices.get(&device)?.claim(bridge.clone())?;
+
+        // Not having the device is nothing unusual, so wait for it, again and again.
+        ctx.spawn("connect", move |stop| {
+            let mut pause = Duration::ZERO;
+            let mut waiting = false;
+            while stop.sleep(pause) {
+                pause = Duration::from_secs(1);
+                if bridge.port.lock().unwrap().is_some() {
+                    continue;
+                }
+                match Port::open(&port, baud) {
+                    Ok(open) => {
+                        *bridge.port.lock().unwrap() = Some(open);
+                        waiting = false;
+                        ctx.log(format!("{device} is connected to {port}"));
+                    }
+                    Err(e) if !waiting => {
+                        waiting = true;
+                        ctx.log(format!("waiting for {port}: {e}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        })?;
         Ok(Self)
     }
 }

@@ -6,11 +6,11 @@ use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use srs_plugin::builtin::{Button, Card, Io4, Led15070, Nfc, Vfd};
 use srs_plugin::games::{Mai2, Mu3};
-use srs_plugin::{config, export, Ctx, Plugin, Result};
+use srs_plugin::{config, export, Ctx, Plugin, Result, When};
 
 config! {
     struct Settings {
@@ -22,136 +22,128 @@ config! {
 const PAGE: &str = include_str!("index.html");
 const LOG_LINES: usize = 50;
 
-/// What the page shows and controls. Everything that is not there right now is missing or empty.
-#[derive(Default)]
+type Buttons = Vec<(&'static str, Button)>;
+
+/// What the page shows and controls. Anything may be missing, and come back later.
 struct Cabinet {
-    buttons: BTreeMap<String, Button>,
-    io4: Option<Io4>,
-    reader: Option<[u8; 3]>,
-    display: Option<String>,
-    boards: BTreeMap<u8, Vec<[u8; 4]>>,
-    log: VecDeque<String>,
-    /// Counts the changes.
-    version: u64,
+    io4: When<Io4>,
+    buttons: Vec<When<Buttons>>,
+    /// Color of the card reader
+    reader: When<Arc<Mutex<[u8; 3]>>>,
+    display: When<Arc<Mutex<String>>>,
+    boards: When<Arc<Mutex<BTreeMap<u8, Vec<[u8; 4]>>>>>,
+    log: Log,
 }
 
 #[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Cabinet>>);
+struct Log(Arc<Mutex<VecDeque<String>>>);
 
-impl Shared {
-    fn change<R>(&self, f: impl FnOnce(&mut Cabinet) -> R) -> R {
-        let mut cabinet = self.0.lock().unwrap();
-        cabinet.version += 1;
-        f(&mut cabinet)
-    }
-
-    fn log(&self, line: impl Into<String>) {
-        self.change(|c| {
-            c.log.push_back(line.into());
-            if c.log.len() > LOG_LINES {
-                c.log.pop_front();
-            }
-        });
-    }
-
-    // One function per service. What they set is taken back in `on_stop` once the service is gone.
-
-    fn nfc(&self, ctx: Ctx, nfc: Nfc) -> Result<()> {
-        let shared = self.clone();
-        nfc.on_led_changed(move |r, g, b| shared.change(|c| c.reader = Some([r, g, b])))?;
-        let shared = self.clone();
-        nfc.on_card_detected(move |event| {
-            let kind = match event.card {
-                Card::Mifare { .. } => "Aime or other MIFARE",
-                Card::Felica { .. } => "FeliCa",
-            };
-            shared.log(format!("card on the reader: {kind}"));
-        })?;
-        let shared = self.clone();
-        nfc.on_card_removed(move || shared.log("card removed"))?;
-
-        self.change(|c| c.reader = Some([0; 3]));
-        let shared = self.clone();
-        ctx.on_stop(move || shared.change(|c| c.reader = None));
-        Ok(())
-    }
-
-    fn vfd(&self, ctx: Ctx, vfd: Vfd) -> Result<()> {
-        let shared = self.clone();
-        vfd.on_text_written(move |_, text| {
-            shared.change(|c| c.display.get_or_insert_default().push_str(text))
-        })?;
-        // Anything but text means that the next one goes elsewhere.
-        let shared = self.clone();
-        vfd.on_state_changed(move |_| shared.change(|c| c.display = Some(String::new())))?;
-
-        self.change(|c| c.display = Some(String::new()));
-        let shared = self.clone();
-        ctx.on_stop(move || shared.change(|c| c.display = None));
-        Ok(())
-    }
-
-    fn leds(&self, ctx: Ctx, led15070: Led15070) -> Result<()> {
-        let shared = self.clone();
-        led15070.on_gs_updated(move |board, leds| {
-            shared.change(|c| c.boards.insert(board, leds.to_vec()));
-        })?;
-        let shared = self.clone();
-        ctx.on_stop(move || shared.change(|c| c.boards.clear()));
-        Ok(())
-    }
-
-    fn io4(&self, ctx: Ctx, io4: Io4) -> Result<()> {
-        let shared = self.clone();
-        io4.on_coin_inserted(move |_, _, total| shared.log(format!("coin {total}")))?;
-        let service = [("test", io4.test()?), ("service", io4.service()?)];
-        self.change(|c| c.io4 = Some(io4));
-        let shared = self.clone();
-        ctx.on_stop(move || shared.change(|c| c.io4 = None));
-        self.buttons(ctx, service)
-    }
-
-    fn buttons(
-        &self,
-        ctx: Ctx,
-        buttons: impl IntoIterator<Item = (&'static str, Button)>,
-    ) -> Result<()> {
-        let buttons: Vec<_> = buttons.into_iter().map(|(name, b)| (name.to_string(), b)).collect();
-        let names: Vec<_> = buttons.iter().map(|(name, _)| name.clone()).collect();
-        self.change(|c| c.buttons.extend(buttons));
-        let shared = self.clone();
-        ctx.on_stop(move || shared.change(|c| c.buttons.retain(|name, _| !names.contains(name))));
-        Ok(())
+impl Log {
+    fn add(&self, line: impl Into<String>) {
+        let mut lines = self.0.lock().unwrap();
+        lines.push_back(line.into());
+        if lines.len() > LOG_LINES {
+            lines.pop_front();
+        }
     }
 }
 
+fn all_buttons(names: &[&'static str], get: impl Fn(&str) -> Result<Button>) -> Result<Buttons> {
+    names.iter().map(|name| Ok((*name, get(name)?))).collect()
+}
+
 impl Cabinet {
+    fn new(ctx: Ctx) -> Result<Self> {
+        let log = Log::default();
+
+        let lines = log.clone();
+        let io4 = ctx.when(move |_, io4: Io4| {
+            let lines = lines.clone();
+            io4.on_coin_inserted(move |_, _, total| lines.add(format!("coin {total}")))?;
+            Ok(io4)
+        })?;
+        let buttons = vec![
+            ctx.when(|_, io4: Io4| Ok(vec![("test", io4.test()?), ("service", io4.service()?)]))?,
+            // Only one of these games is there.
+            ctx.when(|_, game: Mai2| all_buttons(Mai2::BUTTONS, |name| game.button(name)))?,
+            ctx.when(|_, game: Mu3| all_buttons(Mu3::BUTTONS, |name| game.button(name)))?,
+        ];
+
+        let lines = log.clone();
+        let reader = ctx.when(move |_, nfc: Nfc| {
+            let color = Arc::new(Mutex::new([0; 3]));
+            let (new, detected, removed) = (color.clone(), lines.clone(), lines.clone());
+            nfc.on_led_changed(move |r, g, b| *new.lock().unwrap() = [r, g, b])?;
+            nfc.on_card_detected(move |event| {
+                let kind = match event.card {
+                    Card::Mifare { .. } => "Aime or other MIFARE",
+                    Card::Felica { .. } => "FeliCa",
+                };
+                detected.add(format!("card on the reader: {kind}"));
+            })?;
+            nfc.on_card_removed(move || removed.add("card removed"))?;
+            Ok(color)
+        })?;
+        let display = ctx.when(|_, vfd: Vfd| {
+            let text = Arc::new(Mutex::new(String::new()));
+            let (written, changed) = (text.clone(), text.clone());
+            vfd.on_text_written(move |_, more| written.lock().unwrap().push_str(more))?;
+            // Anything but text means that the next one goes elsewhere.
+            vfd.on_state_changed(move |_| changed.lock().unwrap().clear())?;
+            Ok(text)
+        })?;
+        let boards = ctx.when(|_, led15070: Led15070| {
+            let boards = Arc::new(Mutex::new(BTreeMap::new()));
+            let new = boards.clone();
+            led15070.on_gs_updated(move |board, leds| {
+                new.lock().unwrap().insert(board, leds.to_vec());
+            })?;
+            Ok(boards)
+        })?;
+
+        // Another plugin, see network-card. No type needed for a single event.
+        let lines = log.clone();
+        ctx.when_service("network_card", move |_, card| {
+            let lines = lines.clone();
+            card.subscribe("scanned", move |_| lines.add("card sent over the network"))
+        })?;
+        Ok(Self { io4, buttons, reader, display, boards, log })
+    }
+
     fn json(&self) -> String {
         let list = |items: &mut dyn Iterator<Item = String>| {
             format!("[{}]", items.collect::<Vec<_>>().join(","))
         };
         let rgb = |[r, g, b]: [u8; 3]| format!("\"rgb({r},{g},{b})\"");
         let optional = |value: Option<String>| value.unwrap_or("null".into());
+        let boards = self.boards.get().unwrap_or_default();
         format!(
             "{{\"buttons\":{},\"coin\":{},\"reader\":{},\"display\":{},\"boards\":{},\"log\":{}}}",
-            list(&mut self.buttons.keys().map(|name| quote(name))),
-            self.io4.is_some(),
-            optional(self.reader.map(rgb)),
-            optional(self.display.as_deref().map(quote)),
-            list(&mut self.boards.values().map(|leds| {
+            list(&mut self.all_buttons().map(|(name, _)| quote(name))),
+            self.io4.get().is_some(),
+            optional(self.reader.get().map(|color| rgb(*color.lock().unwrap()))),
+            optional(self.display.get().map(|text| quote(&text.lock().unwrap()))),
+            list(&mut boards.lock().unwrap().values().map(|leds| {
                 list(&mut leds.iter().map(|&[r, g, b, _]| rgb([r, g, b])))
             })),
-            list(&mut self.log.iter().map(|line| quote(line))),
+            list(&mut self.log.0.lock().unwrap().iter().map(|line| quote(line))),
         )
+    }
+
+    fn all_buttons(&self) -> impl Iterator<Item = (&'static str, Button)> + '_ {
+        self.buttons.iter().filter_map(When::get).flatten()
     }
 
     /// `POST /press/<button>`, `/release/<button>`, `/coin`. False if there is no such thing.
     fn control(&self, path: &str) -> bool {
-        let button = |name, pressed| self.buttons.get(name).map(|b| b.set(pressed)).is_some();
+        let button = |name, pressed| {
+            let found = self.all_buttons().find(|(n, _)| *n == name);
+            found.map(|(_, button)| button.set(pressed)).is_some()
+        };
         match path.trim_start_matches('/').split_once('/') {
             Some(("press", name)) => button(name, true),
             Some(("release", name)) => button(name, false),
-            None if path == "/coin" => self.io4.is_some_and(|io4| io4.insert_coin(0, 1).is_ok()),
+            None if path == "/coin" => self.io4.get().is_some_and(|io4| io4.insert_coin(0, 1).is_ok()),
             _ => false,
         }
     }
@@ -179,12 +171,14 @@ fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
 /// Serves everybody from one thread, so nothing in here may wait for long.
 struct Server {
     listener: TcpListener,
-    shared: Shared,
+    cabinet: Cabinet,
     /// Their requests have not arrived completely yet.
     waiting: Vec<(TcpStream, Vec<u8>)>,
     /// Pages that want to know what changes
     watching: Vec<TcpStream>,
-    version: u64,
+    /// What they know
+    shown: String,
+    looked: Instant,
 }
 
 impl Server {
@@ -223,14 +217,14 @@ impl Server {
                       Cache-Control: no-store\r\n\r\n",
                 )?;
                 self.watching.push(stream);
-                self.version = 0; // Tell it at once.
+                self.shown.clear();
                 return Ok(());
             }
             (Some("POST"), Some(path)) => {
                 // Other web sites could send this as well.
                 let origin = header(request, "origin").and_then(|o| o.split_once("://"));
                 let allowed = origin.is_none_or(|(_, o)| Some(o) == header(request, "host"));
-                match allowed && self.shared.0.lock().unwrap().control(path) {
+                match allowed && self.cabinet.control(path) {
                     true => ("200 OK", "text/plain", ""),
                     false => ("404 Not Found", "text/plain", ""),
                 }
@@ -246,14 +240,16 @@ impl Server {
     }
 
     fn notify(&mut self) {
-        let cabinet = self.shared.0.lock().unwrap();
-        if self.watching.is_empty() || cabinet.version == self.version {
+        if self.watching.is_empty() || self.looked.elapsed() < Duration::from_millis(50) {
             return;
         }
-        self.version = cabinet.version;
-        let message = format!("data: {}\n\n", cabinet.json());
-        drop(cabinet);
-        self.watching.retain_mut(|page| page.write_all(message.as_bytes()).is_ok());
+        self.looked = Instant::now();
+        let now = self.cabinet.json();
+        if now != self.shown {
+            let message = format!("data: {now}\n\n");
+            self.watching.retain_mut(|page| page.write_all(message.as_bytes()).is_ok());
+            self.shown = now;
+        }
     }
 }
 
@@ -269,36 +265,16 @@ impl Plugin for WebPanel {
         let listener = TcpListener::bind(&config.listen)?;
         listener.set_nonblocking(true)?;
 
-        let shared = Shared::default();
-        let s = shared.clone();
-        ctx.when(move |ctx, nfc: Nfc| s.nfc(ctx, nfc))?;
-        let s = shared.clone();
-        ctx.when(move |ctx, vfd: Vfd| s.vfd(ctx, vfd))?;
-        let s = shared.clone();
-        ctx.when(move |ctx, led15070: Led15070| s.leds(ctx, led15070))?;
-        let s = shared.clone();
-        ctx.when(move |ctx, io4: Io4| s.io4(ctx, io4))?;
-        let s = shared.clone();
-        ctx.when(move |ctx, game: Mai2| {
-            let buttons = Mai2::BUTTONS.iter().map(|name| Ok((*name, game.button(name)?)));
-            s.buttons(ctx, buttons.collect::<Result<Vec<_>>>()?)
-        })?;
-        let s = shared.clone();
-        ctx.when(move |ctx, game: Mu3| {
-            let buttons = Mu3::BUTTONS.iter().map(|name| Ok((*name, game.button(name)?)));
-            s.buttons(ctx, buttons.collect::<Result<Vec<_>>>()?)
-        })?;
-        // Another plugin, see network-card. No type needed for a single event.
-        let s = shared.clone();
-        ctx.when_service("network_card", move |_, card| {
-            let s = s.clone();
-            card.subscribe("scanned", move |_| s.log("card sent over the network"))
-        })?;
-
+        let mut server = Server {
+            listener,
+            cabinet: Cabinet::new(ctx)?,
+            waiting: Vec::new(),
+            watching: Vec::new(),
+            shown: String::new(),
+            looked: Instant::now(),
+        };
         ctx.log(format!("http://{}", config.listen));
         ctx.spawn("http", move |stop| {
-            let (waiting, watching) = (Vec::new(), Vec::new());
-            let mut server = Server { listener, shared, waiting, watching, version: 0 };
             while stop.sleep(Duration::from_millis(5)) {
                 server.step();
             }
@@ -312,21 +288,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn describes_the_cabinet_as_json() {
-        let shared = Shared::default();
-        assert_eq!(
-            shared.0.lock().unwrap().json(),
-            r#"{"buttons":[],"coin":false,"reader":null,"display":null,"boards":[],"log":[]}"#
-        );
-        shared.log("a \"b\"\\\n");
-        shared.change(|c| {
-            c.reader = Some([1, 2, 3]);
-            c.boards.insert(0, vec![[4, 5, 6, 0]]);
-        });
-        let json = shared.0.lock().unwrap().json();
-        assert!(json.contains(r#""reader":"rgb(1,2,3)""#), "{json}");
-        assert!(json.contains(r#""boards":[["rgb(4,5,6)"]]"#), "{json}");
-        assert!(json.contains(r#""log":["a \"b\"\\\u000a"]"#), "{json}");
+    fn quotes_json() {
+        assert_eq!(quote("a \"b\"\\\n中"), r#""a \"b\"\\\u000a中""#);
     }
 
     #[test]

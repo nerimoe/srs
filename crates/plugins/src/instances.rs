@@ -966,7 +966,8 @@ mod tests {
                     two(ctx, svc)?;
                     let inner = inner.clone();
                     ctx.when_service("one", move |ctx, svc| inner(ctx, svc))
-                })
+                })?;
+                Ok(())
             });
         });
         let take = || {
@@ -989,6 +990,38 @@ mod tests {
         c.instances.stop_all(c);
         assert_eq!(take(), "-inner -one -two");
         assert!(c.instances.units.lock().unwrap().len() == 3);
+    }
+
+    #[test]
+    fn what_a_part_returns_is_there_as_long_as_its_service() {
+        let c = context();
+        add(c, None, |reg| {
+            reg.name("one").provides("one");
+            reg.on_init(|ctx| ctx.provide("one")?.state("state").map(|_| ()));
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        add(c, None, |reg| {
+            reg.name("user").resident();
+            reg.on_init(move |ctx| {
+                let state = ctx.when_service("one", |_, svc| Ok((svc.state("state")?, Arc::new(()))))?;
+                let broken = ctx.when_service("one", |_, _| Err::<(), _>("broken".parse::<u8>().unwrap_err().into()))?;
+                assert!(state.get().is_none());
+                Ok(tx.lock().unwrap().send((state, broken))?)
+            });
+        });
+        c.instances.settle(c);
+        let (state, broken) = rx.recv().unwrap();
+        let (value, kept) = state.get().unwrap();
+        assert!(value.set(&[1]) > 0);
+        assert!(broken.get().is_none());
+        c.instances.switch(c, "one", false);
+        assert!(state.get().is_none());
+        assert_eq!(Arc::strong_count(&kept), 1);
+        c.instances.switch(c, "one", true);
+        assert!(state.get().unwrap().0.set(&[1]) > 0);
+        c.instances.stop_all(c);
+        assert!(state.get().is_none());
     }
 
     #[test]

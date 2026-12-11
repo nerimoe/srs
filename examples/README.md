@@ -8,7 +8,7 @@
 | [nfc-monitor](nfc-monitor/src/lib.rs) | Combines `Protocol::on_reply` single-opcode patching with `Service("nfc")` and the stream of all commands |
 | [web-panel](web-panel/src/lib.rs) | A web page that shows lights, texts and cards, and has buttons to press: services that may be missing (`ctx.when`), one plugin for everything |
 | [wled-lights](wled-lights/src/lib.rs) | Button lights on an LED strip: settings that apply at once (`update`), one instance per strip (`use`) |
-| [serial-bridge](serial-bridge/src/lib.rs) | Connects a device to real hardware on a COM port or the network: `Device::claim` |
+| [serial-bridge](serial-bridge/src/lib.rs) | Connects a device to real hardware on a COM port or the network: `Device::claim`, hardware that is plugged in later or unplugged |
 | [lights-c](lights-c/lights.c) | A plugin in C: listening to events, looking at a command and passing it on |
 
 ```powershell
