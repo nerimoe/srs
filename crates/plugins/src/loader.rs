@@ -10,12 +10,14 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 use bus::{Bus, PluginOrder};
-use srs_plugin::abi::{CFile, CRegistrar, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL};
+use srs_plugin::abi::{CFile, CRegistrar, CSetting, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL, SETTING_HIDDEN};
+use srs_plugin::plugin::register;
 use srs_plugin::Registrar;
 use winhook::dprintf;
-use winhook::toml::TomlDoc;
+use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::exports::{inspect, Dll};
+use crate::config::Setting;
 use crate::host::{Context, Ctx, Loader, Version};
 use crate::instances::{self, Spec};
 use crate::{auto, config, devices, emulate, games, launch, legacy};
@@ -79,6 +81,7 @@ struct RegistrarState {
     provides: Vec<String>,
     uses: Vec<String>,
     resident: bool,
+    settings: Vec<Setting>,
     min_srs: String,
     init: Option<(InitFn, Ctx)>,
 }
@@ -103,24 +106,26 @@ unsafe extern "C" fn reg_set_min_srs(ctx: *mut c_void, min_srs: Str) {
 }
 
 
-unsafe extern "C" fn reg_provide_service(ctx: *mut c_void, name: Str) -> u32 {
-    let state = &mut *(ctx as *mut RegistrarState);
-    let name = text(name);
-    if name.is_empty() {
-        return 0;
-    }
-    state.provides.push(name);
-    state.provides.len() as u32
+unsafe extern "C" fn reg_provide_service(ctx: *mut c_void, name: Str) {
+    (*(ctx as *mut RegistrarState)).provides.push(text(name));
 }
 
-unsafe extern "C" fn reg_use_service(ctx: *mut c_void, name: Str) -> u32 {
-    let state = &mut *(ctx as *mut RegistrarState);
-    let name = text(name);
-    if name.is_empty() {
-        return 0;
-    }
-    state.uses.push(name);
-    state.uses.len() as u32
+unsafe extern "C" fn reg_use_service(ctx: *mut c_void, name: Str) {
+    (*(ctx as *mut RegistrarState)).uses.push(text(name));
+}
+
+unsafe extern "C" fn reg_add_setting(ctx: *mut c_void, setting: *const CSetting) {
+    let Some(setting) = setting.as_ref() else { return };
+    let default = (!setting.default_value.is_null())
+        .then(|| std::slice::from_raw_parts(setting.default_value, setting.default_len));
+    (*(ctx as *mut RegistrarState)).settings.push(Setting {
+        key: text(setting.key),
+        doc: text(setting.doc),
+        kind: setting.kind as u8,
+        default: default.and_then(TomlValue::decode),
+        hidden: setting.flags & SETTING_HIDDEN != 0,
+        range: (setting.min, setting.max),
+    });
 }
 
 unsafe extern "C" fn reg_set_resident(ctx: *mut c_void) {
@@ -143,6 +148,7 @@ fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
         set_min_srs: reg_set_min_srs,
         provide_service: reg_provide_service,
         use_service: reg_use_service,
+        add_setting: reg_add_setting,
         set_resident: reg_set_resident,
         set_init: reg_set_init,
     }
@@ -168,6 +174,8 @@ fn collect_registration(
         order,
         file,
         name: state.name,
+        copy_of: None,
+        settings: state.settings.into(),
         version: state.version,
         games: state.games,
         min_srs: state.min_srs,
@@ -180,7 +188,6 @@ fn collect_registration(
 }
 
 /// How to start a plugin that is part of this program.
-#[cfg(test)]
 pub fn builtin_spec(register: impl FnOnce(&mut Registrar<'_>)) -> Spec {
     collect_builtin(PluginOrder::builtin(0, 0), register)
 }
@@ -261,19 +268,11 @@ pub fn parse_version(text: &str) -> Version {
 
 /// Says why a plugin should not run here, if so.
 pub fn objection(context: &Context, plugin: &Spec) -> Option<String> {
-    let basic = plugin.provides.iter().any(|s| s == "auto" || s == "config");
-    // These are there before the settings are.
-    if basic || context.bus.service("config").is_none() {
-        return None;
-    }
-    let doc = context.doc();
-    let enabled = |key: &str, default| config::query_bool(context.bus, &doc, key, default);
-    objection_by(plugin, enabled, &doc, &context.game_id_str())
+    objection_by(plugin, &context.doc(), &context.game_id_str())
 }
 
 fn objection_by(
     plugin: &Spec,
-    enabled: impl Fn(&str, bool) -> bool,
     doc: &TomlDoc,
     game_id: &str,
 ) -> Option<String> {
@@ -290,7 +289,7 @@ fn objection_by(
             prefix.push('.');
         }
         prefix.push_str(seg);
-        wanted = enabled(&format!("plugin.{prefix}.enable"), wanted);
+        wanted = doc.get_bool(&format!("plugin.{prefix}.enable"), wanted);
     }
     if !wanted {
         return Some("it is disabled".into());
@@ -352,7 +351,6 @@ fn scan() -> (Vec<Spec>, Vec<Unknown>) {
 pub struct LoadedPlugins {
     pub doc: Arc<TomlDoc>,
     pub game_id: String,
-    pub idle: Vec<String>,
     pub(crate) context: &'static Context,
 }
 
@@ -368,81 +366,54 @@ impl LoadedPlugins {
 /// game plugins, `legacy`) and all external plugins, and starts those that can run. From then on
 /// they follow changes of `config_path`.
 pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
-    let context: &'static Context = Box::leak(Box::new(Context::new(
-        bus,
-        Arc::new(TomlDoc::default()),
-        "",
-    )));
+    let context: &'static Context =
+        Box::leak(Box::new(Context::new(bus, Arc::new(TomlDoc::default()), "")));
+    let read = || {
+        let doc = config::load(bus, config_path).unwrap_or_default();
+        context.set_game_id(&doc.get_str("platform.game_id", "SDEZ"));
+        context.set_doc(Arc::new(doc));
+    };
+
     let (mut plugins, unknown) = scan();
-
-    // Tier 0: core infrastructure (`auto` -> `config` -> `emulate`, `launch`)
-    plugins.push(collect_builtin(PluginOrder::builtin(0, 0), auto::register));
-
-    let cfg_path = config_path.to_path_buf();
-    plugins.push(collect_builtin(PluginOrder::builtin(0, 1), move |reg| {
-        config::register(reg, &cfg_path, context);
-    }));
-
-    plugins.push(collect_builtin(PluginOrder::builtin(0, 2), |reg| {
-        devices::register(reg);
-    }));
-
-    plugins.push(collect_builtin(PluginOrder::builtin(0, 3), launch::register));
-
-    // Tier 1: `emulate.*` built-in device & subsystem emulators
-    for (idx, register) in emulate::register_all().into_iter().enumerate() {
+    plugins.push(collect_builtin(PluginOrder::builtin(0, 0), register::<auto::Auto>));
+    plugins.push(collect_builtin(PluginOrder::builtin(0, 1), register::<devices::DeviceTable>));
+    plugins.push(collect_builtin(PluginOrder::builtin(0, 2), register::<launch::Launch>));
+    for (idx, register) in emulate::ALL.iter().enumerate() {
         plugins.push(collect_builtin(PluginOrder::builtin(1, idx), register));
     }
-
-    // Tier 2: `game.*` cabinet control plugins (`game.mai2`, `game.mu3`, `game.chusan`, `game.chuni`)
-    for (idx, game) in games::ALL.iter().enumerate() {
-        plugins.push(collect_builtin(PluginOrder::builtin(2, idx), game.register));
+    for (idx, register) in games::ALL.iter().enumerate() {
+        plugins.push(collect_builtin(PluginOrder::builtin(2, idx), register));
     }
-
-    // Tier 3: `legacy` loader for old aimeio / mai2io DLLs
     plugins.push(collect_builtin(PluginOrder::builtin(3, 0), legacy::register));
 
-    context.instances.add(plugins);
-    context.instances.add_unknown(unknown);
+    // Some plugins have a say in what the settings are, so they go first: `auto` may write the
+    // file, and others may have settings of their own.
+    let early = |spec: &Spec| {
+        spec.uses.is_empty() && spec.provides.iter().any(|s| s == "auto" || s == config::SOURCE)
+    };
+    let (first, rest): (Vec<Spec>, Vec<Spec>) = plugins.into_iter().partition(early);
+    read();
+    context.instances.add(first);
     context.instances.settle(context);
+    read();
+    if !config_path.exists() && bus.service(config::SOURCE).is_none() {
+        dprintf!("Config: there is no {}, using defaults\n", config_path.display());
+    }
+
+    context.instances.add(rest);
+    context.instances.add_unknown(unknown);
+    context.instances.configure(context);
     for file in context.instances.unknown_files() {
         dprintf!("Plugins: {file} is not used: it is not a plugin\n");
     }
 
-    // Touch `[plugin.auto]` keys on the final doc so auto config never triggers unused warnings.
-    let loaded = context.doc();
-    let used = loaded.used_keys(); // Before the snapshot reads everything
-    let doc = Arc::new(config::snapshot(bus));
-    for key in used {
-        doc.mark_used(&key);
-    }
-    for key in doc.unused_keys() {
-        // Only the built-in `config` knows which settings plugins have read.
-        let untracked = context.bus.service_provider("config").as_deref() != Some("config")
-            && key.starts_with("plugin.");
-        if untracked || loaded.keys_with_prefix(key).first() != Some(&key) {
-            doc.mark_used(key);
-        }
-    }
-    let _ = doc.get_bool("plugin.auto.enable", true);
-    let _ = doc.get_bool("plugin.auto.write_file", true);
-
-    // Flush any missing external-plugin defaults captured during startup into `srs.toml`.
-    auto::flush_defaults(bus);
-    // That is nothing new to the plugins, so it must not look like a change later.
-    if bus.service_provider("config").as_deref() == Some("config") {
-        config::reload(context, config_path);
-    }
-
-    // Resolve final game_id (supporting external `config` overrides via Service("config")).
-    let game_id = config::query_str(bus, &doc, "platform.game_id", "SDEZ");
-    context.set_game_id(&game_id);
-
+    auto::write_defaults(bus, &context.instances.missing_defaults(context));
     launch::emit_config_resolved(bus, &config_path.to_string_lossy());
     bus.log_handlers();
 
+    let doc = context.doc();
     instances::watch(context, config_path.to_path_buf());
-    LoadedPlugins { doc, game_id, idle: context.instances.idle(), context }
+    LoadedPlugins { doc, game_id: context.game_id_str(), context }
 }
 
 #[cfg(test)]
@@ -462,7 +433,7 @@ mod tests {
         p.games = vec!["SDEZ".into(), "SDGA".into()];
         let check = |p: &Spec, config: &str, game: &str| {
             let doc = TomlDoc::parse(config);
-            objection_by(p, |key, default| doc.get_bool(key, default), &doc, game).is_none()
+            objection_by(p, &doc, game).is_none()
         };
         assert!(check(&p, "", "SDGA"));
         assert!(!check(&p, "", "SDDT"));
@@ -474,7 +445,7 @@ mod tests {
     fn namespace_enable_cascades_and_allows_child_override() {
         let check = |p: &Spec, cfg: &str, game: &str| {
             let doc = TomlDoc::parse(cfg);
-            objection_by(p, |key, default| doc.get_bool(key, default), &doc, game).is_none()
+            objection_by(p, &doc, game).is_none()
         };
         let p_nfc = plugin("emulate.nfc");
         let p_io4 = plugin("emulate.io4");

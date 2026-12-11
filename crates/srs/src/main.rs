@@ -431,23 +431,14 @@ fn extract_hook() -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// Reports settings that do nothing, most likely because they are misspelled. `idle` are
-/// plugins that are there but not running, so nobody reads their settings.
-fn warn_unused(doc: &TomlDoc, idle: &[String], host_only: bool) {
+/// Reports settings that do nothing, most likely because they are misspelled. Those of plugins have
+/// been checked before.
+fn warn_unused(doc: &TomlDoc, host_only: bool) {
     for key in doc.unused_keys() {
-        if host_only
-            && !key.starts_with("launch.")
-            && !key.starts_with("plugin.")
-        {
+        if key.starts_with("plugin.") || host_only && !key.starts_with("launch.") {
             continue;
         }
-        // Plugin names may contain dots, e.g. `emulate.nfc`.
-        let unread = key.strip_prefix("plugin.").is_some_and(|key| {
-            idle.iter().any(|i| key.strip_prefix(i.as_str()).is_some_and(|k| k.starts_with('.')))
-        });
-        if !unread {
-            dprintf!("Config: WARNING: nothing uses '{key}'\n");
-        }
+        dprintf!("Config: WARNING: nothing uses '{key}'\n");
     }
 }
 
@@ -517,15 +508,14 @@ fn main() {
     let stop_plugins = loaded.stopper();
     let doc: &'static TomlDoc = Box::leak(Box::new(loaded.doc));
     let game_id = loaded.game_id;
-    let idle: &'static [String] = Box::leak(loaded.idle.into_boxed_slice());
 
     // Always read [launch] so valid keys never trigger unused-setting warnings in CLI mode.
-    let cfg_daemon = plugins::config::query_str(bus, doc, "launch.daemon", "");
-    let cfg_game = plugins::config::query_str(bus, doc, "launch.game", "");
-    let cfg_game_hook = plugins::config::query_bool(bus, doc, "launch.game_hook", true);
+    let cfg_daemon = doc.get_str("launch.daemon", "");
+    let cfg_game = doc.get_str("launch.game", "");
+    let cfg_game_hook = doc.get_bool("launch.game_hook", true);
     let cfg_game_delay_ms = doc.get_u32("launch.game_delay_ms", 0) as u64;
     let cfg_game_new_console =
-        plugins::config::query_bool(bus, doc, "launch.game_new_console", false);
+        doc.get_bool("launch.game_new_console", false);
 
     let plan = if idx < args.len() {
         let cmdline = args[idx..].iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
@@ -559,7 +549,7 @@ fn main() {
             doc.mark_used(&key);
         }
         if !warned.swap(true, Ordering::AcqRel) {
-            warn_unused(doc, idle, false);
+            warn_unused(doc, false);
         }
         if let Ok(tx) = ready_tx.lock() {
             let _ = tx.send(());
@@ -578,7 +568,7 @@ fn main() {
         LaunchPlan::Pair { .. } => true,
     };
     if !any_hooked {
-        warn_unused(doc, idle, true);
+        warn_unused(doc, true);
     }
 
     let hook = if any_hooked {

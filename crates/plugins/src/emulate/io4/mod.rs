@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
-use srs_plugin::{CommandChannel, Config, Event, Export, Hook, Host, Request, Result, State, TypedService};
+use srs_plugin::settings::{Config, Section, Setting, Value};
+use srs_plugin::{config, CommandChannel, Event, Export, Hook, Host, Request, Result, State};
 
 use super::keys::Key;
+use super::{wire, Emulator};
 
 const IOCTL_HID_GET_MANUFACTURER_STRING: u32 = (0x0B << 16) | (110 << 2) | 2;
 const IOCTL_HID_GET_PRODUCT_STRING: u32 = (0x0B << 16) | (111 << 2) | 2;
@@ -179,35 +181,90 @@ fn reply_utf16(cmd: &mut Request, text: &str) {
     cmd.reply(&bytes);
 }
 
-pub fn init(
-    host: Host,
+config! {
+    pub struct Keyboard {
+        enable: bool = true,
+        test: Key = "F1",
+        service: Key = "F2",
+        coin: Key = "F3",
+    }
+}
+
+pub struct Settings {
+    keyboard: Keyboard,
+    switches: Vec<SwitchSettings>,
+}
+
+/// `[plugin.emulate.io4.switch]`, e.g. `0.2.key = "W"`: for games without a plugin of their own.
+struct SwitchSettings {
+    group: usize,
+    bit: u8,
+    key: Option<Key>,
+    active_low: Option<bool>,
+}
+
+fn all_switches() -> impl Iterator<Item = (usize, u8)> {
+    (0..2).flat_map(|group| (0..16).map(move |bit| (group, bit)))
+}
+
+impl Config for Settings {
+    fn describe() -> Vec<Setting> {
+        let mut all = Section::<Keyboard>::describe("keyboard", "", None);
+        for (group, bit) in all_switches() {
+            all.push(Setting::new::<Key>(format!("switch.{group}.{bit}.key"), "", None));
+            all.push(Setting::new::<bool>(format!("switch.{group}.{bit}.active_low"), "", None));
+        }
+        all
+    }
+
+    fn read(settings: &srs_plugin::settings::Settings) -> Self {
+        let switches = all_switches().map(|(group, bit)| {
+            let switch = settings.section(&format!("switch.{group}.{bit}"));
+            SwitchSettings { group, bit, key: switch.get("key"), active_low: switch.get("active_low") }
+        });
+        Self { keyboard: Keyboard::read(&settings.section("keyboard")), switches: switches.collect() }
+    }
+}
+
+pub struct Io4Board;
+
+impl Emulator for Io4Board {
+    const NAME: &'static str = "io4";
+    const PLUGIN: &'static str = "emulate.io4";
+    const COMMANDS: &'static [(u32, &'static str)] = wire::io4::COMMANDS;
+    type Config = Settings;
+    type Raw = wire::io4::Board;
+
+    fn raw(commands: CommandChannel, _unit: u32) -> wire::io4::Board {
+        wire::io4::Board::new(commands)
+    }
+
+    fn init(host: Host, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+        init(host, commands, svc, config)
+    }
+}
+
+fn init(
+    _host: Host,
     device: CommandChannel,
     iface: Export,
-    cfg: TypedService<Config>,
+    config: Settings,
 ) -> Result<()> {
-    let io4_cfg = cfg.get(&host)?.plugin(host.name());
-    let keyboard = io4_cfg.section("keyboard");
-    let use_keyboard = keyboard.bool("enable", true);
-    let key = |name: &str, default: &str| match Key::load(host, &keyboard, name, default) {
-        key if use_keyboard => key,
-        _ => Key(0),
-    };
-    let switch_cfg = io4_cfg.section("switch").hidden();
+    let keyboard = config.keyboard;
+    let key = |key: Key| if keyboard.enable { key } else { Key(0) };
     let mut force_active_low = [0u16; 2];
     let mut force_active_high = [0u16; 2];
     let mut switch_keys = Vec::new();
-    for group in 0..2 {
-        for bit in 0..16u8 {
-            let entry = switch_cfg.section(&format!("{group}.{bit}"));
-            let k = Key::load(host, &entry, "key", "");
-            if use_keyboard && k.0 != 0 {
-                switch_keys.push((group, bit, k));
-            }
-            match entry.opt_bool("active_low") {
-                Some(true) => force_active_low[group] |= 1 << bit,
-                Some(false) => force_active_high[group] |= 1 << bit,
-                None => {}
-            }
+    for switch in config.switches {
+        let bit = 1 << switch.bit;
+        match switch.active_low {
+            Some(true) => force_active_low[switch.group] |= bit,
+            Some(false) => force_active_high[switch.group] |= bit,
+            None => {}
+        }
+        let key = switch.key.map_or(Key(0), key);
+        if key.0 != 0 {
+            switch_keys.push((switch.group, switch.bit, key));
         }
     }
 
@@ -271,9 +328,9 @@ pub fn init(
         coin_inserted,
         last_switches: [AtomicU16::new(0), AtomicU16::new(0)],
         has_last_switches: AtomicBool::new(false),
-        test_key: key("test", "F1"),
-        service_key: key("service", "F2"),
-        coin_key: key("coin", "F3"),
+        test_key: key(keyboard.test),
+        service_key: key(keyboard.service),
+        coin_key: key(keyboard.coin),
         coin_key_down: AtomicBool::new(false),
     };
 

@@ -1,9 +1,9 @@
-//! Plugins: how they are loaded, and the built-in plugins (`auto`, `config`, `emulate`, `launch`,
+//! Plugins: how they are loaded, and the built-in plugins (`auto`, `devices`, `emulate`, `launch`,
 //! hardware device plugins, game plugins `mai2`/`mu3`/`chusan`/`chuni`, and `legacy` for old IO
 //! DLLs). They all use the same plugin interface.
 
-pub mod auto;
-pub mod config;
+mod auto;
+mod config;
 mod devices;
 mod emulate;
 mod exports;

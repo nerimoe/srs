@@ -1,5 +1,5 @@
 //! Built-in `devices` plugin: reads declarative `[plugin.devices.<id>]`
-//! entries from `Service("config")` and registers their raw OS transports via `Host::register_transport`.
+//! entries from the config and registers their raw OS transports via `Host::register_transport`.
 //!
 //! Exposes the `devices` service (`Hook("resolve")`), which resolves device names, allows
 //! external plugins to alias/redirect names, and creates unused `com<N>` serial ports on demand.
@@ -7,17 +7,35 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use srs_plugin::{Config, Flow, Host, Registrar, Transport};
+use srs_plugin::settings::{Config, Setting, Settings};
+use srs_plugin::{Flow, Host, Plugin, Result, Transport};
 use winhook::dprintf;
 
-pub fn register(reg: &mut Registrar<'_>) {
-    reg.name("devices");
-    let svc = reg.provides("devices");
-    let cfg = reg.uses_as::<Config>();
-    reg.on_init(move |host| {
-        let svc = svc.open(&host)?;
-        let cfg = cfg.get(&host)?.plugin("devices").hidden();
-        let (registered, used_ports) = register_declared(&cfg, &host);
+pub struct DeviceTable;
+
+/// Devices may have any name, so their settings cannot be listed.
+pub struct Declared(Settings);
+
+impl Config for Declared {
+    fn describe() -> Vec<Setting> {
+        let kind = srs_plugin::abi::VALUE_ANY;
+        vec![Setting { kind, ..Setting::new::<bool>("*", "", None) }]
+    }
+    fn read(settings: &Settings) -> Self {
+        Self(settings.clone())
+    }
+}
+
+impl Plugin for DeviceTable {
+    const NAME: &'static str = "devices";
+    const PROVIDES: &'static [&'static str] = &["devices"];
+    type Config = Declared;
+    type Uses = ();
+
+    fn start(host: &Host, config: Declared, (): ()) -> Result<Self> {
+        let host = *host;
+        let svc = host.provide("devices")?;
+        let (registered, used_ports) = register_declared(&config.0, &host);
         let registered = Mutex::new(registered);
         svc.hook("resolve")?.attach(move |h| {
             let Ok(name) = std::str::from_utf8(h.data()) else {
@@ -48,11 +66,11 @@ pub fn register(reg: &mut Registrar<'_>) {
             }
             Flow::Stop
         })?;
-        Ok(())
-    });
+        Ok(Self)
+    }
 }
 
-fn register_declared(cfg: &Config, host: &Host) -> (BTreeSet<String>, Vec<u32>) {
+fn register_declared(cfg: &Settings, host: &Host) -> (BTreeSet<String>, Vec<u32>) {
     let mut registered = BTreeSet::new();
     let mut used_ports = Vec::new();
 
@@ -61,28 +79,28 @@ fn register_declared(cfg: &Config, host: &Host) -> (BTreeSet<String>, Vec<u32>) 
             continue;
         };
         let device = cfg.section(id);
-        let kind_str = device.string("type", "");
+        let kind_str = device.get::<String>("type").unwrap_or_default();
         let transport = match kind_str.as_str() {
             "serial" => {
-                let port = u32::try_from(device.int("port", 0)).unwrap_or(0);
+                let port = device.get("port").unwrap_or(0);
                 if port == 0 {
                     continue;
                 }
-                let baud_rate = u32::try_from(device.int("baud", 115200)).unwrap_or(115200);
+                let baud_rate = device.get("baud").unwrap_or(115200);
                 let throttle_async_read =
-                    device.bool("throttle_async_read", false);
+                    device.get("throttle_async_read").unwrap_or(false);
                 used_ports.push(port);
                 Transport::Serial { port, baud_rate, throttle_async_read }
             }
             "hid" => {
-                let path = device.string("path", "");
+                let path = device.get::<String>("path").unwrap_or_default();
                 if path.is_empty() {
                     continue;
                 }
                 Transport::Hid { path }
             }
             "ioctl" => {
-                let path = device.string("path", "");
+                let path = device.get::<String>("path").unwrap_or_default();
                 if path.is_empty() {
                     continue;
                 }

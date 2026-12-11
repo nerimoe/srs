@@ -5,14 +5,14 @@
        SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)
        {
            srs_reg_name(reg, "example");
-           uint32_t h_nfc = srs_reg_use_service(reg, "nfc");
-           srs_reg_on_init(reg, my_init, (void *)(uintptr_t) h_nfc);
+           srs_reg_use_service(reg, "nfc");
+           srs_reg_setting_int(reg, "port", 5, "Where the reader is connected");
+           srs_reg_on_init(reg, my_init, NULL);
            return S_OK;
        }
 
-   Service declarations and imports happen in `srs_plugin_register`, which returns 1-based tokens.
-   Inside `init`, services can ONLY be opened or resolved via those tokens. If `init` returns
-   anything but S_OK, what it registered is undone.
+   A plugin describes its services and settings in `srs_plugin_register`. `init` can only use those.
+   If `init` returns anything but S_OK, what it registered is undone.
 
    There are two ways to take part:
 
@@ -63,6 +63,15 @@
 #define SRS_TRANSPORT_IOCTL   3
 #define SRS_TRANSPORT_NET     4
 #define SRS_TRANSPORT_FLAG_THROTTLE_ASYNC_READ (1u << 0)
+
+/* First byte of a setting's value, and what kind of setting it is */
+#define SRS_VALUE_ANY  0 /* Only for describing settings */
+#define SRS_VALUE_BOOL 1 /* 1 byte */
+#define SRS_VALUE_INT  2 /* 8 bytes, little endian */
+#define SRS_VALUE_STR  3 /* UTF-8, not terminated */
+#define SRS_VALUE_LIST 4 /* For each item: length (u32, little endian), value */
+
+#define SRS_SETTING_HIDDEN (1u << 0) /* Don't write the default to the config */
 
 /* First byte of a card, matching SEGA eDetectCardType (see docs/plugins.md) */
 #define SRS_CARD_MIFARE 0x10 /* uid_len[1], uid[uid_len], sector0[64] (blocks 0..=3) */
@@ -136,6 +145,22 @@ typedef struct srs_file {
 
 typedef HRESULT (*srs_init_fn)(void *ctx, srs_host *host);
 
+/* Describes a setting in [plugin.<name>]. Only has to be valid during the call. */
+typedef struct srs_setting {
+    uint32_t struct_size;
+    uint32_t kind;       /* SRS_VALUE_* */
+    uint32_t flags;      /* SRS_SETTING_* */
+    const char *key;     /* Relative to the section, e.g. "keyboard.test". "*" stands for any */
+    const char *doc;     /* Written to the config along with the default */
+    const uint8_t *default_value; /* Encoded value, or NULL for none */
+    size_t default_len;
+    int64_t min;         /* For numbers */
+    int64_t max;
+} srs_setting;
+
+/* The settings have changed. S_OK if the plugin has applied them, S_FALSE to start it again. */
+typedef HRESULT (*srs_update_fn)(void *ctx);
+
 /* Registration-phase vtable passed to `srs_plugin_register` and `srs_loader_fn`. */
 typedef struct srs_registrar {
     uint32_t struct_size;
@@ -145,8 +170,9 @@ typedef struct srs_registrar {
     void (*set_version)(void *ctx, const char *version);
     void (*add_game)(void *ctx, const char *game_id);
     void (*set_min_srs)(void *ctx, const char *min_srs);
-    uint32_t (*provide_service)(void *ctx, const char *name);
-    uint32_t (*use_service)(void *ctx, const char *name);
+    void (*provide_service)(void *ctx, const char *name);
+    void (*use_service)(void *ctx, const char *name);
+    void (*add_setting)(void *ctx, const srs_setting *setting);
     void (*set_resident)(void *ctx);
     void (*set_init)(void *ctx, srs_init_fn init, void *init_ctx);
 } srs_registrar;
@@ -188,9 +214,9 @@ struct srs_api {
     srs_state *(*add_mapped_state)(
             srs_exported *, const char *name, srs_state *target, srs_map_state_fn, void *ctx);
 
-    /* Token-based Global Services, Single-Chain Hooks, Device Replies, and Open Events */
-    srs_exported *(*open_service)(srs_host *, uint32_t token);
-    srs_interface *(*resolve_service)(srs_host *, uint32_t token);
+    /* Global Services, Single-Chain Hooks, Device Replies, and Open Events */
+    srs_exported *(*open_service)(srs_host *, const char *name);
+    srs_interface *(*resolve_service)(srs_host *, const char *name);
     size_t (*service_provider)(srs_host *, const char *name, char *out, size_t cap);
 
     srs_hook *(*add_hook)(srs_exported *, const char *name);
@@ -225,6 +251,11 @@ struct srs_api {
     int32_t (*is_stopping)(void *handle);                     /* Any handle */
     HRESULT (*when)(
             srs_host *, const char *const *services, size_t count, srs_init_fn init, void *ctx);
+
+    int32_t (*get_setting)(
+            srs_host *, const char *key, srs_write_bytes_fn write_out, void *write_ctx);
+    void (*setting_keys)(srs_host *, srs_write_bytes_fn write_out, void *write_ctx);
+    HRESULT (*on_update)(srs_host *, srs_update_fn, void *ctx);
 };
 
 /* ---- Basics ---- */
@@ -270,8 +301,7 @@ static inline int srs_is_stopping(srs_host *host)
 }
 
 /* Runs `init` whenever all `services` are there, for services the plugin can do without. `init` gets
-   a host of its own, and resolves the services with the tokens 1, 2, ... What it registers through
-   that host is undone when one of the services goes away. */
+   a host of its own. What it registers through that host is undone when one of the services goes away. */
 static inline HRESULT srs_when(
         srs_host *host, const char *const *services, size_t count, srs_init_fn init, void *ctx)
 {
@@ -283,12 +313,6 @@ static inline const char *srs_plugin_name(srs_host *host)
 {
     return host->api->plugin_name(host);
 }
-
-/* Tagged value prefixes returned by Service("config") -> Hook("get"). See srs_config_int etc. */
-#define SRS_CONFIG_TAG_BOOL 1 /* 1 byte */
-#define SRS_CONFIG_TAG_INT  2 /* 8 bytes, little endian */
-#define SRS_CONFIG_TAG_STR  3 /* UTF-8, not terminated */
-#define SRS_CONFIG_TAG_LIST 4 /* For each item: length (u32, little endian), tagged value */
 
 /* ---- Use what another plugin offers ---- */
 
@@ -483,7 +507,7 @@ static inline void srs_reply(srs_command *cmd, const void *data, size_t len)
     }
 }
 
-/* ---- Registration & Token-based Global Services ---- */
+/* ---- Registration & Global Services ---- */
 
 static inline void srs_reg_name(srs_registrar *reg, const char *name)
 {
@@ -505,14 +529,14 @@ static inline void srs_reg_min_srs(srs_registrar *reg, const char *min_srs)
     reg->set_min_srs(reg->ctx, min_srs);
 }
 
-static inline uint32_t srs_reg_provide_service(srs_registrar *reg, const char *name)
+static inline void srs_reg_provide_service(srs_registrar *reg, const char *name)
 {
-    return reg->provide_service(reg->ctx, name);
+    reg->provide_service(reg->ctx, name);
 }
 
-static inline uint32_t srs_reg_use_service(srs_registrar *reg, const char *name)
+static inline void srs_reg_use_service(srs_registrar *reg, const char *name)
 {
-    return reg->use_service(reg->ctx, name);
+    reg->use_service(reg->ctx, name);
 }
 
 /* For plugins that cannot be stopped before srs ends, as they cannot start over. They cannot use
@@ -527,14 +551,14 @@ static inline void srs_reg_on_init(srs_registrar *reg, srs_init_fn init, void *i
     reg->set_init(reg->ctx, init, init_ctx);
 }
 
-static inline srs_exported *srs_open_service(srs_host *host, uint32_t token)
+static inline srs_exported *srs_open_service(srs_host *host, const char *name)
 {
-    return host->api->open_service(host, token);
+    return host->api->open_service(host, name);
 }
 
-static inline srs_interface *srs_resolve_service(srs_host *host, uint32_t token)
+static inline srs_interface *srs_resolve_service(srs_host *host, const char *name)
 {
-    return host->api->resolve_service(host, token);
+    return host->api->resolve_service(host, name);
 }
 
 static inline srs_hook *srs_add_hook(srs_exported *exported, const char *name)
@@ -604,55 +628,48 @@ static inline size_t srs_service_provider(
 
 /* ---- Settings ---- */
 
-/* These take the service `config` and a full key, e.g. "plugin.example.port". They return the
-   default if the key is not set, or has another type. */
+/* Keys are relative to the plugin's section, e.g. "keyboard.test". If a setting is not set or not
+   usable, these return the default it was described with, or else `fallback`. */
 
-typedef struct srs_config_value_ {
+typedef struct srs_value_ {
     uint8_t *data;
     size_t cap;
     size_t len;
-} srs_config_value_;
+} srs_value_;
 
-static inline void srs_config_store_(void *ctx, const uint8_t *data, size_t len)
+static inline void srs_value_store_(void *ctx, const uint8_t *data, size_t len)
 {
-    srs_config_value_ *value = (srs_config_value_ *) ctx;
+    srs_value_ *value = (srs_value_ *) ctx;
 
     value->len = len;
     memcpy(value->data, data, len < value->cap ? len : value->cap);
 }
 
-/* Length of the value including its tag, or 0. Only `cap` bytes of it are stored. */
-static inline size_t srs_config_get_(
-        srs_interface *config, const char *key, uint8_t *data, size_t cap)
+/* Length of the encoded value, or 0. Only `cap` bytes of it are stored. */
+static inline size_t srs_get_setting_(srs_host *host, const char *key, uint8_t *data, size_t cap)
 {
-    srs_config_value_ value = { data, cap, 0 };
-    srs_hook *get = srs_get_hook(config, "get");
-    int32_t flags = 0;
+    srs_value_ value = { data, cap, 0 };
 
-    if (get != NULL) {
-        flags = srs_hook_run(get, key, strlen(key), NULL, srs_config_store_, &value);
-    }
-
-    return (flags & SRS_HOOK_OUT_STOPPED) != 0 ? value.len : 0;
+    return host->api->get_setting(host, key, srs_value_store_, &value) != 0 ? value.len : 0;
 }
 
-static inline int srs_config_bool(srs_interface *config, const char *key, int fallback)
+static inline int srs_setting_bool(srs_host *host, const char *key, int fallback)
 {
     uint8_t data[2];
 
-    if (srs_config_get_(config, key, data, sizeof(data)) != 2 || data[0] != SRS_CONFIG_TAG_BOOL) {
+    if (srs_get_setting_(host, key, data, sizeof(data)) != 2 || data[0] != SRS_VALUE_BOOL) {
         return fallback;
     }
 
     return data[1] != 0;
 }
 
-static inline int64_t srs_config_int(srs_interface *config, const char *key, int64_t fallback)
+static inline int64_t srs_setting_int(srs_host *host, const char *key, int64_t fallback)
 {
     uint8_t data[9];
     int64_t value;
 
-    if (srs_config_get_(config, key, data, sizeof(data)) != 9 || data[0] != SRS_CONFIG_TAG_INT) {
+    if (srs_get_setting_(host, key, data, sizeof(data)) != 9 || data[0] != SRS_VALUE_INT) {
         return fallback;
     }
 
@@ -662,13 +679,13 @@ static inline int64_t srs_config_int(srs_interface *config, const char *key, int
 }
 
 /* Stores a terminated string. `cap` must be at least 1; what does not fit is cut off. */
-static inline void srs_config_string(
-        srs_interface *config, const char *key, const char *fallback, char *out, size_t cap)
+static inline void srs_setting_string(
+        srs_host *host, const char *key, const char *fallback, char *out, size_t cap)
 {
-    /* The terminator takes the place of the tag. */
-    size_t len = srs_config_get_(config, key, (uint8_t *) out, cap);
+    /* The terminator takes the place of the first byte. */
+    size_t len = srs_get_setting_(host, key, (uint8_t *) out, cap);
 
-    if (len > 0 && out[0] == SRS_CONFIG_TAG_STR) {
+    if (len > 0 && out[0] == SRS_VALUE_STR) {
         len = (len < cap ? len : cap) - 1;
         memmove(out, out + 1, len);
     } else {
@@ -678,6 +695,62 @@ static inline void srs_config_string(
     }
 
     out[len] = '\0';
+}
+
+/* Runs `callback` when the plugin's settings have changed. Without it, the plugin starts again. */
+static inline HRESULT srs_on_update(srs_host *host, srs_update_fn callback, void *ctx)
+{
+    return host->api->on_update(host, callback, ctx);
+}
+
+/* These describe settings. The user is told about any others in the plugin's section. */
+
+static inline void srs_reg_setting(
+        srs_registrar *reg, const char *key, uint32_t kind, const void *value, size_t len,
+        const char *doc)
+{
+    srs_setting setting;
+
+    memset(&setting, 0, sizeof(setting));
+    setting.struct_size = sizeof(setting);
+    setting.kind = kind;
+    setting.key = key;
+    setting.doc = doc;
+    setting.default_value = (const uint8_t *) value;
+    setting.default_len = len;
+    setting.min = INT64_MIN;
+    setting.max = INT64_MAX;
+    reg->add_setting(reg->ctx, &setting);
+}
+
+static inline void srs_reg_setting_bool(
+        srs_registrar *reg, const char *key, int value, const char *doc)
+{
+    uint8_t data[2] = { SRS_VALUE_BOOL, 0 };
+
+    data[1] = value != 0;
+    srs_reg_setting(reg, key, SRS_VALUE_BOOL, data, sizeof(data), doc);
+}
+
+static inline void srs_reg_setting_int(
+        srs_registrar *reg, const char *key, int64_t value, const char *doc)
+{
+    uint8_t data[9] = { SRS_VALUE_INT };
+
+    memcpy(data + 1, &value, sizeof(value));
+    srs_reg_setting(reg, key, SRS_VALUE_INT, data, sizeof(data), doc);
+}
+
+/* Up to 255 bytes of `value` */
+static inline void srs_reg_setting_string(
+        srs_registrar *reg, const char *key, const char *value, const char *doc)
+{
+    uint8_t data[256] = { SRS_VALUE_STR };
+    size_t len = strlen(value);
+
+    len = len < sizeof(data) ? len : sizeof(data) - 1;
+    memcpy(data + 1, value, len);
+    srs_reg_setting(reg, key, SRS_VALUE_STR, data, len + 1, doc);
 }
 
 /* Replaces a device, command parser included. `raw` is copied. */

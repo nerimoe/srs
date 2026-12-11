@@ -4,26 +4,92 @@
 //! `io4` hardware channels under the calling plugin's own ID, so game-level plugins and
 //! raw hardware plugins obey load-order priority cleanly with zero inversion.
 
+use std::marker::PhantomData;
+
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN};
 
 use srs_plugin::builtin::{Adc, Button, Io4};
-use srs_plugin::{Config, Host, ProvideHandle, Registrar, Result};
+use srs_plugin::plugin::register;
+use srs_plugin::settings::{Config, IntoSetting, Setting, Settings};
+use srs_plugin::{Host, Plugin, Registrar, Result};
 
 use crate::emulate::keys::Key;
 
-pub struct GamePlugin {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub name: &'static str,
-    pub register: fn(&mut Registrar<'_>),
+pub const ALL: [fn(&mut Registrar<'_>); 4] =
+    [register::<Mai2Game>, register::<Mu3Game>, register::<ChusanGame>, register::<ChuniGame>];
+
+/// The controls of a cabinet. Becomes a plugin through [`game!`].
+trait Game {
+    const SERVICE: &'static str;
+    const BUTTONS: &'static [ButtonSpec];
+    /// Whether there is a lever, like that of O.N.G.E.K.I.
+    const LEVER: bool = false;
 }
 
-pub const ALL: &[GamePlugin] = &[
-    GamePlugin { name: "game.mai2", register: register_mai2 },
-    GamePlugin { name: "game.mu3", register: register_mu3 },
-    GamePlugin { name: "game.chusan", register: register_chusan },
-    GamePlugin { name: "game.chuni", register: register_chuni },
-];
+/// `[plugin.<name>.keyboard]`
+struct Keyboard<G> {
+    enable: bool,
+    keys: Vec<Key>,
+    lever: Option<String>,
+    game: PhantomData<fn() -> G>,
+}
+
+impl<G: Game> Config for Keyboard<G> {
+    fn describe() -> Vec<Setting> {
+        let mut all = vec![Setting::new("keyboard.enable", "", Some(true))];
+        if G::LEVER {
+            let doc = "\"Mouse\", or \"\" for none";
+            all.push(Setting::new("keyboard.lever", doc, Some("Mouse".to_string())));
+        }
+        all.extend(G::BUTTONS.iter().map(|b| {
+            let default: Key = b.default_key.into_setting();
+            Setting::new(format!("keyboard.{}", b.name), "", Some(default)).hidden()
+        }));
+        all
+    }
+
+    fn read(settings: &Settings) -> Self {
+        let keyboard = settings.section("keyboard");
+        let key = |b: &ButtonSpec| keyboard.get(b.name).unwrap_or(b.default_key.into_setting());
+        Self {
+            enable: keyboard.get("enable").unwrap_or(true),
+            keys: G::BUTTONS.iter().map(key).collect(),
+            lever: G::LEVER.then(|| keyboard.get("lever").unwrap_or("Mouse".into())),
+            game: PhantomData,
+        }
+    }
+}
+
+macro_rules! game {
+    ($game:ident, $name:literal, $service:literal, $ids:expr, $buttons:expr $(, $lever:expr)?) => {
+        struct $game;
+
+        impl Game for $game {
+            const SERVICE: &'static str = $service;
+            const BUTTONS: &'static [ButtonSpec] = $buttons;
+            $(const LEVER: bool = $lever;)?
+        }
+
+        impl Plugin for $game {
+            const NAME: &'static str = $name;
+            const GAMES: &'static [&'static str] = &$ids;
+            const PROVIDES: &'static [&'static str] = &[$service];
+            type Config = Keyboard<Self>;
+            type Uses = Io4;
+
+            fn start(host: &Host, config: Keyboard<Self>, io4: Io4) -> Result<Self> {
+                start(*host, config, io4)?;
+                Ok(Self)
+            }
+        }
+    };
+}
+
+game!(Mai2Game, "game.mai2", "mai2", ["SDEZ", "SDGA", "SDGB"], MAI2_BUTTONS);
+game!(Mu3Game, "game.mu3", "mu3", ["SDDT"], MU3_BUTTONS, true);
+game!(ChusanGame, "game.chusan", "chusan", ["SDHD", "SDGS"], CHUNI_IR_BUTTONS);
+game!(ChuniGame, "game.chuni", "chuni", ["SDBT"], CHUNI_IR_BUTTONS);
 
 struct ButtonSpec {
     name: &'static str,
@@ -86,29 +152,33 @@ fn active_low_mask(specs: &[ButtonSpec]) -> [u16; 2] {
     masks
 }
 
-fn wire_buttons(
-    host: Host,
-    svc: ProvideHandle,
-    cfg: &Config,
-    io4: &Io4,
-    specs: &[ButtonSpec],
-) -> Result<(srs_plugin::Export, Vec<(Key, Button)>)> {
-    let export = svc.open(&host)?;
-    let keyboard = cfg.plugin(host.name()).section("keyboard");
-    let use_keyboard = keyboard.bool("enable", true);
-
-    io4.set_active_low(active_low_mask(specs))?;
-
+fn start<G: Game>(host: Host, config: Keyboard<G>, io4: Io4) -> Result<()> {
+    let svc = host.provide(G::SERVICE)?;
+    io4.set_active_low(active_low_mask(G::BUTTONS))?;
     let mut keys = Vec::new();
-    for spec in specs {
+    for (spec, key) in G::BUTTONS.iter().zip(&config.keys) {
         let switch = io4.switch(spec.group, spec.bit)?;
-        export.alias_state(spec.name, switch.0)?;
-        let key = Key::load(host, &keyboard.hidden(), spec.name, spec.default_key);
-        if use_keyboard && key.0 != 0 {
-            keys.push((key, switch));
+        svc.alias_state(spec.name, switch.0)?;
+        if config.enable && key.0 != 0 {
+            keys.push((*key, switch));
         }
     }
-    Ok((export, keys))
+
+    let mut mouse_lever = None;
+    if let Some(lever) = config.lever {
+        let adc0 = io4.adc(0)?;
+        svc.map_state("lever", adc0.0, |data| {
+            let [a, b] = *data else {
+                return None;
+            };
+            Some(lever_to_adc(i16::from_le_bytes([a, b])).to_le_bytes().to_vec())
+        })?;
+        // Center fallback under our own low priority; any user plugin writing `mu3.lever` or
+        // `io4.adc.0` overrides it automatically and falls back cleanly on `release()`.
+        adc0.set(lever_to_adc(0));
+        mouse_lever = (config.enable && lever.eq_ignore_ascii_case("mouse")).then_some(adc0);
+    }
+    spawn_keyboard_poll(host, keys, mouse_lever)
 }
 
 fn spawn_keyboard_poll(
@@ -155,86 +225,6 @@ fn mouse_position() -> i16 {
     (x * u16::MAX as i64 / width as i64 + i16::MIN as i64) as i16
 }
 
-fn register_mai2(reg: &mut Registrar<'_>) {
-    reg.name("game.mai2").games(&["SDEZ", "SDGA", "SDGB"]);
-    let svc = reg.provides("mai2");
-    let cfg = reg.uses_as::<Config>();
-    let io4 = reg.uses_as::<Io4>();
-    reg.on_init(move |host| {
-        let io4 = io4.get(&host)?;
-        let cfg = cfg.get(&host)?;
-        init_mai2(host, svc, &cfg, io4)
-    });
-}
-
-fn register_mu3(reg: &mut Registrar<'_>) {
-    reg.name("game.mu3").games(&["SDDT"]);
-    let svc = reg.provides("mu3");
-    let cfg = reg.uses_as::<Config>();
-    let io4 = reg.uses_as::<Io4>();
-    reg.on_init(move |host| {
-        let io4 = io4.get(&host)?;
-        let cfg = cfg.get(&host)?;
-        init_mu3(host, svc, &cfg, io4)
-    });
-}
-
-fn register_chusan(reg: &mut Registrar<'_>) {
-    reg.name("game.chusan").games(&["SDHD", "SDGS"]);
-    let svc = reg.provides("chusan");
-    let cfg = reg.uses_as::<Config>();
-    let io4 = reg.uses_as::<Io4>();
-    reg.on_init(move |host| {
-        let io4 = io4.get(&host)?;
-        let cfg = cfg.get(&host)?;
-        init_chuni_ir(host, svc, &cfg, io4)
-    });
-}
-
-fn init_mai2(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
-    let (_, keys) = wire_buttons(host, svc, cfg, &io4, MAI2_BUTTONS)?;
-    spawn_keyboard_poll(host, keys, None)
-}
-
-fn init_mu3(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
-    let (export, keys) = wire_buttons(host, svc, cfg, &io4, MU3_BUTTONS)?;
-
-    let adc0 = io4.adc(0)?;
-    export.map_state("lever", adc0.0, |data| {
-        let [a, b] = *data else {
-            return None;
-        };
-        Some(lever_to_adc(i16::from_le_bytes([a, b])).to_le_bytes().to_vec())
-    })?;
-
-    // Center fallback under mu3's own low plugin ID; any user plugin writing `mu3.lever`
-    // or `io4.adc.0` overrides it automatically and falls back cleanly on `release()`.
-    adc0.set(lever_to_adc(0));
-
-    let keyboard = cfg.plugin(host.name()).section("keyboard");
-    let use_keyboard = keyboard.bool("enable", true);
-    let lever_src = keyboard.string("lever", "Mouse");
-    let mouse_lever = (use_keyboard && lever_src.eq_ignore_ascii_case("mouse")).then_some(adc0);
-    spawn_keyboard_poll(host, keys, mouse_lever)
-}
-
-fn register_chuni(reg: &mut Registrar<'_>) {
-    reg.name("game.chuni").games(&["SDBT"]);
-    let svc = reg.provides("chuni");
-    let cfg = reg.uses_as::<Config>();
-    let io4 = reg.uses_as::<Io4>();
-    reg.on_init(move |host| {
-        let io4 = io4.get(&host)?;
-        let cfg = cfg.get(&host)?;
-        init_chuni_ir(host, svc, &cfg, io4)
-    });
-}
-
-fn init_chuni_ir(host: Host, svc: ProvideHandle, cfg: &Config, io4: Io4) -> Result<()> {
-    let (_, keys) = wire_buttons(host, svc, cfg, &io4, CHUNI_IR_BUTTONS)?;
-    spawn_keyboard_poll(host, keys, None)
-}
-
 #[cfg(test)]
 mod tests {
     use srs_plugin::builtin::Io4;
@@ -247,28 +237,17 @@ mod tests {
         [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
     }
 
-    fn setup(game_id: &str, game_plugin: &GamePlugin, extra: &str) -> (TestBus, crate::emulate::wire::io4::Board) {
-        use srs_plugin::{Import, ServiceHandle};
-
+    fn setup<G: Plugin<Uses = Io4>>(game_id: &str) -> (TestBus, crate::emulate::wire::io4::Board) {
         let config = format!(
             "[plugin.emulate.io4.keyboard]\nenable = false\n\
-             [plugin.{}.keyboard]\nenable = false\n{extra}",
-            game_plugin.name
+             [plugin.{}.keyboard]\nenable = false\n",
+            G::NAME
         );
         let t = TestBus::new(game_id, &config);
         let ch = crate::emulate::test::init_io4_for_test(&t);
         let board = crate::emulate::wire::io4::Board::new(ch);
-        let svc_name = game_plugin.name.strip_prefix("game.").unwrap();
-        let (_, game_host) = t.plugin_with(game_plugin.name, &[svc_name], &["config", "io4"]);
-        let cfg = Config::new(game_host.resolve(ServiceHandle(1)).unwrap()).unwrap();
-        let io4 = Io4::new(game_host.resolve(ServiceHandle(2)).unwrap()).unwrap();
-        match game_plugin.name {
-            "game.mai2" => init_mai2(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
-            "game.mu3" => init_mu3(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
-            "game.chusan" => init_chuni_ir(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
-            "game.chuni" => init_chuni_ir(game_host, ProvideHandle(1), &cfg, io4).unwrap(),
-            other => panic!("unknown game plugin {other}"),
-        }
+        let (_, host) = t.plugin_with(G::NAME, G::PROVIDES, &["io4"]);
+        G::start(&host, G::Config::read(&host.settings()), host.service_as().unwrap()).unwrap();
         (t, board)
     }
 
@@ -292,9 +271,9 @@ mod tests {
 
     #[test]
     fn mai2_controls_map_active_low_ring_buttons() {
-        let (t, board) = setup("SDEZ", &ALL[0], "");
+        let (t, board) = setup::<Mai2Game>("SDEZ");
         let (_, user) = t.plugin_with("pad", &[], &["mai2"]);
-        let mai2 = <Mai2 as srs_plugin::Import>::new(user.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
+        let mai2 = user.service_as::<Mai2>().unwrap();
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D, 0xF80D]);
 
         let b1 = mai2.p1_button(1).unwrap();
@@ -306,18 +285,18 @@ mod tests {
 
     #[test]
     fn mu3_lever_preserves_caller_priority_over_raw_adc0_and_releases_to_center() {
-        let (t, board) = setup("SDDT", &ALL[1], "");
+        let (t, board) = setup::<Mu3Game>("SDDT");
         // Default center value (0x7FFF) from mu3 plugin.
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF);
 
         let (_, raw_plug) = t.plugin_with("raw_plug", &[], &["io4"]);
         let (_, xbox_plug) = t.plugin_with("xbox_plug", &[], &["mu3"]);
         let raw_adc0 =
-            <Io4 as srs_plugin::Import>::new(raw_plug.resolve(srs_plugin::ServiceHandle(1)).unwrap())
+            raw_plug.service_as::<Io4>()
                 .unwrap()
                 .adc(0)
                 .unwrap();
-        let lever = <Mu3 as srs_plugin::Import>::new(xbox_plug.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap().lever().unwrap();
+        let lever = xbox_plug.service_as::<Mu3>().unwrap().lever().unwrap();
 
         // Lower-priority raw_plug sets adc.0; higher-priority xbox_plug writes via mu3.lever.
         // Mapped state keeps xbox_plug's higher plugin ID, so xbox_plug wins without inversion!
@@ -338,17 +317,17 @@ mod tests {
 
     #[test]
     fn chusan_and_chuni_ir_beams_are_active_low() {
-        let (t, board) = setup("SDHD", &ALL[2], "");
+        let (t, board) = setup::<ChusanGame>("SDHD");
         let (_, user) = t.plugin_with("slider", &[], &["chusan"]);
-        let chuni = <Chusan as srs_plugin::Import>::new(user.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
+        let chuni = user.service_as::<Chusan>().unwrap();
         // No beam broken -> bits 11..=13 are 1 on both groups.
         assert_eq!(words(&board.poll().unwrap(), 29), [0x3800, 0x3800]);
         chuni.ir(1).unwrap().set(true);
         chuni.ir(2).unwrap().set(true);
         assert_eq!(words(&board.poll().unwrap(), 29), [0x1800, 0x1800]);
-        let (t2, board2) = setup("SDBT", &ALL[3], "");
+        let (t2, board2) = setup::<ChuniGame>("SDBT");
         let (_, user2) = t2.plugin_with("slider", &[], &["chuni"]);
-        let chuni_old = <Chuni as srs_plugin::Import>::new(user2.resolve(srs_plugin::ServiceHandle(1)).unwrap()).unwrap();
+        let chuni_old = user2.service_as::<Chuni>().unwrap();
         chuni_old.ir(1).unwrap().set(true);
         assert_eq!(words(&board2.poll().unwrap(), 29), [0x1800, 0x3800]);
     }

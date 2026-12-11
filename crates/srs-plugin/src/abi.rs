@@ -33,6 +33,18 @@ pub const TRANSPORT_HID: u32 = 2;
 pub const TRANSPORT_IOCTL: u32 = 3;
 pub const TRANSPORT_NET: u32 = 4;
 
+/// First byte of a setting's value, and what kind of setting it is. Followed by 1 byte (0 or 1), 8
+/// bytes LE, UTF-8, and for lists by each item as `u32` LE length and value.
+pub const VALUE_BOOL: u8 = 1;
+pub const VALUE_INT: u8 = 2;
+pub const VALUE_STR: u8 = 3;
+pub const VALUE_LIST: u8 = 4;
+/// Only for describing settings: any of these.
+pub const VALUE_ANY: u8 = 0;
+
+/// Flags for `CSetting`: don't write the default to the config.
+pub const SETTING_HIDDEN: u32 = 1 << 0;
+
 /// Flags for `register_transport`.
 pub const TRANSPORT_FLAG_THROTTLE_ASYNC_READ: u32 = 1 << 0;
 
@@ -98,6 +110,9 @@ pub type CommandFn = unsafe extern "C" fn(ctx: *mut c_void, cmd: *mut CCommand) 
 /// Cleans up. Returns a failure if parts of the plugin are still running.
 pub type StopFn = unsafe extern "C" fn(ctx: *mut c_void) -> HResult;
 
+/// The settings have changed. `S_OK` if the plugin has applied them, `S_FALSE` to start it again.
+pub type UpdateFn = unsafe extern "C" fn(ctx: *mut c_void) -> HResult;
+
 /// Caller-owned sink callback for returning arbitrary-length byte buffers across DLL boundaries
 /// without sharing allocators or truncating at a fixed stack size.
 pub type WriteBytesFn = unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
@@ -161,11 +176,11 @@ pub struct Api {
         ctx: *mut c_void,
     ) -> H,
 
-    // ---- Token-based Global Services, Single-Chain Hooks, Device Replies, Open Events ----
-    /// Opens a service declared via `CRegistrar::provide_service` using its 1-based token.
-    pub open_service: unsafe extern "C" fn(host: H, token: u32) -> H,
-    /// Resolves a service declared via `CRegistrar::use_service` or given to `when`, using its 1-based token.
-    pub resolve_service: unsafe extern "C" fn(host: H, token: u32) -> H,
+    // ---- Global Services, Single-Chain Hooks, Device Replies, Open Events ----
+    /// Opens a service declared via `CRegistrar::provide_service`.
+    pub open_service: unsafe extern "C" fn(host: H, name: Str) -> H,
+    /// Resolves a service declared via `CRegistrar::use_service` or given to `when`.
+    pub resolve_service: unsafe extern "C" fn(host: H, name: Str) -> H,
     pub service_provider:
         unsafe extern "C" fn(host: H, name: Str, out: *mut c_char, cap: usize) -> usize,
 
@@ -239,6 +254,21 @@ pub struct Api {
         init: Option<InitFn>,
         ctx: *mut c_void,
     ) -> HResult,
+
+    /// Calls `write_out` with the value of a setting of this plugin, or else its default. Returns 0
+    /// if there is neither.
+    pub get_setting: unsafe extern "C" fn(
+        host: H,
+        key: Str,
+        write_out: WriteBytesFn,
+        write_ctx: *mut c_void,
+    ) -> i32,
+    /// Calls `write_out` with all that are set, one per line.
+    pub setting_keys:
+        unsafe extern "C" fn(host: H, write_out: WriteBytesFn, write_ctx: *mut c_void),
+    /// Calls `cb` when the plugin's settings have changed.
+    pub on_update:
+        unsafe extern "C" fn(host: H, cb: Option<UpdateFn>, ctx: *mut c_void) -> HResult,
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -252,13 +282,32 @@ pub struct CFile {
     pub export_count: usize,
 }
 
+/// Describes a setting in `[plugin.<name>]`. Only has to be valid during the call.
+#[repr(C)]
+pub struct CSetting {
+    pub struct_size: u32,
+    /// `VALUE_*`
+    pub kind: u32,
+    /// `SETTING_*`
+    pub flags: u32,
+    /// Relative to the section. `*` stands for any.
+    pub key: Str,
+    pub doc: Str,
+    /// Encoded value, or null for none.
+    pub default_value: *const u8,
+    pub default_len: usize,
+    /// For numbers
+    pub min: i64,
+    pub max: i64,
+}
+
 /// Runs once all declared dependencies are ready. May run again after the plugin was stopped.
 pub type InitFn = unsafe extern "C" fn(ctx: *mut c_void, host: H) -> HResult;
 
 /// Registration-phase vtable passed to `srs_plugin_register` and `LoaderFn`.
 ///
-/// Plugins declare their metadata and service dependencies here and receive 1-based tokens that
-/// are the ONLY way to open or resolve services inside `init`.
+/// Plugins declare their metadata, settings and services here. Inside `init` they can only open or
+/// resolve services that they have declared.
 #[repr(C)]
 pub struct CRegistrar {
     pub struct_size: u32,
@@ -268,10 +317,12 @@ pub struct CRegistrar {
     pub set_version: unsafe extern "C" fn(ctx: *mut c_void, version: Str),
     pub add_game: unsafe extern "C" fn(ctx: *mut c_void, game_id: Str),
     pub set_min_srs: unsafe extern "C" fn(ctx: *mut c_void, min_srs: Str),
-    /// Declares a global service this plugin provides; returns a 1-based token for `open_service`.
-    pub provide_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str) -> u32,
-    /// Declares a required global service; returns a 1-based token for `resolve_service`.
-    pub use_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str) -> u32,
+    /// Declares a service this plugin provides.
+    pub provide_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str),
+    /// Declares a service it needs.
+    pub use_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str),
+    /// Describes a setting. Those that are not described are reported to the user as mistakes.
+    pub add_setting: unsafe extern "C" fn(ctx: *mut c_void, setting: *const CSetting),
     /// The plugin cannot be stopped before srs ends. It cannot use services except in `when`.
     pub set_resident: unsafe extern "C" fn(ctx: *mut c_void),
     /// Sets the `init` callback to run once dependencies are ready.
@@ -320,6 +371,7 @@ mod tests {
             ("pub struct CRawDevice {", "typedef struct srs_raw_device {"),
             ("pub struct CRegistrar {", "typedef struct srs_registrar {"),
             ("pub struct CFile {", "typedef struct srs_file {"),
+            ("pub struct CSetting {", "typedef struct srs_setting {"),
         ] {
             let names = fields(rust, rust_start, rust_name);
             assert!(names.len() > 3, "{rust_start}");
@@ -338,7 +390,8 @@ mod tests {
             size_of::<super::CRawDevice>(),
             size_of::<super::CRegistrar>(),
             size_of::<super::CFile>(),
+            size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (6, [360, 64, 56, 80, 32]));
+        assert_eq!((super::ABI_VERSION, sizes), (6, [384, 64, 56, 88, 32, 64]));
     }
 }

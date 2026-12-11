@@ -9,11 +9,20 @@ use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{Config, Devices, Protocol, RawDevice, Registrar};
+use srs_plugin::{config, export, Devices, Host, Plugin, Protocol, RawDevice, Result};
 
 const TEST_IOCTL: u32 = 0x8000_2000;
 
-srs_plugin::export!(register);
+config! {
+    struct Settings {
+        stall_nfc_ms: u64 = 0,
+        present_card: bool = false,
+        panic_in: String = "",
+    }
+}
+
+struct TestPlugin;
+export!(TestPlugin);
 
 struct EchoPort {
     buf: Mutex<Vec<u8>>,
@@ -51,26 +60,23 @@ impl RawDevice for EchoPort {
     }
 }
 
-fn register(reg: &mut Registrar) {
-    reg.name("test_plugin");
-    let cfg = reg.uses_as::<Config>();
-    let devices = reg.uses_as::<Devices>();
-    let nfc = reg.uses_as::<Nfc>();
+impl Plugin for TestPlugin {
+    const NAME: &'static str = "test_plugin";
+    type Config = Settings;
+    type Uses = (Devices, Nfc);
 
-    reg.on_init(move |host| {
-        let cfg = cfg.get(&host)?.plugin(host.name());
-        let stall_ms = cfg.int("stall_nfc_ms", 0).max(0) as u64;
-        let present_card = cfg.bool("present_card", false);
+    fn start(host: &Host, config: Settings, (devices, nfc): (Devices, Nfc)) -> Result<Self> {
+        let host = *host;
 
         // Claim an otherwise unused COM port.
-        let com7 = devices.get(&host)?.get("com7")?;
+        let com7 = devices.get("com7")?;
         com7.claim(EchoPort { buf: Mutex::default() })?;
 
-        let nfc = nfc.get(&host)?;
-        if present_card {
+        if config.present_card {
             nfc.set_card(Some(Card::aime([0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x23, 0x45, 0x67, 0x89])));
         }
 
+        let stall_ms = config.stall_nfc_ms;
         if stall_ms > 0 {
             let nfc_dev = Protocol::new(nfc.interface)?;
             nfc_dev.on_command(move |cmd| match cmd.opcode {
@@ -85,7 +91,7 @@ fn register(reg: &mut Registrar) {
 
         host.on_stop(move || host.log("cleaned up"));
 
-        match cfg.string("panic_in", "").as_str() {
+        match config.panic_in.as_str() {
             "init" => panic!("oops in init"),
             "callbacks" => {
                 let nfc_dev = Protocol::new(nfc.interface)?;
@@ -99,6 +105,6 @@ fn register(reg: &mut Registrar) {
             _ => {}
         }
 
-        Ok(())
-    });
+        Ok(Self)
+    }
 }

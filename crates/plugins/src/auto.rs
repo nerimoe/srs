@@ -1,7 +1,6 @@
 //! Independent built-in `auto` plugin (`provides = ["auto"]`, config section `[plugin.auto]`).
 //!
-//! Runs ahead of `config` (which `config` uses) in the single flat startup
-//! topology. Completely self-managed:
+//! Runs before the config is read:
 //! - If `srs.toml` does not exist and the directory looks like a supported SEGA arcade title, it
 //!   generates and writes a ready-to-run `srs.toml` using native game files (`amdaemon`'s
 //!   `config_*.json` and game profile defaults).
@@ -12,16 +11,14 @@
 //! Any external plugin declaring `provides = ["auto"]` starts ahead of built-in `auto` and
 //! replaces it cleanly.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-use bus::{Bus, HookBuf, Member};
-use srs_plugin::{Flow, Host, Result};
+use bus::{Bus, Member};
+use srs_plugin::{config, Flow, Host, Plugin, Result, Update};
 use winhook::dprintf;
-use winhook::toml::TomlDoc;
+use winhook::toml::{TomlDoc, TomlValue};
 
-use crate::config::{self, ConfigValue};
 
 struct GameProfile {
     exe: &'static str,
@@ -88,26 +85,39 @@ pub enum AutoAction {
     Completed,
 }
 
-/// Independent built-in plugin registration (`name = "auto"`, `provides = ["auto"]`).
-pub fn register(reg: &mut srs_plugin::Registrar<'_>) {
-    reg.name("auto");
-    let svc = reg.provides("auto");
-    reg.on_init(move |host| {
+config! {
+    pub struct Settings {
+        /// Whether to write to srs.toml at all
+        #[hidden]
+        write_file: bool = true,
+    }
+}
+
+pub struct Auto;
+
+impl Plugin for Auto {
+    const NAME: &'static str = "auto";
+    const PROVIDES: &'static [&'static str] = &["auto"];
+    type Config = Settings;
+    type Uses = ();
+
+    fn start(host: &Host, _: Settings, (): ()) -> Result<Self> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let config_path = std::env::var_os("SRS_CONFIG")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("srs.toml"));
-        init_with_paths(host, svc, cwd, config_path)
-    });
+        start(host, cwd, config_path)?;
+        Ok(Self)
+    }
+
+    /// It only does something when srs starts.
+    fn update(&mut self, _: &Host, _: Settings) -> Result<Update> {
+        Ok(Update::Applied)
+    }
 }
 
-fn init_with_paths(
-    host: Host,
-    svc_handle: srs_plugin::ProvideHandle,
-    cwd: PathBuf,
-    config_path: PathBuf,
-) -> Result<()> {
-    let svc = svc_handle.open(&host)?;
+fn start(host: &Host, cwd: PathBuf, config_path: PathBuf) -> Result<()> {
+    let svc = host.provide("auto")?;
     let env_auto = std::env::var("SRS_AUTO")
         .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
@@ -115,52 +125,46 @@ fn init_with_paths(
         return Ok(());
     }
     let _ = ensure_config(&cwd, &config_path);
-
-    let recorded: Arc<Mutex<Vec<(String, ConfigValue)>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
-    let rec_in = recorded.clone();
-    let seen_in = seen.clone();
-    svc.hook("record_default")?.attach(move |h| {
-        if let Some((key, val)) = config::decode_default_record(h.data()) {
-            if seen_in.lock().unwrap().insert(key.clone()) {
-                rec_in.lock().unwrap().push((key, val));
-            }
-        }
+    svc.hook("write_defaults")?.attach(move |h| {
+        let _ = complete_plugin_defaults(&config_path, &decode_defaults(h.data()));
         Flow::Continue
-    })?;
-
-    svc.hook("flush_defaults")?.attach(move |_| {
-        let entries = std::mem::take(&mut *recorded.lock().unwrap());
-        seen.lock().unwrap().clear();
-        if entries.is_empty() {
-            return Flow::Continue;
-        }
-        if host.service_provider("config").as_deref() != Some("config") {
-            return Flow::Continue;
-        }
-        let _ = complete_plugin_defaults(&config_path, &entries);
-        Flow::Continue
-    })?;
-
-    Ok(())
+    })
 }
 
-/// Triggers `Service("auto")`'s `flush_defaults` hook, if an `auto` provider registered one.
-pub fn flush_defaults(bus: &Bus) {
-    let Some(svc) = bus.service("auto") else {
+/// A setting that is not in the config: key, value, and what it means.
+type Default = (String, TomlValue, String);
+
+fn decode_defaults(data: &[u8]) -> Vec<Default> {
+    let Some(TomlValue::Array(items)) = TomlValue::decode(data) else {
+        return Vec::new();
+    };
+    let decode = |item| match item {
+        TomlValue::Array(parts) => match <[TomlValue; 3]>::try_from(parts) {
+            Ok([TomlValue::Str(key), value, TomlValue::Str(doc)]) => Some((key, value, doc)),
+            _ => None,
+        },
+        _ => None,
+    };
+    items.into_iter().filter_map(decode).collect()
+}
+
+/// Hands `missing` to whoever provides `auto`, as a list of `[key, value, comment]`.
+pub fn write_defaults(bus: &Bus, missing: &[Default]) {
+    let Some(Member::Hook(hook)) = bus.service("auto").and_then(|s| s.member("write_defaults"))
+    else {
         return;
     };
-    let Some(Member::Hook(hook)) = svc.member("flush_defaults") else {
+    if missing.is_empty() {
         return;
-    };
-    if !hook.is_empty() {
-        let mut buf = HookBuf::small(&[]);
-        let _ = hook.run_buf(&mut buf);
     }
+    let items = missing.iter().map(|(key, value, doc)| {
+        TomlValue::Array(vec![TomlValue::Str(key.clone()), value.clone(), TomlValue::Str(doc.clone())])
+    });
+    hook.run(&TomlValue::Array(items.collect()).encode());
 }
 
 /// Non-destructively writes missing external-plugin default keys into an existing `srs.toml`.
-pub fn complete_plugin_defaults(config_path: &Path, entries: &[(String, ConfigValue)]) -> AutoAction {
+pub fn complete_plugin_defaults(config_path: &Path, entries: &[Default]) -> AutoAction {
     let env_write = std::env::var("SRS_AUTO_WRITE")
         .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
@@ -174,8 +178,8 @@ pub fn complete_plugin_defaults(config_path: &Path, entries: &[(String, ConfigVa
     if !doc.get_bool("plugin.auto.enable", true) || !doc.get_bool("plugin.auto.write_file", true) {
         return AutoAction::NoOp;
     }
-    let missing: Vec<(String, ConfigValue)> =
-        entries.iter().filter(|(k, _)| doc.get(k).is_none()).cloned().collect();
+    let missing: Vec<Default> =
+        entries.iter().filter(|(k, ..)| doc.get(k).is_none()).cloned().collect();
     let Some(merged) = merge_missing_keys_into_toml(&existing, &missing) else {
         return AutoAction::NoOp;
     };
@@ -201,11 +205,11 @@ pub fn complete_plugin_defaults(config_path: &Path, entries: &[(String, ConfigVa
 /// or creating duplicate `[table]` headers. Returns `None` if nothing needed to be added.
 pub fn merge_missing_keys_into_toml(
     existing: &str,
-    entries: &[(String, ConfigValue)],
+    entries: &[Default],
 ) -> Option<String> {
     let mut table_order: Vec<String> = Vec::new();
-    let mut grouped: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (full_key, val) in entries {
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (full_key, val, doc) in entries {
         let Some((table, leaf)) = full_key.rsplit_once('.') else {
             continue;
         };
@@ -215,10 +219,9 @@ pub fn merge_missing_keys_into_toml(
         if !grouped.contains_key(table) {
             table_order.push(table.to_string());
         }
-        grouped
-            .entry(table.to_string())
-            .or_default()
-            .push((leaf.to_string(), format_toml_value(val)));
+        let lines = grouped.entry(table.to_string()).or_default();
+        lines.extend(doc.lines().map(|line| format!("# {line}")));
+        lines.push(format!("{leaf} = {}", format_toml_value(val)));
     }
     if table_order.is_empty() {
         return None;
@@ -227,7 +230,7 @@ pub fn merge_missing_keys_into_toml(
     let nl = if existing.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> =
         existing.lines().map(|l| l.trim_end_matches('\r').to_string()).collect();
-    let mut append_tables: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut append_tables: Vec<(String, Vec<String>)> = Vec::new();
 
     for table in table_order {
         let pairs = grouped.remove(&table).unwrap_or_default();
@@ -246,9 +249,7 @@ pub fn merge_missing_keys_into_toml(
             while end_idx > header_idx + 1 && lines[end_idx - 1].trim().is_empty() {
                 end_idx -= 1;
             }
-            let to_insert: Vec<String> =
-                pairs.into_iter().map(|(k, v)| format!("{k} = {v}")).collect();
-            lines.splice(end_idx..end_idx, to_insert);
+            lines.splice(end_idx..end_idx, pairs);
         } else {
             append_tables.push((table, pairs));
         }
@@ -263,8 +264,8 @@ pub fn merge_missing_keys_into_toml(
             out.push_str(nl);
         }
         out.push_str(&format!("[{table}]{nl}"));
-        for (k, v) in pairs {
-            out.push_str(&format!("{k} = {v}{nl}"));
+        for line in pairs {
+            out.push_str(&format!("{line}{nl}"));
         }
     }
     Some(out)
@@ -294,12 +295,12 @@ fn find_table_header(lines: &[String], table: &str) -> Option<usize> {
     })
 }
 
-fn format_toml_value(val: &ConfigValue) -> String {
+fn format_toml_value(val: &TomlValue) -> String {
     match val {
-        ConfigValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        ConfigValue::Int(n) => n.to_string(),
-        ConfigValue::Str(s) => format!("\"{}\"", escape_basic_toml(s)),
-        ConfigValue::Array(items) => {
+        TomlValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        TomlValue::Int(n) => n.to_string(),
+        TomlValue::Str(s) => format!("\"{}\"", escape_basic_toml(s)),
+        TomlValue::Array(items) => {
             format!("[{}]", items.iter().map(format_toml_value).collect::<Vec<_>>().join(", "))
         }
     }
@@ -990,10 +991,10 @@ mod tests {
     fn merge_missing_keys_inserts_into_existing_tables_and_appends_new_ones() {
         let existing = "[plugin.network_card]\nlisten = \"0.0.0.0:8765\"\n\n[dns]\ndefault = \"127.0.0.1\"\n";
         let entries = vec![
-            ("plugin.network_card.hold_ms".to_string(), ConfigValue::Int(1000)),
-            ("plugin.net_router.rules".to_string(), ConfigValue::Str("a=1\nb=2".to_string())),
-            ("plugin.net_router.log".to_string(), ConfigValue::Bool(false)),
-            ("plugin.net_router.sub.port".to_string(), ConfigValue::Int(8080)),
+            ("plugin.network_card.hold_ms".to_string(), TomlValue::Int(1000), "How long\nit stays".to_string()),
+            ("plugin.net_router.rules".to_string(), TomlValue::Str("a=1\nb=2".to_string()), String::new()),
+            ("plugin.net_router.log".to_string(), TomlValue::Bool(false), String::new()),
+            ("plugin.net_router.sub.port".to_string(), TomlValue::Int(8080), String::new()),
         ];
         let merged = merge_missing_keys_into_toml(existing, &entries).unwrap();
         // Should NOT create a duplicate `[plugin.network_card]` header.
@@ -1005,81 +1006,5 @@ mod tests {
         assert!(!doc.get_bool("plugin.net_router.log", true));
         assert_eq!(doc.get_u32("plugin.net_router.sub.port", 0), 8080);
         assert_eq!(doc.get_str("dns.default", ""), "127.0.0.1");
-    }
-
-    #[test]
-    fn auto_captures_visible_defaults_for_all_plugins_and_skips_hidden() {
-        use crate::host::{make_host, Context};
-        use bus::PluginOrder;
-        use srs_plugin::Config;
-
-        let dir = temp_dir("all-defaults");
-        let cfg_path = dir.join("srs.toml");
-        std::fs::write(
-            &cfg_path,
-            "[platform]\ngame_id = \"SDEZ\"\n\n[plugin.ext_demo]\nexisting = \"keep\"\n",
-        )
-        .unwrap();
-
-        let bus: &'static Bus = Box::leak(Box::default());
-        let doc = Arc::new(TomlDoc::load_file(&cfg_path).unwrap());
-        let context: &'static Context =
-            Box::leak(Box::new(Context::new(bus, doc.clone(), "SDEZ")));
-
-        use srs_plugin::{Import, ProvideHandle, ServiceHandle};
-
-        let auto_p = bus.add_plugin_ordered("auto", "auto", PluginOrder::builtin(0, 0)).unwrap();
-        let auto_host = unsafe {
-            Host::from_raw(make_host(&auto_p, context, vec!["auto".into()], Vec::new()))
-        };
-        init_with_paths(auto_host, ProvideHandle(1), dir.clone(), cfg_path.clone()).unwrap();
-
-        let cfg_p = bus.add_plugin_ordered("config", "config", PluginOrder::builtin(0, 1)).unwrap();
-        let cfg_host = unsafe {
-            Host::from_raw(make_host(&cfg_p, context, vec!["config".into()], vec!["auto".into()]))
-        };
-        crate::config::init_from_doc(cfg_host, ProvideHandle(1), Some(ServiceHandle(1)), doc)
-            .unwrap();
-
-        // Built-in plugin: visible keys ARE written; `.hidden()` keys are NOT written.
-        let bi_p = bus.add_plugin_ordered("io4", "io4", PluginOrder::builtin(1, 0)).unwrap();
-        let bi_host = unsafe {
-            Host::from_raw(make_host(&bi_p, context, Vec::new(), vec!["config".into()]))
-        };
-        let bi_cfg = Config::new(bi_host.resolve(ServiceHandle(1)).unwrap())
-            .unwrap()
-            .plugin(bi_host.name());
-        assert!(bi_cfg.section("keyboard").bool("enable", true));
-        assert!(!bi_cfg.section("switch").hidden().bool("0.0.active_low", false));
-
-        // External plugin: visible keys written, existing preserved, `.hidden()` skipped.
-        let ext_p =
-            bus.add_plugin_ordered("ext_demo", "ext_demo.dll", PluginOrder::external(0, 0)).unwrap();
-        let ext_host = unsafe {
-            Host::from_raw(make_host(&ext_p, context, Vec::new(), vec!["config".into()]))
-        };
-        let ext_cfg = Config::new(ext_host.resolve(ServiceHandle(1)).unwrap())
-            .unwrap()
-            .plugin(ext_host.name());
-        assert_eq!(ext_cfg.string("existing", "ignored"), "keep");
-        assert_eq!(ext_cfg.string("listen", "127.0.0.1:8765"), "127.0.0.1:8765");
-        assert_eq!(ext_cfg.int("hold_ms", 1000), 1000);
-        assert!(ext_cfg.section("adv").bool("fast", true));
-        assert!(!ext_cfg.hidden().bool("debug_dump", false));
-
-        flush_defaults(bus);
-
-        let updated = std::fs::read_to_string(&cfg_path).unwrap();
-        assert_eq!(updated.matches("[plugin.ext_demo]").count(), 1);
-        let after = TomlDoc::parse(&updated);
-        assert!(after.get_bool("plugin.io4.keyboard.enable", false));
-        assert!(after.get("plugin.io4.switch.0.0.active_low").is_none());
-        assert_eq!(after.get_str("plugin.ext_demo.existing", ""), "keep");
-        assert_eq!(after.get_str("plugin.ext_demo.listen", ""), "127.0.0.1:8765");
-        assert_eq!(after.get_u32("plugin.ext_demo.hold_ms", 0), 1000);
-        assert!(after.get_bool("plugin.ext_demo.adv.fast", false));
-        assert!(after.get("plugin.ext_demo.debug_dump").is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

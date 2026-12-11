@@ -1,62 +1,71 @@
 //! Write srs plugins in Rust. A plugin is a `cdylib`:
 //!
 //! ```no_run
-//! use srs_plugin::{builtin::Nfc, Config, Registrar, Result};
+//! use srs_plugin::{builtin::Nfc, config, export, Flow, Host, Plugin, Protocol, Result};
 //!
-//! srs_plugin::export!(register);
+//! config! {
+//!     /// What is in [plugin.example] of srs.toml
+//!     struct Settings {
+//!         /// Where the reader is connected
+//!         port: String = "COM5",
+//!     }
+//! }
 //!
-//! fn register(reg: &mut Registrar) {
-//!     reg.name("example");
-//!     let cfg = reg.uses_as::<Config>();
-//!     let nfc = reg.uses_as::<Nfc>();
+//! struct Example;
+//! export!(Example);
 //!
-//!     reg.on_init(move |host| {
-//!         // [plugin.example] in srs.toml via Service("config")
-//!         let cfg = cfg.get(&host)?.plugin(host.name());
-//!         let port = cfg.string("port", "COM5");
+//! impl Plugin for Example {
+//!     const NAME: &'static str = "example";
+//!     type Config = Settings;
+//!     type Uses = Nfc;
 //!
-//!         // Resolve the declared service token
-//!         let nfc = nfc.get(&host)?;
+//!     fn start(host: &Host, config: Settings, nfc: Nfc) -> Result<Self> {
 //!         nfc.on_led_changed(|r, g, b| println!("{r} {g} {b}"))?;
 //!         host.spawn("reader", move |stop| {
-//!             println!("waiting for cards on {port}");
+//!             println!("waiting for cards on {}", config.port);
 //!             while stop.sleep(std::time::Duration::from_millis(50)) {
 //!                 nfc.set_card(None);
 //!             }
 //!         })?;
-//!
-//!         // Protocol hook: patch or intercept commands using Flow::Continue / Flow::Stop
-//!         srs_plugin::Protocol::new(nfc.interface)?.on_reply(|cmd| {
+//!         // Patch the reply to a command
+//!         Protocol::new(nfc.interface)?.on_reply(|cmd| {
 //!             if cmd.opcode == 0x032 {
+//!                 cmd.clear_reply();
 //!                 cmd.reply(b"837-15396");
 //!             }
-//!             srs_plugin::Flow::Continue
-//!         })
-//!     });
+//!             Flow::Continue
+//!         })?;
+//!         Ok(Self)
+//!     }
 //! }
 //! # fn main() {}
 //! ```
 //!
 //! What a plugin registers is undone when it stops, so it can be stopped and started at any time.
-//! Threads have to be started with [`Host::spawn`] for that; everything else goes into
-//! [`Host::on_stop`].
+//! Threads have to be started with [`Host::spawn`] for that; everything else goes into the `Drop`
+//! of the plugin, or into [`Host::on_stop`].
 //!
-//! The game waits for `init` and for command handlers, so keep them short. Subscribers and
+//! The game waits for `start` and for command handlers, so keep them short. Subscribers and
 //! inputs run on a thread of the plugin's own.
 
 pub mod abi;
 pub mod builtin;
 pub mod games;
+pub mod plugin;
+pub mod settings;
+
+pub use plugin::{Plugin, Update};
 
 use std::any::Any;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt::Display;
-use std::marker::PhantomData;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use settings::{Setting, Settings};
 
 use abi::{Api, CCommand, CFile, CRawDevice, CRegistrar, HResult, Handle};
 
@@ -257,7 +266,7 @@ impl Host {
         &self,
         f: impl Fn(Host, U) -> Result<()> + Send + Sync + 'static,
     ) -> Result<()> {
-        self.when_names(&U::names(), move |host| f(host, U::get(&host, 1)?))
+        self.when_names(&U::names(), move |host| f(host, U::get(&host)?))
     }
 
     /// Same as [`Self::when`], for a service without a type of its own.
@@ -266,7 +275,8 @@ impl Host {
         name: &str,
         f: impl Fn(Host, Interface) -> Result<()> + Send + Sync + 'static,
     ) -> Result<()> {
-        self.when_names(&[name], move |host| f(host, host.resolve(ServiceHandle(1))?))
+        let service = name.to_string();
+        self.when_names(&[name], move |host| f(host, host.service(&service)?))
     }
 
     fn when_names<F>(&self, names: &[&str], f: F) -> Result<()>
@@ -350,16 +360,53 @@ impl Host {
         id.to_str().unwrap_or_default()
     }
 
-    /// Opens a global service declared via [`Registrar::provides`].
-    pub fn open(&self, handle: ProvideHandle) -> Result<Export> {
-        let raw = unsafe { (self.0.api().open_service)(self.0 .0, handle.0) };
-        H::check(raw, "declared provided service").map(Export)
+    /// Opens a service that the plugin has declared to provide.
+    pub fn provide(&self, name: &str) -> Result<Export> {
+        let c_name = c_str(name);
+        let raw = unsafe { (self.0.api().open_service)(self.0 .0, c_name.as_ptr()) };
+        H::check(raw, format!("service '{name}'")).map(Export)
     }
 
-    /// Resolves a required global service declared via [`Registrar::uses`].
-    pub fn resolve(&self, handle: ServiceHandle) -> Result<Interface> {
-        let raw = unsafe { (self.0.api().resolve_service)(self.0 .0, handle.0) };
-        H::check(raw, "declared service").map(Interface)
+    /// A service that the plugin has declared to use.
+    pub fn service(&self, name: &str) -> Result<Interface> {
+        let c_name = c_str(name);
+        let raw = unsafe { (self.0.api().resolve_service)(self.0 .0, c_name.as_ptr()) };
+        H::check(raw, format!("service '{name}'")).map(Interface)
+    }
+
+    /// Same as [`Self::service`], for those with a type of their own.
+    pub fn service_as<T: Import>(&self) -> Result<T> {
+        T::new(self.service(T::INTERFACE)?)
+    }
+
+    /// What is in the plugin's section of the config. [`Plugin::start`] gets it as a struct.
+    pub fn settings(&self) -> Settings {
+        Settings::of(self)
+    }
+
+    /// Runs `f` when the settings have changed. Without this, the plugin starts again.
+    pub(crate) fn on_update(
+        &self,
+        f: impl Fn() -> Result<Update> + Send + Sync + 'static,
+    ) -> Result<()> {
+        unsafe extern "C" fn call<F: Fn() -> Result<Update>>(ctx: *mut c_void) -> HResult {
+            match guard(ctx, Ok(Update::Restart), |f: &F| f()) {
+                Ok(Update::Applied) => abi::S_OK,
+                Ok(Update::Restart) => abi::S_FALSE,
+                Err(Error(why)) => {
+                    (*(ctx as *const Callback<F>)).owner.log(format!("new settings: {why}"));
+                    abi::S_FALSE
+                }
+            }
+        }
+        fn thunk<F: Fn() -> Result<Update>>(_: &F) -> abi::UpdateFn {
+            call::<F>
+        }
+        let cb = thunk(&f);
+        match unsafe { (self.0.api().on_update)(self.0 .0, Some(cb), leak(self.0, f)) } {
+            hr if hr < 0 => err("cannot listen to settings"),
+            _ => Ok(()),
+        }
     }
 
     /// Returns the name of the plugin providing global service `name`, if any.
@@ -454,48 +501,10 @@ impl Stop {
     }
 }
 
-/// Token returned by [`Registrar::provides`]. Call [`Self::open`] inside `on_init`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProvideHandle(pub u32);
-
-impl ProvideHandle {
-    pub fn open(self, host: &Host) -> Result<Export> {
-        host.open(self)
-    }
-}
-
-/// Token returned by [`Registrar::uses`]. Call [`Self::get`] inside `on_init`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ServiceHandle(pub u32);
-
-impl ServiceHandle {
-    pub fn get(self, host: &Host) -> Result<Interface> {
-        host.resolve(self)
-    }
-}
-
-/// Typed token returned by [`Registrar::uses_as`]. Call [`Self::get`] inside `on_init`.
-pub struct TypedService<T>(u32, PhantomData<fn() -> T>);
-
-impl<T> Clone for TypedService<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<T> Copy for TypedService<T> {}
-
-impl<T: Import> TypedService<T> {
-    pub fn get(self, host: &Host) -> Result<T> {
-        T::new(host.resolve(ServiceHandle(self.0))?)
-    }
-}
-
 type Init = Box<dyn Fn(Host) -> Result<()> + Send + Sync>;
 
-/// Registration-phase builder passed to a plugin's `register` function.
-///
-/// Declare metadata, service provisions, and service imports here; pass the returned tokens into
-/// [`Self::on_init`] to open or resolve them at runtime.
+/// Describes a plugin to srs. [`Plugin`] does this for you; you need this for loaders, see
+/// [`Host::add_loader`].
 pub struct Registrar<'a>(&'a mut CRegistrar);
 
 impl Registrar<'_> {
@@ -537,22 +546,37 @@ impl Registrar<'_> {
     }
 
 
-    /// Declares a global service this plugin provides; open it inside `on_init` via `.open(&host)`.
-    pub fn provides(&mut self, service: impl AsRef<str>) -> ProvideHandle {
+    /// Declares a service this plugin provides, see [`Host::provide`].
+    pub fn provides(&mut self, service: impl AsRef<str>) -> &mut Self {
         let s = c_str(service.as_ref());
-        ProvideHandle(unsafe { (self.0.provide_service)(self.0.ctx, s.as_ptr()) })
+        unsafe { (self.0.provide_service)(self.0.ctx, s.as_ptr()) };
+        self
     }
 
-    /// Declares a required global service; resolve it inside `on_init` via `.get(&host)`.
-    pub fn uses(&mut self, service: impl AsRef<str>) -> ServiceHandle {
+    /// Declares a service it needs, see [`Host::service`].
+    pub fn uses(&mut self, service: impl AsRef<str>) -> &mut Self {
         let s = c_str(service.as_ref());
-        ServiceHandle(unsafe { (self.0.use_service)(self.0.ctx, s.as_ptr()) })
+        unsafe { (self.0.use_service)(self.0.ctx, s.as_ptr()) };
+        self
     }
 
-    /// Declares a required typed global service; resolve it inside `on_init` via `.get(&host)`.
-    pub fn uses_as<T: Import>(&mut self) -> TypedService<T> {
-        let h = self.uses(T::INTERFACE);
-        TypedService(h.0, PhantomData)
+    /// Describes a setting. The user is told about others in the plugin's section.
+    pub fn setting(&mut self, setting: &Setting) -> &mut Self {
+        let (key, doc) = (c_str(&setting.key), c_str(&setting.doc));
+        let default = setting.default.as_ref().map(|d| d.encode());
+        let c_setting = abi::CSetting {
+            struct_size: std::mem::size_of::<abi::CSetting>() as u32,
+            kind: setting.kind.into(),
+            flags: if setting.hidden { abi::SETTING_HIDDEN } else { 0 },
+            key: key.as_ptr(),
+            doc: doc.as_ptr(),
+            default_value: default.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+            default_len: default.as_ref().map_or(0, |d| d.len()),
+            min: setting.range.0,
+            max: setting.range.1,
+        };
+        unsafe { (self.0.add_setting)(self.0.ctx, &c_setting) };
+        self
     }
 
     /// Declares that the plugin cannot be stopped before srs ends, because it cannot start over,
@@ -597,244 +621,85 @@ impl File<'_> {
     }
 }
 
-/// Wire tags for `Service("config")`'s `get` hook: one byte (0/1), 8 bytes LE, UTF-8, and for
-/// lists each item as `u32` LE length and tagged value.
-pub const CONFIG_TAG_BOOL: u8 = 1;
-pub const CONFIG_TAG_INT: u8 = 2;
-pub const CONFIG_TAG_STR: u8 = 3;
-pub const CONFIG_TAG_LIST: u8 = 4;
-
-/// Typed wrapper for `Service("config")`.
-///
-/// Declare via `let cfg = reg.uses_as::<Config>();` in `register` and resolve via `cfg.get(&host)?`.
-#[derive(Clone)]
-pub struct Config {
-    interface: Interface,
-    get: Hook,
-    default: Option<Hook>,
-    prefix: String,
-    hidden: bool,
-}
-
-impl Import for Config {
-    const INTERFACE: &'static str = "config";
-
-    fn new(interface: Interface) -> Result<Self> {
-        Ok(Self {
-            interface,
-            get: interface.hook("get")?,
-            // Other providers may not care about defaults.
-            default: if interface.has("default") { interface.hook("default").ok() } else { None },
-            prefix: String::new(),
-            hidden: false,
-        })
-    }
-}
-
-impl Config {
-    /// Scopes reads to `[plugin.<name>]`, e.g. `cfg.plugin(host.name())`.
-    pub fn plugin(&self, name: &str) -> Self {
-        Self {
-            interface: self.interface,
-            get: self.get,
-            default: self.default,
-            prefix: format!("plugin.{name}."),
-            hidden: self.hidden,
-        }
-    }
-
-    /// Scopes reads to a nested table, e.g. `cfg.plugin(host.name()).section("keyboard")`.
-    pub fn section(&self, name: &str) -> Self {
-        Self {
-            interface: self.interface,
-            get: self.get,
-            default: self.default,
-            prefix: format!("{}{name}.", self.prefix),
-            hidden: self.hidden,
-        }
-    }
-
-    /// Marks subsequent reads on this view as hidden: values are still read if present in config,
-    /// but missing keys are not reported to `auto` for automatic generation.
-    pub fn hidden(&self) -> Self {
-        Self {
-            interface: self.interface,
-            get: self.get,
-            default: self.default,
-            prefix: self.prefix.clone(),
-            hidden: true,
-        }
-    }
-
-    fn query(&self, key: &str) -> Option<Vec<u8>> {
-        let full = format!("{}{key}", self.prefix);
-        let (outcome, data) = self.get.run(full.as_bytes());
-        if outcome.stopped_by.is_some() { Some(data) } else { None }
-    }
-
-    fn report_default(&self, key: &str, tag: u8, value: &[u8]) {
-        if self.hidden {
-            return;
-        }
-        let Some(hook) = self.default else {
-            return;
-        };
-        if hook.is_empty() {
-            return;
-        }
-        let full = format!("{}{key}", self.prefix);
-        let Ok(key_len) = u16::try_from(full.len()) else {
-            return;
-        };
-        let mut payload = Vec::with_capacity(2 + full.len() + 1 + value.len());
-        payload.extend_from_slice(&key_len.to_le_bytes());
-        payload.extend_from_slice(full.as_bytes());
-        payload.push(tag);
-        payload.extend_from_slice(value);
-        let _ = hook.run(&payload);
-    }
-
-    /// The settings in this section that are set, e.g. `port` or `keyboard.enable`.
-    pub fn keys(&self) -> Vec<String> {
-        let Ok(hook) = self.interface.hook("keys") else {
-            return Vec::new();
-        };
-        let (_, data) = hook.run(format!("{}\n", self.prefix).as_bytes());
-        let text = String::from_utf8_lossy(&data);
-        let keys = text.lines().skip(1).filter_map(|key| key.strip_prefix(&self.prefix));
-        let mut keys: Vec<String> = keys.filter(|k| !k.is_empty()).map(String::from).collect();
-        keys.sort();
-        keys.dedup();
-        keys
-    }
-
-    /// A setting of the wrong type is as good as none, but the user should know.
-    fn read<T>(&self, key: &str, wanted: &str, parse: fn(&[u8]) -> Option<T>) -> Read<T> {
-        let Some(data) = self.query(key) else {
-            return Read::Missing;
-        };
-        match parse(&data) {
-            Some(value) => Read::Value(value),
-            None => {
-                self.get.0.log(format!("{}{key} in the config should be {wanted}", self.prefix));
-                Read::Invalid
-            }
-        }
-    }
-
-    fn read_bool(&self, key: &str) -> Read<bool> {
-        self.read(key, "true or false", |data| match *data {
-            [CONFIG_TAG_BOOL, b] => Some(b != 0),
-            _ => None,
-        })
-    }
-
-    fn read_int(&self, key: &str) -> Read<i64> {
-        self.read(key, "a number", |data| match data {
-            [CONFIG_TAG_INT, rest @ ..] => rest.try_into().ok().map(i64::from_le_bytes),
-            _ => None,
-        })
-    }
-
-    fn read_string(&self, key: &str) -> Read<String> {
-        self.read(key, "a text in quotes", |data| match data {
-            [CONFIG_TAG_STR, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
-            _ => None,
-        })
-    }
-
-    fn or_default<T>(&self, key: &str, read: Read<T>, default: T, tag: u8, bytes: &[u8]) -> T {
-        match read {
-            Read::Value(value) => value,
-            Read::Invalid => default,
-            Read::Missing => {
-                self.report_default(key, tag, bytes);
-                default
-            }
-        }
-    }
-
-    pub fn bool(&self, key: &str, default: bool) -> bool {
-        self.or_default(key, self.read_bool(key), default, CONFIG_TAG_BOOL, &[default as u8])
-    }
-
-    pub fn int(&self, key: &str, default: i64) -> i64 {
-        self.or_default(key, self.read_int(key), default, CONFIG_TAG_INT, &default.to_le_bytes())
-    }
-
-    pub fn string(&self, key: &str, default: &str) -> String {
-        let read = self.read_string(key);
-        self.or_default(key, read, default.to_string(), CONFIG_TAG_STR, default.as_bytes())
-    }
-
-    /// `None` if it is not set.
-    pub fn opt_bool(&self, key: &str) -> Option<bool> {
-        self.read_bool(key).value()
-    }
-
-    /// `None` if it is not set.
-    pub fn opt_int(&self, key: &str) -> Option<i64> {
-        self.read_int(key).value()
-    }
-
-    /// `None` if it is not set.
-    pub fn opt_string(&self, key: &str) -> Option<String> {
-        self.read_string(key).value()
-    }
-}
-
-enum Read<T> {
-    Value(T),
-    Invalid,
-    Missing,
-}
-
-impl<T> Read<T> {
-    fn value(self) -> Option<T> {
-        match self {
-            Self::Value(value) => Some(value),
-            _ => None,
-        }
-    }
-}
-
 /// A typed global service wrapper. Plugin authors can publish one for their own service.
 pub trait Import: Sized {
     const INTERFACE: &'static str;
     fn new(interface: Interface) -> Result<Self>;
 }
 
-/// One or more services, as [`Host::when`] takes them.
+/// Gives a service a type, so that it can be listed in [`Plugin::Uses`]. It derefs to
+/// [`Interface`]. Add methods as you like.
+///
+/// ```
+/// srs_plugin::service! {
+///     /// What my other plugin offers
+///     pub struct Lamps("my.lamps");
+/// }
+/// ```
+#[macro_export]
+macro_rules! service {
+    ($($(#[$meta:meta])* $vis:vis struct $name:ident($service:literal);)+) => {$(
+        $(#[$meta])*
+        #[derive(Clone, Copy)]
+        $vis struct $name(pub $crate::Interface);
+
+        impl $crate::Import for $name {
+            const INTERFACE: &'static str = $service;
+            fn new(interface: $crate::Interface) -> $crate::Result<Self> {
+                Ok(Self(interface))
+            }
+        }
+
+        impl std::ops::Deref for $name {
+            type Target = $crate::Interface;
+            fn deref(&self) -> &$crate::Interface {
+                &self.0
+            }
+        }
+    )+};
+}
+
+/// One or more services, as [`Plugin::Uses`] and [`Host::when`] take them.
 pub trait Uses: Sized {
     fn names() -> Vec<&'static str>;
     #[doc(hidden)]
-    fn get(host: &Host, token: u32) -> Result<Self>;
+    fn get(host: &Host) -> Result<Self>;
+}
+
+/// No services
+impl Uses for () {
+    fn names() -> Vec<&'static str> {
+        Vec::new()
+    }
+    fn get(_: &Host) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<T: Import> Uses for T {
     fn names() -> Vec<&'static str> {
         vec![T::INTERFACE]
     }
-    fn get(host: &Host, token: u32) -> Result<Self> {
-        T::new(host.resolve(ServiceHandle(token))?)
+    fn get(host: &Host) -> Result<Self> {
+        host.service_as()
     }
 }
 
 macro_rules! uses_tuple {
-    ($($t:ident $i:literal),+) => {
+    ($($t:ident),+) => {
         impl<$($t: Import),+> Uses for ($($t,)+) {
             fn names() -> Vec<&'static str> {
                 vec![$($t::INTERFACE),+]
             }
-            fn get(host: &Host, token: u32) -> Result<Self> {
-                Ok(($($t::new(host.resolve(ServiceHandle(token + $i))?)?,)+))
+            fn get(host: &Host) -> Result<Self> {
+                Ok(($(host.service_as::<$t>()?,)+))
             }
         }
     };
 }
-uses_tuple!(A 0, B 1);
-uses_tuple!(A 0, B 1, C 2);
-uses_tuple!(A 0, B 1, C 2, D 3);
+uses_tuple!(A, B);
+uses_tuple!(A, B, C);
+uses_tuple!(A, B, C, D);
 
 /// A service or interface offered by a plugin.
 #[derive(Clone, Copy)]
@@ -1662,22 +1527,9 @@ pub unsafe fn run_register(
     }
 }
 
-/// Exports `srs_plugin_register` and `srs_plugin_abi` for a `cdylib` plugin.
-///
-/// ```ignore
-/// srs_plugin::export!(register);
-///
-/// fn register(reg: &mut srs_plugin::Registrar) {
-///     reg.name("hinata");
-///     let nfc = reg.uses_as::<srs_plugin::builtin::Nfc>();
-///     reg.on_init(move |host| {
-///         let nfc = nfc.get(&host)?;
-///         Ok(())
-///     });
-/// }
-/// ```
+/// Same as [`export!`], for a function that takes a [`Registrar`].
 #[macro_export]
-macro_rules! export {
+macro_rules! export_fn {
     ($register:path) => {
         #[unsafe(no_mangle)]
         #[allow(non_upper_case_globals)]

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use srs_plugin::{CommandChannel, Config, Event, Export, Flow, Host, Request, Result, TypedService};
+use srs_plugin::{config, CommandChannel, Event, Export, Flow, Host, Request, Result};
 
-use super::handle_state;
+use super::{handle_state, wire, Emulator};
 
 const NLEDS: usize = 32;
 
@@ -166,20 +166,46 @@ impl Boards {
     }
 }
 
-pub fn init(
-    host: Host,
+config! {
+    pub struct Settings {
+        board_number: String = "15070-04",
+        fw_ver: u8 = 0x90,
+        fw_sum: u16 = 0xADF7,
+    }
+}
+
+pub struct Led15070;
+
+impl Emulator for Led15070 {
+    const NAME: &'static str = "led15070";
+    const PLUGIN: &'static str = "emulate.led15070";
+    const COMMANDS: &'static [(u32, &'static str)] = wire::led15070::COMMANDS;
+    const UNITS: bool = true;
+    type Config = Settings;
+    type Raw = wire::led15070::Board;
+
+    fn raw(commands: CommandChannel, unit: u32) -> wire::led15070::Board {
+        wire::led15070::Board::new(commands, unit)
+    }
+
+    fn init(host: Host, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+        init(host, commands, svc, config)
+    }
+}
+
+fn init(
+    _host: Host,
     device: CommandChannel,
     iface: Export,
-    cfg: TypedService<Config>,
+    config: Settings,
 ) -> Result<()> {
-    let config = cfg.get(&host)?.plugin(host.name());
     handle_state(
         device,
         Boards {
             boards: BTreeMap::new(),
-            board_number: board_number(&config.string("board_number", "15070-04")),
-            fw_ver: config.int("fw_ver", 0x90) as u8,
-            fw_sum: config.int("fw_sum", 0xADF7) as u16,
+            board_number: board_number(&config.board_number),
+            fw_ver: config.fw_ver,
+            fw_sum: config.fw_sum,
             fet_updated: iface.event("led15070.fet.updated")?,
             dc_updated: iface.event("led15070.dc.updated")?,
             gs_updated: iface.event("led15070.gs.updated")?,

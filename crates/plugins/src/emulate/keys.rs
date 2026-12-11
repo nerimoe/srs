@@ -1,6 +1,7 @@
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
-use srs_plugin::{Config, Host};
+use srs_plugin::abi::VALUE_STR;
+use srs_plugin::settings::{IntoSetting, Raw, Value};
 
 /// A key on the keyboard. 0 is none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,16 +51,37 @@ impl Key {
         Some(Self(code))
     }
 
-    pub fn load(host: Host, config: &Config, setting: &str, default: &str) -> Self {
-        let name = config.string(setting, default);
-        Self::parse(&name).unwrap_or_else(|| {
-            host.log(format!("{setting}: there is no key called '{name}'"));
-            Self(0)
-        })
-    }
-
     pub fn down(self) -> bool {
         self.0 != 0 && unsafe { GetAsyncKeyState(self.0 as i32) } < 0
+    }
+}
+
+/// Written by name in the config.
+impl Value for Key {
+    const KIND: u8 = VALUE_STR;
+    fn from_raw(raw: &Raw) -> Result<Self, String> {
+        match raw {
+            Raw::Str(name) => Self::parse(name).ok_or(format!("there is no key called '{name}'")),
+            _ => Err("it has the wrong type".into()),
+        }
+    }
+    fn to_raw(&self) -> Raw {
+        Raw::Str(match NAMED.iter().find(|(_, code)| *code == self.0) {
+            Some((name, _)) => name.to_string(),
+            None => match self.0 as u8 {
+                0 => String::new(),
+                c @ (b'0'..=b'9' | b'A'..=b'Z') => (c as char).to_string(),
+                c @ 0x60..=0x69 => format!("Numpad{}", c - 0x60),
+                c @ 0x70..=0x87 => format!("F{}", c - 0x6F),
+                c => format!("0x{c:02X}"),
+            },
+        })
+    }
+}
+
+impl IntoSetting<Key> for &str {
+    fn into_setting(self) -> Key {
+        Key::parse(self).expect("defaults are valid")
     }
 }
 
@@ -78,6 +100,10 @@ mod tests {
         assert_eq!(code("enter"), Some(0x0D));
         assert_eq!(code("0x42"), Some(0x42));
         assert_eq!(code(""), Some(0));
+        for name in ["W", "3", "F1", "F24", "Numpad8", "Enter", "0x42", "0xBA", "", "NumpadMultiply"] {
+            let key = Key::parse(name).unwrap();
+            assert_eq!(Key::from_raw(&key.to_raw()).unwrap(), key, "{name}");
+        }
         for bad in ["F25", "Numpad10", "wat", "0x1000", "ü"] {
             assert_eq!(code(bad), None);
         }

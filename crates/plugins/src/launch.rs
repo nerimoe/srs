@@ -6,20 +6,23 @@
 //! - `Event("launch.process.exited")`
 
 use bus::Bus;
-use srs_plugin::Registrar;
+use srs_plugin::{Host, Plugin, Result};
 
-/// Independent built-in plugin registration (`name = "launch"`, `provides = ["launch"]`).
-pub fn register(reg: &mut Registrar<'_>) {
-    reg.name("launch");
-    let svc = reg.provides("launch");
-    let _cfg = reg.uses("config");
-    reg.on_init(move |host| {
-        let svc = svc.open(&host)?;
-        let _ = svc.event("launch.config.resolved")?;
-        let _ = svc.event("launch.process.started")?;
-        let _ = svc.event("launch.process.exited")?;
-        Ok(())
-    });
+pub struct Launch;
+
+impl Plugin for Launch {
+    const NAME: &'static str = "launch";
+    const PROVIDES: &'static [&'static str] = &["launch"];
+    type Config = ();
+    type Uses = ();
+
+    fn start(host: &Host, (): (), (): ()) -> Result<Self> {
+        let svc = host.provide("launch")?;
+        svc.event("launch.config.resolved")?;
+        svc.event("launch.process.started")?;
+        svc.event("launch.process.exited")?;
+        Ok(Self)
+    }
 }
 
 fn get_event(bus: &Bus, name: &str) -> Option<std::sync::Arc<bus::Event>> {

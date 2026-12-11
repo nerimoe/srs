@@ -31,4 +31,4 @@
 | **协议编解码迁入 `srs.exe`** | `b2cfb99`, `3a231e4` | 将 `devices` 更名为 `emulate` 并将设备配置统一到 `[plugin.emulate.*]`；把 `nfc`、`led15070`、`vfd`、`io4` 的线协议帧编解码从 `srs_hook.dll` 迁入 `srs.exe`，由 `emulate` 通过 `RawDevice` `claim` 默认挂载，`srs_hook.dll` 彻底收敛为纯原始 Win32 I/O 代理。 |
 | **ABI v4：登记即发令牌** | `0714d84` | 移除 `plugin!` 静态清单宏、`srs_plugin_info` 以及 `on_init` 中的字符串服务注册/查找；统一为 `srs_plugin_register(reg)` 登记并颁发令牌、`on_init` 仅认令牌的强隔离模型，从接口层面根除“调用了服务却忘记在清单声明”的隐式依赖问题。 |
 | **ABI v5：版本校验与故障隔离** | — | ABI v4 期间函数表曾多次改变布局而未提升版本；v5 起插件导出 `srs_plugin_abi` 并要求完全一致。SDK 边界捕获 panic；`config` 新增 `Hook("keys")`，替换配置源后对 `devices` 与游戏进程内的平台钩子同样生效。 |
-| **ABI v6（进行中）：副作用归属** | — | 插件的所有注册归属于插件自身，可随时干净停止并重新启动；SDK 提供可停止的线程与 `on_stop`。依赖变为响应式，`Host::when` 取代可选依赖；修改 `srs.toml` 即时生效。 |
+| **ABI v6：生命周期与配置下发** | — | 插件的所有注册归属于插件自身，可随时干净停止并重新启动；SDK 提供可停止的线程与 `on_stop`。依赖变为响应式，`Host::when` 取代可选依赖；修改 `srs.toml` 即时生效。插件改为实现 `Plugin` trait：设置声明为结构体，由宿主检查后传入；`Service("config")` 与服务令牌移除，同一插件可开多份。 |

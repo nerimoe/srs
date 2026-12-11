@@ -1,235 +1,235 @@
-//! Built-in `config` plugin (`provides = ["config"]`, `uses = ["auto"]`).
+//! Where settings come from, and which of them belong to which plugin.
 //!
-//! Exposes `Service("config")`:
-//! - `Hook("get")`: a UTF-8 key (e.g. `"platform.game_id"`) goes in, the encoded value comes out
-//!   with `Flow::Stop`. See [`TomlValue::encode`] for the encoding.
-//! - `Hook("keys")`: lists the settings. The buffer holds the wanted prefix on its first line;
-//!   handlers append one full key per line and return `Flow::Continue`.
-//! - `Hook("default")`: told about settings that plugins read but nobody has set. Optional.
-//!
-//! External plugins can attach to `get` (and `keys`, for settings that are not in the file) to
-//! override individual settings, or declare `provides = ["config"]` to replace the entire source
-//! (e.g. INI, JSON, or remote HTTP config). Either way the result also reaches the hook DLL in the
-//! game processes, see [`snapshot`].
+//! The config is `srs.toml`. A plugin that provides the service `config_source` can add to it and
+//! override it, with TOML in the state `document` of that service.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use bus::{Bus, Hook, Member};
-use srs_plugin::{Flow, Host, Result};
+use bus::{Bus, Member};
+use srs_plugin::abi;
 use winhook::dprintf;
-use winhook::toml::TomlDoc;
+use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::host::Context;
 
-pub use winhook::toml::TomlValue as ConfigValue;
+/// Service of plugins that bring settings along.
+pub const SOURCE: &str = "config_source";
 
-/// Decodes a `Hook("default")` record: `[key_len: u16 LE][key_utf8][encoded value]`.
-pub fn decode_default_record(bytes: &[u8]) -> Option<(String, ConfigValue)> {
-    if bytes.len() < 3 {
-        return None;
-    }
-    let key_len = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-    let rest = bytes.get(2..)?;
-    let (key_bytes, val_bytes) = rest.split_at_checked(key_len)?;
-    let key = std::str::from_utf8(key_bytes).ok()?.to_string();
-    let val = ConfigValue::decode(val_bytes)?;
-    Some((key, val))
+/// Settings that say how to run a plugin, rather than being its own.
+const RESERVED: [&str; 3] = ["enable", "use", "games"];
+
+/// What a plugin has said about one of its settings.
+#[derive(Clone, Debug)]
+pub struct Setting {
+    /// Relative to the plugin's section. `*` for any.
+    pub key: String,
+    pub doc: String,
+    /// `abi::VALUE_*`
+    pub kind: u8,
+    pub default: Option<TomlValue>,
+    pub hidden: bool,
+    pub range: (i64, i64),
 }
 
-fn get_hook(bus: &Bus, name: &str) -> Option<Arc<Hook>> {
-    match bus.service("config")?.member(name)? {
-        Member::Hook(h) => Some(h),
+impl Setting {
+    /// What is wrong with `value`, if anything.
+    fn objection(&self, value: &TomlValue) -> Option<String> {
+        let what = match (self.kind, value) {
+            (abi::VALUE_ANY, _)
+            | (abi::VALUE_BOOL, TomlValue::Bool(_))
+            | (abi::VALUE_STR, TomlValue::Str(_))
+            | (abi::VALUE_LIST, TomlValue::Array(_)) => return None,
+            (abi::VALUE_INT, TomlValue::Int(n)) => {
+                let (min, max) = self.range;
+                if (min..=max).contains(n) {
+                    return None;
+                }
+                format!("a number from {min} to {max}")
+            }
+            (abi::VALUE_BOOL, _) => "true or false".into(),
+            (abi::VALUE_INT, _) => "a number".into(),
+            (abi::VALUE_STR, _) => "a text in quotes".into(),
+            _ => "a list".into(),
+        };
+        Some(format!("should be {what}"))
+    }
+}
+
+/// The settings of one plugin by key, relative to its section.
+pub type Values = BTreeMap<String, TomlValue>;
+
+/// Picks the settings of the plugin called `name` from the config, and says what is wrong with
+/// them. `names` are those of all plugins, as `emulate.nfc` has nothing to do with `emulate`.
+pub fn resolve(
+    name: &str,
+    settings: &[Setting],
+    doc: &TomlDoc,
+    names: &BTreeSet<String>,
+) -> (Values, Vec<String>) {
+    let mut values: Values = settings
+        .iter()
+        .filter_map(|s| Some((s.key.clone(), s.default.clone()?)))
+        .collect();
+    let mut complaints = Vec::new();
+    for full in doc.keys_with_prefix(&format!("plugin.{name}.")) {
+        if owner(full, names) != Some(name) {
+            continue;
+        }
+        let key = &full["plugin.".len() + name.len() + 1..];
+        let value = doc.peek(full).expect("it is in the list");
+        if RESERVED.contains(&key) {
+            continue;
+        }
+        let Some(setting) = settings.iter().find(|s| s.key == key || s.key == "*") else {
+            let known = settings.iter().map(|s| s.key.as_str());
+            complaints.push(match similar(key, known) {
+                Some(other) => format!("there is no '{full}', did you mean '{other}'?"),
+                None => format!("nothing uses '{full}'"),
+            });
+            continue;
+        };
+        match setting.objection(value) {
+            Some(why) => complaints.push(format!("'{full}' {why}")),
+            None => _ = values.insert(key.to_string(), value.clone()),
+        }
+    }
+    (values, complaints)
+}
+
+/// Which plugin a key belongs to.
+pub fn owner<'a>(key: &str, names: &'a BTreeSet<String>) -> Option<&'a str> {
+    let key = key.strip_prefix("plugin.")?;
+    let owns = |name: &&String| key.strip_prefix(name.as_str()).is_some_and(|k| k.starts_with('.'));
+    names.iter().filter(owns).max_by_key(|name| name.len()).map(String::as_str)
+}
+
+/// Keys in `[plugin.*]` that belong to no plugin.
+pub fn strays(doc: &TomlDoc, names: &BTreeSet<String>) -> Vec<String> {
+    let stray = |key: &&str| {
+        // `[plugin.emulate]` may turn off all of `emulate.*`.
+        let group = key.strip_prefix("plugin.").and_then(|key| key.strip_suffix("enable"));
+        owner(key, names).is_none()
+            && !group.is_some_and(|group| names.iter().any(|name| name.starts_with(group)))
+    };
+    let strays = doc.keys_with_prefix("plugin.").into_iter().filter(stray);
+    strays.map(|key| format!("nothing uses '{key}'")).collect()
+}
+
+fn similar<'a>(key: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let best = known.map(|other| (distance(key, other), other)).min()?;
+    (best.0 <= 1 + key.len() / 4).then_some(best.1)
+}
+
+/// How many letters to insert, remove or replace.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let replaced = diagonal + usize::from(x != *y);
+            diagonal = row[j + 1];
+            row[j + 1] = replaced.min(row[j] + 1).min(diagonal + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// What the provider of `config_source` has to say.
+fn source_document(bus: &Bus) -> Option<Arc<[u8]>> {
+    match bus.service(SOURCE)?.member("document")? {
+        Member::State(state) => state.values().into_iter().next(),
         _ => None,
     }
 }
 
-/// Queries `Service("config")`'s `get` hook for `key`. Returns `None` if no config service or
-/// handler provided a value.
-pub fn query(bus: &Bus, key: &str) -> Option<ConfigValue> {
-    let (outcome, data) = get_hook(bus, "get")?.run(key.as_bytes());
-    outcome.stopped_by.and_then(|_| ConfigValue::decode(&data))
+/// Something that changes whenever [`load`] would return something else.
+pub fn stamp(bus: &Bus, path: &Path) -> impl PartialEq {
+    let file = std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()));
+    (file, source_document(bus))
 }
 
-/// `doc` is the fallback, and learns that `key` is in use.
-pub fn query_bool(bus: &Bus, doc: &TomlDoc, key: &str, default: bool) -> bool {
-    doc.mark_used(key);
-    match query(bus, key) {
-        Some(ConfigValue::Bool(b)) => b,
-        Some(ConfigValue::Int(n)) => n != 0,
-        _ => doc.get_bool(key, default),
-    }
-}
-
-/// `doc` is the fallback, and learns that `key` is in use.
-pub fn query_str(bus: &Bus, doc: &TomlDoc, key: &str, default: &str) -> String {
-    doc.mark_used(key);
-    match query(bus, key) {
-        Some(ConfigValue::Str(s)) => s,
-        _ => doc.get_str(key, default),
-    }
-}
-
-/// Everything `Service("config")` has to say right now, whoever provides it.
-pub fn snapshot(bus: &Bus) -> TomlDoc {
-    let Some(hook) = get_hook(bus, "keys") else {
-        if let Some(provider) = bus.service_provider("config") {
-            dprintf!(
-                "Config: WARNING: '{provider}' has no hook 'keys', so [platform], [plugin.devices.*] \
-                 and other settings that are looked up by prefix are lost\n"
-            );
-        }
-        return TomlDoc::default();
+/// Reads all settings. `None` if the file exists, but cannot be read right now.
+pub fn load(bus: &Bus, path: &Path) -> Option<TomlDoc> {
+    let file = match path.exists() {
+        true => TomlDoc::load_file(path)?,
+        false => TomlDoc::default(),
     };
-    let (_, data) = hook.run(b"\n");
-    let text = String::from_utf8_lossy(&data);
-    let keys: BTreeSet<&str> = text.lines().skip(1).filter(|key| !key.is_empty()).collect();
-    TomlDoc::from_entries(keys.into_iter().filter_map(|k| Some((k.to_string(), query(bus, k)?))))
-}
-
-/// Built-in `config` plugin entry point: loads `config_path` into `TomlDoc`, updates `context`,
-/// and exposes `Service("config")` with `Hook("get")`.
-pub fn register(reg: &mut srs_plugin::Registrar<'_>, config_path: &Path, context: &'static Context) {
-    reg.name("config");
-    let svc = reg.provides("config");
-    // It may write the file first.
-    let auto = reg.uses("auto");
-    let cfg_path = config_path.to_path_buf();
-    reg.on_init(move |host| {
-        let doc = Arc::new(TomlDoc::load_file(&cfg_path).unwrap_or_else(|| {
-            dprintf!("Config: cannot read {}, using defaults\n", cfg_path.display());
-            TomlDoc::default()
-        }));
-        context.set_doc(doc.clone());
-        let game_id = doc.get_str("platform.game_id", "SDEZ");
-        context.set_game_id(&game_id);
-
-        serve(host, svc, Some(auto), move || context.doc())
+    let Some(source) = source_document(bus) else {
+        return Some(file);
+    };
+    let source = TomlDoc::parse(&String::from_utf8_lossy(&source));
+    let entries = [&file, &source].into_iter().flat_map(|doc| {
+        let keys = doc.keys_with_prefix("").into_iter();
+        keys.map(|key| (key.to_string(), doc.peek(key).expect("it is in the list").clone()))
     });
+    Some(TomlDoc::from_entries(entries))
 }
 
-/// Runs whenever a plugin provides `config`.
-pub fn started(context: &'static Context, external: bool) {
-    // The built-in one has done this itself. With any other, everything that reads settings on the
-    // host side (`games`, `enable`) has to go through the service.
-    if external {
-        context.set_doc(Arc::new(snapshot(context.bus)));
-        let doc = context.doc();
-        context.set_game_id(&query_str(context.bus, &doc, "platform.game_id", "SDEZ"));
-    }
-}
-
-/// Reads the file again. Returns the keys that have changed.
-pub fn reload(context: &'static Context, path: &Path) -> BTreeSet<String> {
+/// Reads the settings again while plugins run. False if nothing has changed.
+pub fn reload(context: &Context, path: &Path) -> bool {
     let old = context.doc();
-    let Some(new) = TomlDoc::load_file(path) else {
-        return BTreeSet::new();
+    let Some(new) = load(context.bus, path) else {
+        return false;
     };
-    let keys = old.keys_with_prefix("").into_iter().chain(new.keys_with_prefix(""));
-    let keys: BTreeSet<String> = keys.map(String::from).collect();
-    let changed: BTreeSet<String> = keys.into_iter().filter(|k| old.peek(k) != new.peek(k)).collect();
+    let keys: BTreeSet<&str> =
+        old.keys_with_prefix("").into_iter().chain(new.keys_with_prefix("")).collect();
+    let changed: Vec<&str> = keys.into_iter().filter(|k| old.peek(k) != new.peek(k)).collect();
     for key in changed.iter().filter(|key| !key.starts_with("plugin.")) {
         dprintf!("Config: '{key}' has changed, but that needs a restart of srs\n");
     }
-    if !changed.is_empty() {
+    let any = !changed.is_empty();
+    if any {
         context.set_doc(Arc::new(new));
     }
-    changed
-}
-
-/// Exposes `Service("config")` backed by an already-loaded `TomlDoc`.
-pub fn init_from_doc(
-    host: Host,
-    svc_handle: srs_plugin::ProvideHandle,
-    auto_handle: Option<srs_plugin::ServiceHandle>,
-    doc: Arc<TomlDoc>,
-) -> Result<()> {
-    serve(host, svc_handle, auto_handle, move || doc.clone())
-}
-
-/// `doc` is asked every time, as the file may change.
-fn serve(
-    host: Host,
-    svc_handle: srs_plugin::ProvideHandle,
-    auto_handle: Option<srs_plugin::ServiceHandle>,
-    doc: impl Fn() -> Arc<TomlDoc> + Clone + Send + Sync + 'static,
-) -> Result<()> {
-    let svc = svc_handle.open(&host)?;
-    let names = doc.clone();
-    svc.hook("get")?.attach(move |h| {
-        let Ok(key) = std::str::from_utf8(h.data()) else {
-            return Flow::Continue;
-        };
-        if let Some(val) = doc().get(key) {
-            h.set(&val.encode());
-            return Flow::Stop;
-        }
-        Flow::Continue
-    })?;
-    svc.hook("keys")?.attach(move |h| {
-        let mut list = h.data().to_vec();
-        let prefix = list.split(|b| *b == b'\n').next().unwrap_or_default();
-        let prefix = String::from_utf8_lossy(prefix).into_owned();
-        for key in names().keys_with_prefix(&prefix) {
-            if list.last() != Some(&b'\n') {
-                list.push(b'\n');
-            }
-            list.extend_from_slice(key.as_bytes());
-        }
-        h.set(&list);
-        Flow::Continue
-    })?;
-
-    let default_hook = svc.hook("default")?;
-    let auto = auto_handle.map(|h| h.get(&host)).transpose()?;
-    if let Some(auto_record) =
-        auto.filter(|auto| auto.has("record_default")).and_then(|auto| auto.hook("record_default").ok())
-    {
-        default_hook.attach(move |h| {
-            let _ = auto_record.run(h.data());
-            Flow::Continue
-        })?;
-    }
-    Ok(())
+    any
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::test::TestBus;
+
+    fn setting(key: &str, kind: u8, default: Option<TomlValue>) -> Setting {
+        let doc = String::new();
+        Setting { key: key.into(), doc, kind, default, hidden: false, range: (0, 255) }
+    }
 
     #[test]
-    fn snapshots_include_what_plugins_override_and_add() {
-        let t = TestBus::new("", "[a]\nx = 1\ny = 'keep'\nz = ['p', 'q']");
-        let (_, host) = t.plugin_with("overlay", &[], &["config"]);
-        let config = host.resolve(srs_plugin::ServiceHandle(1)).unwrap();
-        config
-            .on_hook("get", |h| match h.data() {
-                b"a.x" => {
-                    h.set(&ConfigValue::Int(2).encode());
-                    Flow::Stop
-                }
-                b"b.new" => {
-                    h.set(&ConfigValue::Bool(true).encode());
-                    Flow::Stop
-                }
-                _ => Flow::Continue,
-            })
-            .unwrap();
-        config
-            .on_hook("keys", |h| {
-                let list = [h.data(), b"\nb.new"].concat();
-                h.set(&list);
-                Flow::Continue
-            })
-            .unwrap();
+    fn plugins_get_their_own_settings_and_users_hear_about_mistakes() {
+        let settings = [
+            setting("port", abi::VALUE_INT, Some(TomlValue::Int(5))),
+            setting("name", abi::VALUE_STR, Some(TomlValue::Str("x".into()))),
+            setting("keyboard.test", abi::VALUE_STR, None),
+            setting("on", abi::VALUE_BOOL, None),
+        ];
+        let doc = TomlDoc::parse(
+            "[plugin.a]\nenable = true\nprot = 3\nname = 7\non = true\nwhatever = 1\n\
+             [plugin.a.keyboard]\ntest = 'F1'\n[plugin.a.b]\nport = 300\n[plugin.ab]\nport = 1\n\
+             [plugin.group]\nenable = false\n[plugin.gone]\nx = 1\n",
+        );
+        let names = ["a", "a.b", "group.c"].map(String::from).into();
+        let (values, complaints) = resolve("a", &settings, &doc, &names);
+        let show = |values: Values| format!("{values:?}").replace("TomlValue::", "");
+        assert_eq!(
+            show(values),
+            r#"{"keyboard.test": Str("F1"), "name": Str("x"), "on": Bool(true), "port": Int(5)}"#
+        );
+        assert_eq!(
+            complaints,
+            [
+                "'plugin.a.name' should be a text in quotes",
+                "there is no 'plugin.a.prot', did you mean 'port'?",
+                "nothing uses 'plugin.a.whatever'",
+            ]
+        );
+        let (_, complaints) = resolve("a.b", &settings, &doc, &names);
+        assert_eq!(complaints, ["'plugin.a.b.port' should be a number from 0 to 255"]);
+        assert_eq!(strays(&doc, &names), ["nothing uses 'plugin.ab.port'", "nothing uses 'plugin.gone.x'"]);
 
-        let doc = snapshot(t.bus);
-        assert_eq!(doc.unused_keys(), ["a.x", "a.y", "a.z", "b.new"]);
-        assert_eq!(doc.get_int("a.x", 0), 2);
-        assert_eq!(doc.get_str("a.y", ""), "keep");
-        assert_eq!(doc.get_string_list("a.z"), ["p", "q"]);
-        assert!(doc.get_bool("b.new", false));
+        let any = [setting("*", abi::VALUE_ANY, None)];
+        let (values, complaints) = resolve("a", &any, &doc, &names);
+        assert_eq!((values.len(), complaints.len()), (5, 0));
     }
 }

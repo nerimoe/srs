@@ -491,6 +491,15 @@ impl Io4Frame {
     }
 }
 
+crate::service! {
+    /// DNS and the virtual LAN. See docs/plugins.md for what it has, and for the payloads.
+    pub struct Net("net");
+    /// The display that shows texts. See [`VfdState`].
+    pub struct Vfd("vfd");
+    /// The LED boards
+    pub struct Led15070("led15070");
+}
+
 /// VFD display state, as carried by the events of interface `vfd`. Padding is spelled out
 /// because the struct is also sent as bytes.
 #[repr(C)]

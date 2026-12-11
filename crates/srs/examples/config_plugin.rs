@@ -1,50 +1,42 @@
-//! Plugin DLL for the `srs` integration tests: replaces the `config` service with one that reads
-//! `settings.txt`, where each line is a full key and a value.
+//! Plugin DLL for the `srs` integration tests: adds settings from `settings.txt`, where each line is
+//! a full key and a value as in TOML, and follows changes of that file.
 
-use std::collections::BTreeMap;
+use std::time::Duration;
 
-use srs_plugin::{Flow, Registrar, CONFIG_TAG_BOOL, CONFIG_TAG_INT, CONFIG_TAG_STR};
+use srs_plugin::{config, export, Host, Plugin, Result};
 
-srs_plugin::export!(register);
-
-fn encode(value: &str) -> Vec<u8> {
-    match (value.parse::<bool>(), value.parse::<i64>()) {
-        (Ok(b), _) => vec![CONFIG_TAG_BOOL, b as u8],
-        (_, Ok(n)) => [&[CONFIG_TAG_INT][..], &n.to_le_bytes()].concat(),
-        _ => [&[CONFIG_TAG_STR][..], value.as_bytes()].concat(),
+config! {
+    struct Settings {
+        file: String = "settings.txt",
     }
 }
 
-fn register(reg: &mut Registrar) {
-    reg.name("config_plugin");
-    let svc = reg.provides("config");
-    reg.on_init(move |host| {
-        let text = std::fs::read_to_string("settings.txt")?;
-        let settings: BTreeMap<String, Vec<u8>> = text
-            .lines()
-            .filter_map(|line| line.split_once(' '))
-            .map(|(key, value)| (key.to_string(), encode(value)))
-            .collect();
+struct ConfigPlugin;
+export!(ConfigPlugin);
 
-        let svc = svc.open(&host)?;
-        let keys: Vec<String> = settings.keys().cloned().collect();
-        svc.hook("keys")?.attach(move |h| {
-            let mut list = String::from_utf8_lossy(h.data()).into_owned();
-            let prefix = list.lines().next().unwrap_or_default().to_string();
-            for key in keys.iter().filter(|key| key.starts_with(&prefix)) {
-                list += &format!("\n{key}");
-            }
-            h.set(list.as_bytes());
-            Flow::Continue
-        })?;
-        svc.hook("get")?.attach(move |h| {
-            match std::str::from_utf8(h.data()).ok().and_then(|key| settings.get(key)) {
-                Some(value) => {
-                    h.set(value);
-                    Flow::Stop
+impl Plugin for ConfigPlugin {
+    const NAME: &'static str = "config_plugin";
+    const PROVIDES: &'static [&'static str] = &["config_source"];
+    type Config = Settings;
+    type Uses = ();
+
+    fn start(host: &Host, config: Settings, (): ()) -> Result<Self> {
+        let document = host.provide("config_source")?.state("document")?;
+        let read = move || std::fs::read_to_string(&config.file);
+        let to_toml = |text: &str| -> String {
+            let settings = text.lines().filter_map(|line| line.split_once(' '));
+            settings.map(|(key, value)| format!("{key} = {value}\n")).collect()
+        };
+        let mut last = read()?;
+        document.set(to_toml(&last).as_bytes());
+        host.spawn("follow", move |stop| {
+            while stop.sleep(Duration::from_millis(100)) {
+                if let Some(now) = read().ok().filter(|now| *now != last) {
+                    document.set(to_toml(&now).as_bytes());
+                    last = now;
                 }
-                None => Flow::Continue,
             }
-        })
-    });
+        })?;
+        Ok(Self)
+    }
 }

@@ -91,7 +91,7 @@ mod tests {
     fn net_device_decodes_dns_decisions_and_netenv_override() {
         let t = crate::host::test::TestBus::new("", "");
         let (_, host) = t.plugin_with("net", &["net"], &[]);
-        let ch = host.open(srs_plugin::ProvideHandle(1)).unwrap().command_channel("commands").unwrap();
+        let ch = host.provide("net").unwrap().command_channel("commands").unwrap();
         ch.on_command(|cmd| match cmd.opcode {
             OP_DNS_RESOLVE => {
                 match cmd.data {

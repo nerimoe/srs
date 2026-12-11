@@ -1,7 +1,7 @@
 use srs_plugin::builtin::VfdState;
-use srs_plugin::{CommandChannel, Config, Event, Export, Flow, Host, Request, Result, TypedService};
+use srs_plugin::{CommandChannel, Event, Export, Flow, Host, Request, Result};
 
-use super::handle_state;
+use super::{handle_state, wire, Emulator};
 
 const ENC_SHIFT_JIS: u8 = 2;
 const OP_OPEN: u32 = 0x100;
@@ -100,11 +100,29 @@ impl Display {
     }
 }
 
-pub fn init(
+pub struct Vfd;
+
+impl Emulator for Vfd {
+    const NAME: &'static str = "vfd";
+    const PLUGIN: &'static str = "emulate.vfd";
+    const COMMANDS: &'static [(u32, &'static str)] = wire::vfd::COMMANDS;
+    type Config = ();
+    type Raw = wire::vfd::Display;
+
+    fn raw(commands: CommandChannel, _unit: u32) -> wire::vfd::Display {
+        wire::vfd::Display::new(commands)
+    }
+
+    fn init(host: Host, commands: CommandChannel, svc: Export, config: ()) -> Result<()> {
+        init(host, commands, svc, config)
+    }
+}
+
+fn init(
     _host: Host,
     device: CommandChannel,
     iface: Export,
-    _cfg: TypedService<Config>,
+    (): (),
 ) -> Result<()> {
     handle_state(
         device,

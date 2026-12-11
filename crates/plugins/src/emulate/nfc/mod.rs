@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 use srs_plugin::builtin::{
     Card, CardEvent, DetectResult, TransactReq, TransactResp, CARD_TYPE_FELICA, CARD_TYPE_MIFARE,
 };
-use srs_plugin::{CommandChannel, Config, Event, Export, Flow, Hook, Host, Request, Result, State, TypedService};
+use srs_plugin::settings::Section;
+use srs_plugin::{config, CommandChannel, Event, Export, Flow, Hook, Host, Request, Result, State};
 use winhook::iobuf::{failed, ConstIoBuf, IoBuf};
 
-use super::handle_state;
+use super::{handle_state, wire, Emulator};
 use card::{FeliCaCard, MifareCard};
 use card_file::CardFile;
 
@@ -31,7 +32,7 @@ const STATUS_NEW_READER3: u8 = 0x20;
 /// - `0x43`/`0x44`/`0x51`/`0x52`/`0x55`/`0x71` -> `transact.call_provider(active_provider, ...)`
 /// - `0x50`/`0x54` (`SET_KEY_A`/`SET_KEY_B`) -> `transact.run(...)` so all providers can cache keys
 struct NfcShell {
-    gen: i64,
+    gen: u8,
     polling: bool,
     active_provider: Option<u32>,
     last_card: Option<(u32, Card)>,
@@ -373,13 +374,42 @@ impl SoftCardProvider {
     }
 }
 
-pub fn init(
+config! {
+    pub struct Settings {
+        /// Generation of the reader, 1 to 3
+        gen: u8 = 3,
+        mobile_felica: bool = false,
+        /// E-money: 2 or 3 depending on the game (useProxy in env.json)
+        proxy_flag: u8 = 2,
+        authdata_path: String = r"DEVICE\authdata.bin",
+        card_file: Section<card_file::Settings>,
+    }
+}
+
+pub struct NfcReader;
+
+impl Emulator for NfcReader {
+    const NAME: &'static str = "nfc";
+    const PLUGIN: &'static str = "emulate.nfc";
+    const COMMANDS: &'static [(u32, &'static str)] = wire::nfc::COMMANDS;
+    type Config = Settings;
+    type Raw = wire::nfc::Reader;
+
+    fn raw(commands: CommandChannel, _unit: u32) -> wire::nfc::Reader {
+        wire::nfc::Reader::new(commands)
+    }
+
+    fn init(host: Host, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+        init(host, commands, svc, config)
+    }
+}
+
+fn init(
     host: Host,
     device: CommandChannel,
     svc: Export,
-    cfg: TypedService<Config>,
+    config: Settings,
 ) -> Result<()> {
-    let config = cfg.get(&host)?.plugin(host.name());
     let cards = svc.state("card")?;
     let detect = svc.hook("detect")?;
     let emulate = svc.hook("emulate")?;
@@ -387,11 +417,11 @@ pub fn init(
 
     let soft = Arc::new(Mutex::new(SoftCardProvider {
         host,
-        mobile_felica: config.bool("mobile_felica", false),
-        proxy_flag: config.int("proxy_flag", 2) as u8,
-        authdata_path: config.string("authdata_path", r"DEVICE\authdata.bin"),
+        mobile_felica: config.mobile_felica,
+        proxy_flag: config.proxy_flag,
+        authdata_path: config.authdata_path,
         cards,
-        card_file: CardFile::new(host, &config.section("card_file")),
+        card_file: CardFile::new(host, config.card_file.0),
         emulate,
         mifare: MifareCard::default(),
         felica: FeliCaCard::default(),
@@ -425,7 +455,7 @@ pub fn init(
     handle_state(
         device,
         NfcShell {
-            gen: config.int("gen", 3),
+            gen: config.gen,
             polling: false,
             active_provider: None,
             last_card: None,

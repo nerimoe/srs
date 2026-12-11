@@ -15,29 +15,73 @@ mod nusec;
 mod vfd;
 pub mod wire;
 
+use std::marker::PhantomData;
 use std::sync::Mutex;
 
 use srs_plugin::abi::HResult;
+use srs_plugin::plugin::register;
+use srs_plugin::settings::Config;
 use srs_plugin::{
-    CommandChannel, Config, Devices, Export, Flow, Host, RawDevice, Registrar, Request, Result,
-    TypedService,
+    CommandChannel, Devices, Export, Flow, Host, Plugin, RawDevice, Registrar, Request, Result,
 };
 
-type ModuleInit = fn(Host, CommandChannel, Export, TypedService<Config>) -> Result<()>;
+/// A device of the cabinet. Becomes a plugin as [`Emulate`].
+pub trait Emulator: 'static {
+    /// Name of the service, and of the device
+    const NAME: &'static str;
+    /// `emulate.<NAME>`
+    const PLUGIN: &'static str;
+    const COMMANDS: &'static [(u32, &'static str)];
+    /// Whether there may be several, called `<NAME>.0` and so on.
+    const UNITS: bool = false;
+    type Config: Config;
+    type Raw: RawDevice;
 
-#[cfg(test)]
-const MODULES: [(&str, &str, ModuleInit); 7] = [
-    ("hwmon", "hwmon", hwmon::init),
-    ("io4", "io4", io4::init),
-    ("led15070", "led15070", led15070::init),
-    ("net", "net", net::init),
-    ("nfc", "nfc", nfc::init),
-    ("nusec", "nusec", nusec::init),
-    ("vfd", "vfd", vfd::init),
+    /// Translates between what the game reads and writes, and commands.
+    fn raw(commands: CommandChannel, unit: u32) -> Self::Raw;
+
+    /// Handles the commands, and offers the rest of the service.
+    fn init(host: Host, commands: CommandChannel, svc: Export, config: Self::Config) -> Result<()>;
+}
+
+pub struct Emulate<E>(PhantomData<fn() -> E>);
+
+impl<E: Emulator> Plugin for Emulate<E> {
+    const NAME: &'static str = E::PLUGIN;
+    const PROVIDES: &'static [&'static str] = &[E::NAME];
+    type Config = E::Config;
+    type Uses = Devices;
+
+    fn start(host: &Host, config: E::Config, devices: Devices) -> Result<Self> {
+        let svc = host.provide(E::NAME)?;
+        let commands = svc.command_channel("commands")?;
+        commands.set_command_names(E::COMMANDS);
+        E::init(*host, commands, svc, config)?;
+        let names = match E::UNITS {
+            true => (0..8).map(|unit| format!("{}.{unit}", E::NAME)).collect(),
+            false => vec![E::NAME.to_string()],
+        };
+        for (unit, name) in names.iter().enumerate() {
+            if let Ok(device) = devices.get(name) {
+                device.claim(E::raw(commands, unit as u32))?;
+            }
+        }
+        Ok(Self(PhantomData))
+    }
+}
+
+pub const ALL: [fn(&mut Registrar<'_>); 7] = [
+    register::<Emulate<hwmon::Hwmon>>,
+    register::<Emulate<io4::Io4Board>>,
+    register::<Emulate<led15070::Led15070>>,
+    register::<Emulate<net::Net>>,
+    register::<Emulate<nfc::NfcReader>>,
+    register::<Emulate<nusec::Nusec>>,
+    register::<Emulate<vfd::Vfd>>,
 ];
 
 /// Claims a direct IOCTL/Net raw device and forwards `on_ioctl` into a service's `CommandChannel`.
-struct IoctlChannelRaw(CommandChannel);
+pub struct IoctlChannelRaw(CommandChannel);
 
 impl RawDevice for IoctlChannelRaw {
     fn on_write(&self, _data: &[u8]) -> HResult {
@@ -65,69 +109,6 @@ impl RawDevice for IoctlChannelRaw {
     }
 }
 
-fn register_single<R: RawDevice>(
-    reg: &mut Registrar<'_>,
-    dev_name: &'static str,
-    commands: &'static [(u32, &'static str)],
-    make: fn(CommandChannel) -> R,
-    init: ModuleInit,
-) {
-    let plugin_name = format!("emulate.{dev_name}");
-    reg.name(&plugin_name);
-    let prov = reg.provides(dev_name);
-    let cfg = reg.uses_as::<Config>();
-    let devices = reg.uses_as::<Devices>();
-    reg.on_init(move |host| {
-        let export = prov.open(&host)?;
-        let ch = export.command_channel("commands")?;
-        ch.set_command_names(commands);
-        init(host, ch, export, cfg)?;
-        if let Ok(dev) = devices.get(&host)?.get(dev_name) {
-            dev.claim(make(ch))?;
-        }
-        Ok(())
-    });
-}
-
-fn register_multi<R: RawDevice>(
-    reg: &mut Registrar<'_>,
-    kind_name: &'static str,
-    commands: &'static [(u32, &'static str)],
-    make: fn(CommandChannel, u32) -> R,
-    init: ModuleInit,
-) {
-    let plugin_name = format!("emulate.{kind_name}");
-    reg.name(&plugin_name);
-    let prov = reg.provides(kind_name);
-    let cfg = reg.uses_as::<Config>();
-    let devices = reg.uses_as::<Devices>();
-    reg.on_init(move |host| {
-        let export = prov.open(&host)?;
-        let ch = export.command_channel("commands")?;
-        ch.set_command_names(commands);
-        init(host, ch, export, cfg)?;
-        let devices = devices.get(&host)?;
-        for unit in 0..8u32 {
-            if let Ok(dev) = devices.get(&format!("{kind_name}.{unit}")) {
-                dev.claim(make(ch, unit))?;
-            }
-        }
-        Ok(())
-    });
-}
-
-pub fn register_all() -> Vec<Box<dyn FnOnce(&mut Registrar<'_>)>> {
-    vec![
-        Box::new(|r| register_single(r, "hwmon", hwmon::COMMANDS, IoctlChannelRaw, hwmon::init)),
-        Box::new(|r| register_single(r, "io4", wire::io4::COMMANDS, wire::io4::Board::new, io4::init)),
-        Box::new(|r| register_multi(r, "led15070", wire::led15070::COMMANDS, wire::led15070::Board::new, led15070::init)),
-        Box::new(|r| register_single(r, "net", net_wire::COMMANDS, IoctlChannelRaw, net::init)),
-        Box::new(|r| register_single(r, "nfc", wire::nfc::COMMANDS, wire::nfc::Reader::new, nfc::init)),
-        Box::new(|r| register_single(r, "nusec", nusec::COMMANDS, IoctlChannelRaw, nusec::init)),
-        Box::new(|r| register_single(r, "vfd", wire::vfd::COMMANDS, wire::vfd::Display::new, vfd::init)),
-    ]
-}
-
 fn handle_state<S: Send + 'static>(
     channel: CommandChannel,
     state: S,
@@ -142,14 +123,14 @@ pub mod test {
     use std::sync::{Arc, Mutex};
 
     use bus::Plugin;
-    use srs_plugin::{
-        CommandChannel, Config, Host, Import, Interface, ProvideHandle, ServiceHandle,
-    };
+    use srs_plugin::settings::Config;
+    use srs_plugin::{CommandChannel, Host, Import, Interface, Result};
 
+    use super::Emulator;
     use crate::host::test::TestBus;
 
     const ALL_SERVICES: &[&str] = &[
-        "config", "devices", "hwmon", "io4", "led15070", "net", "nfc", "nusec", "vfd",
+        "devices", "hwmon", "io4", "led15070", "net", "nfc", "nusec", "vfd",
     ];
 
     pub struct Rig<D> {
@@ -161,13 +142,17 @@ pub mod test {
 
     pub type Log = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
+    /// Starts a device without a game that has it.
+    fn init<E: Emulator>(t: &TestBus) -> Result<(Arc<Plugin>, CommandChannel)> {
+        let (plugin, host) = t.plugin_with(E::PLUGIN, &[E::NAME], &[]);
+        let svc = host.provide(E::NAME)?;
+        let commands = svc.command_channel("commands")?;
+        E::init(host, commands, svc, E::Config::read(&host.settings()))?;
+        Ok((plugin, commands))
+    }
+
     pub(crate) fn init_io4_for_test(t: &TestBus) -> CommandChannel {
-        let (_, h) = t.plugin_with("emulate.io4", &["io4"], &["config"]);
-        let export = h.open(ProvideHandle(1)).unwrap();
-        let ch = export.command_channel("commands").unwrap();
-        let cfg = unsafe { std::mem::transmute::<u32, srs_plugin::TypedService<Config>>(1) };
-        super::io4::init(h, ch, export, cfg).unwrap();
-        ch
+        init::<super::io4::Io4Board>(t).unwrap().1
     }
 
     impl<D> Rig<D> {
@@ -178,26 +163,23 @@ pub mod test {
             make_device: impl FnOnce(CommandChannel) -> D,
         ) -> Self {
             let t = TestBus::new(game_id, config);
-            let (_, svc_name, init) = super::MODULES
-                .iter()
-                .copied()
-                .find(|(name, _, _)| *name == dev_name)
-                .expect("unknown test module");
-            let plugin_name = format!("emulate.{dev_name}");
-            let (builtin, h) = t.plugin_with(&plugin_name, &[svc_name], &["config"]);
-            let export = h.open(ProvideHandle(1)).unwrap();
-            let ch = export.command_channel("commands").unwrap();
-            let device = make_device(ch);
-            let cfg = unsafe { std::mem::transmute::<u32, srs_plugin::TypedService<Config>>(1) };
-            init(h, ch, export, cfg).unwrap();
+            let init = match dev_name {
+                "io4" => init::<super::io4::Io4Board>,
+                "led15070" => init::<super::led15070::Led15070>,
+                "net" => init::<super::net::Net>,
+                "nfc" => init::<super::nfc::NfcReader>,
+                "vfd" => init::<super::vfd::Vfd>,
+                other => panic!("unknown test module {other}"),
+            };
+            let (builtin, commands) = init(&t).unwrap();
+            let device = make_device(commands);
 
             let (plugin, host) = t.plugin_with("test", &[], ALL_SERVICES);
             Self { device, plugin, host, builtin }
         }
 
         pub fn service(&self, name: &str) -> Interface {
-            let idx = ALL_SERVICES.iter().position(|&s| s == name).expect("unknown test service");
-            self.host.resolve(ServiceHandle((idx + 1) as u32)).unwrap()
+            self.host.service(name).unwrap()
         }
 
         pub fn service_as<T: Import>(&self) -> T {

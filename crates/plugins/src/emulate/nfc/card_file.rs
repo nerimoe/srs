@@ -4,50 +4,51 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use srs_plugin::builtin::Card;
-use srs_plugin::{Config, Host};
+use srs_plugin::{config, Host};
 
 use crate::emulate::keys::Key;
 
+config! {
+    pub struct Settings {
+        enable: bool = true,
+        /// The card is on the reader while this key is held.
+        scan_key: Key = "Enter",
+        aime_path: String = r"DEVICE\aime.txt",
+        /// Create aime_path with a random ID if neither file exists
+        aime_gen: bool = true,
+        felica_path: String = r"DEVICE\felica.txt",
+    }
+}
+
 pub struct CardFile {
     host: Host,
-    scan_key: Key,
-    aime_path: String,
-    aime_gen: bool,
-    felica_path: String,
+    config: Settings,
 }
 
 impl CardFile {
-    pub fn new(host: Host, config: &Config) -> Self {
-        let enable = config.bool("enable", true);
-        let scan_key = Key::load(host, config, "scan_key", "Enter");
-        Self {
-            host,
-            scan_key: if enable { scan_key } else { Key(0) },
-            aime_path: config.string("aime_path", r"DEVICE\aime.txt"),
-            aime_gen: config.bool("aime_gen", true),
-            felica_path: config.string("felica_path", r"DEVICE\felica.txt"),
-        }
+    pub fn new(host: Host, config: Settings) -> Self {
+        Self { host, config }
     }
 
     pub fn read(&self) -> Option<Card> {
-        if !self.scan_key.down() {
+        if !self.config.enable || !self.config.scan_key.down() {
             return None;
         }
-        if let Some(luid) = read_id(&self.aime_path) {
+        if let Some(luid) = read_id(&self.config.aime_path) {
             return Some(Card::aime(luid));
         }
-        if let Some(idm) = read_id(&self.felica_path) {
+        if let Some(idm) = read_id(&self.config.felica_path) {
             return Some(Card::Felica { idm, pmm: None });
         }
         // Only create a file that is missing; never overwrite one the user got wrong.
-        if self.aime_gen && !Path::new(&self.aime_path).exists() {
+        if self.config.aime_gen && !Path::new(&self.config.aime_path).exists() {
             return self.generate_aime().map(Card::aime);
         }
         None
     }
 
     fn generate_aime(&self) -> Option<[u8; 10]> {
-        let path = &self.aime_path;
+        let path = &self.config.aime_path;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
         let id = random_aime_id(now.as_nanos() as u64);
         if let Some(dir) = Path::new(path).parent() {

@@ -27,9 +27,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
 };
 
-use srs_plugin::{CommandChannel, Config, Event, Export, Flow, Host, Request, Result, TypedService};
+use srs_plugin::{config, CommandChannel, Event, Export, Flow, Host, Request, Result};
 
-use super::handle_state;
+use super::{handle_state, Emulator, IoctlChannelRaw};
 
 const LOG_CAP: usize = 7154;
 const LOG_RECORD_SIZE: usize = 60;
@@ -171,22 +171,47 @@ impl Keychip {
     }
 }
 
-pub fn init(
+config! {
+    pub struct Settings {
+        billing_ca: String = r"DEVICE\ca.crt",
+        billing_pub: String = r"DEVICE\billing.pub",
+        billing_type: u16 = 1,
+    }
+}
+
+pub struct Nusec;
+
+impl Emulator for Nusec {
+    const NAME: &'static str = "nusec";
+    const PLUGIN: &'static str = "emulate.nusec";
+    const COMMANDS: &'static [(u32, &'static str)] = COMMANDS;
+    type Config = Settings;
+    type Raw = IoctlChannelRaw;
+
+    fn raw(commands: CommandChannel, _unit: u32) -> IoctlChannelRaw {
+        IoctlChannelRaw(commands)
+    }
+
+    fn init(host: Host, commands: CommandChannel, svc: Export, config: Settings) -> Result<()> {
+        init(host, commands, svc, config)
+    }
+}
+
+fn init(
     host: Host,
     device: CommandChannel,
     iface: Export,
-    cfg: TypedService<Config>,
+    config: Settings,
 ) -> Result<()> {
-    let config = cfg.get(&host)?.plugin(host.name());
     handle_state(
         device,
         Keychip {
             host,
-            billing_ca: config.string("billing_ca", r"DEVICE\ca.crt"),
-            billing_pub: config.string("billing_pub", r"DEVICE\billing.pub"),
+            billing_ca: config.billing_ca,
+            billing_pub: config.billing_pub,
             play_count: 0,
             play_limit: 1024,
-            nearfull: ((config.int("billing_type", 1) as u32) << 16) + 512,
+            nearfull: (u32::from(config.billing_type) << 16) + 512,
             log: vec![[0; LOG_RECORD_SIZE]; LOG_CAP],
             log_head: 0,
             log_tail: 0,

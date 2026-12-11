@@ -1,5 +1,8 @@
 //! Decides which plugins run, and starts and stops them.
 //!
+//! Each section `[plugin.<name>]` stands for one instance of a plugin, usually of the plugin with that
+//! name, or else of the one that `use` says.
+//!
 //! A plugin runs while all services it uses are there. Of several plugins that provide the same
 //! service, the one with the highest [`PluginOrder`] runs; the others stand by. Whenever something
 //! changes, [`Instances::settle`] takes one step after the other until that is the case again.
@@ -7,15 +10,16 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use bus::{Plugin, PluginOrder};
 use srs_plugin::abi::InitFn;
 use windows_sys::Win32::Foundation::S_FALSE;
 use winhook::dprintf;
+use winhook::toml::TomlValue;
 
-use crate::config;
-use crate::host::{make_host, Context, Ctx};
+use crate::config::{self, Setting};
+use crate::host::{make_host, Context, Ctx, Live};
 use crate::loader::{self, Unknown};
 
 /// What a plugin has said about itself, and how to start it, as often as needed.
@@ -23,12 +27,15 @@ use crate::loader::{self, Unknown};
 pub struct Spec {
     pub order: PluginOrder,
     pub file: String,
+    /// Name of the instance. Others know it by that.
     pub name: String,
+    /// The plugin it is another instance of, as `use` says.
+    pub copy_of: Option<String>,
+    pub settings: Arc<[Setting]>,
     pub version: String,
     pub games: Vec<String>,
     pub min_srs: String,
     pub provides: Vec<String>,
-    /// Services it uses, by token.
     pub uses: Vec<String>,
     /// Cannot be stopped before srs ends.
     pub resident: bool,
@@ -55,6 +62,7 @@ struct Unit {
     parent: Option<Parent>,
     state: State,
     run: Option<Arc<Plugin>>,
+    live: Option<Arc<Live>>,
     /// Last reported reason for not running.
     told: Option<String>,
 }
@@ -207,6 +215,8 @@ pub struct Instances {
     next_id: Mutex<usize>,
     /// What running plugins want to run later, see `when`. Taken in by `settle`.
     scopes: Mutex<Vec<(Arc<Plugin>, Spec)>>,
+    /// Mistakes in the config that the user knows about.
+    told: Mutex<BTreeSet<String>>,
     /// Files that no loader knew so far.
     unknown: Mutex<Vec<Unknown>>,
     /// Held while something starts or stops, as that happens one at a time.
@@ -265,7 +275,7 @@ impl Instances {
         } else {
             State::Waiting
         };
-        units.push(Unit { id: *next_id, spec: Arc::new(spec), parent, state, run: None, told: None });
+        units.push(Unit { id: *next_id, spec: Arc::new(spec), parent, state, run: None, live: None, told: None });
         true
     }
 
@@ -313,6 +323,10 @@ impl Instances {
     fn start(&self, context: &'static Context, id: usize) {
         let (spec, parent) = self.with(id, |u| (u.spec.clone(), u.parent));
         let scope = matches!(parent, Some(Parent::Scope(_)));
+        let live = match parent {
+            Some(Parent::Scope(parent)) => self.with(parent, |u| u.live.clone()).expect("the parent runs"),
+            _ => Arc::new(Live::new(self.values(context, &spec))),
+        };
         if !scope {
             if let Some(why) = loader::objection(context, &spec) {
                 return self.with(id, |u| u.state = State::Off(why));
@@ -329,7 +343,7 @@ impl Instances {
                 None => return self.with(id, |u| u.state = State::Failed),
             },
         };
-        let host = make_host(&plugin, context, spec.provides.clone(), spec.uses.clone());
+        let host = make_host(&plugin, context, live.clone(), &spec);
         let hr = unsafe { (spec.init)(spec.init_ctx.get(), host) };
         let ok = if hr < 0 || hr == S_FALSE {
             match scope {
@@ -364,6 +378,7 @@ impl Instances {
         self.with(id, |u| {
             u.state = State::Running;
             u.run = Some(plugin);
+            u.live = Some(live);
             u.told = None;
         });
         // Something that failed may have done so because of what was there before.
@@ -373,9 +388,6 @@ impl Instances {
             {
                 unit.state = State::Waiting;
             }
-        }
-        if spec.provides.iter().any(|s| s == "config") {
-            config::started(context, spec.order.external);
         }
         self.ask_loaders(context);
     }
@@ -402,6 +414,7 @@ impl Instances {
     fn stop_tree(&self, context: &'static Context, id: usize) {
         let plugin = self.with(id, |u| {
             u.state = State::Waiting;
+            u.live = None;
             u.run.take()
         });
         let Some(plugin) = plugin else { return };
@@ -455,43 +468,170 @@ impl Instances {
         }
     }
 
-    /// Looks again at which plugins the user wants, and starts those again whose settings are among
-    /// the `changed` keys.
-    pub fn reconsider(&self, context: &'static Context, changed: &BTreeSet<String>) {
+    fn names(&self) -> BTreeSet<String> {
+        let units = self.units.lock().unwrap();
+        let top = units.iter().filter(|u| !matches!(u.parent, Some(Parent::Scope(_))));
+        top.map(|u| u.spec.name.clone()).collect()
+    }
+
+    fn values(&self, context: &Context, spec: &Spec) -> config::Values {
+        config::resolve(&spec.name, &spec.settings, &context.doc(), &self.names()).0
+    }
+
+    /// Follows the config: which plugins the user wants, how often, and with which settings.
+    pub fn configure(&self, context: &'static Context) {
         let _busy = self.busy.lock().unwrap();
+        self.configure_copies(context);
         let ids: Vec<usize> = {
             let units = self.units.lock().unwrap();
             let top = units.iter().filter(|u| !matches!(u.parent, Some(Parent::Scope(_))));
             top.map(|u| u.id).collect()
         };
         for id in ids {
-            let (spec, state) = self.with(id, |u| (u.spec.clone(), u.state.clone()));
-            let prefix = format!("plugin.{}.", spec.name);
-            let affected = changed.iter().any(|key| key.starts_with(&prefix));
-            match (loader::objection(context, &spec), state) {
-                (Some(why), State::Running) if spec.resident => {
-                    dprintf!("Plugins: {}: {why}, but that needs a restart of srs\n", spec.file);
+            let (spec, state, live) = self.with(id, |u| (u.spec.clone(), u.state.clone(), u.live.clone()));
+            match (loader::objection(context, &spec), state, live) {
+                (Some(why), State::Running, _) if spec.resident => {
+                    dprintf!("Plugins: {}: {why}, but that needs a restart of srs\n", spec.name);
                 }
-                (Some(why), state) => {
+                (Some(why), state, _) => {
                     if state == State::Running {
                         self.stop_tree(context, id);
-                        dprintf!("Plugins: {} has stopped\n", spec.file);
+                        dprintf!("Plugins: {} has stopped\n", spec.name);
                     }
                     self.with(id, |u| u.state = State::Off(why));
                 }
-                (None, State::Off(_)) => self.with(id, |u| u.state = State::Waiting),
-                (None, State::Failed) if affected => self.with(id, |u| u.state = State::Waiting),
-                (None, State::Running) if affected && spec.resident => {
-                    dprintf!("Plugins: {}: new settings need a restart of srs\n", spec.file);
+                (None, State::Off(_) | State::Failed, _) => {
+                    self.with(id, |u| u.state = State::Waiting);
                 }
-                (None, State::Running) if affected => {
-                    dprintf!("Plugins: {} starts again with new settings\n", spec.file);
+                (None, State::Running, Some(live)) => {
+                    let values = self.values(context, &spec);
+                    if live.values() == values || self.update(id, &live, values) {
+                        continue;
+                    }
+                    if spec.resident {
+                        dprintf!("Plugins: {}: new settings need a restart of srs\n", spec.name);
+                        continue;
+                    }
+                    dprintf!("Plugins: {} starts again with new settings\n", spec.name);
                     self.stop_tree(context, id);
                 }
-                (None, _) => {}
+                _ => {}
             }
         }
         self.settle_locked(context);
+        self.complain(context);
+    }
+
+    /// Offers new settings to a running plugin. False if it does not take them.
+    fn update(&self, id: usize, live: &Live, values: config::Values) -> bool {
+        live.set_values(values);
+        let Some(plugin) = self.with(id, |u| u.run.clone()) else { return false };
+        let applied = plugin.enter().is_some_and(|_entered| live.update());
+        if applied {
+            dprintf!("Plugins: {} has new settings\n", plugin.name);
+        }
+        applied
+    }
+
+    /// Adds and removes instances as `use` says.
+    fn configure_copies(&self, context: &'static Context) {
+        let doc = context.doc();
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        for key in doc.keys_with_prefix("plugin.") {
+            let Some(name) = key.strip_prefix("plugin.").and_then(|k| k.strip_suffix(".use")) else {
+                continue;
+            };
+            let plugin = doc.peek(key).and_then(|v| v.as_str()).unwrap_or_default();
+            if plugin != name {
+                wanted.push((name.to_string(), plugin.to_string()));
+            }
+        }
+        let copies: Vec<(usize, String, String)> = {
+            let units = self.units.lock().unwrap();
+            let copies = units.iter().filter_map(|u| Some((u.id, u.spec.name.clone(), u.spec.copy_of.clone()?)));
+            copies.collect()
+        };
+        for (id, name, plugin) in copies {
+            let pair = (name, plugin);
+            match wanted.iter().position(|w| *w == pair) {
+                Some(known) => _ = wanted.remove(known),
+                None => {
+                    self.stop_tree(context, id);
+                    self.units.lock().unwrap().retain(|u| u.id != id);
+                }
+            }
+        }
+        for (name, plugin) in wanted {
+            let original = {
+                let units = self.units.lock().unwrap();
+                let original = units.iter().find(|u| {
+                    u.spec.name == plugin
+                        && u.spec.copy_of.is_none()
+                        && !matches!(u.parent, Some(Parent::Scope(_)))
+                });
+                original.map(|u| (u.spec.clone(), u.parent))
+            };
+            let why = match original {
+                None => format!("there is no plugin called '{plugin}'"),
+                Some((spec, _)) if spec.resident => format!("there can only be one '{plugin}'"),
+                Some((spec, parent)) => {
+                    // A service named after the plugin is its own rather than a role it plays, so each
+                    // instance has one.
+                    let provides = spec.provides.iter();
+                    let provides = provides.map(|s| if *s == plugin { name.clone() } else { s.clone() });
+                    let copy = Spec {
+                        name: name.clone(),
+                        file: format!("{} ({name})", spec.file),
+                        provides: provides.collect(),
+                        copy_of: Some(plugin.clone()),
+                        ..(*spec).clone()
+                    };
+                    self.add_unit(copy, parent);
+                    continue;
+                }
+            };
+            self.tell(format!("'plugin.{name}.use': {why}"));
+        }
+    }
+
+    /// Reports mistakes in the config, each one once.
+    fn complain(&self, context: &'static Context) {
+        let (doc, names) = (context.doc(), self.names());
+        let specs: Vec<Arc<Spec>> = {
+            let units = self.units.lock().unwrap();
+            let top = units.iter().filter(|u| !matches!(u.parent, Some(Parent::Scope(_))));
+            top.map(|u| u.spec.clone()).collect()
+        };
+        for spec in specs {
+            for mistake in config::resolve(&spec.name, &spec.settings, &doc, &names).1 {
+                self.tell(mistake);
+            }
+        }
+        for mistake in config::strays(&doc, &names) {
+            self.tell(mistake);
+        }
+    }
+
+    fn tell(&self, mistake: String) {
+        if self.told.lock().unwrap().insert(mistake.clone()) {
+            dprintf!("Config: WARNING: {mistake}\n");
+        }
+    }
+
+    /// Defaults that running plugins use and that are not in the config, along with what they mean.
+    pub fn missing_defaults(&self, context: &Context) -> Vec<(String, TomlValue, String)> {
+        let doc = context.doc();
+        let units = self.units.lock().unwrap();
+        let mut missing = Vec::new();
+        for unit in units.iter().filter(|u| u.state == State::Running) {
+            for setting in unit.spec.settings.iter().filter(|s| !s.hidden) {
+                let key = format!("plugin.{}.{}", unit.spec.name, setting.key);
+                if let Some(default) = setting.default.as_ref().filter(|_| doc.peek(&key).is_none()) {
+                    missing.push((key, default.clone(), setting.doc.clone()));
+                }
+            }
+        }
+        missing
     }
 
     /// Lets everything clean up before srs ends.
@@ -520,37 +660,27 @@ impl Instances {
 /// How often to look whether the config file has changed.
 const WATCH_INTERVAL: Duration = Duration::from_millis(300);
 
-/// Follows changes of the config file, on a thread of its own, as long as srs runs.
+/// Follows changes of the config, on a thread of its own, as long as srs runs.
 pub fn watch(context: &'static Context, path: PathBuf) {
-    let file = path.clone();
-    let stamp = move || -> Option<(SystemTime, u64)> {
-        let meta = std::fs::metadata(&file).ok()?;
-        Some((meta.modified().ok()?, meta.len()))
-    };
-    let mut last = stamp();
+    let mut last = config::stamp(context.bus, &path);
     std::thread::spawn(move || loop {
         std::thread::sleep(WATCH_INTERVAL);
         // Plugins may call `when` at any time.
         if context.instances.has_new_scopes() {
             context.instances.settle(context);
         }
-        // With any other provider there is no file to look at.
-        if context.bus.service_provider("config").as_deref() != Some("config") {
-            continue;
-        }
-        let now = stamp();
-        if now == last || now.is_none() {
+        let now = config::stamp(context.bus, &path);
+        if now == last {
             continue;
         }
         // Editors may write in several steps.
         std::thread::sleep(Duration::from_millis(100));
-        if stamp() != now {
+        if config::stamp(context.bus, &path) != now {
             continue;
         }
         last = now;
-        let changed = config::reload(context, &path);
-        if !changed.is_empty() {
-            context.instances.reconsider(context, &changed);
+        if config::reload(context, &path) {
+            context.instances.configure(context);
         }
     });
 }
@@ -560,7 +690,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use srs_plugin::{Flow, Host, Interface, Registrar, Result, ServiceHandle, Transport};
+    use srs_plugin::{config, Flow, Host, Interface, Registrar, Result, Transport, Update};
 
     use super::*;
     use crate::host::test::TestBus;
@@ -618,14 +748,18 @@ mod tests {
     ) {
         add(context, external, |reg| {
             reg.name(name);
-            let provides: Vec<_> = provides.split_whitespace().map(|s| reg.provides(s)).collect();
-            let uses: Vec<_> = uses.split_whitespace().map(|s| reg.uses(s)).collect();
+            let list = |services: &str| -> Vec<String> {
+                services.split_whitespace().map(String::from).collect()
+            };
+            let (provides, uses) = (list(provides), list(uses));
+            provides.iter().for_each(|s| _ = reg.provides(s));
+            uses.iter().for_each(|s| _ = reg.uses(s));
             reg.on_init(move |host| {
                 for svc in &provides {
-                    svc.open(&host)?;
+                    host.provide(svc)?;
                 }
                 for svc in &uses {
-                    svc.get(&host)?;
+                    host.service(svc)?;
                 }
                 Ok(())
             });
@@ -676,11 +810,10 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let seen = log.clone();
         add(c, None, |reg| {
-            reg.name("base");
-            let svc = reg.provides("svc");
+            reg.name("base").provides("svc");
             reg.on_init(move |host| {
                 let seen = seen.clone();
-                svc.open(&host)?.hook("bye")?.attach(move |h| {
+                host.provide("svc")?.hook("bye")?.attach(move |h| {
                     seen.lock().unwrap().push(String::from_utf8_lossy(h.data()).into_owned());
                     Flow::Stop
                 })
@@ -688,12 +821,10 @@ mod tests {
         });
         for (name, uses) in [("middle", "svc"), ("top", "middle"), ("other", "svc")] {
             add(c, None, |reg| {
-                reg.name(name);
-                let (own, base) = (reg.provides(name), reg.uses("svc"));
-                reg.uses(uses);
+                reg.name(name).provides(name).uses("svc").uses(uses);
                 reg.on_init(move |host| {
-                    own.open(&host)?;
-                    let bye = base.get(&host)?.hook("bye")?;
+                    host.provide(name)?;
+                    let bye = host.service("svc")?.hook("bye")?;
                     host.on_stop(move || _ = bye.run(name.as_bytes()));
                     Ok(())
                 });
@@ -724,11 +855,10 @@ mod tests {
         add_simple(c, "high", Some(1), "nfc", "base");
         add_simple(c, "late", Some(2), "late", "");
         add(c, None, |reg| {
-            reg.name("user");
-            let nfc = reg.uses("nfc");
+            reg.name("user").uses("nfc");
             reg.on_init(move |host| {
                 count.fetch_add(1, Ordering::Relaxed);
-                nfc.get(&host).map(|_| ())
+                host.service("nfc").map(|_| ())
             });
         });
         let provider = || c.bus.service_provider("nfc").unwrap();
@@ -771,11 +901,10 @@ mod tests {
         });
         let count = tries.clone();
         add(c, Some(2), |reg| {
-            reg.name("broken");
-            let (vfd, reader) = (reg.provides("vfd"), reg.uses("reader"));
+            reg.name("broken").provides("vfd").uses("reader");
             reg.on_init(move |host| {
-                vfd.open(&host)?;
-                reader.get(&host)?;
+                host.provide("vfd")?;
+                host.service("reader")?;
                 count.fetch_add(1, Ordering::Relaxed);
                 Err(srs_plugin::Error("no".into()))
             });
@@ -807,9 +936,8 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         for name in ["one", "two"] {
             add(c, None, |reg| {
-                reg.name(name);
-                let svc = reg.provides(name);
-                reg.on_init(move |host| svc.open(&host)?.event("event").map(|_| ()));
+                reg.name(name).provides(name);
+                reg.on_init(move |host| host.provide(name)?.event("event").map(|_| ()));
             });
         }
         let events = log.clone();
@@ -866,9 +994,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = Mutex::new(tx);
         add(c, None, |reg| {
-            reg.name("base");
-            let svc = reg.provides("svc");
-            reg.on_init(move |host| Ok(tx.lock().unwrap().send(svc.open(&host)?)?));
+            reg.name("base").provides("svc");
+            reg.on_init(move |host| Ok(tx.lock().unwrap().send(host.provide("svc")?)?));
         });
         c.instances.settle(c);
         let svc = rx.recv().unwrap();
@@ -890,8 +1017,7 @@ mod tests {
         let sentinel = Arc::new(());
         let calls = Arc::new([const { AtomicUsize::new(0) }; 5]);
         add(c, None, |reg| {
-            reg.name("restless");
-            let svc = reg.uses("svc");
+            reg.name("restless").uses("svc");
             let (sentinel, calls) = (sentinel.clone(), calls.clone());
             reg.on_init(move |host| {
                 let count = |i: usize| {
@@ -901,7 +1027,7 @@ mod tests {
                         calls[i].fetch_add(1, Ordering::Relaxed);
                     }
                 };
-                let svc = svc.get(&host)?;
+                let svc = host.service("svc")?;
                 let (called, seen, answered, ran) = (count(0), count(1), count(2), count(3));
                 let state = svc.state("state")?;
                 svc.on_hook("hook", move |h| {
@@ -987,10 +1113,10 @@ mod tests {
     fn handles_are_harmless_after_the_end() {
         let t = TestBus::new("", "a = 1");
         let (_, base) = t.plugin_with("base", &["svc"], &[]);
-        let svc = base.open(srs_plugin::ProvideHandle(1)).unwrap();
+        let svc = base.provide("svc").unwrap();
         let own = (svc.state("state").unwrap(), svc.hook("hook").unwrap());
         let (plugin, host) = t.plugin_with("gone", &["own"], &["svc"]);
-        let svc = host.resolve(ServiceHandle(1)).unwrap();
+        let svc = host.service("svc").unwrap();
         let (state, hook) = (svc.state("state").unwrap(), svc.hook("hook").unwrap());
         assert!(state.set(&[1]) > 0);
         assert!(t.bus.remove_plugin(&plugin));
@@ -1002,12 +1128,120 @@ mod tests {
         assert!(hook.attach(|_| Flow::Stop).is_err() && own.1.is_empty());
         assert_eq!(hook.run(&[1]).0.stopped_by, None);
         assert!(svc.state("state").is_err() && svc.send("x", &[]).is_err() && !svc.has("state"));
-        assert!(host.resolve(ServiceHandle(1)).is_err());
-        assert!(host.open(srs_plugin::ProvideHandle(1)).is_err());
+        assert!(host.service("svc").is_err());
+        assert!(host.provide("own").is_err());
         assert_eq!((host.name(), host.game_id()), ("gone", ""));
         let (tx, rx) = std::sync::mpsc::channel();
         host.on_stop(move || tx.send(()).unwrap());
         assert!(rx.try_recv().is_ok(), "there is nothing to wait for any more");
         host.spawn("late", |stop| while stop.sleep(Duration::from_secs(1)) {}).unwrap();
+    }
+
+    config! {
+        struct Settings {
+            /// Can change
+            level: u8 = 1,
+            /// Cannot
+            port: String = "COM5",
+            tags: Vec<String> = ["a", "b"],
+            #[hidden]
+            secret: bool = false,
+            note: Option<String>,
+        }
+    }
+
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    struct Tunable {
+        name: &'static str,
+        port: String,
+    }
+
+    impl Drop for Tunable {
+        fn drop(&mut self) {
+            LOG.lock().unwrap().push(format!("{} gone", self.name));
+        }
+    }
+
+    impl srs_plugin::Plugin for Tunable {
+        const NAME: &'static str = "tunable";
+        const PROVIDES: &'static [&'static str] = &["tunable"];
+        type Config = Settings;
+        type Uses = ();
+
+        fn start(host: &Host, c: Settings, (): ()) -> Result<Self> {
+            host.provide("tunable")?;
+            let line = format!(
+                "{} {} {} {} {} {:?}",
+                host.name(), c.level, c.port, c.tags.join("+"), c.secret, c.note
+            );
+            LOG.lock().unwrap().push(line);
+            Ok(Self { name: host.name(), port: c.port })
+        }
+
+        fn update(&mut self, _: &Host, c: Settings) -> Result<Update> {
+            if c.port != self.port {
+                return Ok(Update::Restart);
+            }
+            LOG.lock().unwrap().push(format!("{} now {}", self.name, c.level));
+            Ok(Update::Applied)
+        }
+    }
+
+    #[test]
+    fn settings_are_checked_and_handed_over_to_any_number_of_instances() {
+        let c = context();
+        add(c, Some(0), srs_plugin::plugin::register::<Tunable>);
+        let configure = |text: &str| {
+            c.set_doc(Arc::new(winhook::toml::TomlDoc::parse(text)));
+            c.instances.configure(c);
+            let mut log = std::mem::take(&mut *LOG.lock().unwrap());
+            log.sort();
+            log
+        };
+        let told = || c.instances.told.lock().unwrap().iter().cloned().collect::<Vec<_>>();
+
+        assert_eq!(configure(""), ["tunable 1 COM5 a+b false None"]);
+        let keys: Vec<_> = c.instances.missing_defaults(c);
+        let show = |(key, value, doc): &(String, TomlValue, String)| format!("{key} {value:?} {doc}");
+        assert_eq!(
+            keys.iter().map(show).collect::<Vec<_>>(),
+            [
+                "plugin.tunable.level Int(1) Can change",
+                "plugin.tunable.port Str(\"COM5\") Cannot",
+                "plugin.tunable.tags Array([Str(\"a\"), Str(\"b\")]) ",
+            ]
+        );
+        // Writing down the defaults changes nothing.
+        assert_eq!(configure("[plugin.tunable]\nlevel = 1\nport = 'COM5'"), [] as [&str; 0]);
+        assert_eq!(configure("[plugin.tunable]\nlevel = 2"), ["tunable now 2"]);
+        assert_eq!(
+            configure("[plugin.tunable]\nlevel = 2\nport = 'COM6'\nnote = 'x'"),
+            ["tunable 2 COM6 a+b false Some(\"x\")", "tunable gone"]
+        );
+        assert_eq!(told(), [] as [&str; 0]);
+
+        let second = "[plugin.second]\nuse = 'tunable'\nlevel = 300\ntags = []\nprot = 1\n";
+        assert_eq!(
+            configure(&format!("{second}[plugin.tunable]\nport = 'COM6'\nnote = 'x'\nlevel = 2\n")),
+            ["second 1 COM5  false None"]
+        );
+        assert_eq!(c.instances.running(), ["second", "tunable"]);
+        assert_eq!(c.bus.service_provider("second").as_deref(), Some("second"));
+        assert_eq!(c.bus.service_provider("tunable").as_deref(), Some("tunable"));
+        assert_eq!(
+            told(),
+            [
+                "'plugin.second.level' should be a number from 0 to 255",
+                "there is no 'plugin.second.prot', did you mean 'port'?",
+            ]
+        );
+        assert_eq!(
+            configure(&format!("{second}[plugin.tunable]\nenable = false\n")),
+            ["tunable gone"]
+        );
+        assert_eq!(configure("[plugin.third]\nuse = 'nobody'\n[plugin.tunable]\nenable = false\n"), ["second gone"]);
+        assert!(told().contains(&"'plugin.third.use': there is no plugin called 'nobody'".into()));
+        assert_eq!(c.instances.running(), [] as [&str; 0]);
     }
 }

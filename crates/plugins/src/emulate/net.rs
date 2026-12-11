@@ -1,7 +1,9 @@
 //! Built-in `net` service: lets plugins inject/override DNS rules, hook dynamic DNS resolution,
 //! customize virtual LAN parameters, or replace the entire `net` service via `provides: ["net"]`.
 
-use srs_plugin::{CommandChannel, Config, Event, Export, Flow, Hook, Host, Result, State, TypedService};
+use srs_plugin::{CommandChannel, Event, Export, Flow, Hook, Host, Result, State};
+
+use super::{net_wire, Emulator, IoctlChannelRaw};
 
 const OP_DNS_RESOLVE: u32 = 0x01;
 const OP_GET_NETENV: u32 = 0x02;
@@ -54,11 +56,29 @@ fn emit_dns_event(ev: &Event, status: u8, host: &[u8], target: &[u8]) {
     ev.publish(&payload);
 }
 
-pub fn init(
+pub struct Net;
+
+impl Emulator for Net {
+    const NAME: &'static str = "net";
+    const PLUGIN: &'static str = "emulate.net";
+    const COMMANDS: &'static [(u32, &'static str)] = net_wire::COMMANDS;
+    type Config = ();
+    type Raw = IoctlChannelRaw;
+
+    fn raw(commands: CommandChannel, _unit: u32) -> IoctlChannelRaw {
+        IoctlChannelRaw(commands)
+    }
+
+    fn init(host: Host, commands: CommandChannel, svc: Export, config: ()) -> Result<()> {
+        init(host, commands, svc, config)
+    }
+}
+
+fn init(
     _host: Host,
     device: CommandChannel,
     svc: Export,
-    _cfg: TypedService<Config>,
+    (): (),
 ) -> Result<()> {
     let dns_rules: State = svc.state("dns_rules")?;
     let netenv_state: State = svc.state("netenv")?;

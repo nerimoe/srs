@@ -24,7 +24,14 @@ const TAG_STR: u8 = 3;
 const TAG_LIST: u8 = 4;
 
 impl TomlValue {
-    /// Tagged bytes, as `Service("config")` hands values to plugins:
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Tagged bytes, as plugins get their settings:
     /// - `0x01` + 1 byte (`0`/`1`): boolean
     /// - `0x02` + 8 bytes LE: `i64`
     /// - `0x03` + UTF-8 bytes: string

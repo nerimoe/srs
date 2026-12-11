@@ -4,23 +4,25 @@
 //! ```text
 //! curl -d 01234567890123456789 http://127.0.0.1:8765/card
 //! ```
-//!
-//! ```toml
-//! [plugin.network_card]
-//! # 0.0.0.0:8765 lets others on your network scan cards, too. There is no password.
-//! listen = "127.0.0.1:8765"
-//! # How long the card stays on the reader
-//! hold_ms = 1000
-//! ```
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{Config, Event, Registrar, Stop};
+use srs_plugin::{config, export, Event, Host, Plugin, Result, Stop};
 
-srs_plugin::export!(register);
+config! {
+    struct Settings {
+        /// 0.0.0.0:8765 lets others on your network scan cards, too. There is no password.
+        listen: String = "127.0.0.1:8765",
+        /// How long the card stays on the reader
+        hold_ms: u64 = 1000,
+    }
+}
+
+struct NetworkCard;
+export!(NetworkCard);
 
 /// Reads a 20-digit access code.
 fn parse_card(text: &str) -> Option<Card> {
@@ -86,23 +88,20 @@ impl Server {
     }
 }
 
-fn register(reg: &mut Registrar) {
-    reg.name("network_card");
-    let cfg = reg.uses_as::<Config>();
-    let nfc = reg.uses_as::<Nfc>();
-    let cards = reg.provides("network_card");
+impl Plugin for NetworkCard {
+    const NAME: &'static str = "network_card";
+    /// Others can listen to its event `scanned`.
+    const PROVIDES: &'static [&'static str] = &["network_card"];
+    type Config = Settings;
+    type Uses = Nfc;
 
-    reg.on_init(move |host| {
-        let config = cfg.get(&host)?.plugin(host.name());
-        let listen = config.string("listen", "127.0.0.1:8765");
-        let nfc = nfc.get(&host)?;
-        // Others can listen by declaring reg.uses("network_card")
-        let scanned = cards.open(&host)?.event("scanned")?;
-        let hold = Duration::from_millis(config.int("hold_ms", 1000).clamp(0, 60_000) as u64);
-        let listener = TcpListener::bind(&listen)?;
+    fn start(host: &Host, config: Settings, nfc: Nfc) -> Result<Self> {
+        let scanned = host.provide("network_card")?.event("scanned")?;
+        let hold = Duration::from_millis(config.hold_ms);
+        let listener = TcpListener::bind(&config.listen)?;
         // Waiting for a connection could not be interrupted when the plugin has to stop.
         listener.set_nonblocking(true)?;
-        host.log(format!("listening on {listen}"));
+        host.log(format!("listening on {}", config.listen));
         host.spawn("http", move |stop| {
             let server = Server { nfc, scanned, hold, stop: stop.clone() };
             while stop.sleep(Duration::from_millis(20)) {
@@ -110,8 +109,9 @@ fn register(reg: &mut Registrar) {
                     let _ = server.handle(stream);
                 }
             }
-        })
-    });
+        })?;
+        Ok(Self)
+    }
 }
 
 #[cfg(test)]

@@ -9,16 +9,19 @@
 //! p1_button1 = "RB"       # Up Down Left Right Start Back LS RS LB RB LT RT A B X Y, "" for none
 //! ```
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use srs_plugin::builtin::{Button, Io4};
 use srs_plugin::games::{Lever, Mai2, Mu3};
-use srs_plugin::{Config, Error, Host, Registrar, Result};
+use srs_plugin::settings::{Config, Setting, Settings};
+use srs_plugin::{export, Host, Plugin, Result};
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
 };
 
-srs_plugin::export!(register);
+struct XboxController;
+export!(XboxController);
 
 /// Bits of `wButtons`, then two of our own for the triggers.
 const PAD: [(&str, u32); 16] = [
@@ -143,34 +146,57 @@ impl Controller {
     }
 }
 
-fn register(reg: &mut Registrar) {
-    reg.name("xbox_controller").games(&["SDEZ", "SDGA", "SDGB", "SDDT"]);
-    let cfg = reg.uses_as::<Config>();
+/// `[plugin.xbox_controller]`
+struct Mapping {
+    pad: u32,
+    mai2: Vec<(&'static str, u32)>,
+    mu3: Vec<(&'static str, u32)>,
+}
 
-    reg.on_init(move |host| {
-        let config = cfg.get(&host)?.plugin(host.name());
-        let pad_index = config.int("pad", 0) as u32;
-        let mapping = if host.game_id() == "SDDT" { MU3 } else { MAI2 };
-        let mut bits = Vec::new();
-        for &(name, default) in mapping {
-            let setting = config.string(name, default);
-            let bit = pad_bit(&setting)
-                .ok_or_else(|| Error(format!("{name}: there is no pad button '{setting}'")))?;
-            bits.push((name, bit));
-        }
+/// `pad`, and a pad button for each button of the game. There are too many to list them in a
+/// struct.
+impl Config for Mapping {
+    fn describe() -> Vec<Setting> {
+        let mut all = vec![Setting::new("pad", "0 to 3", Some(0u32))];
+        let defaults: BTreeMap<_, _> = MU3.iter().chain(MAI2).copied().collect();
+        all.extend(defaults.into_iter().map(|(name, pad)| {
+            Setting::new(name, "", Some(pad.to_string())).hidden()
+        }));
+        all
+    }
 
+    fn read(settings: &Settings) -> Self {
+        let buttons = |mapping: &[(&'static str, &str)]| {
+            let bit = |&(name, default): &(&'static str, &str)| {
+                let set = settings.get::<String>(name).unwrap_or(default.into());
+                (name, pad_bit(&set).unwrap_or(0))
+            };
+            mapping.iter().map(bit).collect()
+        };
+        Self { pad: settings.get("pad").unwrap_or(0), mai2: buttons(MAI2), mu3: buttons(MU3) }
+    }
+}
+
+impl Plugin for XboxController {
+    const NAME: &'static str = "xbox_controller";
+    const GAMES: &'static [&'static str] = &["SDEZ", "SDGA", "SDGB", "SDDT"];
+    type Config = Mapping;
+    type Uses = ();
+
+    fn start(host: &Host, config: Mapping, (): ()) -> Result<Self> {
+        let Mapping { pad, mai2, mu3 } = config;
         // Only one of these games is there.
-        let mai2_bits = bits.clone();
         host.when(move |host, (game, io4): (Mai2, Io4)| {
-            let controller = Controller::new(io4, &mai2_bits, None, |name| game.button(name))?;
-            spawn_worker(host, pad_index, controller)
+            let controller = Controller::new(io4, &mai2, None, |name| game.button(name))?;
+            spawn_worker(host, pad, controller)
         })?;
         host.when(move |host, (game, io4): (Mu3, Io4)| {
-            let controller =
-                Controller::new(io4, &bits, Some(game.lever()?), |name| game.button(name))?;
-            spawn_worker(host, pad_index, controller)
-        })
-    });
+            let lever = Some(game.lever()?);
+            let controller = Controller::new(io4, &mu3, lever, |name| game.button(name))?;
+            spawn_worker(host, pad, controller)
+        })?;
+        Ok(Self)
+    }
 }
 
 fn spawn_worker(
