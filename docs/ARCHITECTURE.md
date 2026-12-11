@@ -62,8 +62,8 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 
 1. **登记期（`srs_plugin_register` / `Registrar`）**
    - 内置插件、外部原生 DLL（`srs_plugin::export!(register)`）以及托管加载器插件（`add_loader`）全部通过 `CRegistrar` 统一登记。
-   - 插件在 `register(reg)` 中声明名称、版本、支持的游戏及服务依赖（`provides` / `uses` / `optional`），并**当场拿回强类型令牌**（C ABI 中为 1-based `uint32_t` token）。
-   - 加载器基于 `provides -> uses / optional` 构建 DAG 并拓扑排序，保证服务提供方的 `on_init` 严格先于消费方执行；若某插件 `uses` 的服务无任何提供方，加载期直接拒绝启动。
+   - 插件在 `register(reg)` 中声明名称、版本、支持的游戏及服务依赖（`provides` / `uses`），并**当场拿回强类型令牌**（C ABI 中为 1-based `uint32_t` token）。
+   - 插件在它 `uses` 的服务全部就绪时启动，缺少任何一个就等待，日志说明缺哪个。可有可无的服务写在 `Host::when` 里。
 2. **初始化期（`on_init`）**
    - `Host` 在 `on_init` 中**禁止按字符串注册或查找服务**，只能持登记期颁发的令牌调用 `open_service` / `resolve_service`，从编译期和 ABI 层杜绝未声明的隐式依赖。
    - 插件（内置与外部一致）若声明了 `provides` 但在 `on_init` 中未实际 `open`，加载器判定初始化失败并回滚，以允许内置版回退。
@@ -77,7 +77,15 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 - 插件经句柄留下的一切（服务、`State` 值、`Hook`、订阅、设备接管、裸传输、加载器）都记在它名下。停止时依次：先停依赖它的插件 → 拒绝新的调用并撤销全部注册 → 等正在执行的回调返回（最多 5 秒）→ 按相反顺序执行 `on_stop`、结束 `Host::spawn` 的线程并释放回调 → 句柄失效。
 - 初始化失败与 `srs` 退出走同一条路径。实现见 `bus::Plugin::stop` 与 `plugins::instances`。
 - 游戏打开的设备通道与插件无关：每次请求现查当前接管者。
-- 运行中自动重启、响应式依赖等后续计划见 [插件生命周期草案](./design/plugin-lifecycle.md)。
+- 配置下发、多实例与热更新等后续计划见 [插件生命周期草案](./design/plugin-lifecycle.md)。
+
+### 响应式依赖
+由 `plugins::instances` 决定谁该运行：每当有变化，就重复"挑一个该启动或该让位的"直到稳定。
+- 服务消失或换了提供者，使用它的插件随之停止，条件恢复后重新启动；`Host::when` 里的部分只影响它自己。
+- 同一服务有多个提供者时，`PluginOrder` 最高的运行，其余候补；它停止或失败时自动接手。开机时低优先级的先等高优先级的出结果，避免来回切换。
+- 替换自己所依赖的服务、相互等待等情况不会反复切换，只会停在等待状态。
+- 内置 `config` 运行时监视 `srs.toml`：`[plugin.<name>]` 有变化的插件重新启动，`enable` 即时生效。补写默认值不算变化。
+- 设备换手期间，写入与 IOCTL 最多等 500 毫秒；新的接管者会补收到一次 `on_open`。
 
 ### 服务覆盖与槽位缺失裁决
 - 当外部插件 `custom_nfc` 与内置 `nfc` 同时声明 `provides = ["nfc"]` 时，`custom_nfc` 整块覆盖内置 `nfc`（内置版不启动）；仅当 `custom_nfc` 初始化失败并回滚时，内置版作为 fallback 启动。
@@ -90,7 +98,7 @@ Service 业务层 (全局能力服务：io4 / nfc / net / led15070 / vfd / nusec
 | 插件 / 服务 | 依赖 | 职责 |
 | :--- | :--- | :--- |
 | **`auto`** | `provides = ["auto"]` | 检测游戏目录并生成/无损补全 `srs.toml`；通过 `Hook("record_default")` / `Hook("flush_defaults")` 收集所有插件在 `Service("config")` 中未命中的非隐藏默认值并写回配置 |
-| **`config`** | `provides = ["config"]`, `optional = ["auto"]` | 读取 `srs.toml` 并通过 `Service("config")` 的 `Hook("get")` / `Hook("keys")` 提供键值查询与枚举；外部插件可挂钩覆盖单项或整体替换配置源 |
+| **`config`** | `provides = ["config"]`, `uses = ["auto"]` | 读取 `srs.toml` 并通过 `Service("config")` 的 `Hook("get")` / `Hook("keys")` 提供键值查询与枚举；外部插件可挂钩覆盖单项或整体替换配置源 |
 | **`devices`** | `provides = ["devices"]`, `uses = ["config"]` | 按 `[plugin.devices.*]` 声明机台设备与 OS 通道映射（`serial` / `hid` / `ioctl` / `net`）；通过 `Host::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`launch`** | `provides = ["launch"]`, `uses = ["config"]` | 只读生命周期事件服务，广播 `launch.config.resolved`、`launch.process.started`、`launch.process.exited` |
 | **`emulate.*`（7 个）** | `provides = ["<dev>"]`, `uses = ["config", "devices"]` | 独立的 `io4`、`nfc`、`net`、`led15070`、`vfd`、`nusec`、`hwmon` 模拟插件，各自 `claim` 裸传输、在自身服务导出 `"commands"` `CommandChannel`、管理 `[plugin.emulate.<dev>.*]` 配置并提供业务抽象 |

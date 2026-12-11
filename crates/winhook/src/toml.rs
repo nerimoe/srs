@@ -184,6 +184,11 @@ impl TomlDoc {
         self.entries.get(key)
     }
 
+    /// Same, but this does not count as asking for it.
+    pub fn peek(&self, key: &str) -> Option<&TomlValue> {
+        self.entries.get(key)
+    }
+
     /// Keys in the file that nothing has asked for.
     pub fn unused_keys(&self) -> Vec<&str> {
         let used = self.used.lock().unwrap();

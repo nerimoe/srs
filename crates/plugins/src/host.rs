@@ -12,7 +12,7 @@ use bus::{
 };
 use srs_plugin::abi::{
     DEV_HOOK_COMMAND, DEV_HOOK_REPLY,
-    Api, CCommand, CRawDevice, CommandFn, DataFn, Handle, HookFn, LoaderFn, MapStateFn,
+    Api, CCommand, CRawDevice, CommandFn, DataFn, Handle, HookFn, InitFn, LoaderFn, MapStateFn,
     SourceDataFn, SourcedDataFn, StopFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
     HOOK_STOP, TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL,
     TRANSPORT_NET, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
@@ -20,7 +20,7 @@ use srs_plugin::abi::{
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
 
-use crate::instances::Instances;
+use crate::instances::{Instances, Spec};
 
 pub type Version = (u32, u32, u32);
 
@@ -139,6 +139,7 @@ static API: Api = Api {
     has_member,
     on_stop,
     is_stopping,
+    when,
 };
 
 /// A handle together with what it stands for and whose it is.
@@ -219,7 +220,7 @@ pub struct HostState {
     pub context: &'static Context,
     /// 1-based token table of services declared via `CRegistrar::provide_service`.
     pub provides: Arc<[String]>,
-    /// 1-based token table of services declared via `CRegistrar::use_service` / `optional_service`.
+    /// 1-based token table of services declared via `CRegistrar::use_service`.
     pub imports: Arc<[String]>,
 }
 
@@ -877,6 +878,38 @@ unsafe extern "C" fn on_stop(
         true => S_OK,
         false => E_HANDLE,
     }
+}
+
+unsafe extern "C" fn when(
+    host: *mut Handle,
+    services: *const *const c_char,
+    count: usize,
+    init: Option<InitFn>,
+    ctx: *mut c_void,
+) -> HRESULT {
+    let host = live!(HostObject, host, E_HANDLE);
+    let Some(init) = init else {
+        return E_INVALIDARG;
+    };
+    if services.is_null() || count == 0 {
+        return E_INVALIDARG;
+    }
+    let services = std::slice::from_raw_parts(services, count);
+    let spec = Spec {
+        order: host.plugin.order,
+        file: host.plugin.file.clone(),
+        name: host.plugin.name.clone(),
+        version: String::new(),
+        games: Vec::new(),
+        min_srs: String::new(),
+        provides: Vec::new(),
+        uses: services.iter().map(|s| text(*s).to_string()).collect(),
+        resident: false,
+        init,
+        init_ctx: Ctx(ctx),
+    };
+    host.inner.context.instances.when(host.plugin, spec);
+    S_OK
 }
 
 unsafe extern "C" fn is_stopping(handle: *mut Handle) -> i32 {

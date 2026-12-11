@@ -37,16 +37,40 @@ A panic in a callback of a Rust plugin is logged once and then treated as `Flow:
 1. **Registration phase (`register(reg)`)**: Declare metadata (`name`, `version`, `game`, `min_srs`) and service dependencies:
    - `provide("name")`: Declare a global service this plugin will provide; returns a `ProvideHandle` (or `uint32_t` token in C). An external provider overrides the built-in provider; if `on_init` fails or never opens the promised service, it rolls back and the built-in provider runs as fallback.
    - `uses("name")` / `uses_as::<T>()`: Required global service; returns a `ServiceHandle` / `TypedService<T>`. Starts only after a provider is running.
-   - `optional("name")` / `optional_as::<T>()`: Soft dependency; waits if a provider exists, starts anyway if not.
+   - `resident()`: For plugins that cannot start over, e.g. because of global state. They run until srs ends, and cannot use services except in `host.when` (below).
    - `on_init(|host| ...)`: Register the initialization callback capturing the issued handles.
 2. **Initialization phase (`on_init(host)`)**:
    - String-based service registration and lookup are **disallowed** during `on_init`. Services can only be opened or resolved using handles/tokens obtained during `register`.
    - Precedence (`PluginOrder`): External plugins always outrank all built-in plugins regardless of topological startup order; among external plugins, later files in `plugins/` (alphabetical) take precedence.
    - Only a service's provider may create slots on it. Consumers fail fast during `on_init` if a required slot does not exist (with a log message naming the active provider and how to disable it in `srs.toml`).
 
+## Services that Come and Go
+
+A plugin runs while everything it `uses` is there. If one of these services goes away or gets another provider, the plugin is stopped and starts again once it can.
+
+For services you can do without, use `host.when` in `on_init`. What you register in there is undone when the service goes away, and the closure runs again when it is back; the rest of your plugin does not notice:
+
+```rust
+host.when(|_, nfc: Nfc| nfc.on_led_changed(show))?;                 // one service
+host.when(|host, (mai2, io4): (Mai2, Io4)| watch(host, mai2, io4))?; // all of them
+host.when_service("my.service", |host, svc| { /* ... */ Ok(()) })?;  // without a type
+```
+
+Use the `host` and the services the closure gets, not those from outside, or what you register stays and piles up. In C this is `srs_when`.
+
+Of several plugins that provide the same service, the one with the highest precedence runs, and the others stand by in case it stops or fails.
+
+## Changing Settings while the Game Runs
+
+srs follows `srs.toml`. Plugins whose section has changed are started again, and `enable` starts and stops them. Keep in mind:
+
+- `[launch]`, `[platform]` and everything else outside `[plugin.*]` needs a restart of srs, as do resident plugins.
+- The game only gets to know its devices when it starts. New or changed ones in `[plugin.devices.*]` need a restart of the game; the log says so.
+- While a device is without a plugin, the game waits for up to half a second, and then gets no answer.
+
 ## Stopping
 
-Plugins can be stopped at any time, and `on_init` may run again afterwards. So far this happens when `on_init` fails and when srs exits; [more is planned](./design/plugin-lifecycle.md).
+Plugins can be stopped at any time, and `on_init` may run again afterwards.
 
 - Whatever you register through a handle (hooks, subscriptions, states, claims, services) belongs to your plugin and is undone for you. A value you have `set` is released.
 - Start threads with `host.spawn("name", |stop| ...)` instead of `std::thread::spawn`. Use `stop.sleep(...)` to pause; it returns false once the thread has to return. Don't block without a timeout: make sockets non-blocking, and use `recv_timeout` for channels.
@@ -95,10 +119,11 @@ fn register(reg: &mut Registrar) {
 
 Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)`:
 
-- Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_optional_service`, `srs_reg_on_init`
+- Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_resident`, `srs_reg_on_init`
 - Token-based service access in `init`: `srs_open_service(host, token)`, `srs_resolve_service(host, token)`
 - Settings: `srs_config_bool`, `srs_config_int`, `srs_config_string`
 - Primitives: `srs_state_*`, `srs_add_hook` / `srs_get_hook` / `srs_hook_attach` / `srs_hook_run`, `srs_subscribe` / `srs_get_event` / `srs_event_has_subscribers`, `srs_has_member`
+- Services that come and go: `srs_when`
 - Cleanup: `srs_on_stop`, `srs_is_stopping`
 - Raw devices & command channels: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_add_command_channel`, `srs_get_command_channel`, `srs_set_command_name`, `srs_on_command`, `srs_on_reply`, `srs_channel_event`, `srs_channel_dispatch`
 

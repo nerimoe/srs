@@ -98,6 +98,22 @@ struct Controller {
 }
 
 impl Controller {
+    fn new(
+        io4: Io4,
+        bits: &[(&str, u32)],
+        lever: Option<Lever>,
+        button: impl Fn(&str) -> Result<Button>,
+    ) -> Result<Self> {
+        let (mut buttons, mut coin) = (Vec::new(), 0);
+        for &(name, bit) in bits {
+            match name {
+                "coin" => coin = bit,
+                _ => buttons.push((bit, button(name)?)),
+            }
+        }
+        Ok(Self { io4, buttons, lever, coin, last: 0 })
+    }
+
     fn update(&mut self, pad: &XINPUT_GAMEPAD) {
         let now = pressed(pad);
         if now != self.last {
@@ -130,65 +146,37 @@ impl Controller {
 fn register(reg: &mut Registrar) {
     reg.name("xbox_controller").games(&["SDEZ", "SDGA", "SDGB", "SDDT"]);
     let cfg = reg.uses_as::<Config>();
-    let io4 = reg.uses_as::<Io4>();
-    let mai2 = reg.optional_as::<Mai2>();
-    let mu3 = reg.optional_as::<Mu3>();
 
     reg.on_init(move |host| {
         let config = cfg.get(&host)?.plugin(host.name());
         let pad_index = config.int("pad", 0) as u32;
-        let io4 = io4.get(&host)?;
+        let mapping = if host.game_id() == "SDDT" { MU3 } else { MAI2 };
+        let mut bits = Vec::new();
+        for &(name, default) in mapping {
+            let setting = config.string(name, default);
+            let bit = pad_bit(&setting)
+                .ok_or_else(|| Error(format!("{name}: there is no pad button '{setting}'")))?;
+            bits.push((name, bit));
+        }
 
-    let is_mu3 = host.game_id() == "SDDT";
-    let (mut buttons, mut coin, lever) = (Vec::new(), 0, None);
-    if is_mu3 {
-        let game = mu3.get(&host).ok_or_else(|| Error("service 'mu3' is not available".into()))?;
-        for &(name, default) in MU3 {
-            let setting = config.string(name, default);
-            let bit = pad_bit(&setting)
-                .ok_or_else(|| Error(format!("{name}: there is no pad button '{setting}'")))?;
-            match name {
-                "coin" => coin = bit,
-                _ => buttons.push((bit, game.button(name)?)),
-            }
-        }
-        let _ = lever;
-        let mut controller =
-            Controller { io4, buttons, lever: Some(game.lever()?), coin, last: 0 };
-        spawn_worker(host, pad_index, move |found, pad| {
-            if found {
-                controller.update(pad);
-            } else {
-                controller.release_all();
-            }
+        // Only one of these games is there.
+        let mai2_bits = bits.clone();
+        host.when(move |host, (game, io4): (Mai2, Io4)| {
+            let controller = Controller::new(io4, &mai2_bits, None, |name| game.button(name))?;
+            spawn_worker(host, pad_index, controller)
+        })?;
+        host.when(move |host, (game, io4): (Mu3, Io4)| {
+            let controller =
+                Controller::new(io4, &bits, Some(game.lever()?), |name| game.button(name))?;
+            spawn_worker(host, pad_index, controller)
         })
-    } else {
-        let game = mai2.get(&host).ok_or_else(|| Error("service 'mai2' is not available".into()))?;
-        for &(name, default) in MAI2 {
-            let setting = config.string(name, default);
-            let bit = pad_bit(&setting)
-                .ok_or_else(|| Error(format!("{name}: there is no pad button '{setting}'")))?;
-            match name {
-                "coin" => coin = bit,
-                _ => buttons.push((bit, game.button(name)?)),
-            }
-        }
-        let mut controller = Controller { io4, buttons, lever, coin, last: 0 };
-        spawn_worker(host, pad_index, move |found, pad| {
-            if found {
-                controller.update(pad);
-            } else {
-                controller.release_all();
-            }
-        })
-    }
     });
 }
 
 fn spawn_worker(
     host: Host,
     pad_index: u32,
-    mut on_tick: impl FnMut(bool, &XINPUT_GAMEPAD) + Send + 'static,
+    mut controller: Controller,
 ) -> Result<()> {
     // init has to return quickly, so watch the controller on a thread.
     host.spawn("pad", move |stop| {
@@ -201,7 +189,10 @@ fn spawn_worker(
                 connected = found;
                 host.log(if found { "controller connected" } else { "controller disconnected" });
             }
-            on_tick(found, &state.Gamepad);
+            match found {
+                true => controller.update(&state.Gamepad),
+                false => controller.release_all(),
+            }
             // Looking for a missing controller is slow, so don't do it all the time.
             pause = Duration::from_millis(if found { 2 } else { 1000 });
         }

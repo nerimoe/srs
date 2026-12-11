@@ -197,6 +197,59 @@ fn fake_game_plain_nfc() {
     }
 }
 
+/// Changes the config under way, as a user would, and keeps all devices open.
+#[test]
+#[ignore]
+fn fake_game_live_config() {
+    let edit = |from: &str, to: &str| {
+        let text = std::fs::read_to_string("srs.toml").unwrap();
+        assert!(text.contains(from), "{from}");
+        std::fs::write("srs.toml", text.replace(from, to)).unwrap();
+    };
+    let nfc = open_device(r"\\.\COM1");
+    // `None` if nobody answers
+    let version = || {
+        write_bytes(&nfc, &sg_encode(0, 1, 0x30, &[]));
+        let reply = read_bytes(&nfc, 256);
+        (!reply.is_empty()).then(|| sg_decode(&reply).1)
+    };
+    let wait_for = |what: Option<&[u8]>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while version().as_deref() != what {
+            assert!(Instant::now() < deadline, "still not {what:02x?}");
+        }
+    };
+    // Somebody else's device must not notice any of this, except for what depends on `devices`.
+    let io4 = std::thread::spawn(|| {
+        let io4 = open_device(r"$io4\vid_0ca3");
+        let (start, mut slowest) = (Instant::now(), Duration::ZERO);
+        while start.elapsed() < Duration::from_secs(3) {
+            let begin = Instant::now();
+            poll_io4(&io4);
+            slowest = slowest.max(begin.elapsed());
+        }
+        slowest
+    });
+
+    assert_eq!(version().unwrap(), b"\x94");
+    edit("gen = 3", "gen = 1");
+    wait_for(Some(b"TN32MSEC003S F/W Ver1.2"));
+    edit("gen = 1", "gen = 1\nenable = false");
+    wait_for(None);
+    assert_eq!(version(), None); // This may wait for somebody to take over.
+    let begin = Instant::now();
+    assert_eq!(version(), None);
+    assert!(begin.elapsed() < Duration::from_millis(200), "the game has to wait every time");
+    edit("gen = 1\nenable = false", "gen = 3");
+    wait_for(Some(b"\x94"));
+    edit("baud = 38400", "baud = 115200");
+    std::thread::sleep(Duration::from_millis(700));
+    wait_for(Some(b"\x94"));
+
+    let slowest = io4.join().unwrap();
+    assert!(slowest < Duration::from_millis(300), "io4 was held up: {slowest:?}");
+}
+
 #[test]
 #[ignore]
 fn fake_game_stuck_nfc() {
@@ -514,7 +567,7 @@ fn plugins_hear_about_missing_services_and_bad_settings() {
     ));
     let log = dir.run("fake_game_plain_nfc");
     assert!(
-        log.contains("game.mai2 is not used: it uses service 'io4', which no plugin provides"),
+        log.contains("game.mai2 is not used: it needs service 'io4', which is not running"),
         "{log}"
     );
     assert!(
@@ -523,6 +576,26 @@ fn plugins_hear_about_missing_services_and_bad_settings() {
     );
     // Settings of plugins that are off are fine.
     assert!(!log.contains("Config: WARNING"), "{log}");
+}
+
+#[test]
+fn settings_take_effect_while_the_game_runs() {
+    let dir = TestDir::new("live_config");
+    dir.install_test_plugin();
+    dir.write_config(&format!("{BASE_CONFIG}\n[plugin.emulate.nfc]\ngen = 3\n"));
+    let log = dir.run("fake_game_live_config");
+    for line in [
+        "emulate.nfc starts again with new settings",
+        "'nfc' is new or has changed, which takes effect once the game restarts",
+        "emulate.nfc has stopped",
+        "emulate.nfc is not used: it is disabled",
+        // It uses `nfc`, so it has to go, too.
+        "test_plugin.dll is not used: it needs service 'nfc', which is not running",
+    ] {
+        assert!(log.contains(line), "{line}\n{log}");
+    }
+    assert_eq!(log.matches("test_plugin: cleaned up").count(), 4, "{log}");
+    assert_eq!(log.matches("starts again").count(), 2, "{log}");
 }
 
 #[test]

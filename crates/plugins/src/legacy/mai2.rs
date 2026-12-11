@@ -3,7 +3,7 @@ use std::time::Duration;
 use srs_plugin::abi::HResult;
 use srs_plugin::builtin::{Button, Io4};
 use srs_plugin::games::Mai2;
-use srs_plugin::{Host, OptionalHandle, Result, TypedService};
+use srs_plugin::{Error, Host, Result};
 
 use crate::loader::Library;
 
@@ -33,27 +33,15 @@ fn set_buttons(buttons: &[Button], mask: u16) {
     }
 }
 
-pub fn attach(
-    lib: &Library,
-    host: Host,
-    io4_handle: TypedService<Io4>,
-    mai2_handle: TypedService<Mai2>,
-    led_handle: Option<OptionalHandle>,
-) -> Result<bool> {
+pub fn attach(lib: &Library, host: Host) -> Result<()> {
     macro_rules! sym {
         ($name:literal, $ty:ty) => {
             unsafe { lib.symbol::<$ty>(concat!("mai2_io_", $name)) }
         };
     }
     let Some(poll) = sym!("poll", InitFn) else {
-        return Ok(false);
+        return Err(Error("mai2_io_poll is missing".into()));
     };
-    let io4 = io4_handle.get(&host)?;
-    let mai2 = mai2_handle.get(&host)?;
-    let op = [io4.test()?, io4.service()?];
-    let players = ["p1", "p2"].map(|p| buttons(&mai2, &BUTTONS.map(|b| format!("{p}_{b}"))));
-    let [p1, p2] = players;
-    let (p1, p2) = (p1?, p2?);
 
     // Always asked first: some DLLs set up their logging in here.
     if let Some(version) = sym!("get_api_version", unsafe extern "C" fn() -> u16) {
@@ -65,7 +53,12 @@ pub fn attach(
 
     let get_op = sym!("get_opbtns", OpButtonsFn);
     let get_game = sym!("get_gamebtns", GameButtonsFn);
-    host.spawn("poll", move |stop| {
+    host.when(move |host, (io4, mai2): (Io4, Mai2)| {
+        let op = [io4.test()?, io4.service()?];
+        let players = ["p1", "p2"].map(|p| buttons(&mai2, &BUTTONS.map(|b| format!("{p}_{b}"))));
+        let [p1, p2] = players;
+        let (p1, p2) = (p1?, p2?);
+        host.spawn("poll", move |stop| {
             let mut last = (0u8, 0u16, 0u16);
             while stop.sleep(Duration::from_millis(2)) {
                 unsafe {
@@ -93,6 +86,7 @@ pub fn attach(
                     }
                 }
             }
+        })
     })?;
 
     let leds_ok = sym!("led_init", InitFn).is_none_or(|f| unsafe { f() } >= 0);
@@ -102,34 +96,39 @@ pub fn attach(
         ("led15070.gs.updated", sym!("led_gs_update", LedFn)),
     ];
     if leds_ok && leds.iter().any(|(_, f)| f.is_some()) {
-        if let Some(boards) = led_handle.and_then(|h| h.get(&host)) {
+        host.when_service("led15070", move |_, boards| {
             for (event, f) in leds {
                 if let Some(f) = f {
                     boards.subscribe(event, move |data| unsafe { f(data[0], data[1..].as_ptr()) })?;
                 }
             }
-        }
+            Ok(())
+        })?;
     }
     if let Some(f) = sym!("led_cam_set", CamFn) {
-        io4.on_gpio_changed(move |data| {
-            let &[a, b, ..] = data else { return };
-            let lamps = [a & 0x20, a & 0x04, b & 0x80, b & 0x40];
-            let state = (0..4).filter(|&i| lamps[i] != 0).fold(0, |s, i| s | 1 << i);
-            unsafe { f(state) }
+        host.when(move |_, io4: Io4| {
+            io4.on_gpio_changed(move |data| {
+                let &[a, b, ..] = data else { return };
+                let lamps = [a & 0x20, a & 0x04, b & 0x80, b & 0x40];
+                let state = (0..4).filter(|&i| lamps[i] != 0).fold(0, |s, i| s | 1 << i);
+                unsafe { f(state) }
+            })
         })?;
     }
     if let Some(f) = sym!("led_billboard_set", LedFn) {
-        io4.interface.subscribe("io4.unique.changed", move |data| {
-            let &[_, _, r1, r2, g1, g2, b1, b2, ..] = data else {
-                return;
-            };
-            unsafe {
-                f(0, [r1, g1, b1].as_ptr());
-                f(1, [r2, g2, b2].as_ptr());
-            }
+        host.when(move |_, io4: Io4| {
+            io4.subscribe("io4.unique.changed", move |data| {
+                let &[_, _, r1, r2, g1, g2, b1, b2, ..] = data else {
+                    return;
+                };
+                unsafe {
+                    f(0, [r1, g1, b1].as_ptr());
+                    f(1, [r2, g2, b2].as_ptr());
+                }
+            })
         })?;
     }
 
     host.log("attached as mai2io");
-    Ok(true)
+    Ok(())
 }

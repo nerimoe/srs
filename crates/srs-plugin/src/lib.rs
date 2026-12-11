@@ -242,6 +242,54 @@ impl Host {
         }
     }
 
+    /// Runs `f` whenever the services are there, for those that the plugin can do without. When one
+    /// of them goes away, everything `f` has registered is undone, and it runs again once they are
+    /// back.
+    ///
+    /// `f` gets a [`Host`] and services of its own. Use these rather than those from outside, or what
+    /// you register stays.
+    ///
+    /// ```ignore
+    /// host.when(|_, nfc: Nfc| nfc.on_led_changed(show))?;
+    /// host.when(|host, (mai2, io4): (Mai2, Io4)| watch(host, mai2, io4))?;
+    /// ```
+    pub fn when<U: Uses>(
+        &self,
+        f: impl Fn(Host, U) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.when_names(&U::names(), move |host| f(host, U::get(&host, 1)?))
+    }
+
+    /// Same as [`Self::when`], for a service without a type of its own.
+    pub fn when_service(
+        &self,
+        name: &str,
+        f: impl Fn(Host, Interface) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.when_names(&[name], move |host| f(host, host.resolve(ServiceHandle(1))?))
+    }
+
+    fn when_names<F>(&self, names: &[&str], f: F) -> Result<()>
+    where
+        F: Fn(Host) -> Result<()> + Send + Sync + 'static,
+    {
+        unsafe extern "C" fn start<F: Fn(Host) -> Result<()>>(
+            ctx: *mut c_void,
+            host: *mut Handle,
+        ) -> HResult {
+            run_init(host, &(*(ctx as *const Callback<F>)).f)
+        }
+        let names: Vec<CString> = names.iter().map(|name| c_str(name)).collect();
+        let names: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+        let when = self.0.api().when;
+        match unsafe {
+            when(self.0 .0, names.as_ptr(), names.len(), Some(start::<F>), leak(self.0, f))
+        } {
+            hr if hr < 0 => err("it is too late for `when`"),
+            _ => Ok(()),
+        }
+    }
+
     /// Starts a thread of the plugin. It has to return soon after `stop` says so, which is what
     /// makes it possible to stop and update the plugin while the game runs. So don't use
     /// `std::thread::spawn`.
@@ -312,12 +360,6 @@ impl Host {
     pub fn resolve(&self, handle: ServiceHandle) -> Result<Interface> {
         let raw = unsafe { (self.0.api().resolve_service)(self.0 .0, handle.0) };
         H::check(raw, "declared service").map(Interface)
-    }
-
-    /// Resolves an optional global service declared via [`Registrar::optional`].
-    pub fn resolve_opt(&self, handle: OptionalHandle) -> Option<Interface> {
-        let raw = unsafe { (self.0.api().resolve_service)(self.0 .0, handle.0) };
-        (!raw.is_null()).then(|| Interface(H(raw)))
     }
 
     /// Returns the name of the plugin providing global service `name`, if any.
@@ -432,16 +474,6 @@ impl ServiceHandle {
     }
 }
 
-/// Token returned by [`Registrar::optional`]. Call [`Self::get`] inside `on_init`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OptionalHandle(pub u32);
-
-impl OptionalHandle {
-    pub fn get(self, host: &Host) -> Option<Interface> {
-        host.resolve_opt(self)
-    }
-}
-
 /// Typed token returned by [`Registrar::uses_as`]. Call [`Self::get`] inside `on_init`.
 pub struct TypedService<T>(u32, PhantomData<fn() -> T>);
 
@@ -455,22 +487,6 @@ impl<T> Copy for TypedService<T> {}
 impl<T: Import> TypedService<T> {
     pub fn get(self, host: &Host) -> Result<T> {
         T::new(host.resolve(ServiceHandle(self.0))?)
-    }
-}
-
-/// Typed token returned by [`Registrar::optional_as`]. Call [`Self::get`] inside `on_init`.
-pub struct TypedOptional<T>(u32, PhantomData<fn() -> T>);
-
-impl<T> Clone for TypedOptional<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<T> Copy for TypedOptional<T> {}
-
-impl<T: Import> TypedOptional<T> {
-    pub fn get(self, host: &Host) -> Option<T> {
-        host.resolve_opt(OptionalHandle(self.0)).and_then(|iface| T::new(iface).ok())
     }
 }
 
@@ -539,16 +555,11 @@ impl Registrar<'_> {
         TypedService(h.0, PhantomData)
     }
 
-    /// Declares an optional global service; resolve it inside `on_init` via `.get(&host)`.
-    pub fn optional(&mut self, service: impl AsRef<str>) -> OptionalHandle {
-        let s = c_str(service.as_ref());
-        OptionalHandle(unsafe { (self.0.optional_service)(self.0.ctx, s.as_ptr()) })
-    }
-
-    /// Declares an optional typed global service; resolve it inside `on_init` via `.get(&host)`.
-    pub fn optional_as<T: Import>(&mut self) -> TypedOptional<T> {
-        let h = self.optional(T::INTERFACE);
-        TypedOptional(h.0, PhantomData)
+    /// Declares that the plugin cannot be stopped before srs ends, because it cannot start over,
+    /// e.g. as it has global state. Such a plugin cannot use services except in [`Host::when`].
+    pub fn resident(&mut self) -> &mut Self {
+        unsafe { (self.0.set_resident)(self.0.ctx) };
+        self
     }
 
     /// Sets the `init` callback that runs once all declared dependencies are available. It runs
@@ -792,6 +803,38 @@ pub trait Import: Sized {
     const INTERFACE: &'static str;
     fn new(interface: Interface) -> Result<Self>;
 }
+
+/// One or more services, as [`Host::when`] takes them.
+pub trait Uses: Sized {
+    fn names() -> Vec<&'static str>;
+    #[doc(hidden)]
+    fn get(host: &Host, token: u32) -> Result<Self>;
+}
+
+impl<T: Import> Uses for T {
+    fn names() -> Vec<&'static str> {
+        vec![T::INTERFACE]
+    }
+    fn get(host: &Host, token: u32) -> Result<Self> {
+        T::new(host.resolve(ServiceHandle(token))?)
+    }
+}
+
+macro_rules! uses_tuple {
+    ($($t:ident $i:literal),+) => {
+        impl<$($t: Import),+> Uses for ($($t,)+) {
+            fn names() -> Vec<&'static str> {
+                vec![$($t::INTERFACE),+]
+            }
+            fn get(host: &Host, token: u32) -> Result<Self> {
+                Ok(($($t::new(host.resolve(ServiceHandle(token + $i))?)?,)+))
+            }
+        }
+    };
+}
+uses_tuple!(A 0, B 1);
+uses_tuple!(A 0, B 1, C 2);
+uses_tuple!(A 0, B 1, C 2, D 3);
 
 /// A service or interface offered by a plugin.
 #[derive(Clone, Copy)]

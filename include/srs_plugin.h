@@ -21,7 +21,7 @@
 
    To answer single commands or patch replies, use srs_get_command_channel on the service.
 
-   Built-in plugins and external DLLs start in topological order (`provides -> uses / optional`).
+   Built-in plugins and external DLLs start in topological order (`provides -> uses`).
    At runtime, external plugins always outrank built-in plugins; among external plugins, later
    files in `plugins/` (alphabetical) take precedence.
 
@@ -147,7 +147,7 @@ typedef struct srs_registrar {
     void (*set_min_srs)(void *ctx, const char *min_srs);
     uint32_t (*provide_service)(void *ctx, const char *name);
     uint32_t (*use_service)(void *ctx, const char *name);
-    uint32_t (*optional_service)(void *ctx, const char *name);
+    void (*set_resident)(void *ctx);
     void (*set_init)(void *ctx, srs_init_fn init, void *init_ctx);
 } srs_registrar;
 
@@ -223,6 +223,8 @@ struct srs_api {
 
     HRESULT (*on_stop)(void *handle, srs_stop_fn, void *ctx); /* Any handle */
     int32_t (*is_stopping)(void *handle);                     /* Any handle */
+    HRESULT (*when)(
+            srs_host *, const char *const *services, size_t count, srs_init_fn init, void *ctx);
 };
 
 /* ---- Basics ---- */
@@ -265,6 +267,15 @@ static inline HRESULT srs_on_stop(srs_host *host, srs_stop_fn callback, void *ct
 static inline int srs_is_stopping(srs_host *host)
 {
     return host->api->is_stopping(host) != 0;
+}
+
+/* Runs `init` whenever all `services` are there, for services the plugin can do without. `init` gets
+   a host of its own, and resolves the services with the tokens 1, 2, ... What it registers through
+   that host is undone when one of the services goes away. */
+static inline HRESULT srs_when(
+        srs_host *host, const char *const *services, size_t count, srs_init_fn init, void *ctx)
+{
+    return host->api->when(host, services, count, init, ctx);
 }
 
 /* This plugin's registered name. */
@@ -504,9 +515,11 @@ static inline uint32_t srs_reg_use_service(srs_registrar *reg, const char *name)
     return reg->use_service(reg->ctx, name);
 }
 
-static inline uint32_t srs_reg_optional_service(srs_registrar *reg, const char *name)
+/* For plugins that cannot be stopped before srs ends, as they cannot start over. They cannot use
+   services except in srs_when. */
+static inline void srs_reg_resident(srs_registrar *reg)
 {
-    return reg->optional_service(reg->ctx, name);
+    reg->set_resident(reg->ctx);
 }
 
 static inline void srs_reg_on_init(srs_registrar *reg, srs_init_fn init, void *init_ctx)

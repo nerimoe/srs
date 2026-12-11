@@ -5,20 +5,13 @@ mod aime;
 mod mai2;
 
 use srs_plugin::abi::HResult;
-use srs_plugin::builtin::{Io4, Nfc};
-use srs_plugin::games::Mai2;
-use srs_plugin::{Error, Host, OptionalHandle, Registrar, Result, TypedService};
+use srs_plugin::{Error, Registrar, Result};
 
 use crate::loader::Library;
 
 pub fn register(reg: &mut Registrar<'_>) {
-    reg.name("legacy");
-    let _cfg = reg.uses("config");
-    let _emulate = reg.uses("devices");
-    let _nfc = reg.optional("nfc");
-    let _io4 = reg.optional("io4");
-    let _vfd = reg.optional("vfd");
-    let _led = reg.optional("led15070");
+    // The DLLs cannot be started again, so whoever loads them has to stay.
+    reg.name("legacy").resident();
     reg.on_init(|host| {
         host.add_loader(|file, reg| {
             let has_aime = file.has_export("aime_io_nfc_poll");
@@ -26,48 +19,27 @@ pub fn register(reg: &mut Registrar<'_>) {
             if !has_aime && !has_mai2 {
                 return false;
             }
-            reg.name(file.stem());
-            let nfc = has_aime.then(|| reg.uses_as::<Nfc>());
-            let vfd = has_aime.then(|| reg.optional("vfd"));
-            let io4 = has_mai2.then(|| reg.uses_as::<Io4>());
-            let mai2_svc = has_mai2.then(|| reg.uses_as::<Mai2>());
-            let led = has_mai2.then(|| reg.optional("led15070"));
+            reg.name(file.stem()).resident();
             let path = file.path().to_path_buf();
             reg.on_init(move |host| {
                 let lib = Library::load(&path).map_err(Error)?;
-                attach(lib, host, nfc, vfd, io4, mai2_svc, led).map(|_| ())
+                // A DLL may implement both, and only one of them may work here.
+                let results = [
+                    has_aime.then(|| aime::attach(&lib, host)),
+                    has_mai2.then(|| mai2::attach(&lib, host)),
+                ];
+                let works = results.iter().flatten().any(Result::is_ok);
+                for result in results.into_iter().flatten() {
+                    match result {
+                        Err(Error(why)) if works => host.log(why),
+                        other => other?,
+                    }
+                }
+                Ok(())
             });
             true
         })
     });
-}
-
-fn attach(
-    lib: Library,
-    host: Host,
-    nfc: Option<TypedService<Nfc>>,
-    vfd: Option<OptionalHandle>,
-    io4: Option<TypedService<Io4>>,
-    mai2_svc: Option<TypedService<Mai2>>,
-    led: Option<OptionalHandle>,
-) -> Result<bool> {
-    // A DLL may implement both, and only one of them may work here.
-    let aime = match nfc {
-        Some(nfc) => aime::attach(&lib, host, nfc, vfd),
-        None => Ok(false),
-    };
-    let mai2 = match (io4, mai2_svc) {
-        (Some(io4), Some(mai2_svc)) => mai2::attach(&lib, host, io4, mai2_svc, led),
-        _ => Ok(false),
-    };
-    match (aime, mai2) {
-        (Err(Error(why)), Ok(true)) | (Ok(true), Err(Error(why))) => {
-            host.log(why);
-            Ok(true)
-        }
-        (Err(e), _) | (_, Err(e)) => Err(e),
-        (Ok(aime), Ok(mai2)) => Ok(aime || mai2),
-    }
 }
 
 fn check_version(api: &str, version: u16) -> Result<()> {

@@ -30,11 +30,16 @@ pub struct Bus {
     next_plugin: AtomicUsize,
     services: Arc<RwLock<BTreeMap<String, Arc<Interface>>>>,
     devices: Arc<RwLock<BTreeMap<String, Arc<Device>>>>,
+    /// What running games were told they have. They cannot get more devices later.
+    announced: RwLock<Option<BTreeMap<String, Transport>>>,
 }
 
 /// Handle to a raw OS device on the bus.
 #[derive(Clone)]
-pub struct DeviceRef(Arc<Device>);
+pub struct DeviceRef {
+    device: Arc<Device>,
+    late: bool,
+}
 
 impl Bus {
     // ---- Devices ----
@@ -90,6 +95,17 @@ impl Bus {
             .collect()
     }
 
+    fn announce(&self, devices: &[ipc::DeviceSummary]) {
+        let devices = devices.iter().map(|d| (d.id.clone(), d.transport.clone())).collect();
+        *self.announced.write().unwrap() = Some(devices);
+    }
+
+    /// Whether a game that is running already does not know this device, or not like this.
+    fn too_late_for(&self, device: &Device) -> bool {
+        let announced = self.announced.read().unwrap();
+        announced.as_ref().is_some_and(|all| all.get(&device.id) != Some(&device.transport))
+    }
+
     /// Looks up a registered raw device by ID (`nfc`, `io4`, `led15070.0`, `com7`, ...).
     pub fn device(&self, plugin: &Plugin, name: &str) -> Option<DeviceRef> {
         let Some(device) = self.devices.read().unwrap().get(name).cloned() else {
@@ -101,7 +117,8 @@ impl Bus {
             }
             return None;
         };
-        Some(DeviceRef(device))
+        let late = self.too_late_for(&device);
+        Some(DeviceRef { device, late })
     }
 
     // ---- Plugins ----
@@ -139,6 +156,11 @@ impl Bus {
         let plugin = Arc::new(Plugin::new(id, order, name, file));
         plugins.push(plugin.clone());
         Some(plugin)
+    }
+
+    /// A part of `plugin` that can be stopped on its own. To others it is the same plugin.
+    pub fn add_scope(&self, plugin: &Plugin) -> Arc<Plugin> {
+        Arc::new(Plugin::new(plugin.id, plugin.order, &plugin.name, &plugin.file))
     }
 
     /// Stops the plugin, see [`Plugin::stop`].
@@ -251,7 +273,13 @@ impl Bus {
 impl DeviceRef {
     /// Claims this raw OS channel. The highest-priority claimant wins.
     pub fn claim(&self, plugin: &Arc<Plugin>, raw: Arc<dyn RawDevice>) -> bool {
-        self.0.claim(plugin, raw);
+        if self.late {
+            dprintf!(
+                "Plugins: '{}' is new or has changed, which takes effect once the game restarts\n",
+                self.device.id
+            );
+        }
+        self.device.claim(plugin, raw);
         true
     }
 }

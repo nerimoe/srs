@@ -41,7 +41,7 @@ impl StateStore {
     /// Replaces the entry of `plugin`, or removes it.
     fn replace(&mut self, plugin: &Arc<Plugin>, entry: Option<Entry>) {
         let mut entries: Vec<Entry> =
-            self.entries.iter().filter(|(p, _, _)| p.id != plugin.id).cloned().collect();
+            self.entries.iter().filter(|(p, _, _)| !Arc::ptr_eq(p, plugin)).cloned().collect();
         entries.extend(entry);
         entries.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.priority_key()));
         self.entries = entries.into();

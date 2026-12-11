@@ -30,6 +30,17 @@ pub struct Claimed {
     _entered: Entered,
 }
 
+impl Claimed {
+    /// Tells one claim from another.
+    pub fn same_as(&self, other: &Arc<dyn RawDevice>) -> bool {
+        Arc::ptr_eq(&self.raw, other)
+    }
+
+    pub fn handler(&self) -> Arc<dyn RawDevice> {
+        self.raw.clone()
+    }
+}
+
 impl std::ops::Deref for Claimed {
     type Target = dyn RawDevice;
     fn deref(&self) -> &Self::Target {

@@ -8,7 +8,8 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{
@@ -504,6 +505,7 @@ fn serve_connection(
 
 fn encode_hello(bus: &Bus) -> Vec<u8> {
     let devices = bus.device_summaries();
+    bus.announce(&devices);
     let mut out = Vec::with_capacity(4 + devices.len() * 16);
     out.extend_from_slice(&(devices.len() as u32).to_le_bytes());
     for dev in devices {
@@ -554,9 +556,53 @@ fn decode_used_keys(mut data: &[u8]) -> Option<Vec<String>> {
     Some(keys)
 }
 
-/// The game keeps the device open while the plugins behind it come and go, so who answers is
-/// looked up every time.
+/// How long the game may have to wait while a device changes hands.
+const HANDOVER_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Who answers for a device. The game keeps it open while the plugins behind it come and go.
+struct Handler<'a> {
+    bus: &'a Bus,
+    id: &'a str,
+    /// The last one, only to notice when it changes.
+    last: Option<Weak<dyn RawDevice>>,
+    /// Whether the game has opened the device.
+    open: bool,
+    /// Nobody took over in time, so don't make the game wait again.
+    gone: bool,
+}
+
+impl Handler<'_> {
+    /// Waits for a new one if there is none, as long as that looks worthwhile.
+    fn get(&mut self, wait: bool) -> Option<Claimed> {
+        let deadline = Instant::now() + HANDOVER_TIMEOUT;
+        loop {
+            if let Some(raw) = self.bus.find_device(self.id).and_then(|device| device.raw()) {
+                self.gone = false;
+                let last = self.last.as_ref().and_then(Weak::upgrade);
+                if !last.is_some_and(|last| raw.same_as(&last)) {
+                    // It has not seen the game open the device.
+                    if self.last.is_some() && self.open {
+                        raw.on_open();
+                    }
+                    self.last = Some(Arc::downgrade(&raw.handler()));
+                }
+                return Some(raw);
+            }
+            if !wait || self.gone {
+                return None;
+            }
+            if Instant::now() > deadline {
+                dprintf!("IPC: nobody answers for '{}' any more\n", self.id);
+                self.gone = true;
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
 fn serve_device(pipe: PipeHandle, bus: &Bus, id: &str) {
+    let mut handler = Handler { bus, id, last: None, open: false, gone: false };
     let mut reply_buf = [0u8; INLINE_BUF];
     loop {
         let Ok(msg) = read_message(pipe.0) else {
@@ -566,13 +612,16 @@ fn serve_device(pipe: PipeHandle, bus: &Bus, id: &str) {
         let Some(&tag) = req.first() else {
             return;
         };
-        let raw = bus.find_device(id).and_then(|device| device.raw());
+        // Reading again later is what the game does anyway, but anything else must not get lost.
+        let raw = handler.get(tag != MSG_RAW_READ && tag != MSG_RAW_CLOSE);
         let ok = match tag {
             MSG_RAW_OPEN => {
+                handler.open = true;
                 let hr = raw.map_or(S_OK, |r| r.on_open());
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
             }
             MSG_RAW_CLOSE => {
+                handler.open = false;
                 if let Some(raw) = raw {
                     raw.on_close();
                 }

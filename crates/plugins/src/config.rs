@@ -1,4 +1,4 @@
-//! Built-in `config` plugin (`provides = ["config"]`, `optional = ["auto"]`).
+//! Built-in `config` plugin (`provides = ["config"]`, `uses = ["auto"]`).
 //!
 //! Exposes `Service("config")`:
 //! - `Hook("get")`: a UTF-8 key (e.g. `"platform.game_id"`) goes in, the encoded value comes out
@@ -93,7 +93,8 @@ pub fn snapshot(bus: &Bus) -> TomlDoc {
 pub fn register(reg: &mut srs_plugin::Registrar<'_>, config_path: &Path, context: &'static Context) {
     reg.name("config");
     let svc = reg.provides("config");
-    let auto = reg.optional("auto");
+    // It may write the file first.
+    let auto = reg.uses("auto");
     let cfg_path = config_path.to_path_buf();
     reg.on_init(move |host| {
         let doc = Arc::new(TomlDoc::load_file(&cfg_path).unwrap_or_else(|| {
@@ -104,16 +105,55 @@ pub fn register(reg: &mut srs_plugin::Registrar<'_>, config_path: &Path, context
         let game_id = doc.get_str("platform.game_id", "SDEZ");
         context.set_game_id(&game_id);
 
-        init_from_doc(host, svc, Some(auto), doc)
+        serve(host, svc, Some(auto), move || context.doc())
     });
+}
+
+/// Runs whenever a plugin provides `config`.
+pub fn started(context: &'static Context, external: bool) {
+    // The built-in one has done this itself. With any other, everything that reads settings on the
+    // host side (`games`, `enable`) has to go through the service.
+    if external {
+        context.set_doc(Arc::new(snapshot(context.bus)));
+        let doc = context.doc();
+        context.set_game_id(&query_str(context.bus, &doc, "platform.game_id", "SDEZ"));
+    }
+}
+
+/// Reads the file again. Returns the keys that have changed.
+pub fn reload(context: &'static Context, path: &Path) -> BTreeSet<String> {
+    let old = context.doc();
+    let Some(new) = TomlDoc::load_file(path) else {
+        return BTreeSet::new();
+    };
+    let keys = old.keys_with_prefix("").into_iter().chain(new.keys_with_prefix(""));
+    let keys: BTreeSet<String> = keys.map(String::from).collect();
+    let changed: BTreeSet<String> = keys.into_iter().filter(|k| old.peek(k) != new.peek(k)).collect();
+    for key in changed.iter().filter(|key| !key.starts_with("plugin.")) {
+        dprintf!("Config: '{key}' has changed, but that needs a restart of srs\n");
+    }
+    if !changed.is_empty() {
+        context.set_doc(Arc::new(new));
+    }
+    changed
 }
 
 /// Exposes `Service("config")` backed by an already-loaded `TomlDoc`.
 pub fn init_from_doc(
     host: Host,
     svc_handle: srs_plugin::ProvideHandle,
-    auto_handle: Option<srs_plugin::OptionalHandle>,
+    auto_handle: Option<srs_plugin::ServiceHandle>,
     doc: Arc<TomlDoc>,
+) -> Result<()> {
+    serve(host, svc_handle, auto_handle, move || doc.clone())
+}
+
+/// `doc` is asked every time, as the file may change.
+fn serve(
+    host: Host,
+    svc_handle: srs_plugin::ProvideHandle,
+    auto_handle: Option<srs_plugin::ServiceHandle>,
+    doc: impl Fn() -> Arc<TomlDoc> + Clone + Send + Sync + 'static,
 ) -> Result<()> {
     let svc = svc_handle.open(&host)?;
     let names = doc.clone();
@@ -121,7 +161,7 @@ pub fn init_from_doc(
         let Ok(key) = std::str::from_utf8(h.data()) else {
             return Flow::Continue;
         };
-        if let Some(val) = doc.get(key) {
+        if let Some(val) = doc().get(key) {
             h.set(&val.encode());
             return Flow::Stop;
         }
@@ -131,7 +171,7 @@ pub fn init_from_doc(
         let mut list = h.data().to_vec();
         let prefix = list.split(|b| *b == b'\n').next().unwrap_or_default();
         let prefix = String::from_utf8_lossy(prefix).into_owned();
-        for key in names.keys_with_prefix(&prefix) {
+        for key in names().keys_with_prefix(&prefix) {
             if list.last() != Some(&b'\n') {
                 list.push(b'\n');
             }
@@ -142,9 +182,9 @@ pub fn init_from_doc(
     })?;
 
     let default_hook = svc.hook("default")?;
-    if let Some(auto_record) = auto_handle
-        .and_then(|h| h.get(&host))
-        .and_then(|auto| auto.hook("record_default").ok())
+    let auto = auto_handle.map(|h| h.get(&host)).transpose()?;
+    if let Some(auto_record) =
+        auto.filter(|auto| auto.has("record_default")).and_then(|auto| auto.hook("record_default").ok())
     {
         default_hook.attach(move |h| {
             let _ = auto_record.run(h.data());

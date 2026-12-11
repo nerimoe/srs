@@ -164,7 +164,7 @@ pub struct Api {
     // ---- Token-based Global Services, Single-Chain Hooks, Device Replies, Open Events ----
     /// Opens a service declared via `CRegistrar::provide_service` using its 1-based token.
     pub open_service: unsafe extern "C" fn(host: H, token: u32) -> H,
-    /// Resolves a service declared via `CRegistrar::use_service` or `optional_service` using its 1-based token.
+    /// Resolves a service declared via `CRegistrar::use_service` or given to `when`, using its 1-based token.
     pub resolve_service: unsafe extern "C" fn(host: H, token: u32) -> H,
     pub service_provider:
         unsafe extern "C" fn(host: H, name: Str, out: *mut c_char, cap: usize) -> usize,
@@ -230,6 +230,15 @@ pub struct Api {
         unsafe extern "C" fn(handle: H, cb: Option<StopFn>, ctx: *mut c_void) -> HResult,
     /// Takes any handle. Nonzero once the plugin has to stop.
     pub is_stopping: unsafe extern "C" fn(handle: H) -> i32,
+    /// Runs `init` whenever all `services` are there. It gets a host of its own, and what it
+    /// registers through that is undone when one of the services goes away.
+    pub when: unsafe extern "C" fn(
+        host: H,
+        services: *const Str,
+        count: usize,
+        init: Option<InitFn>,
+        ctx: *mut c_void,
+    ) -> HResult,
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -263,8 +272,8 @@ pub struct CRegistrar {
     pub provide_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str) -> u32,
     /// Declares a required global service; returns a 1-based token for `resolve_service`.
     pub use_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str) -> u32,
-    /// Declares an optional global service; returns a 1-based token for `resolve_service`.
-    pub optional_service: unsafe extern "C" fn(ctx: *mut c_void, name: Str) -> u32,
+    /// The plugin cannot be stopped before srs ends. It cannot use services except in `when`.
+    pub set_resident: unsafe extern "C" fn(ctx: *mut c_void),
     /// Sets the `init` callback to run once dependencies are ready.
     pub set_init: unsafe extern "C" fn(ctx: *mut c_void, init: Option<InitFn>, init_ctx: *mut c_void),
 }
@@ -330,6 +339,6 @@ mod tests {
             size_of::<super::CRegistrar>(),
             size_of::<super::CFile>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (6, [352, 64, 56, 80, 32]));
+        assert_eq!((super::ABI_VERSION, sizes), (6, [360, 64, 56, 80, 32]));
     }
 }

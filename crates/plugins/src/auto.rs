@@ -1,6 +1,6 @@
 //! Independent built-in `auto` plugin (`provides = ["auto"]`, config section `[plugin.auto]`).
 //!
-//! Runs ahead of `config` (`config` declares `optional = ["auto"]`) in the single flat startup
+//! Runs ahead of `config` (which `config` uses) in the single flat startup
 //! topology. Completely self-managed:
 //! - If `srs.toml` does not exist and the directory looks like a supported SEGA arcade title, it
 //!   generates and writes a ready-to-run `srs.toml` using native game files (`amdaemon`'s
@@ -1026,7 +1026,7 @@ mod tests {
         let context: &'static Context =
             Box::leak(Box::new(Context::new(bus, doc.clone(), "SDEZ")));
 
-        use srs_plugin::{Import, OptionalHandle, ProvideHandle, ServiceHandle};
+        use srs_plugin::{Import, ProvideHandle, ServiceHandle};
 
         let auto_p = bus.add_plugin_ordered("auto", "auto", PluginOrder::builtin(0, 0)).unwrap();
         let auto_host = unsafe {
@@ -1038,7 +1038,7 @@ mod tests {
         let cfg_host = unsafe {
             Host::from_raw(make_host(&cfg_p, context, vec!["config".into()], vec!["auto".into()]))
         };
-        crate::config::init_from_doc(cfg_host, ProvideHandle(1), Some(OptionalHandle(1)), doc)
+        crate::config::init_from_doc(cfg_host, ProvideHandle(1), Some(ServiceHandle(1)), doc)
             .unwrap();
 
         // Built-in plugin: visible keys ARE written; `.hidden()` keys are NOT written.
