@@ -6,8 +6,6 @@
 //! - If `srs.toml` already exists (and `[auto] enable` is not `false`), it checks whether
 //!   core sections (`[srs.platform]`, `[launch]`, `[devices.*]`) are missing and
 //!   non-destructively appends only the missing sections without overwriting any user-edited keys.
-//!   Files of older versions are brought up to date: `[plugin.<name>]` becomes `[<name>]`, and
-//!   `[platform]`, `[keychip]` and the rest of srs itself become `[srs.platform]` and so on.
 //!
 //! srs reads the file again once plugins have started. Later, settings of plugins that are not in
 //! the file yet are added with their defaults (`srs.defaults.missing`).
@@ -323,22 +321,15 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
         return AutoAction::Generated;
     }
 
-    let Ok(mut existing) = std::fs::read_to_string(config_path) else {
+    let Ok(existing) = std::fs::read_to_string(config_path) else {
         return AutoAction::NoOp;
     };
-    let mut doc = TomlDoc::parse(&existing);
+    let doc = TomlDoc::parse(&existing);
     if !may_change(&doc) {
         return AutoAction::NoOp;
     }
-    let mut action = AutoAction::NoOp;
-    if let Some(moved) = update_tables(&existing) {
-        if allowed("AUTO_WRITE") && !write(config_path, &moved, "brought up to date") {
-            return AutoAction::NoOp;
-        }
-        (existing, doc, action) = (moved.clone(), TomlDoc::parse(&moved), AutoAction::Completed);
-    }
     let Some(found) = find_game_dir(dir) else {
-        return action;
+        return AutoAction::NoOp;
     };
     let missing: Vec<Default> = detected(dir, &found)
         .into_iter()
@@ -346,51 +337,12 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
         .flat_map(|(_, entries)| entries)
         .collect();
     let Some(merged) = merge_missing_keys_into_toml(&existing, &missing) else {
-        return action;
+        return AutoAction::NoOp;
     };
     if allowed("AUTO_WRITE") && !write(config_path, &merged, "completed") {
         return AutoAction::NoOp;
     }
     AutoAction::Completed
-}
-
-/// Tables of srs itself before they were in `[srs.*]`.
-const OLD_CORE: &[&str] = &[
-    "platform", "keychip", "vfs", "dns", "netenv", "pcbid", "system", "clock", "amvideo", "misc",
-    "openssl", "dvd",
-];
-
-/// Brings a file of an older version up to date: `[plugin.<name>]` is `[<name>]`, and the tables of
-/// srs itself are in `[srs.*]`. `None` if there is nothing to change.
-fn update_tables(existing: &str) -> Option<String> {
-    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
-    let table = |line: &str| {
-        let s = strip_toml_comment(line);
-        let name = s.strip_prefix('[')?.strip_suffix(']')?;
-        (!name.starts_with('[')).then(|| name.trim().to_string())
-    };
-    if lines.iter().filter_map(|line| table(line)).any(|t| crate::config::is_core(&t)) {
-        return None;
-    }
-    let renamed = |name: &str| -> Option<String> {
-        if let Some(plugin) = name.strip_prefix("plugin.") {
-            return Some(plugin.to_string());
-        }
-        let first = name.split('.').next().unwrap_or(name);
-        OLD_CORE.contains(&first).then(|| format!("srs.{name}"))
-    };
-    let mut changed = false;
-    let mut out = String::with_capacity(existing.len() + 64);
-    for line in lines {
-        match table(line).and_then(|name| Some((renamed(&name)?, name))) {
-            Some((new, old)) => {
-                changed = true;
-                out.push_str(&line.replacen(&old, &new, 1));
-            }
-            None => out.push_str(line),
-        }
-    }
-    changed.then_some(out)
 }
 
 /// What only a look at the game tells, grouped with the keys that say whether `srs.toml` has it
@@ -731,21 +683,6 @@ mod tests {
         assert_eq!(doc.get_str("launch.game", ""), r"bin\ChusanApp.exe");
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn old_files_are_brought_up_to_date() {
-        let old = "[platform]\ngame_id = 'SDEZ'\n\n[launch] # mine\r\ngame = 'a.exe'\n\
-                   [plugin.emulate.nfc.card_file]\nenable = false\n[keychip]\nid = 'x'\n";
-        let new = update_tables(old).unwrap();
-        let doc = TomlDoc::parse(&new);
-        assert_eq!(doc.get_str("srs.platform.game_id", ""), "SDEZ");
-        assert_eq!(doc.get_str("srs.keychip.id", ""), "x");
-        assert_eq!(doc.get_str("launch.game", ""), "a.exe");
-        assert!(!doc.get_bool("emulate.nfc.card_file.enable", true));
-        assert!(new.contains("[launch] # mine\r\n"));
-        assert_eq!(update_tables(&new), None);
-        assert_eq!(update_tables("[launch]\ngame = 'a.exe'\n"), None);
     }
 
     #[test]

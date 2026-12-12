@@ -104,7 +104,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | 插件 / 服务 | 依赖 | 职责 |
 | :--- | :--- | :--- |
 | **`srs`** | `provides = ["srs"]` | 内核对插件的出口：配置路径、命令行、hook DLL 路径、调试开关（`State`），`exit` 输入，`srs.hook.ready`、`srs.defaults.missing` 事件 |
-| **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录，只写看游戏才知道的：游戏与平台 ID、启动命令、amdaemon 配置里的端口与开关、各游戏的灯板；把旧版本的 `[plugin.<名>]` 改为 `[<名>]`、核心段改进 `[srs.*]`；收到 `srs.defaults.missing` 时写回其余设置的默认值及注释 |
+| **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录，只写看游戏才知道的：游戏与平台 ID、启动命令、amdaemon 配置里的端口与开关、各游戏的灯板；收到 `srs.defaults.missing` 时写回其余设置的默认值及注释 |
 | **`devices`** | `provides = ["devices"]` | 按 `[devices.*]` 声明机台设备与 OS 通道映射，每台机台都有的 io4、读卡器、VFD、keychip、hwmon、网络是它自己声明的默认值，`enable = false` 去掉一台（`serial` / `hid` / `ioctl` / `net`）；通过 `Ctx::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`launch`** | `provides = ["launch"]`, `uses = ["srs"]` | 按 `[launch]` 或命令行启动 daemon 与游戏、注入 hook、游戏结束时让 srs 退出；广播 `launch.process.started`、`launch.process.exited`。关掉它，srs 只托管设备 |
 | **`frame.*`（7 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
