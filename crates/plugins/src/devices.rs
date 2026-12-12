@@ -18,9 +18,11 @@ pub struct Declared(Settings);
 
 impl Config for Declared {
     fn describe() -> Vec<Setting> {
-        let text =
-            |key: &str, doc: &str, value: &str| Setting::new(key, doc, Some(value.to_string()));
-        let number = |key: &str, doc: &str, value: u32| Setting::new(key, doc, Some(value));
+        let text = |key: &str, doc: &str, value: &str| {
+            Setting::new(key, Some(value.to_string())).text("en", "", doc)
+        };
+        let number =
+            |key: &str, doc: &str, value: u32| Setting::new(key, Some(value)).text("en", "", doc);
         let mut all = vec![
             text(
                 "io4.type",
@@ -41,7 +43,7 @@ impl Config for Declared {
         ];
         // Devices may have any name, so the others cannot be listed.
         let kind = srs_plugin::abi::VALUE_ANY;
-        all.push(Setting { kind, ..Setting::new::<bool>("*", "", None) });
+        all.push(Setting { kind, ..Setting::new::<bool>("*", None) });
         all
     }
     fn read(settings: &Settings) -> Self {

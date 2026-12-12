@@ -574,6 +574,11 @@ impl Srs {
         Ok(self.text("dlls")?.lines().map(String::from).collect())
     }
 
+    /// The language of what srs writes to the config, e.g. `zh`.
+    pub fn language(&self) -> Result<String> {
+        self.text("language")
+    }
+
     /// Whether srs was asked for debug output.
     pub fn debug(&self) -> Result<bool> {
         Ok(self.text("debug")? == "1")

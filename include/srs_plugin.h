@@ -6,7 +6,9 @@
        {
            srs_reg_name(reg, "example");
            srs_reg_use_service(reg, "nfc");
-           srs_reg_setting_int(reg, "port", 5, "Where the reader is connected");
+           srs_reg_setting_int(reg, "port", 5, 0);
+           srs_reg_text(reg, "port", "en", "Port", "The COM port of the reader.");
+           srs_reg_text(reg, "port", "ja", "...", "..."); // Any number of languages, in UTF-8
            srs_reg_on_init(reg, my_init, NULL);
            return S_OK;
        }
@@ -76,7 +78,8 @@
 #define SRS_VALUE_STR  3 /* UTF-8, not terminated */
 #define SRS_VALUE_LIST 4 /* For each item: length (u32, little endian), value */
 
-#define SRS_SETTING_HIDDEN (1u << 0) /* Don't write the default to the config */
+#define SRS_SETTING_HIDDEN   (1u << 0) /* Don't write the default to the config */
+#define SRS_SETTING_ADVANCED (1u << 1) /* Written with a warning not to change it without knowing why */
 
 /* First byte of a card, matching SEGA eDetectCardType (see docs/plugins.md) */
 #define SRS_CARD_MIFARE 0x10 /* uid_len[1], uid[uid_len], sector0[64] (blocks 0..=3) */
@@ -159,7 +162,6 @@ typedef struct srs_setting {
     uint32_t kind;       /* SRS_VALUE_* */
     uint32_t flags;      /* SRS_SETTING_* */
     const char *key;     /* Relative to the section, e.g. "keyboard.test". "*" stands for any */
-    const char *doc;     /* Written to the config along with the default */
     const uint8_t *default_value; /* Encoded value, or NULL for none */
     size_t default_len;
     int64_t min;         /* For numbers */
@@ -181,6 +183,9 @@ typedef struct srs_registrar {
     void (*provide_service)(void *opaque, const char *name);
     void (*use_service)(void *opaque, const char *name);
     void (*add_setting)(void *opaque, const srs_setting *setting);
+    /* What a setting, or a section such as "keyboard" ("" for the plugin's own), is called and what it
+       does in the language `lang` ("en", "zh", "ja", ...). Users see it in the config. */
+    void (*add_text)(void *opaque, const char *key, const char *lang, const char *name, const char *doc);
     void (*set_resident)(void *opaque);
     void (*set_init)(void *opaque, srs_init_fn init, void *init_data);
 } srs_registrar;
@@ -838,19 +843,20 @@ static inline HRESULT srs_on_update(srs_ctx *ctx, srs_update_fn callback, void *
     return ctx->api->on_update(ctx, callback, user_data);
 }
 
-/* These describe settings. The user is told about any others in the plugin's section. */
+/* These describe settings. The user is told about any others in the plugin's section. `flags` are
+   SRS_SETTING_*, or 0. */
 
 static inline void srs_reg_setting(
         srs_registrar *reg, const char *key, uint32_t kind, const void *value, size_t len,
-        const char *doc)
+        uint32_t flags)
 {
     srs_setting setting;
 
     memset(&setting, 0, sizeof(setting));
     setting.struct_size = sizeof(setting);
     setting.kind = kind;
+    setting.flags = flags;
     setting.key = key;
-    setting.doc = doc;
     setting.default_value = (const uint8_t *) value;
     setting.default_len = len;
     setting.min = INT64_MIN;
@@ -859,33 +865,42 @@ static inline void srs_reg_setting(
 }
 
 static inline void srs_reg_setting_bool(
-        srs_registrar *reg, const char *key, int value, const char *doc)
+        srs_registrar *reg, const char *key, int value, uint32_t flags)
 {
     uint8_t data[2] = { SRS_VALUE_BOOL, 0 };
 
     data[1] = value != 0;
-    srs_reg_setting(reg, key, SRS_VALUE_BOOL, data, sizeof(data), doc);
+    srs_reg_setting(reg, key, SRS_VALUE_BOOL, data, sizeof(data), flags);
 }
 
 static inline void srs_reg_setting_int(
-        srs_registrar *reg, const char *key, int64_t value, const char *doc)
+        srs_registrar *reg, const char *key, int64_t value, uint32_t flags)
 {
     uint8_t data[9] = { SRS_VALUE_INT };
 
     memcpy(data + 1, &value, sizeof(value));
-    srs_reg_setting(reg, key, SRS_VALUE_INT, data, sizeof(data), doc);
+    srs_reg_setting(reg, key, SRS_VALUE_INT, data, sizeof(data), flags);
 }
 
 /* Up to 255 bytes of `value` */
 static inline void srs_reg_setting_string(
-        srs_registrar *reg, const char *key, const char *value, const char *doc)
+        srs_registrar *reg, const char *key, const char *value, uint32_t flags)
 {
     uint8_t data[256] = { SRS_VALUE_STR };
     size_t len = strlen(value);
 
     len = len < sizeof(data) ? len : sizeof(data) - 1;
     memcpy(data + 1, value, len);
-    srs_reg_setting(reg, key, SRS_VALUE_STR, data, len + 1, doc);
+    srs_reg_setting(reg, key, SRS_VALUE_STR, data, len + 1, flags);
+}
+
+/* What the setting `key`, or a section such as "keyboard" ("" for the plugin), is called and what it
+   does, in `lang`. Once for each language. Say what the user has, wants and gets to see, rather than
+   how it works. Lines of `doc` are separated by '\n'. */
+static inline void srs_reg_text(
+        srs_registrar *reg, const char *key, const char *lang, const char *name, const char *doc)
+{
+    reg->add_text(reg->opaque, key, lang, name, doc);
 }
 
 /* Replaces a device, command parser included. `raw` is copied. Games don't forgive a device that does not

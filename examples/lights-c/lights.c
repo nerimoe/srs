@@ -77,8 +77,19 @@ SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)
     srs_reg_version(reg, "0.1.0");
     srs_reg_use_service(reg, "nfc");
     srs_reg_use_service(reg, "mux.nfc");
-    srs_reg_setting_bool(reg, "show_light", 1, "Whether to log the color of the light, too");
-    srs_reg_setting_string(reg, "fw_version", "", "Version of the reader that the game gets to see, if not empty");
+    srs_reg_text(reg, "", "en", "Reader lights", "Logs what the card reader shows, and answers the game with a version of its own.");
+    srs_reg_text(reg, "", "zh", "读卡器灯光", "在日志里记下读卡器的灯光，并可向游戏报告指定的读卡器版本。");
+    srs_reg_text(reg, "", "ja", "リーダーのライト", "カードリーダーのライトをログに記録し、指定したバージョンをゲームに返します。");
+
+    srs_reg_setting_bool(reg, "show_light", 1, 0);
+    srs_reg_text(reg, "show_light", "en", "Log the light", "Also logs the color of the light.");
+    srs_reg_text(reg, "show_light", "zh", "记录灯光", "同时在日志里记下灯光的颜色。");
+    srs_reg_text(reg, "show_light", "ja", "ライトを記録", "ライトの色もログに記録します。");
+
+    srs_reg_setting_string(reg, "fw_version", "", SRS_SETTING_ADVANCED);
+    srs_reg_text(reg, "fw_version", "en", "Reader version", "The version of the reader that the game gets to see. Empty for that of srs.");
+    srs_reg_text(reg, "fw_version", "zh", "读卡器版本", "游戏看到的读卡器版本。留空则使用 srs 的。");
+    srs_reg_text(reg, "fw_version", "ja", "リーダーのバージョン", "ゲームに見せるリーダーのバージョン。空欄なら srs のものを使います。");
     srs_reg_on_init(reg, init, NULL);
 
     return S_OK;

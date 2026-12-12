@@ -11,14 +11,15 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 use bus::{Bus, PluginOrder};
 use srs_plugin::abi::{
-    CFile, CRegistrar, CSetting, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL, SETTING_HIDDEN,
+    CFile, CRegistrar, CSetting, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL, SETTING_ADVANCED,
+    SETTING_HIDDEN,
 };
 use srs_plugin::plugin::register;
 use srs_plugin::Registrar;
 use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
-use crate::config::Setting;
+use crate::config::{Level, Setting, Text, SECTION};
 use crate::exports::{inspect, Dll};
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
@@ -123,14 +124,49 @@ unsafe extern "C" fn reg_add_setting(user_data: *mut c_void, setting: *const CSe
     let Some(setting) = setting.as_ref() else { return };
     let default = (!setting.default_value.is_null())
         .then(|| std::slice::from_raw_parts(setting.default_value, setting.default_len));
-    (*(user_data as *mut RegistrarState)).settings.push(Setting {
-        key: text(setting.key),
-        doc: text(setting.doc),
+    let level = match setting.flags {
+        flags if flags & SETTING_HIDDEN != 0 => Level::Hidden,
+        flags if flags & SETTING_ADVANCED != 0 => Level::Advanced,
+        _ => Level::Normal,
+    };
+    let settings = &mut (*(user_data as *mut RegistrarState)).settings;
+    let key = text(setting.key);
+    // Texts may have come first.
+    let texts = match settings.iter().position(|s| s.key == key && s.kind == SECTION) {
+        Some(at) => settings.remove(at).texts,
+        None => Vec::new(),
+    };
+    settings.push(Setting {
+        key,
         kind: setting.kind as u8,
         default: default.and_then(TomlValue::decode),
-        hidden: setting.flags & SETTING_HIDDEN != 0,
         range: (setting.min, setting.max),
+        level,
+        texts,
     });
+}
+
+/// Goes with the setting of that key, or else with the section.
+unsafe extern "C" fn reg_add_text(
+    user_data: *mut c_void,
+    key: Str,
+    lang: Str,
+    name: Str,
+    doc: Str,
+) {
+    let settings = &mut (*(user_data as *mut RegistrarState)).settings;
+    let (key, lang) = (text(key), text(lang));
+    if lang.is_empty() {
+        return;
+    }
+    let setting = match settings.iter().position(|s| s.key == key) {
+        Some(at) => &mut settings[at],
+        None => {
+            settings.push(Setting { key, kind: SECTION, ..Setting::any() });
+            settings.last_mut().unwrap()
+        }
+    };
+    setting.add_text(Text { lang, name: text(name), doc: text(doc) });
 }
 
 unsafe extern "C" fn reg_set_resident(user_data: *mut c_void) {
@@ -158,6 +194,7 @@ fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
         provide_service: reg_provide_service,
         use_service: reg_use_service,
         add_setting: reg_add_setting,
+        add_text: reg_add_text,
         set_resident: reg_set_resident,
         set_init: reg_set_init,
     }
@@ -435,7 +472,8 @@ impl Host {
             dprintf!("Plugins: {file} is not used: it is not a plugin\n");
         }
 
-        kernel::defaults_missing(context.bus, &context.instances.missing_defaults(context));
+        let language = config::language(&self.doc().get_str("srs.language", ""));
+        kernel::settings_declared(context.bus, &context.instances.declared(language));
         context.bus.log_handlers();
         instances::watch(context, self.config.to_path_buf());
     }

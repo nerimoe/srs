@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use srs_plugin::abi;
+pub use srs_plugin::settings::{Level, Text, SECTION};
 use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::host::Context;
@@ -12,20 +13,39 @@ use crate::host::Context;
 /// Settings that say how to run a plugin, rather than being its own.
 const RESERVED: [&str; 3] = ["enable", "use", "games"];
 
-/// What a plugin has said about one of its settings.
+/// What a plugin has said about one of its settings, or about a section of them.
 #[derive(Clone, Debug)]
 pub struct Setting {
-    /// Relative to the plugin's section. `*` for any.
+    /// Relative to the plugin's section. `*` for any, `""` for the section itself.
     pub key: String,
-    pub doc: String,
-    /// `abi::VALUE_*`
+    /// `abi::VALUE_*`, or [`SECTION`].
     pub kind: u8,
     pub default: Option<TomlValue>,
-    pub hidden: bool,
     pub range: (i64, i64),
+    pub level: Level,
+    pub texts: Vec<Text>,
 }
 
 impl Setting {
+    /// Anything, for a plugin that has not described its settings.
+    pub fn any() -> Self {
+        let (kind, range) = (abi::VALUE_ANY, (i64::MIN, i64::MAX));
+        Self {
+            key: "*".into(),
+            kind,
+            default: None,
+            range,
+            level: Level::Normal,
+            texts: Vec::new(),
+        }
+    }
+
+    /// A text of a language replaces what there was in that language.
+    pub fn add_text(&mut self, text: Text) {
+        self.texts.retain(|t| t.lang != text.lang);
+        self.texts.push(text);
+    }
+
     /// What is wrong with `value`, if anything.
     fn objection(&self, value: &TomlValue) -> Option<String> {
         let what = match (self.kind, value) {
@@ -46,6 +66,49 @@ impl Setting {
             _ => "a list".into(),
         };
         Some(format!("should be {what}"))
+    }
+}
+
+/// What users read in the config about a setting or a section: its name, what it does, and for
+/// advanced ones a warning. In `lang` if there is a text in it, else in English, else in any.
+pub fn comment(texts: &[Text], level: Level, lang: &str) -> String {
+    let pick = |part: fn(&Text) -> &str| {
+        let found = |lang: &str| texts.iter().find(|t| t.lang == lang).map(part);
+        let found = found(lang).filter(|s| !s.is_empty()).or_else(|| found("en"));
+        found.filter(|s| !s.is_empty()).or_else(|| texts.iter().map(part).find(|s| !s.is_empty()))
+    };
+    let mut lines: Vec<&str> = pick(|t| &t.name).into_iter().collect();
+    lines.extend(pick(|t| &t.doc).into_iter().flat_map(str::lines));
+    if level == Level::Advanced {
+        lines.push(warning(lang));
+    }
+    lines.join("\n")
+}
+
+/// For advanced settings.
+fn warning(lang: &str) -> &'static str {
+    match lang {
+        "zh" => "⚠ 进阶设置：不清楚用途请保持默认，改错可能导致游戏报错或无法启动。",
+        "ja" => "⚠ 上級者向け：用途が分からない場合は変更しないでください。誤った値にするとゲームがエラーになったり起動しなくなったりします。",
+        _ => "⚠ Advanced: leave it as it is unless you know what it does. A wrong value may keep the game from starting.",
+    }
+}
+
+/// The language of what srs writes to the config: `setting` if it is one srs knows, else that of
+/// Windows.
+pub fn language(setting: &str) -> &'static str {
+    match setting.trim().to_ascii_lowercase().as_str() {
+        "en" => "en",
+        "zh" => "zh",
+        "ja" => "ja",
+        _ => {
+            use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+            match unsafe { GetUserDefaultUILanguage() } & 0x3ff {
+                0x04 => "zh",
+                0x11 => "ja",
+                _ => "en",
+            }
+        }
     }
 }
 
@@ -80,8 +143,9 @@ pub fn resolve(
         if RESERVED.contains(&key) {
             continue;
         }
-        let Some(setting) = settings.iter().find(|s| s.key == key || s.key == "*") else {
-            let known = settings.iter().map(|s| s.key.as_str());
+        let described = settings.iter().filter(|s| s.kind != SECTION);
+        let Some(setting) = described.clone().find(|s| s.key == key || s.key == "*") else {
+            let known = described.map(|s| s.key.as_str());
             complaints.push(match similar(key, known) {
                 Some(other) => format!("there is no '{full}', did you mean '{other}'?"),
                 None => format!("nothing uses '{full}'"),
@@ -164,8 +228,7 @@ mod tests {
     use super::*;
 
     fn setting(key: &str, kind: u8, default: Option<TomlValue>) -> Setting {
-        let doc = String::new();
-        Setting { key: key.into(), doc, kind, default, hidden: false, range: (0, 255) }
+        Setting { key: key.into(), kind, default, range: (0, 255), ..Setting::any() }
     }
 
     #[test]

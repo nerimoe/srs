@@ -257,10 +257,10 @@ fn all_switches() -> impl Iterator<Item = (usize, u8)> {
 
 impl Config for Settings {
     fn describe() -> Vec<Setting> {
-        let mut all = Section::<Keyboard>::describe("keyboard", "", None);
+        let mut all = Section::<Keyboard>::describe("keyboard", &Default::default(), None);
         for (group, bit) in all_switches() {
-            all.push(Setting::new::<Key>(format!("switch.{group}.{bit}.key"), "", None));
-            all.push(Setting::new::<bool>(format!("switch.{group}.{bit}.active_low"), "", None));
+            all.push(Setting::new::<Key>(format!("switch.{group}.{bit}.key"), None));
+            all.push(Setting::new::<bool>(format!("switch.{group}.{bit}.active_low"), None));
         }
         all
     }

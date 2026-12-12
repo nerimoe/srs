@@ -45,6 +45,13 @@ pub struct Spec {
     pub init_data: UserData,
 }
 
+/// What a plugin has said about its settings, for the config.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Declared {
+    Setting { key: String, value: TomlValue, comment: String },
+    Section { table: String, comment: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
     /// Not running, but would if it could.
@@ -709,21 +716,30 @@ impl Instances {
         Some(self.values(context, &spec))
     }
 
-    /// Defaults that running plugins use and that are not in the config, along with what they mean.
-    pub fn missing_defaults(&self, context: &Context) -> Vec<(String, TomlValue, String)> {
-        let doc = context.doc();
+    /// What running plugins say about their settings, for the config: those with defaults and the
+    /// sections, with what users read about them in `lang`. Built-in plugins come first.
+    pub fn declared(&self, lang: &str) -> Vec<Declared> {
         let units = self.units.lock().unwrap();
-        let mut missing = Vec::new();
-        for unit in units.iter().filter(|u| u.state == State::Running) {
-            for setting in unit.spec.settings.iter().filter(|s| !s.hidden) {
-                let key = format!("{}.{}", unit.spec.name, setting.key);
-                if let Some(default) = setting.default.as_ref().filter(|_| doc.peek(&key).is_none())
-                {
-                    missing.push((key, default.clone(), setting.doc.clone()));
+        let mut running: Vec<&Unit> = units.iter().filter(|u| u.state == State::Running).collect();
+        running.sort_by_key(|u| u.spec.order.external);
+        let mut all = Vec::new();
+        for spec in running.into_iter().map(|u| &u.spec) {
+            for setting in spec.settings.iter().filter(|s| s.level != config::Level::Hidden) {
+                let key = match setting.key.as_str() {
+                    "" => spec.name.clone(),
+                    key => format!("{}.{key}", spec.name),
+                };
+                let comment = config::comment(&setting.texts, setting.level, lang);
+                match (&setting.default, setting.kind) {
+                    (_, config::SECTION) => all.push(Declared::Section { table: key, comment }),
+                    (Some(value), _) => {
+                        all.push(Declared::Setting { key, value: value.clone(), comment })
+                    }
+                    (None, _) => {}
                 }
             }
         }
-        missing
+        all
     }
 
     /// Lets everything clean up before srs ends.
@@ -1469,10 +1485,15 @@ mod tests {
     }
 
     config! {
+        #[name(en = "Tunable", zh = "可调")]
         struct Settings {
-            /// Can change
+            #[name(en = "Level", zh = "等级")]
+            #[doc(en = "Can change")]
             level: u8 = 1,
-            /// Cannot
+            #[doc(en = "Cannot", ja = "
+                できない
+            ")]
+            #[advanced]
             port: String = "COM5",
             tags: Vec<String> = ["a", "b"],
             #[hidden]
@@ -1538,16 +1559,24 @@ mod tests {
         let told = || c.instances.told.lock().unwrap().iter().cloned().collect::<Vec<_>>();
 
         assert_eq!(configure(""), ["tunable 1 COM5 a+b false None"]);
-        let keys: Vec<_> = c.instances.missing_defaults(c);
-        let show =
-            |(key, value, doc): &(String, TomlValue, String)| format!("{key} {value:?} {doc}");
+        let show = |declared: &Declared| match declared {
+            Declared::Setting { key, value, comment } => format!("{key} {value:?} {comment}"),
+            Declared::Section { table, comment } => format!("[{table}] {comment}"),
+        };
+        let declared = |lang| c.instances.declared(lang).iter().map(show).collect::<Vec<_>>();
+        let warning = |lang| config::comment(&[], config::Level::Advanced, lang);
         assert_eq!(
-            keys.iter().map(show).collect::<Vec<_>>(),
+            declared("zh"),
             [
-                "tunable.level Int(1) Can change",
-                "tunable.port Str(\"COM5\") Cannot",
-                "tunable.tags Array([Str(\"a\"), Str(\"b\")]) ",
+                "[tunable] 可调".to_string(),
+                "tunable.level Int(1) 等级\nCan change".into(),
+                format!("tunable.port Str(\"COM5\") Cannot\n{}", warning("zh")),
+                "tunable.tags Array([Str(\"a\"), Str(\"b\")]) ".into(),
             ]
+        );
+        assert_eq!(
+            declared("ja")[2],
+            format!("tunable.port Str(\"COM5\") できない\n{}", warning("ja"))
         );
         // Writing down the defaults changes nothing.
         assert_eq!(configure("[tunable]\nlevel = 1\nport = 'COM5'"), [] as [&str; 0]);

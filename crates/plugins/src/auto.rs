@@ -8,7 +8,9 @@
 //!   non-destructively appends only the missing sections without overwriting any user-edited keys.
 //!
 //! srs reads the file again once plugins have started. Later, settings of plugins that are not in
-//! the file yet are added with their defaults (`srs.defaults.missing`).
+//! the file yet are added with their defaults (`srs.settings.declared`). A file it has just
+//! generated is written again then, so that everything is in the order and with the comments that
+//! plugins declare.
 //!
 //! Any external plugin declaring `provides = ["auto"]` replaces it.
 
@@ -99,9 +101,13 @@ impl Plugin for Auto {
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let config_path = PathBuf::from(srs.config()?);
-        let _ = ensure_config(&cwd, &config_path);
-        srs.subscribe("srs.defaults.missing", move |data| {
-            let _ = complete_plugin_defaults(&config_path, &decode_defaults(data));
+        let generated = ensure_config(&cwd, &config_path) == AutoAction::Generated;
+        srs.subscribe("srs.settings.declared", move |data| {
+            let declared = Declared::decode(data);
+            let _ = match generated {
+                true => rewrite(&config_path, &declared, &srs.language().unwrap_or_default()),
+                false => complete_plugin_defaults(&config_path, &declared),
+            };
         })?;
         Ok(Self)
     }
@@ -112,21 +118,41 @@ impl Plugin for Auto {
     }
 }
 
-/// A setting that is not in the config: key, value, and what it means.
+/// A setting: key, value, and what it means.
 type Default = (String, TomlValue, String);
 
-fn decode_defaults(data: &[u8]) -> Vec<Default> {
-    let Some(TomlValue::Array(items)) = TomlValue::decode(data) else {
-        return Vec::new();
-    };
-    let decode = |item| match item {
-        TomlValue::Array(parts) => match <[TomlValue; 3]>::try_from(parts) {
-            Ok([TomlValue::Str(key), value, TomlValue::Str(doc)]) => Some((key, value, doc)),
-            _ => None,
-        },
-        _ => None,
-    };
-    items.into_iter().filter_map(decode).collect()
+/// What running plugins say about their settings, see `srs.settings.declared`.
+#[derive(Default)]
+pub struct Declared {
+    settings: Vec<Default>,
+    /// What users read about a table, by table.
+    sections: BTreeMap<String, String>,
+}
+
+impl Declared {
+    fn decode(data: &[u8]) -> Self {
+        let mut declared = Self::default();
+        let Some(TomlValue::Array(items)) = TomlValue::decode(data) else {
+            return declared;
+        };
+        for item in items {
+            let TomlValue::Array(parts) = item else { continue };
+            match <[TomlValue; 3]>::try_from(parts) {
+                Ok([TomlValue::Str(key), value, TomlValue::Str(doc)]) => {
+                    declared.settings.push((key, value, doc))
+                }
+                Ok(_) => {}
+                Err(parts) => {
+                    if let Ok([TomlValue::Str(table), TomlValue::Str(doc)]) =
+                        <[_; 2]>::try_from(parts)
+                    {
+                        declared.sections.insert(table, doc);
+                    }
+                }
+            }
+        }
+        declared
+    }
 }
 
 /// Whether srs may touch `srs.toml`: `SRS_<name>` is unset or not `0`, `false` or `no`.
@@ -155,8 +181,8 @@ fn write(path: &Path, text: &str, what: &str) -> bool {
 }
 
 /// Non-destructively writes missing external-plugin default keys into an existing `srs.toml`.
-pub fn complete_plugin_defaults(config_path: &Path, entries: &[Default]) -> AutoAction {
-    if !allowed("AUTO_WRITE") || entries.is_empty() {
+pub fn complete_plugin_defaults(config_path: &Path, declared: &Declared) -> AutoAction {
+    if !allowed("AUTO_WRITE") || declared.settings.is_empty() {
         return AutoAction::NoOp;
     }
     let Ok(existing) = std::fs::read_to_string(config_path) else {
@@ -167,8 +193,8 @@ pub fn complete_plugin_defaults(config_path: &Path, entries: &[Default]) -> Auto
         return AutoAction::NoOp;
     }
     let missing: Vec<Default> =
-        entries.iter().filter(|(k, ..)| doc.get(k).is_none()).cloned().collect();
-    let Some(merged) = merge_missing_keys_into_toml(&existing, &missing) else {
+        declared.settings.iter().filter(|(k, ..)| doc.peek(k).is_none()).cloned().collect();
+    let Some(merged) = merge_missing_keys_into_toml(&existing, &missing, &declared.sections) else {
         return AutoAction::NoOp;
     };
     let what = format!("wrote {} default plugin key(s) to", missing.len());
@@ -178,9 +204,63 @@ pub fn complete_plugin_defaults(config_path: &Path, entries: &[Default]) -> Auto
     }
 }
 
+/// Writes a file that this run has generated again, with everything that plugins declare: what is in
+/// it keeps its value, and the rest gets its default. Settings that nobody declares, such as the
+/// devices that only some games have, go next to those that are most alike.
+fn rewrite(config_path: &Path, declared: &Declared, lang: &str) -> AutoAction {
+    let Some(doc) = TomlDoc::load_file(config_path) else {
+        return AutoAction::NoOp;
+    };
+    let mut entries: Vec<Default> = declared
+        .settings
+        .iter()
+        .map(|(key, value, comment)| {
+            let value = doc.peek(key).cloned().unwrap_or_else(|| value.clone());
+            (key.clone(), value, comment.clone())
+        })
+        .collect();
+    let others =
+        doc.keys_with_prefix("").into_iter().filter(|key| !entries.iter().any(|e| &e.0 == key));
+    let others: Vec<Default> = others
+        .map(|key| (key.to_string(), doc.peek(key).cloned().expect("listed"), String::new()))
+        .collect();
+    for other in others {
+        let alike = |(key, ..): &Default| {
+            key.split('.').zip(other.0.split('.')).take_while(|(a, b)| a == b).count()
+        };
+        let best = entries.iter().map(alike).max().unwrap_or(0);
+        let at = entries.iter().rposition(|e| alike(e) == best).map_or(entries.len(), |at| at + 1);
+        entries.insert(at, other);
+    }
+    let header = header(lang);
+    let Some(text) = merge_missing_keys_into_toml(&header, &entries, &declared.sections) else {
+        return AutoAction::NoOp;
+    };
+    match allowed("AUTO_WRITE") && write(config_path, &text, "wrote everything plugins declare to")
+    {
+        true => AutoAction::Completed,
+        false => AutoAction::NoOp,
+    }
+}
+
+/// What a generated file starts with.
+fn header(lang: &str) -> String {
+    let text = match lang {
+        "zh" => "由 srs 的 auto 插件生成。\n\n[srs.*] 是 srs 本身的设置，其余每一段都是一个插件（内置或第三方都一样）：\n可以用 enable = false 关掉，也可以换成别的插件。",
+        "ja" => "srs の auto プラグインが生成しました。\n\n[srs.*] は srs 本体の設定です。それ以外の各セクションはプラグインで（内蔵も外部も同じ）、\nenable = false で無効にしたり、別のプラグインに置き換えたりできます。",
+        _ => "Generated by the auto plugin of srs.\n\n[srs.*] are the settings of srs itself. Every other section is a plugin, built in or not:\nturn it off with enable = false, or replace it with another one.",
+    };
+    text.lines().map(|line| format!("# {line}").trim_end().to_string() + "\n").collect()
+}
+
 /// Merges missing dotted keys (`table.leaf`) into `existing` TOML without overwriting existing keys
-/// or creating duplicate `[table]` headers. Returns `None` if nothing needed to be added.
-pub fn merge_missing_keys_into_toml(existing: &str, entries: &[Default]) -> Option<String> {
+/// or creating duplicate `[table]` headers. New tables get what `sections` say about them and about
+/// the tables they are in. Returns `None` if nothing needed to be added.
+pub fn merge_missing_keys_into_toml(
+    existing: &str,
+    entries: &[Default],
+    sections: &BTreeMap<String, String>,
+) -> Option<String> {
     let mut table_order: Vec<String> = Vec::new();
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (full_key, val, doc) in entries {
@@ -194,7 +274,10 @@ pub fn merge_missing_keys_into_toml(existing: &str, entries: &[Default]) -> Opti
             table_order.push(table.to_string());
         }
         let lines = grouped.entry(table.to_string()).or_default();
-        lines.extend(doc.lines().map(|line| format!("# {line}")));
+        if !doc.is_empty() && !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.extend(doc.lines().map(|line| format!("# {line}").trim_end().to_string()));
         lines.push(format!("{leaf} = {}", toml_value(val)));
     }
     if table_order.is_empty() {
@@ -233,10 +316,27 @@ pub fn merge_missing_keys_into_toml(existing: &str, entries: &[Default]) -> Opti
     if !out.is_empty() && !out.ends_with(nl) {
         out.push_str(nl);
     }
+    // Sections that have a table already, or that have been told about, are not told about again.
+    let mut told: Vec<String> = lines.iter().filter_map(|line| table_name(line)).collect();
     for (table, pairs) in append_tables {
         if !out.is_empty() && !out.ends_with(&format!("{nl}{nl}")) {
             out.push_str(nl);
         }
+        let parts: Vec<&str> = table.split('.').collect();
+        for n in 1..=parts.len() {
+            let section = parts[..n].join(".");
+            if told.contains(&section) {
+                continue;
+            }
+            if let Some(comment) = sections.get(&section).filter(|c| !c.is_empty()) {
+                for line in comment.lines() {
+                    out.push_str(format!("# {line}").trim_end());
+                    out.push_str(nl);
+                }
+                told.push(section);
+            }
+        }
+        told.push(table.clone());
         out.push_str(&format!("[{table}]{nl}"));
         for line in pairs {
             out.push_str(&format!("{line}{nl}"));
@@ -257,6 +357,13 @@ fn strip_toml_comment(line: &str) -> &str {
 fn is_table_header(line: &str) -> bool {
     let s = strip_toml_comment(line);
     s.starts_with('[') && s.ends_with(']')
+}
+
+/// The table that `line` starts, if it does.
+fn table_name(line: &str) -> Option<String> {
+    let s = strip_toml_comment(line);
+    let name = s.strip_prefix('[')?.strip_suffix(']')?;
+    (!name.starts_with('[')).then(|| name.trim().to_string())
 }
 
 fn find_table_header(lines: &[String], table: &str) -> Option<usize> {
@@ -336,7 +443,7 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
         .filter(|(keys, _)| keys.iter().all(|key| doc.get(key).is_none()))
         .flat_map(|(_, entries)| entries)
         .collect();
-    let Some(merged) = merge_missing_keys_into_toml(&existing, &missing) else {
+    let Some(merged) = merge_missing_keys_into_toml(&existing, &missing, &BTreeMap::new()) else {
         return AutoAction::NoOp;
     };
     if allowed("AUTO_WRITE") && !write(config_path, &merged, "completed") {
@@ -421,14 +528,9 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
 /// The rest follows once plugins say what they need. `None` if `dir` is not a known game.
 pub fn detect_and_generate(dir: &Path) -> Option<String> {
     let found = find_game_dir(dir)?;
-    let header = format!(
-        "# Generated by the `auto` plugin of srs for {}\n#\n# [srs.*] are the settings of srs \
-         itself. Every other section is a plugin, built in or not:\n# turn it off with `enable = \
-         false`, replace it, or run it twice.\n",
-        found.profile.exe
-    );
+    let header = header(crate::config::language(""));
     let entries: Vec<Default> = detected(dir, &found).into_iter().flat_map(|(_, e)| e).collect();
-    merge_missing_keys_into_toml(&header, &entries)
+    merge_missing_keys_into_toml(&header, &entries, &BTreeMap::new())
 }
 
 fn exists_ci(dir: &Path, filename: &str) -> bool {
@@ -756,7 +858,7 @@ mod tests {
             ("net_router.log".to_string(), TomlValue::Bool(false), String::new()),
             ("net_router.sub.port".to_string(), TomlValue::Int(8080), String::new()),
         ];
-        let merged = merge_missing_keys_into_toml(existing, &entries).unwrap();
+        let merged = merge_missing_keys_into_toml(existing, &entries, &BTreeMap::new()).unwrap();
         // Should NOT create a duplicate `[network_card]` header.
         assert_eq!(merged.matches("[network_card]").count(), 1);
         let doc = TomlDoc::parse(&merged);

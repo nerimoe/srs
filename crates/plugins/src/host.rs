@@ -1010,14 +1010,7 @@ pub mod test {
             let plugin = self.bus.add_plugin(name, name).unwrap();
             let ctx = unsafe {
                 // Whatever is in its section, as it has not described its settings.
-                let any = Setting {
-                    key: "*".into(),
-                    doc: String::new(),
-                    kind: srs_plugin::abi::VALUE_ANY,
-                    default: None,
-                    hidden: false,
-                    range: (i64::MIN, i64::MAX),
-                };
+                let any = Setting::any();
                 let names = [name.to_string()].into();
                 let values = config::resolve(name, &[any], &self.context.doc(), &names).0;
                 let mut spec = crate::loader::builtin_spec(|reg| reg.on_init(|_| Ok(())));

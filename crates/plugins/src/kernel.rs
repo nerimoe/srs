@@ -4,8 +4,9 @@
 //! - `State`: `config`, `command`, `hook`, `dlls` (one per line), `debug` (`1` or nothing)
 //! - `Input`: `exit`, with a `u32` exit code
 //! - `Event`: `srs.hook.ready`, when a process with the hook has read its settings
-//! - `Event`: `srs.defaults.missing`, settings of running plugins that are not in `srs.toml`: a
-//!   TOML array of `[key, default, what it means]`
+//! - `State`: `language` of what srs writes to the config, e.g. `zh`
+//! - `Event`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
+//!   of `[key, default, comment]` for settings and `[table, comment]` for sections
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -15,6 +16,9 @@ use srs_plugin::settings::Section;
 use srs_plugin::{config, Ctx, Plugin, Result, Update};
 use winhook::dprintf;
 use winhook::toml::TomlValue;
+
+use crate::config;
+use crate::instances::Declared;
 
 /// What srs.exe was started with.
 #[derive(Clone, Default)]
@@ -49,24 +53,26 @@ pub fn hook_ready(bus: &Bus) {
     publish(bus, "srs.hook.ready", &[]);
 }
 
-/// Tells plugins which settings are not in the file: key, default and what it means.
-pub(crate) fn defaults_missing(bus: &Bus, missing: &[(String, TomlValue, String)]) {
-    if missing.is_empty() {
-        return;
-    }
-    let items = missing.iter().map(|(key, value, doc)| {
-        TomlValue::Array(vec![
+/// Tells plugins, such as `auto`, what running plugins say about their settings: what they are
+/// called and what they do, in `lang`, and their defaults.
+pub(crate) fn settings_declared(bus: &Bus, declared: &[Declared]) {
+    let items = declared.iter().map(|item| match item {
+        Declared::Setting { key, value, comment } => TomlValue::Array(vec![
             TomlValue::Str(key.clone()),
             value.clone(),
-            TomlValue::Str(doc.clone()),
-        ])
+            TomlValue::Str(comment.clone()),
+        ]),
+        Declared::Section { table, comment } => {
+            TomlValue::Array(vec![TomlValue::Str(table.clone()), TomlValue::Str(comment.clone())])
+        }
     });
-    publish(bus, "srs.defaults.missing", &TomlValue::Array(items.collect()).encode());
+    publish(bus, "srs.settings.declared", &TomlValue::Array(items.collect()).encode());
 }
 
 config! {
     /// What the hook does in the game. They are read when a game process starts.
     pub struct Settings {
+        language: String = "",
         platform: Section<PlatformSettings>,
         keychip: Section<Keychip>,
         vfs: Section<Vfs>,
@@ -212,7 +218,9 @@ config! {
     }
 }
 
-pub struct Srs;
+pub struct Srs {
+    language: srs_plugin::State,
+}
 
 impl Plugin for Srs {
     const NAME: &'static str = "srs";
@@ -221,21 +229,24 @@ impl Plugin for Srs {
     type Uses = ();
 
     /// The hook gets its settings when a game process starts, and the others don't change.
-    fn update(&mut self, _: Ctx, _: Settings) -> Result<Update> {
+    fn update(&mut self, _: Ctx, settings: Settings) -> Result<Update> {
+        self.language.set(config::language(&settings.language).as_bytes());
         dprintf!("srs: new [srs.*] settings apply to game processes that start from now on\n");
         Ok(Update::Applied)
     }
 
-    fn start(ctx: Ctx, _: Settings, (): ()) -> Result<Self> {
+    fn start(ctx: Ctx, settings: Settings, (): ()) -> Result<Self> {
         let kernel = KERNEL.get().cloned().unwrap_or_default();
         let svc = ctx.provide("srs")?;
+        let language = svc.state("language")?;
+        language.set(config::language(&settings.language).as_bytes());
         svc.state("config")?.set(kernel.config.to_string_lossy().as_bytes());
         svc.state("command")?.set(kernel.command.as_bytes());
         svc.state("hook")?.set(kernel.hook.as_bytes());
         svc.state("dlls")?.set(kernel.dlls.join("\n").as_bytes());
         svc.state("debug")?.set(if kernel.debug { b"1" } else { b"" });
         svc.event("srs.hook.ready")?;
-        svc.event("srs.defaults.missing")?;
+        svc.event("srs.settings.declared")?;
         svc.input("exit", move |data| {
             let code = data.try_into().map_or(0, u32::from_le_bytes);
             match &kernel.exit {
@@ -243,6 +254,6 @@ impl Plugin for Srs {
                 None => dprintf!("srs: asked to exit with {code}, but nobody listens\n"),
             }
         })?;
-        Ok(Self)
+        Ok(Self { language })
     }
 }

@@ -43,6 +43,8 @@ pub const VALUE_ANY: u8 = 0;
 
 /// Flags for `CSetting`: don't write the default to the config.
 pub const SETTING_HIDDEN: u32 = 1 << 0;
+/// Flags for `CSetting`: written to the config with a warning not to change it without knowing why.
+pub const SETTING_ADVANCED: u32 = 1 << 1;
 
 /// Flags for `register_transport`.
 pub const TRANSPORT_FLAG_THROTTLE_ASYNC_READ: u32 = 1 << 0;
@@ -300,7 +302,6 @@ pub struct CSetting {
     pub flags: u32,
     /// Relative to the section. `*` stands for any.
     pub key: Str,
-    pub doc: Str,
     /// Encoded value, or null for none.
     pub default_value: *const u8,
     pub default_len: usize,
@@ -331,6 +332,10 @@ pub struct CRegistrar {
     pub use_service: unsafe extern "C" fn(opaque: *mut c_void, name: Str),
     /// Describes a setting. Those that are not described are reported to the user as mistakes.
     pub add_setting: unsafe extern "C" fn(opaque: *mut c_void, setting: *const CSetting),
+    /// What a setting, or a section such as `keyboard` (`""` for the plugin's own), is called and
+    /// what it does, in the language `lang` (`en`, `zh`, `ja`, ...). Users see it in the config.
+    pub add_text:
+        unsafe extern "C" fn(opaque: *mut c_void, key: Str, lang: Str, name: Str, doc: Str),
     /// The plugin cannot be stopped before srs ends. It cannot use services except in `when`.
     pub set_resident: unsafe extern "C" fn(opaque: *mut c_void),
     /// Sets the `init` callback to run once dependencies are ready.
@@ -404,6 +409,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (6, [352, 80, 56, 88, 32, 64]));
+        assert_eq!((super::ABI_VERSION, sizes), (6, [352, 80, 56, 96, 32, 56]));
     }
 }

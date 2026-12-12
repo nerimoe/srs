@@ -51,35 +51,114 @@ impl Raw {
     }
 }
 
+/// What a setting or a section is called, and what it does, in one language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Text {
+    /// `en`, `zh`, `ja`, ...
+    pub lang: String,
+    /// Short, as a title.
+    pub name: String,
+    /// What it does, and what happens if it is changed. Lines are separated by `\n`.
+    pub doc: String,
+}
+
+/// How much users have to know about a setting before they change it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    #[default]
+    Normal,
+    /// Written to the config with a warning not to change it without knowing what it does.
+    Advanced,
+    /// Not written to the config.
+    Hidden,
+}
+
+/// What users are told about a setting or a section.
+#[derive(Clone, Debug, Default)]
+pub struct About {
+    pub texts: Vec<Text>,
+    pub level: Level,
+}
+
+impl About {
+    fn text(&mut self, lang: &str) -> &mut Text {
+        match self.texts.iter().position(|t| t.lang == lang) {
+            Some(at) => &mut self.texts[at],
+            None => {
+                let text = Text { lang: lang.into(), name: String::new(), doc: String::new() };
+                self.texts.push(text);
+                self.texts.last_mut().unwrap()
+            }
+        }
+    }
+
+    pub fn name(&mut self, lang: &str, name: &str) -> &mut Self {
+        self.text(lang).name = name.trim().to_string();
+        self
+    }
+
+    /// Indentation and blank lines around it are taken away, so it may be written as it reads.
+    pub fn doc(&mut self, lang: &str, doc: &str) -> &mut Self {
+        let lines: Vec<&str> = doc.lines().map(str::trim).collect();
+        self.text(lang).doc = lines.join("\n").trim_matches('\n').to_string();
+        self
+    }
+}
+
+/// Not a value, but a section with a text of its own, such as `keyboard`, or `""` for the plugin.
+pub const SECTION: u8 = u8::MAX;
+
 /// Describes a setting, so that srs can check the config and fill in defaults.
 #[derive(Clone, Debug)]
 pub struct Setting {
     /// Relative to the plugin's section, e.g. `port` or `keyboard.test`. `*` stands for any.
     pub key: String,
-    pub doc: String,
-    /// One of `abi::VALUE_*`.
+    /// One of `abi::VALUE_*`, or [`SECTION`].
     pub kind: u8,
     pub default: Option<Raw>,
-    /// Don't write the default to the config.
-    pub hidden: bool,
     /// For numbers.
     pub range: (i64, i64),
+    pub about: About,
 }
 
 impl Setting {
-    pub fn new<T: Value>(key: impl Into<String>, doc: &str, default: Option<T>) -> Self {
+    pub fn new<T: Value>(key: impl Into<String>, default: Option<T>) -> Self {
         Self {
             key: key.into(),
-            doc: doc.to_string(),
             kind: T::KIND,
             default: default.map(|d| d.to_raw()),
-            hidden: false,
             range: T::RANGE,
+            about: About::default(),
         }
     }
 
+    /// The text of a section such as `keyboard`, or `""` for the plugin's own.
+    pub fn section(key: impl Into<String>) -> Self {
+        let about = About::default();
+        Self { key: key.into(), kind: SECTION, default: None, range: (0, 0), about }
+    }
+
+    /// What it is called and what it does in the language `lang`, e.g. `en`.
+    pub fn text(mut self, lang: &str, name: &str, doc: &str) -> Self {
+        self.about.name(lang, name).doc(lang, doc);
+        self
+    }
+
+    pub fn advanced(mut self) -> Self {
+        self.about.level = self.about.level.max(Level::Advanced);
+        self
+    }
+
     pub fn hidden(mut self) -> Self {
-        self.hidden = true;
+        self.about.level = Level::Hidden;
+        self
+    }
+
+    fn with(mut self, about: &About) -> Self {
+        for text in &about.texts {
+            self.about.name(&text.lang, &text.name).doc(&text.lang, &text.doc);
+        }
+        self.about.level = self.about.level.max(about.level);
         self
     }
 }
@@ -141,8 +220,8 @@ pub trait Value: Sized {
     fn to_raw(&self) -> Raw;
 
     #[doc(hidden)]
-    fn describe(key: &str, doc: &str, default: Option<Self>) -> Vec<Setting> {
-        vec![Setting::new(key, doc, default)]
+    fn describe(key: &str, about: &About, default: Option<Self>) -> Vec<Setting> {
+        vec![Setting::new(key, default).with(about)]
     }
 
     #[doc(hidden)]
@@ -248,8 +327,8 @@ impl<T: Value> Value for Option<T> {
     fn to_raw(&self) -> Raw {
         unreachable!("an Option has no default")
     }
-    fn describe(key: &str, doc: &str, _: Option<Self>) -> Vec<Setting> {
-        T::describe(key, doc, None)
+    fn describe(key: &str, about: &About, _: Option<Self>) -> Vec<Setting> {
+        T::describe(key, about, None)
     }
     fn read(settings: &Settings, key: &str, _: Option<Self>) -> Self {
         settings.get(key)
@@ -275,10 +354,22 @@ impl<T: Config> Value for Section<T> {
     fn to_raw(&self) -> Raw {
         unreachable!("a section is not a value")
     }
-    fn describe(key: &str, _: &str, _: Option<Self>) -> Vec<Setting> {
-        let settings = T::describe().into_iter();
-        settings.map(|s| Setting { key: format!("{key}.{}", s.key), ..s }).collect()
+    /// What the field says about the section goes with what the section says about itself.
+    fn describe(key: &str, about: &About, _: Option<Self>) -> Vec<Setting> {
+        let mut all = vec![Setting::section("").with(about)];
+        all.extend(T::describe());
+        let nested = |inner: &str| match inner {
+            "" => key.to_string(),
+            inner => format!("{key}.{inner}"),
+        };
+        let all = all.into_iter().map(|s| {
+            let level = s.about.level.max(about.level);
+            let key = nested(&s.key);
+            Setting { key, about: About { level, ..s.about }, ..s }
+        });
+        all.filter(|s| s.kind != SECTION || !s.about.texts.is_empty()).collect()
     }
+
     fn read(settings: &Settings, key: &str, _: Option<Self>) -> Self {
         Self(T::read(&settings.section(key)))
     }
@@ -299,20 +390,28 @@ impl Config for () {
     fn read(_: &Settings) {}
 }
 
-/// Declares the settings of a plugin as a struct, with defaults. The comments end up in the user's
-/// config along with the defaults.
+/// Declares the settings of a plugin as a struct, with defaults. What each one is called and what it
+/// does ends up in the user's config, in the user's language: `#[name(...)]` and `#[doc(...)]` take
+/// any number of languages. Say what the user has, wants, and gets to see, rather than how it works.
+/// The same on the struct describes the section, e.g. the plugin itself.
+///
+/// `#[advanced]` adds a warning not to change it without knowing what it does, and `#[hidden]`
+/// keeps it out of the config.
 ///
 /// ```
 /// use srs_plugin::{config, settings::Section};
 ///
 /// config! {
+///     #[name(en = "Card scanner", zh = "扫卡器")]
+///     #[doc(en = "Scans cards that are sent over the network.", zh = "扫描从网络发来的卡。")]
 ///     struct Settings {
-///         /// Where to listen
+///         #[name(en = "Address", zh = "地址")]
+///         #[doc(en = "0.0.0.0:8765 lets others on your network scan cards, too.",
+///               zh = "填 0.0.0.0:8765 时，同一网络里的其他设备也能刷卡。")]
 ///         listen: String = "127.0.0.1:8765",
 ///         hold_ms: u64 = 1000,
 ///         /// Without a default, so that you can tell whether it is set
 ///         token: Option<String>,
-///         /// Not written to the user's config
 ///         #[hidden]
 ///         debug: bool = false,
 ///         keyboard: Section<Keyboard>,
@@ -324,6 +423,8 @@ impl Config for () {
 ///     }
 /// }
 /// ```
+///
+/// `///` comments are only for those who read the code.
 #[macro_export]
 macro_rules! config {
     (@default $t:ty) => {{
@@ -335,39 +436,51 @@ macro_rules! config {
     (@default $t:ty, $d:expr) => {
         Some($crate::settings::IntoSetting::<$t>::into_setting($d))
     };
-    (@doc doc $text:literal) => { $text.trim() };
-    (@doc hidden) => { "" };
-    (@hidden doc) => { false };
-    (@hidden hidden) => { true };
+    (@about $a:ident name ($($lang:ident = $text:literal),* $(,)?)) => {
+        $($a.name(stringify!($lang), $text);)*
+    };
+    (@about $a:ident doc ($($lang:ident = $text:literal),* $(,)?)) => {
+        $($a.doc(stringify!($lang), $text);)*
+    };
+    (@about $a:ident doc = $text:literal) => {};
+    (@about $a:ident advanced) => {
+        $a.level = $a.level.max($crate::settings::Level::Advanced);
+    };
+    (@about $a:ident hidden) => {
+        $a.level = $crate::settings::Level::Hidden;
+    };
     (
-        $(#[$meta:meta])*
+        $(#[$sattr:ident $($srest:tt)*])*
         $vis:vis struct $name:ident {
             $(
-                $(#[$attr:ident $(= $text:literal)?])*
+                $(#[$attr:ident $($rest:tt)*])*
                 $field_vis:vis $field:ident: $t:ty $(= $d:expr)?
             ),* $(,)?
         }
     ) => {
-        $(#[$meta])*
         $vis struct $name {
             $($field_vis $field: $t),*
         }
 
         impl $crate::settings::Config for $name {
             fn describe() -> Vec<$crate::settings::Setting> {
+                let mut section = $crate::settings::About::default();
+                $($crate::config!(@about section $sattr $($srest)*);)*
                 let mut all = Vec::new();
+                if !section.texts.is_empty() {
+                    let mut own = $crate::settings::Setting::section("");
+                    own.about = section;
+                    all.push(own);
+                }
                 $({
-                    let doc: &[&str] = &[$($crate::config!(@doc $attr $($text)?)),*];
-                    let hidden = false $(|| $crate::config!(@hidden $attr))*;
-                    let settings = <$t as $crate::settings::Value>::describe(
+                    #[allow(unused_mut)]
+                    let mut about = $crate::settings::About::default();
+                    $($crate::config!(@about about $attr $($rest)*);)*
+                    all.extend(<$t as $crate::settings::Value>::describe(
                         stringify!($field),
-                        doc.join("\n").trim(),
+                        &about,
                         $crate::config!(@default $t $(, $d)?),
-                    );
-                    all.extend(settings.into_iter().map(|mut setting| {
-                        setting.hidden |= hidden;
-                        setting
-                    }));
+                    ));
                 })*
                 all
             }

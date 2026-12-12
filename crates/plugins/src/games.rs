@@ -37,14 +37,14 @@ struct Keyboard<G> {
 
 impl<G: Game> Config for Keyboard<G> {
     fn describe() -> Vec<Setting> {
-        let mut all = vec![Setting::new("keyboard.enable", "", Some(true))];
+        let mut all = vec![Setting::new("keyboard.enable", Some(true))];
         if G::LEVER {
-            let doc = "\"Mouse\", or \"\" for none";
-            all.push(Setting::new("keyboard.lever", doc, Some("Mouse".to_string())));
+            let lever = Setting::new("keyboard.lever", Some("Mouse".to_string()));
+            all.push(lever.text("en", "Lever", "\"Mouse\", or \"\" for none"));
         }
         all.extend(G::BUTTONS.iter().map(|b| {
             let default: Key = b.default_key.into_setting();
-            Setting::new(format!("keyboard.{}", b.name), "", Some(default)).hidden()
+            Setting::new(format!("keyboard.{}", b.name), Some(default)).hidden()
         }));
         all
     }

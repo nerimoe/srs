@@ -157,12 +157,16 @@ struct Mapping {
 /// struct.
 impl Config for Mapping {
     fn describe() -> Vec<Setting> {
-        let mut all = vec![Setting::new("pad", "0 to 3", Some(0u32))];
+        let pad = Setting::new("pad", Some(0u32))
+            .text("en", "Controller", "0 to 3")
+            .text("zh", "手柄", "0 到 3")
+            .text("ja", "コントローラー", "0 から 3");
+        let mut all = vec![pad];
         let defaults: BTreeMap<_, _> = MU3.iter().chain(MAI2).copied().collect();
         all.extend(
             defaults
                 .into_iter()
-                .map(|(name, pad)| Setting::new(name, "", Some(pad.to_string())).hidden()),
+                .map(|(name, pad)| Setting::new(name, Some(pad.to_string())).hidden()),
         );
         all
     }

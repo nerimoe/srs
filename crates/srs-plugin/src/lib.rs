@@ -630,22 +630,35 @@ impl Registrar<'_> {
         self
     }
 
-    /// Describes a setting. The user is told about others in the plugin's section.
+    /// Describes a setting, or a section with [`settings::SECTION`]. The user is told about others
+    /// in the plugin's section.
     pub fn setting(&mut self, setting: &Setting) -> &mut Self {
-        let (key, doc) = (c_str(&setting.key), c_str(&setting.doc));
-        let default = setting.default.as_ref().map(|d| d.encode());
-        let c_setting = abi::CSetting {
-            struct_size: std::mem::size_of::<abi::CSetting>() as u32,
-            kind: setting.kind.into(),
-            flags: if setting.hidden { abi::SETTING_HIDDEN } else { 0 },
-            key: key.as_ptr(),
-            doc: doc.as_ptr(),
-            default_value: default.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
-            default_len: default.as_ref().map_or(0, |d| d.len()),
-            min: setting.range.0,
-            max: setting.range.1,
-        };
-        unsafe { (self.0.add_setting)(self.0.opaque, &c_setting) };
+        use settings::Level;
+        let key = c_str(&setting.key);
+        if setting.kind != settings::SECTION {
+            let default = setting.default.as_ref().map(|d| d.encode());
+            let flags = match setting.about.level {
+                Level::Normal => 0,
+                Level::Advanced => abi::SETTING_ADVANCED,
+                Level::Hidden => abi::SETTING_HIDDEN,
+            };
+            let c_setting = abi::CSetting {
+                struct_size: std::mem::size_of::<abi::CSetting>() as u32,
+                kind: setting.kind.into(),
+                flags,
+                key: key.as_ptr(),
+                default_value: default.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+                default_len: default.as_ref().map_or(0, |d| d.len()),
+                min: setting.range.0,
+                max: setting.range.1,
+            };
+            unsafe { (self.0.add_setting)(self.0.opaque, &c_setting) };
+        }
+        for text in &setting.about.texts {
+            let [lang, name, doc] = [&text.lang, &text.name, &text.doc].map(|t| c_str(t));
+            let add = self.0.add_text;
+            unsafe { add(self.0.opaque, key.as_ptr(), lang.as_ptr(), name.as_ptr(), doc.as_ptr()) };
+        }
         self
     }
 
