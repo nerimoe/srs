@@ -1,4 +1,6 @@
-#![allow(non_snake_case, non_camel_case_types, dead_code)]
+#![allow(non_snake_case, non_camel_case_types)]
+// Functions that install hooks take an `HMODULE`: a loaded module, or null for all of them.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub mod amvideo;
 pub mod clock;

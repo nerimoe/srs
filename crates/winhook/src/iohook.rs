@@ -26,7 +26,7 @@ use windows_sys::Win32::System::IO::{
 };
 
 use crate::ansi::ansi_to_wide;
-use crate::iobuf::{hr_from_win32, hr_to_win32, succeeded, ConstIoBuf, IoBuf};
+use crate::iobuf::{hr_from_win32, hr_to_win32, succeeded, IoBuf};
 use crate::path::path_transform;
 use crate::pe::{hook_table_apply, HookSymbol};
 use crate::procaddr::proc_addr_table_push;
@@ -118,18 +118,6 @@ impl Irp {
         IoBuf {
             bytes: slice,
             pos: self.read_pos,
-        }
-    }
-
-    pub unsafe fn write_iobuf(&self) -> ConstIoBuf<'_> {
-        let slice = if self.write_ptr.is_null() || self.write_len == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(self.write_ptr, self.write_len)
-        };
-        ConstIoBuf {
-            bytes: slice,
-            pos: self.write_pos,
         }
     }
 
@@ -834,13 +822,6 @@ pub struct SerialStatus {
     pub amount_in_out_queue: u32,
     pub eof_received: u8,
     pub wait_for_immediate: u8,
-}
-
-#[repr(C)]
-pub struct SerialLineControl {
-    pub stop_bits: u8,
-    pub parity: u8,
-    pub word_length: u8,
 }
 
 unsafe fn call_virtual_ioctl(

@@ -272,10 +272,6 @@ impl Bus {
         true
     }
 
-    pub fn has_plugin(&self, name: &str) -> bool {
-        self.plugins.read().unwrap().iter().any(|p| p.alive() && p.name == name)
-    }
-
     // ---- Global Services ----
 
     pub fn provide_service(&self, plugin: &Arc<Plugin>, name: &str) -> Option<Arc<Interface>> {

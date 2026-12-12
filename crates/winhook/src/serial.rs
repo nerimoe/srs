@@ -69,18 +69,6 @@ impl VirtualUart {
         })
     }
 
-    /// Checks whether `irp` targets this COM port (either by filename on Open or by FD).
-    pub fn match_irp(&self, irp: &Irp) -> bool {
-        if self.port_no == 0 || self.fd.is_null() {
-            return false;
-        }
-        if irp.op == IrpOp::Open {
-            Self::matches_com_port(&irp.open_filename, self.port_no)
-        } else {
-            irp.fd == self.fd
-        }
-    }
-
     pub fn matches_com_port(name: &str, port_no: u32) -> bool {
         let trimmed = name
             .strip_prefix(r"\\.\")
