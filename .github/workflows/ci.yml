@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# A newer push makes older runs of the same branch pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, lint and test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets
+      - run: cargo test --workspace
+
+  c-header:
+    name: C header (C and C++)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile lights.c as C and as C++
+        shell: cmd
+        run: |
+          cl /nologo /W4 /WX /LD /I include examples\lights-c\lights.c /Fe:lights.dll || exit /b 1
+          cl /nologo /W4 /WX /TP /c /I include examples\lights-c\lights.c /Fo:lights_cpp.obj || exit /b 1
+
+  build:
+    name: Release build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build srs.exe and the example plugins
+        run: >-
+          cargo build --release -p srs -p xbox-controller -p network-card -p net-router
+          -p nfc-monitor -p web-panel -p wled-lights -p serial-bridge
+      - name: Build the C example
+        shell: cmd
+        run: cl /nologo /W4 /WX /O2 /LD /I include examples\lights-c\lights.c /Fe:target\release\lights.dll
+      - name: Put the files together
+        shell: pwsh
+        run: |
+          # Examples are not in plugins/, so that none of them runs unless it is copied there.
+          New-Item -ItemType Directory -Force dist/examples | Out-Null
+          Copy-Item target/release/srs.exe dist/
+          Copy-Item config/mai2.example.toml dist/
+          $examples = 'xbox_controller', 'network_card', 'net_router', 'nfc_monitor', 'web_panel',
+                     'wled_lights', 'serial_bridge', 'lights'
+          foreach ($name in $examples) { Copy-Item "target/release/$name.dll" dist/examples/ }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: srs-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error

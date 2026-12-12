@@ -1,5 +1,7 @@
 # srs
 
+[![CI](https://github.com/nerimoe/srs/actions/workflows/ci.yml/badge.svg)](https://github.com/nerimoe/srs/actions/workflows/ci.yml)
+
 Runs arcade games on a normal Windows PC (x64): emulates the cabinet's system and hardware, in pure Rust.
 
 - **One `srs.exe` for all games.** `srs.toml` says which game it is and what the cabinet has.
