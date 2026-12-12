@@ -55,7 +55,7 @@ fn module_basename_lower(hmod: HMODULE) -> Option<String> {
     }
     let full = String::from_utf16_lossy(&buf[..len]);
     let base = full
-        .rsplit(|c| c == '\\' || c == '/')
+        .rsplit(['\\', '/'])
         .next()
         .unwrap_or(&full);
     Some(base.to_ascii_lowercase())

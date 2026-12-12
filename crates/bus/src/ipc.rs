@@ -203,7 +203,7 @@ fn random_pipe_name() -> Result<String, String> {
 }
 
 fn create_pipe_instance(name_w: &[u16], sec: &UserSecurity, first: bool) -> Result<PipeHandle, u32> {
-    let mut sa = sec.attributes();
+    let sa = sec.attributes();
     let open_mode = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
     let pipe_mode =
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
@@ -216,7 +216,7 @@ fn create_pipe_instance(name_w: &[u16], sec: &UserSecurity, first: bool) -> Resu
             PIPE_BUF,
             PIPE_BUF,
             0,
-            &mut sa,
+            &sa,
         )
     };
     if handle == INVALID_HANDLE_VALUE {
@@ -336,8 +336,8 @@ fn connect_pipe(name_w: &[u16]) -> Result<PipeHandle, u32> {
             )
         };
         if handle != INVALID_HANDLE_VALUE {
-            let mut mode = PIPE_READMODE_MESSAGE;
-            if unsafe { SetNamedPipeHandleState(handle, &mut mode, ptr::null(), ptr::null()) } == 0
+            let mode = PIPE_READMODE_MESSAGE;
+            if unsafe { SetNamedPipeHandleState(handle, &mode, ptr::null(), ptr::null()) } == 0
             {
                 let err = unsafe { GetLastError() };
                 unsafe { CloseHandle(handle) };

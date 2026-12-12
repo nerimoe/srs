@@ -141,10 +141,7 @@ impl Plugin {
 
     /// Undoes a registration when the plugin stops. If it already has, that is right now.
     pub fn own(&self, undo: impl FnOnce() + Send + 'static) {
-        match &mut self.owned.lock().unwrap().registrations {
-            Some(list) => return list.push(Box::new(undo)),
-            None => {}
-        }
+        if let Some(list) = &mut self.owned.lock().unwrap().registrations { return list.push(Box::new(undo)) }
         undo();
     }
 
@@ -162,10 +159,7 @@ impl Plugin {
 
     /// Invalidates a handle at the very end.
     pub fn own_handle(&self, invalidate: impl FnOnce() + Send + 'static) {
-        match &mut self.owned.lock().unwrap().handles {
-            Some(list) => return list.push(Box::new(invalidate)),
-            None => {}
-        }
+        if let Some(list) = &mut self.owned.lock().unwrap().handles { return list.push(Box::new(invalidate)) }
         invalidate();
     }
 

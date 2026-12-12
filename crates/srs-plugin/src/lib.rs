@@ -461,7 +461,7 @@ impl Ctx {
     /// Returns the name of the plugin providing global service `name`, if any.
     pub fn service_provider(&self, name: &str) -> Option<String> {
         let H(ctx) = self.0;
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let get = |out: *mut c_char, cap| unsafe {
             (self.0.api().service_provider)(ctx, c_name.as_ptr(), out, cap)
         };
@@ -779,14 +779,14 @@ impl Interface {
     }
 
     pub fn state(&self, name: &str) -> Result<State> {
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let handle = unsafe { (self.0.api().get_state)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("state '{name}'")).map(State)
     }
 
     /// Gets a handle to a named hook defined by this service.
     pub fn hook(&self, name: &str) -> Result<Hook> {
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let handle = unsafe { (self.0.api().get_hook)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("hook '{name}'")).map(Hook)
     }
@@ -801,7 +801,7 @@ impl Interface {
 
     /// Gets a handle to an event, allowing both publishing and subscribing.
     pub fn event(&self, name: &str) -> Result<Event> {
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let handle = unsafe { (self.0.api().get_event)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("event '{name}'")).map(Event)
     }
@@ -834,7 +834,7 @@ pub struct Export(H);
 impl Export {
     /// Something others set and this plugin reads.
     pub fn state(&self, name: &str) -> Result<State> {
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let handle = unsafe { (self.0.api().add_state)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("state '{name}'")).map(State)
     }
@@ -842,7 +842,7 @@ impl Export {
     /// Exports a direct alias onto `target`. Writes and releases apply on `target` under the
     /// calling plugin's own ID.
     pub fn alias_state(&self, name: &str, target: State) -> Result<State> {
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let handle = unsafe {
             (self.0.api().add_mapped_state)(
                 self.0 .0,
@@ -879,7 +879,7 @@ impl Export {
                 None => 0,
             }
         }
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let handle = unsafe {
             (self.0.api().add_mapped_state)(
                 self.0 .0,
@@ -894,7 +894,7 @@ impl Export {
 
     /// Messages others send to this plugin.
     pub fn input<F: Fn(&[u8]) + Send + Sync + 'static>(&self, name: &str, f: F) -> Result<()> {
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let on_input = self.0.api().on_input;
         match unsafe { on_input(self.0 .0, c_name.as_ptr(), Some(call_data::<F>), leak(self.0, f)) } {
             hr if hr < 0 => err(format!("input '{name}' is already taken")),
@@ -904,14 +904,14 @@ impl Export {
 
     /// Open broadcast channel that both the owner and other plugins can publish to / subscribe to.
     pub fn event(&self, name: &str) -> Result<Event> {
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let handle = unsafe { (self.0.api().add_event)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("event '{name}'")).map(Event)
     }
 
     /// Defines a named single-chain extension hook on this service.
     pub fn hook(&self, name: &str) -> Result<Hook> {
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let handle = unsafe { (self.0.api().add_hook)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("hook '{name}'")).map(Hook)
     }
@@ -919,7 +919,7 @@ impl Export {
     /// Same as [`Self::hook`], but it belongs to the first handler alone. A plugin that only has others in
     /// front of it stops until it gets its turn.
     pub fn exclusive_hook(&self, name: &str) -> Result<Hook> {
-        let c_name = c_str(&name);
+        let c_name = c_str(name);
         let handle = unsafe { (self.0.api().add_exclusive_hook)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("hook '{name}'")).map(Hook)
     }

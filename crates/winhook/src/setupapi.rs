@@ -121,7 +121,7 @@ unsafe extern "system" fn hook_enum_interfaces(
     out_iface: *mut SP_DEVICE_INTERFACE_DATA,
 ) -> BOOL {
     let found = state().lock().ok().and_then(|st| {
-        let set = st.open_sets.iter().find(|s| s.handle == dev_info as isize)?;
+        let set = st.open_sets.iter().find(|s| s.handle == dev_info)?;
         let matching: Vec<usize> = st
             .devices
             .iter()
@@ -169,7 +169,7 @@ unsafe extern "system" fn hook_get_detail_w(
     dev_data: *mut SP_DEVINFO_DATA,
 ) -> BOOL {
     let path_opt = state().lock().ok().and_then(|st| {
-        st.open_sets.iter().find(|s| s.handle == dev_info as isize)?;
+        st.open_sets.iter().find(|s| s.handle == dev_info)?;
         if iface_data.is_null() || (*iface_data).Reserved == 0 {
             return None;
         }
@@ -217,7 +217,7 @@ unsafe extern "system" fn hook_get_detail_a(
     dev_data: *mut SP_DEVINFO_DATA,
 ) -> BOOL {
     let path_opt = state().lock().ok().and_then(|st| {
-        st.open_sets.iter().find(|s| s.handle == dev_info as isize)?;
+        st.open_sets.iter().find(|s| s.handle == dev_info)?;
         if iface_data.is_null() || (*iface_data).Reserved == 0 {
             return None;
         }
@@ -264,7 +264,7 @@ unsafe extern "system" fn hook_destroy_list(dev_info: HDEVINFO) -> BOOL {
         .ok()
         .map(|mut st| {
             let before = st.open_sets.len();
-            st.open_sets.retain(|s| s.handle != dev_info as isize);
+            st.open_sets.retain(|s| s.handle != dev_info);
             st.open_sets.len() != before
         })
         .unwrap_or(false);

@@ -35,7 +35,7 @@ fn redirs() -> &'static Mutex<Vec<DllRedir>> {
 fn search_redir(name: &str) -> Option<HMODULE> {
     let lower = name.to_ascii_lowercase();
     let base = lower
-        .rsplit(|c| c == '\\' || c == '/')
+        .rsplit(['\\', '/'])
         .next()
         .unwrap_or(&lower);
     let guard = redirs().lock().ok()?;
