@@ -343,9 +343,8 @@ fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Option<String> {
     None
 }
 
-/// Everything in the plugins folder, by name.
-fn find_files() -> Vec<PathBuf> {
-    let dir = std::env::var_os("SRS_PLUGINS").map_or_else(|| "plugins".into(), PathBuf::from);
+/// Everything in the plugins folder `dir`, by name.
+fn find_files(dir: PathBuf) -> Vec<PathBuf> {
     let Ok(dir) = std::path::absolute(dir) else {
         return Vec::new();
     };
@@ -357,9 +356,9 @@ fn find_files() -> Vec<PathBuf> {
 }
 
 /// Looks at everything in the plugins folder.
-fn scan() -> (Vec<Spec>, Vec<Unknown>) {
+fn scan(dir: PathBuf) -> (Vec<Spec>, Vec<Unknown>) {
     let (mut plugins, mut unknown) = (Vec::new(), Vec::new());
-    for (position, path) in find_files().into_iter().enumerate() {
+    for (position, path) in find_files(dir).into_iter().enumerate() {
         let order = PluginOrder::external(0, position);
         let is_dll = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
         let dll = match is_dll {
@@ -453,7 +452,7 @@ impl Host {
         let context = self.context;
         // Whoever waits for plugins, such as the game, waits for all of them.
         let _changing = context.bus.changing();
-        let (mut plugins, unknown) = scan();
+        let (mut plugins, unknown) = scan(kernel::plugins(&self.doc().get_str("srs.plugins", "")));
         for (position, register) in builtin().enumerate() {
             plugins.push(collect_builtin(PluginOrder::builtin(0, position), register));
         }

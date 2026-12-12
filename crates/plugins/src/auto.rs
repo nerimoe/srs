@@ -347,7 +347,7 @@ fn header(lang: &str) -> String {
 常见情况
 - 用键盘玩：保持默认即可。按键在 [emulate.io4.keyboard] 和 [game.*.keyboard]。
 - 刷卡：按住刷卡键（默认 Enter），读卡器上就是卡号文件里的卡，见 [emulate.nfc.card_file]。
-- 读卡器有 srs 插件或 aimeio DLL：把它放进 plugins 文件夹，其余保持默认。
+- 读卡器有 srs 插件或 aimeio DLL：把它放进 srs_plugins 文件夹，其余保持默认。
 - 读卡器能直接和游戏通信（官方读卡器或兼容的）：在 [devices.nfc] 写 enable = false。
 - 使用真实的 IO4 板或兼容板：在 [devices.io4] 写 enable = false。
 - 连接服务器：在 [srs.dns] 的 default 填服务器地址；服务器给了序列号的话，填进 [srs.keychip] 的 id。
@@ -360,7 +360,7 @@ enable = false で無効にしたり、別のプラグインに置き換えた�
 よくある使い方
 - キーボードで遊ぶ：そのままで大丈夫です。キーは [emulate.io4.keyboard] と [game.*.keyboard] にあります。
 - カードをかざす：スキャンキー（初期設定は Enter）を押している間、カードファイルのカードがリーダーに置かれます。[emulate.nfc.card_file] を参照。
-- カードリーダーに srs のプラグインか aimeio DLL がある：plugins フォルダーに入れ、ほかはそのままにします。
+- カードリーダーに srs のプラグインか aimeio DLL がある：srs_plugins フォルダーに入れ、ほかはそのままにします。
 - カードリーダーがそれ自体でゲームと通信できる（純正品か互換品）：[devices.nfc] に enable = false と書きます。
 - 本物の IO4 ボードか互換ボードを使う：[devices.io4] に enable = false と書きます。
 - サーバーにつなぐ：[srs.dns] の default にサーバーのアドレスを書きます。シリアル番号をもらった場合は [srs.keychip] の id に書きます。
@@ -373,7 +373,7 @@ turn it off with enable = false, or replace it with another one. Settings of plu
 What people usually want
 - Play with the keyboard: nothing to change. The keys are in [emulate.io4.keyboard] and [game.*.keyboard].
 - Scan a card: while the scan key (Enter) is held, the card of the card files is on the reader, see [emulate.nfc.card_file].
-- A card reader that comes with a plugin for srs or an aimeio DLL: put it into the plugins folder, and change nothing else.
+- A card reader that comes with a plugin for srs or an aimeio DLL: put it into the srs_plugins folder, and change nothing else.
 - A card reader that talks to the game by itself (an original one, or one that works like it): write enable = false in [devices.nfc].
 - A real IO4 board, or one that works like it: write enable = false in [devices.io4].
 - Go online: put the address of the server into default of [srs.dns], and the serial number it gave you, if any, into id of [srs.keychip].

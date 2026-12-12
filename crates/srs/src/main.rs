@@ -76,7 +76,7 @@ fn extract_hook() -> Result<String, String> {
 fn usage() {
     eprintln!("Usage: srs [-d] [-k <dll>]... [<target.exe> [args...]]");
     eprintln!("Starts a game with srs. Settings come from srs.toml in the current directory,");
-    eprintln!("plugins from the plugins folder next to srs.exe.");
+    eprintln!("plugins from the srs_plugins folder next to srs.exe.");
     eprintln!("Without a target, [launch] in srs.toml specifies daemon and/or game.");
     eprintln!("  -d         Print debug output");
     eprintln!("  -k <dll>   Also load this DLL before the game starts");
@@ -129,13 +129,6 @@ fn main() {
         winhook::log::enable_stderr();
     }
 
-    // Look for plugins next to srs.exe unless the user overrode SRS_PLUGINS.
-    if std::env::var_os("SRS_PLUGINS").is_none() {
-        if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
-            std::env::set_var("SRS_PLUGINS", dir.join("plugins"));
-        }
-    }
-
     dprintf!("--- Begin srs startup ---\n");
     let bus: &'static Bus = Box::leak(Box::default());
     let (exit_tx, exit) = mpsc::channel::<u32>();
@@ -143,6 +136,12 @@ fn main() {
         bus,
         Kernel {
             config: std::env::var_os("SRS_CONFIG").map_or_else(|| "srs.toml".into(), PathBuf::from),
+            plugins: std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|dir| dir.join(plugins::kernel::PLUGINS))
+                .unwrap_or_default(),
             command: args.command,
             hook: extract_hook().unwrap_or_else(|e| fail(e)),
             dlls: args.dlls,

@@ -15,4 +15,4 @@
 cargo build --release -p xbox-controller -p network-card -p net-router -p nfc-monitor -p web-panel -p wled-lights -p serial-bridge
 ```
 
-Copy the built DLLs from `target\release\` into the `plugins` folder next to `srs.exe`. Their settings are added to `srs.toml` when they run for the first time.
+Copy the built DLLs from `target\release\` into the `srs_plugins` folder next to `srs.exe`. Their settings are added to `srs.toml` when they run for the first time.

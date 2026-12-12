@@ -57,7 +57,7 @@ jobs:
       - name: Put the files together
         shell: pwsh
         run: |
-          # Examples are not in plugins/, so that none of them runs unless it is copied there.
+          # Examples are not in srs_plugins, so that none of them runs unless it is copied there.
           New-Item -ItemType Directory -Force dist/examples | Out-Null
           Copy-Item target/release/srs.exe dist/
           $examples = 'xbox_controller', 'network_card', 'net_router', 'nfc_monitor', 'web_panel',

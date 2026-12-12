@@ -1,6 +1,6 @@
 /* srs plugin API, version 6.
 
-   A plugin is a 64-bit DLL in the `plugins` folder next to srs.exe. It exports one function:
+   A plugin is a 64-bit DLL in the `srs_plugins` folder next to srs.exe. It exports one function:
 
        SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)
        {
@@ -25,7 +25,7 @@
 
    Built-in plugins and external DLLs start in topological order (`provides -> uses`).
    At runtime, external plugins always outrank built-in plugins; among external plugins, later
-   files in `plugins/` (alphabetical) take precedence.
+   files in `srs_plugins` (alphabetical) take precedence.
 
    Threads: the game waits for `init`, command handlers and raw devices, so keep them short.
    Subscribers and inputs run on a thread of the plugin's own. All functions may be called from

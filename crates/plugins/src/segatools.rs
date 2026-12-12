@@ -12,7 +12,7 @@ pub struct Import {
     pub settings: Vec<(String, TomlValue)>,
     /// `[section] key` of what srs has nothing for.
     pub left: Vec<String>,
-    /// DLLs that go into the plugins folder, such as that of `[aimeio] path`.
+    /// DLLs that go into the srs_plugins folder, such as that of `[aimeio] path`.
     pub dlls: Vec<String>,
     /// `[section] key` of the sections of those DLLs, which they read from `segatools.ini` themselves.
     pub theirs: Vec<String>,
@@ -180,9 +180,9 @@ impl Import {
         }];
         if !self.dlls.is_empty() {
             lines.push(match lang {
-                "zh" => "以下 DLL 请放进 plugins 文件夹：".into(),
-                "ja" => "次の DLL は plugins フォルダーに入れてください：".into(),
-                _ => "Put these DLLs into the plugins folder:".into(),
+                "zh" => "以下 DLL 请放进 srs_plugins 文件夹：".into(),
+                "ja" => "次の DLL は srs_plugins フォルダーに入れてください：".into(),
+                _ => "Put these DLLs into the srs_plugins folder:".into(),
             });
             lines.extend(self.dlls.iter().map(|dll| format!("- {dll}")));
         }

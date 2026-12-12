@@ -18,7 +18,7 @@ srs.exe
 srs.exe amdaemon.exe -f -c config_common.json config_server.json config_client.json
 ```
 
-Plugins and the bus run once inside `srs.exe`, shared by all game processes it starts. Put plugins into a `plugins` folder next to `srs.exe`. See [examples](examples) for some, such as playing with an Xbox controller.
+Plugins and the bus run once inside `srs.exe`, shared by all game processes it starts. Put plugins into a `srs_plugins` folder next to `srs.exe`, or where `[srs] plugins` says. It is not called `plugins`, which MelonLoader has. See [examples](examples) for some, such as playing with an Xbox controller.
 
 A lightweight hook DLL (`srs_hook.dll`, embedded in `srs.exe` and extracted to `%LOCALAPPDATA%\srs`) runs inside each game process to handle Win32 platform hooks and forward raw COM/HID/IOCTL I/O to `srs.exe` over Named Pipe IPC. Protocol codecs and device emulation run inside `srs.exe`.
 

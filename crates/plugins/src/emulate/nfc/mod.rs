@@ -287,15 +287,15 @@ config! {
     #[name(en = "Card reader", zh = "读卡器", ja = "カードリーダー")]
     #[doc(
         en = "Answers the game in place of the card reader. Cards come from the scan key and the card files,
-              from phones, or from card reader plugins in the plugins folder, aimeio DLLs included.
+              from phones, or from card reader plugins in the srs_plugins folder, aimeio DLLs included.
               Leave it on in nearly every case, with card reader plugins, too.
               enable = false: the game reports a card reader error, unless a plugin answers instead.",
         zh = "替游戏应答读卡器。卡片可以来自刷卡键和卡号文件、手机，
-              或放在 plugins 文件夹里的读卡器插件（包括 aimeio DLL）。
+              或放在 srs_plugins 文件夹里的读卡器插件（包括 aimeio DLL）。
               绝大多数情况都应保持开启，使用读卡器插件时也是。
               enable = false 时游戏会提示读卡器错误，除非另有插件接手。",
         ja = "カードリーダーの代わりにゲームに応答します。カードは、スキャンキーとカードファイル、スマホ、
-              plugins フォルダーのカードリーダープラグイン（aimeio DLL を含む）から来ます。
+              srs_plugins フォルダーのカードリーダープラグイン（aimeio DLL を含む）から来ます。
               ほとんどの場合オンのままにしてください。カードリーダープラグインを使うときもです。
               enable = false にすると、代わりに応答するプラグインがない限りカードリーダーのエラーになります。",
     )]

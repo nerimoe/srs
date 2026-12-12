@@ -24,6 +24,9 @@ use crate::instances::Declared;
 #[derive(Clone, Default)]
 pub struct Kernel {
     pub config: PathBuf,
+    /// Where plugins are unless the config or `SRS_PLUGINS` say otherwise: `srs_plugins` next to
+    /// srs.exe.
+    pub plugins: PathBuf,
     /// What to start, from the command line. Empty for whatever the config says.
     pub command: String,
     /// The DLL that connects a process to srs.
@@ -36,6 +39,23 @@ pub struct Kernel {
 }
 
 static KERNEL: OnceLock<Kernel> = OnceLock::new();
+
+/// The name of the folder of plugins. Not `plugins`, which MelonLoader and others have, too.
+pub const PLUGINS: &str = "srs_plugins";
+
+/// Where plugins are: `SRS_PLUGINS`, else `setting` (`[srs] plugins`), else next to srs.exe.
+pub(crate) fn plugins(setting: &str) -> PathBuf {
+    if let Some(dir) = std::env::var_os("SRS_PLUGINS") {
+        return dir.into();
+    }
+    if !setting.trim().is_empty() {
+        return setting.trim().into();
+    }
+    match KERNEL.get().map(|k| k.plugins.clone()).filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir,
+        None => PLUGINS.into(),
+    }
+}
 
 /// Called once, before plugins start.
 pub(crate) fn set(kernel: Kernel) {
@@ -87,6 +107,13 @@ config! {
                   srs は起動のたびに説明をすべて書き直します。自分で書いたコメントは、srs が知っている設定の上にあるもの以外は残ります。",
         )]
         language: String = "",
+        #[name(en = "Plugin folder", zh = "插件文件夹", ja = "プラグインのフォルダー")]
+        #[doc(
+            en = "Where srs looks for plugins, from where the game is. Empty for srs_plugins next to srs.exe. Takes effect when srs starts again.",
+            zh = "srs 寻找插件的文件夹，相对路径从游戏所在目录算起。留空则为 srs.exe 旁边的 srs_plugins。重新启动 srs 后生效。",
+            ja = "srs がプラグインを探すフォルダー。相対パスはゲームのある場所から。空欄なら srs.exe の隣の srs_plugins。srs の再起動後に反映されます。",
+        )]
+        plugins: String = "",
         platform: Section<PlatformSettings>,
         keychip: Section<Keychip>,
         vfs: Section<Vfs>,
