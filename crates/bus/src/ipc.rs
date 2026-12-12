@@ -544,6 +544,7 @@ fn decode_used_keys(mut data: &[u8]) -> Option<Vec<String>> {
 }
 
 /// How long the game may have to wait while a device changes hands. Games give up after 2 seconds.
+/// The same as `srs_plugin::mux::TIMEOUT`, which is about plugins behind a device.
 const HANDOVER_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Who answers for a device. The game keeps it open while the plugins behind it come and go.

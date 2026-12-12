@@ -106,22 +106,18 @@ impl Emulator for Vfd {
     type Device = builtin::Vfd;
     type Config = ();
 
-    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: ()) -> Result<()> {
-        init(ctx, commands, svc, config)
+    fn init(_ctx: Ctx, commands: Handlers, iface: Export, (): ()) -> Result<()> {
+        handle_state(
+            commands,
+            Display {
+                vfd: initial(),
+                state_changed: iface.event("vfd.state.changed")?,
+                text_written: iface.event("vfd.text.written")?,
+                image_drawn: iface.event("vfd.image.drawn")?,
+            },
+            Display::handle,
+        )
     }
-}
-
-fn init(_ctx: Ctx, commands: Handlers, iface: Export, (): ()) -> Result<()> {
-    handle_state(
-        commands,
-        Display {
-            vfd: initial(),
-            state_changed: iface.event("vfd.state.changed")?,
-            text_written: iface.event("vfd.text.written")?,
-            image_drawn: iface.event("vfd.image.drawn")?,
-        },
-        Display::handle,
-    )
 }
 
 #[cfg(test)]

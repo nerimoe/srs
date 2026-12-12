@@ -169,26 +169,22 @@ impl Emulator for Nusec {
     type Device = builtin::Nusec;
     type Config = Settings;
 
-    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
-        init(ctx, commands, svc, config)
+    fn init(ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
+        handle_state(
+            commands,
+            Keychip {
+                ctx,
+                billing_ca: config.billing_ca,
+                billing_pub: config.billing_pub,
+                play_count: 0,
+                play_limit: 1024,
+                nearfull: (u32::from(config.billing_type) << 16) + 512,
+                log: vec![[0; LOG_RECORD_SIZE]; LOG_CAP],
+                log_head: 0,
+                log_tail: 0,
+                play_count_added: iface.event("nusec.play_count.added")?,
+            },
+            Keychip::handle,
+        )
     }
-}
-
-fn init(ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
-    handle_state(
-        commands,
-        Keychip {
-            ctx,
-            billing_ca: config.billing_ca,
-            billing_pub: config.billing_pub,
-            play_count: 0,
-            play_limit: 1024,
-            nearfull: (u32::from(config.billing_type) << 16) + 512,
-            log: vec![[0; LOG_RECORD_SIZE]; LOG_CAP],
-            log_head: 0,
-            log_tail: 0,
-            play_count_added: iface.event("nusec.play_count.added")?,
-        },
-        Keychip::handle,
-    )
 }

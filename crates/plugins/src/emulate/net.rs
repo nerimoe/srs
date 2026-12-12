@@ -66,99 +66,95 @@ impl Emulator for Net {
     type Device = builtin::Net;
     type Config = ();
 
-    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: ()) -> Result<()> {
-        init(ctx, commands, svc, config)
+    fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
+        let dns_rules: State = svc.state("dns_rules")?;
+        let netenv_state: State = svc.state("netenv")?;
+        let dns_resolve_hook: Hook = svc.hook("dns_resolve")?;
+        let get_netenv_hook: Hook = svc.hook("get_netenv")?;
+        let dns_resolved_ev: Event = svc.event("net.dns.resolved")?;
+        let netenv_queried_ev: Event = svc.event("net.netenv.queried")?;
+
+        // Default DNS resolver (tail of `dns_resolve` hook): checks multi-source `State("dns_rules")`
+        // in priority order (last-loaded plugin first).
+        dns_resolve_hook.attach(move |h| {
+            let Ok(host_str) = std::str::from_utf8(h.data()) else {
+                return Flow::Continue;
+            };
+            let host_lower = host_str.to_ascii_lowercase();
+            let mut hit: Option<(u8, String)> = None;
+            dns_rules.for_each(|raw| {
+                if hit.is_some() {
+                    return;
+                }
+                if let Ok(text) = std::str::from_utf8(raw) {
+                    if let Some((status, target)) = match_rules_text(&host_lower, text) {
+                        hit = Some((status, target.to_string()));
+                    }
+                }
+            });
+            if let Some((status, target)) = hit {
+                let mut out = Vec::with_capacity(1 + target.len());
+                out.push(status);
+                out.extend_from_slice(target.as_bytes());
+                h.set(&out);
+                Flow::Stop
+            } else {
+                Flow::Continue
+            }
+        })?;
+
+        // Default netenv provider (tail of `get_netenv` hook): returns the highest-priority valid
+        // 23-byte entry from `State("netenv")`.
+        get_netenv_hook.attach(move |h| {
+            let mut found: Option<[u8; NETENV_LEN]> = None;
+            netenv_state.for_each(|raw| {
+                if found.is_none() {
+                    if let Ok(arr) = <[u8; NETENV_LEN]>::try_from(raw) {
+                        found = Some(arr);
+                    }
+                }
+            });
+            if let Some(arr) = found {
+                h.set(&arr);
+                Flow::Stop
+            } else {
+                Flow::Continue
+            }
+        })?;
+
+        commands.on_command(move |cmd| match cmd.opcode {
+            OP_DNS_RESOLVE => {
+                let (outcome, data) = dns_resolve_hook.run(cmd.data);
+                if outcome.stopped_by.is_some() && !data.is_empty() {
+                    let status = data[0] as u32;
+                    let target = &data[1..];
+                    cmd.set_status(status);
+                    if status == STATUS_OK && !target.is_empty() {
+                        cmd.reply(target);
+                    }
+                    emit_dns_event(&dns_resolved_ev, data[0], cmd.data, target);
+                } else {
+                    cmd.set_status(STATUS_FALLBACK);
+                    emit_dns_event(&dns_resolved_ev, STATUS_FALLBACK as u8, cmd.data, &[]);
+                }
+                Flow::Stop
+            }
+            OP_GET_NETENV => {
+                let (outcome, data) = get_netenv_hook.run(&[]);
+                if outcome.stopped_by.is_some() && data.len() == NETENV_LEN {
+                    cmd.set_status(STATUS_OK);
+                    cmd.reply(&data);
+                    if netenv_queried_ev.has_subscribers() {
+                        netenv_queried_ev.publish(&data);
+                    }
+                } else {
+                    cmd.set_status(STATUS_FALLBACK);
+                }
+                Flow::Stop
+            }
+            _ => Flow::Continue,
+        })
     }
-}
-
-fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
-    let dns_rules: State = svc.state("dns_rules")?;
-    let netenv_state: State = svc.state("netenv")?;
-    let dns_resolve_hook: Hook = svc.hook("dns_resolve")?;
-    let get_netenv_hook: Hook = svc.hook("get_netenv")?;
-    let dns_resolved_ev: Event = svc.event("net.dns.resolved")?;
-    let netenv_queried_ev: Event = svc.event("net.netenv.queried")?;
-
-    // Default DNS resolver (tail of `dns_resolve` hook): checks multi-source `State("dns_rules")`
-    // in priority order (last-loaded plugin first).
-    dns_resolve_hook.attach(move |h| {
-        let Ok(host_str) = std::str::from_utf8(h.data()) else {
-            return Flow::Continue;
-        };
-        let host_lower = host_str.to_ascii_lowercase();
-        let mut hit: Option<(u8, String)> = None;
-        dns_rules.for_each(|raw| {
-            if hit.is_some() {
-                return;
-            }
-            if let Ok(text) = std::str::from_utf8(raw) {
-                if let Some((status, target)) = match_rules_text(&host_lower, text) {
-                    hit = Some((status, target.to_string()));
-                }
-            }
-        });
-        if let Some((status, target)) = hit {
-            let mut out = Vec::with_capacity(1 + target.len());
-            out.push(status);
-            out.extend_from_slice(target.as_bytes());
-            h.set(&out);
-            Flow::Stop
-        } else {
-            Flow::Continue
-        }
-    })?;
-
-    // Default netenv provider (tail of `get_netenv` hook): returns the highest-priority valid
-    // 23-byte entry from `State("netenv")`.
-    get_netenv_hook.attach(move |h| {
-        let mut found: Option<[u8; NETENV_LEN]> = None;
-        netenv_state.for_each(|raw| {
-            if found.is_none() {
-                if let Ok(arr) = <[u8; NETENV_LEN]>::try_from(raw) {
-                    found = Some(arr);
-                }
-            }
-        });
-        if let Some(arr) = found {
-            h.set(&arr);
-            Flow::Stop
-        } else {
-            Flow::Continue
-        }
-    })?;
-
-    commands.on_command(move |cmd| match cmd.opcode {
-        OP_DNS_RESOLVE => {
-            let (outcome, data) = dns_resolve_hook.run(cmd.data);
-            if outcome.stopped_by.is_some() && !data.is_empty() {
-                let status = data[0] as u32;
-                let target = &data[1..];
-                cmd.set_status(status);
-                if status == STATUS_OK && !target.is_empty() {
-                    cmd.reply(target);
-                }
-                emit_dns_event(&dns_resolved_ev, data[0], cmd.data, target);
-            } else {
-                cmd.set_status(STATUS_FALLBACK);
-                emit_dns_event(&dns_resolved_ev, STATUS_FALLBACK as u8, cmd.data, &[]);
-            }
-            Flow::Stop
-        }
-        OP_GET_NETENV => {
-            let (outcome, data) = get_netenv_hook.run(&[]);
-            if outcome.stopped_by.is_some() && data.len() == NETENV_LEN {
-                cmd.set_status(STATUS_OK);
-                cmd.reply(&data);
-                if netenv_queried_ev.has_subscribers() {
-                    netenv_queried_ev.publish(&data);
-                }
-            } else {
-                cmd.set_status(STATUS_FALLBACK);
-            }
-            Flow::Stop
-        }
-        _ => Flow::Continue,
-    })
 }
 
 #[cfg(test)]

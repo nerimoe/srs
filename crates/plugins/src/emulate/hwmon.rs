@@ -15,21 +15,17 @@ impl Emulator for Hwmon {
     type Device = builtin::Hwmon;
     type Config = ();
 
-    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: ()) -> Result<()> {
-        init(ctx, commands, svc, config)
+    fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
+        let cpu_temp = svc.state("cpu_temp")?;
+        commands.on_command(move |cmd| match cmd.opcode {
+            GET_CPU_TEMP => {
+                let mut temp = None;
+                cpu_temp.for_each(|data| temp = temp.or(data.try_into().ok()));
+                cmd.reply(&temp.unwrap_or(DEFAULT_CPU_TEMP));
+                cmd.keep();
+                Flow::Stop
+            }
+            _ => Flow::Continue,
+        })
     }
-}
-
-fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
-    let cpu_temp = svc.state("cpu_temp")?;
-    commands.on_command(move |cmd| match cmd.opcode {
-        GET_CPU_TEMP => {
-            let mut temp = None;
-            cpu_temp.for_each(|data| temp = temp.or(data.try_into().ok()));
-            cmd.reply(&temp.unwrap_or(DEFAULT_CPU_TEMP));
-            cmd.keep();
-            Flow::Stop
-        }
-        _ => Flow::Continue,
-    })
 }

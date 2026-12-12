@@ -185,25 +185,21 @@ impl Emulator for Led15070 {
     type Device = builtin::Led15070;
     type Config = Settings;
 
-    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
-        init(ctx, commands, svc, config)
+    fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
+        handle_state(
+            commands,
+            Boards {
+                boards: BTreeMap::new(),
+                board_number: board_number(&config.board_number),
+                fw_ver: config.fw_ver,
+                fw_sum: config.fw_sum,
+                fet_updated: iface.event("led15070.fet.updated")?,
+                dc_updated: iface.event("led15070.dc.updated")?,
+                gs_updated: iface.event("led15070.gs.updated")?,
+            },
+            Boards::handle,
+        )
     }
-}
-
-fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
-    handle_state(
-        commands,
-        Boards {
-            boards: BTreeMap::new(),
-            board_number: board_number(&config.board_number),
-            fw_ver: config.fw_ver,
-            fw_sum: config.fw_sum,
-            fet_updated: iface.event("led15070.fet.updated")?,
-            dc_updated: iface.event("led15070.dc.updated")?,
-            gs_updated: iface.event("led15070.gs.updated")?,
-        },
-        Boards::handle,
-    )
 }
 
 #[cfg(test)]

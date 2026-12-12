@@ -9,7 +9,8 @@ use crate::command::{raw_command, run, CommandRecord, Commands, OP_CLOSE, OP_OPE
 use crate::{slice, Ctx, Event, Flow, Hook, Result};
 
 /// How long a command may take. Games give up on a device that does not answer for 2 seconds, often for
-/// good, no matter whether it works again later.
+/// good, no matter whether it works again later. The same as `HANDOVER_TIMEOUT` in `bus::ipc`, which is
+/// about the device itself.
 pub(crate) const TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Offers `service`, which sends every command of `commands` to any number of plugins, see
@@ -20,7 +21,7 @@ pub(crate) const TIMEOUT: Duration = Duration::from_millis(1500);
 /// [`Request::keep`](crate::Request::keep).
 pub fn serve_mux(ctx: Ctx, service: &str, commands: Commands) -> Result<()> {
     let svc = ctx.provide(service)?;
-    let mux = Arc::new(Mux {
+    let mux = Arc::new(Multiplexer {
         ctx,
         command: svc.hook("command")?,
         reply: svc.hook("reply")?,
@@ -44,7 +45,7 @@ pub fn serve_mux(ctx: Ctx, service: &str, commands: Commands) -> Result<()> {
     })
 }
 
-struct Mux {
+struct Multiplexer {
     ctx: Ctx,
     command: Hook,
     reply: Hook,
@@ -93,7 +94,7 @@ enum Phase {
     Done,
 }
 
-impl Mux {
+impl Multiplexer {
     /// Runs on the thread of the game.
     fn answer(&self, raw: &mut CCommand) {
         let deadline = Instant::now() + TIMEOUT;

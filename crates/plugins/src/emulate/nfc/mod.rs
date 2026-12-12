@@ -304,36 +304,32 @@ impl Emulator for NfcReader {
     type Config = Settings;
 
     fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
-        init(ctx, commands, svc, config)
+        let Settings { gen, mobile_felica, proxy_flag, authdata_path, card_file } = config;
+        let reader = Reader {
+            ctx,
+            card_file: CardFile::new(ctx, card_file.0),
+            gen,
+            mobile_felica,
+            proxy_flag,
+            authdata_path,
+            polling: false,
+            card: None,
+            cards: svc.state("card")?,
+            emulate: svc.hook("emulate")?,
+            mifare: MifareCard::default(),
+            felica: FeliCaCard::default(),
+            allow_key_a: false,
+            allow_key_b: false,
+            polling_changed: svc.event("nfc.polling.changed")?,
+            card_detected: svc.event("nfc.card.detected")?,
+            card_removed: svc.event("nfc.card.removed")?,
+            card_read: svc.event("nfc.card.read")?,
+            led_changed: svc.event("nfc.led.changed")?,
+            led_thinca: svc.event("nfc.led.thinca")?,
+            to_normal_mode: svc.event("nfc.mode.normal")?,
+        };
+        handle_state(commands, reader, Reader::handle)
     }
-}
-
-fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
-    let Settings { gen, mobile_felica, proxy_flag, authdata_path, card_file } = config;
-    let reader = Reader {
-        ctx,
-        card_file: CardFile::new(ctx, card_file.0),
-        gen,
-        mobile_felica,
-        proxy_flag,
-        authdata_path,
-        polling: false,
-        card: None,
-        cards: svc.state("card")?,
-        emulate: svc.hook("emulate")?,
-        mifare: MifareCard::default(),
-        felica: FeliCaCard::default(),
-        allow_key_a: false,
-        allow_key_b: false,
-        polling_changed: svc.event("nfc.polling.changed")?,
-        card_detected: svc.event("nfc.card.detected")?,
-        card_removed: svc.event("nfc.card.removed")?,
-        card_read: svc.event("nfc.card.read")?,
-        led_changed: svc.event("nfc.led.changed")?,
-        led_thinca: svc.event("nfc.led.thinca")?,
-        to_normal_mode: svc.event("nfc.mode.normal")?,
-    };
-    handle_state(commands, reader, Reader::handle)
 }
 
 #[cfg(test)]

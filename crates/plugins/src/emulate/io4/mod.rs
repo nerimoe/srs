@@ -290,114 +290,110 @@ impl Emulator for Io4Board {
     type Device = builtin::Io4;
     type Config = Settings;
 
-    fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
-        init(ctx, commands, svc, config)
-    }
-}
-
-fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
-    let keyboard = config.keyboard;
-    let key = |key: Key| if keyboard.enable { key } else { Key(0) };
-    let mut force_active_low = [0u16; 2];
-    let mut force_active_high = [0u16; 2];
-    let mut switch_keys = Vec::new();
-    for switch in config.switches {
-        let bit = 1 << switch.bit;
-        match switch.active_low {
-            Some(true) => force_active_low[switch.group] |= bit,
-            Some(false) => force_active_high[switch.group] |= bit,
-            None => {}
-        }
-        let key = switch.key.map_or(Key(0), key);
-        if key.0 != 0 {
-            switch_keys.push((switch.group, switch.bit, key));
-        }
-    }
-
-    let mut bits_vec: Vec<[State; 16]> = Vec::with_capacity(2);
-    for group in 0..2 {
-        let mut group_bits = Vec::with_capacity(16);
-        for bit in 0..16 {
-            group_bits.push(iface.state(&format!("switch.{group}.{bit}"))?);
-        }
-        bits_vec.push(group_bits.try_into().ok().unwrap());
-    }
-    let bits: [[State; 16]; 2] = bits_vec.try_into().ok().unwrap();
-
-    // Standard cabinet operator switches on every SEGA cabinet.
-    iface.alias_state("test", bits[0][9])?;
-    iface.alias_state("service", bits[0][6])?;
-
-    let poll_hook = iface.hook("poll")?;
-    let button_changed = iface.event("io4.button.changed")?;
-    let coin_inserted = iface.event("io4.coin.inserted")?;
-    let gpio_changed = iface.event("io4.gpio.changed")?;
-    let pwm_changed = iface.event("io4.pwm.changed")?;
-    let unique_changed = iface.event("io4.unique.changed")?;
-
-    let coins: Arc<[AtomicU16; 2]> = Arc::default();
-    let counter = coins.clone();
-    let coin_ev = coin_inserted;
-    iface.input("coin", move |data| {
-        if let &[chute @ 0..=1, a, b] = data {
-            let added = u16::from_le_bytes([a, b]);
-            let total =
-                counter[chute as usize].fetch_add(added, Ordering::Relaxed).wrapping_add(added);
-            if coin_ev.has_subscribers() {
-                let [c, d] = total.to_le_bytes();
-                coin_ev.publish(&[chute, a, b, c, d]);
+    fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
+        let keyboard = config.keyboard;
+        let key = |key: Key| if keyboard.enable { key } else { Key(0) };
+        let mut force_active_low = [0u16; 2];
+        let mut force_active_high = [0u16; 2];
+        let mut switch_keys = Vec::new();
+        for switch in config.switches {
+            let bit = 1 << switch.bit;
+            match switch.active_low {
+                Some(true) => force_active_low[switch.group] |= bit,
+                Some(false) => force_active_high[switch.group] |= bit,
+                None => {}
+            }
+            let key = switch.key.map_or(Key(0), key);
+            if key.0 != 0 {
+                switch_keys.push((switch.group, switch.bit, key));
             }
         }
-    })?;
 
-    let mut adcs = Vec::with_capacity(8);
-    for i in 0..8 {
-        adcs.push((iface.state(&format!("adc.{i}"))?, Latest::default()));
-    }
-    let mut spinners = Vec::with_capacity(4);
-    for i in 0..4 {
-        spinners.push((iface.state(&format!("spinner.{i}"))?, Latest::default()));
-    }
-
-    let panel = Panel {
-        bits,
-        switches: iface.state("switches")?,
-        active_low: iface.state("active_low")?,
-        force_active_low,
-        force_active_high,
-        switch_keys,
-        adcs: adcs.try_into().ok().unwrap(),
-        spinners: spinners.try_into().ok().unwrap(),
-        unique: (iface.state("unique")?, Latest::default()),
-        coins,
-        poll_hook,
-        button_changed,
-        coin_inserted,
-        last_switches: [AtomicU16::new(0), AtomicU16::new(0)],
-        has_last_switches: AtomicBool::new(false),
-        test_key: key(keyboard.test),
-        service_key: key(keyboard.service),
-        coin_key: key(keyboard.coin),
-        coin_key_down: AtomicBool::new(false),
-    };
-
-    commands.on_command(move |cmd| {
-        match cmd.opcode {
-            OP_POLL => panel.poll(cmd),
-            0x01 | 0x02 | 0x03 => {}
-            0x04 => gpio_changed.publish(cmd.data),
-            0x05 => pwm_changed.publish(cmd.data),
-            0x41 => unique_changed.publish(cmd.data),
-            IOCTL_HID_GET_MANUFACTURER_STRING => reply_utf16(cmd, MANUFACTURER),
-            IOCTL_HID_GET_PRODUCT_STRING => reply_utf16(cmd, PRODUCT),
-            _ => return Flow::Continue,
+        let mut bits_vec: Vec<[State; 16]> = Vec::with_capacity(2);
+        for group in 0..2 {
+            let mut group_bits = Vec::with_capacity(16);
+            for bit in 0..16 {
+                group_bits.push(iface.state(&format!("switch.{group}.{bit}"))?);
+            }
+            bits_vec.push(group_bits.try_into().ok().unwrap());
         }
-        // A poll says for itself whether it may be repeated.
-        if cmd.opcode != OP_POLL {
-            cmd.keep();
+        let bits: [[State; 16]; 2] = bits_vec.try_into().ok().unwrap();
+
+        // Standard cabinet operator switches on every SEGA cabinet.
+        iface.alias_state("test", bits[0][9])?;
+        iface.alias_state("service", bits[0][6])?;
+
+        let poll_hook = iface.hook("poll")?;
+        let button_changed = iface.event("io4.button.changed")?;
+        let coin_inserted = iface.event("io4.coin.inserted")?;
+        let gpio_changed = iface.event("io4.gpio.changed")?;
+        let pwm_changed = iface.event("io4.pwm.changed")?;
+        let unique_changed = iface.event("io4.unique.changed")?;
+
+        let coins: Arc<[AtomicU16; 2]> = Arc::default();
+        let counter = coins.clone();
+        let coin_ev = coin_inserted;
+        iface.input("coin", move |data| {
+            if let &[chute @ 0..=1, a, b] = data {
+                let added = u16::from_le_bytes([a, b]);
+                let total =
+                    counter[chute as usize].fetch_add(added, Ordering::Relaxed).wrapping_add(added);
+                if coin_ev.has_subscribers() {
+                    let [c, d] = total.to_le_bytes();
+                    coin_ev.publish(&[chute, a, b, c, d]);
+                }
+            }
+        })?;
+
+        let mut adcs = Vec::with_capacity(8);
+        for i in 0..8 {
+            adcs.push((iface.state(&format!("adc.{i}"))?, Latest::default()));
         }
-        Flow::Stop
-    })
+        let mut spinners = Vec::with_capacity(4);
+        for i in 0..4 {
+            spinners.push((iface.state(&format!("spinner.{i}"))?, Latest::default()));
+        }
+
+        let panel = Panel {
+            bits,
+            switches: iface.state("switches")?,
+            active_low: iface.state("active_low")?,
+            force_active_low,
+            force_active_high,
+            switch_keys,
+            adcs: adcs.try_into().ok().unwrap(),
+            spinners: spinners.try_into().ok().unwrap(),
+            unique: (iface.state("unique")?, Latest::default()),
+            coins,
+            poll_hook,
+            button_changed,
+            coin_inserted,
+            last_switches: [AtomicU16::new(0), AtomicU16::new(0)],
+            has_last_switches: AtomicBool::new(false),
+            test_key: key(keyboard.test),
+            service_key: key(keyboard.service),
+            coin_key: key(keyboard.coin),
+            coin_key_down: AtomicBool::new(false),
+        };
+
+        commands.on_command(move |cmd| {
+            match cmd.opcode {
+                OP_POLL => panel.poll(cmd),
+                0x01 | 0x02 | 0x03 => {}
+                0x04 => gpio_changed.publish(cmd.data),
+                0x05 => pwm_changed.publish(cmd.data),
+                0x41 => unique_changed.publish(cmd.data),
+                IOCTL_HID_GET_MANUFACTURER_STRING => reply_utf16(cmd, MANUFACTURER),
+                IOCTL_HID_GET_PRODUCT_STRING => reply_utf16(cmd, PRODUCT),
+                _ => return Flow::Continue,
+            }
+            // A poll says for itself whether it may be repeated.
+            if cmd.opcode != OP_POLL {
+                cmd.keep();
+            }
+            Flow::Stop
+        })
+    }
 }
 
 #[cfg(test)]
