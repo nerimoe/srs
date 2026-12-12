@@ -19,7 +19,6 @@ use srs_plugin::{config, Ctx, Flow, Plugin, Result, Update};
 use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
-
 struct GameProfile {
     exe: &'static str,
     game_id: &'static str,
@@ -118,10 +117,7 @@ impl Plugin for Auto {
 
 fn start(ctx: Ctx, cwd: PathBuf, config_path: PathBuf) -> Result<()> {
     let svc = ctx.provide("auto")?;
-    let env_auto = std::env::var("SRS_AUTO")
-        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or(true);
-    if !env_auto {
+    if !allowed("AUTO") {
         return Ok(());
     }
     let _ = ensure_config(&cwd, &config_path);
@@ -163,19 +159,41 @@ pub fn write_defaults(bus: &Bus, missing: &[Default]) {
     hook.run(&TomlValue::Array(items.collect()).encode());
 }
 
+/// Whether srs may touch `srs.toml`: `SRS_<name>` is unset or not `0`, `false` or `no`.
+fn allowed(name: &str) -> bool {
+    std::env::var(format!("SRS_{name}"))
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true)
+}
+
+/// Whether `[plugin.auto]` lets srs change the file it has.
+fn may_change(doc: &TomlDoc) -> bool {
+    doc.get_bool("plugin.auto.enable", true) && doc.get_bool("plugin.auto.write_file", true)
+}
+
+fn write(path: &Path, text: &str, what: &str) -> bool {
+    match std::fs::write(path, text) {
+        Ok(()) => {
+            dprintf!("Auto: {what} {}\n", path.display());
+            true
+        }
+        Err(e) => {
+            dprintf!("Auto: failed to write {}: {e}\n", path.display());
+            false
+        }
+    }
+}
+
 /// Non-destructively writes missing external-plugin default keys into an existing `srs.toml`.
 pub fn complete_plugin_defaults(config_path: &Path, entries: &[Default]) -> AutoAction {
-    let env_write = std::env::var("SRS_AUTO_WRITE")
-        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or(true);
-    if !env_write || !config_path.exists() || entries.is_empty() {
+    if !allowed("AUTO_WRITE") || entries.is_empty() {
         return AutoAction::NoOp;
     }
     let Ok(existing) = std::fs::read_to_string(config_path) else {
         return AutoAction::NoOp;
     };
     let doc = TomlDoc::parse(&existing);
-    if !doc.get_bool("plugin.auto.enable", true) || !doc.get_bool("plugin.auto.write_file", true) {
+    if !may_change(&doc) {
         return AutoAction::NoOp;
     }
     let missing: Vec<Default> =
@@ -183,21 +201,10 @@ pub fn complete_plugin_defaults(config_path: &Path, entries: &[Default]) -> Auto
     let Some(merged) = merge_missing_keys_into_toml(&existing, &missing) else {
         return AutoAction::NoOp;
     };
-    match std::fs::write(config_path, merged) {
-        Ok(()) => {
-            dprintf!(
-                "Auto: wrote {} default plugin key(s) to {}
-",
-                missing.len(),
-                config_path.display()
-            );
-            AutoAction::Completed
-        }
-        Err(e) => {
-            dprintf!("Auto: failed to update {}: {e}
-", config_path.display());
-            AutoAction::NoOp
-        }
+    let what = format!("wrote {} default plugin key(s) to", missing.len());
+    match write(config_path, &merged, &what) {
+        true => AutoAction::Completed,
+        false => AutoAction::NoOp,
     }
 }
 
@@ -221,7 +228,7 @@ pub fn merge_missing_keys_into_toml(
         }
         let lines = grouped.entry(table.to_string()).or_default();
         lines.extend(doc.lines().map(|line| format!("# {line}")));
-        lines.push(format!("{leaf} = {}", format_toml_value(val)));
+        lines.push(format!("{leaf} = {}", toml_value(val)));
     }
     if table_order.is_empty() {
         return None;
@@ -295,19 +302,24 @@ fn find_table_header(lines: &[String], table: &str) -> Option<usize> {
     })
 }
 
-fn format_toml_value(val: &TomlValue) -> String {
+fn toml_value(val: &TomlValue) -> String {
     match val {
-        TomlValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        TomlValue::Bool(b) => b.to_string(),
         TomlValue::Int(n) => n.to_string(),
-        TomlValue::Str(s) => format!("\"{}\"", escape_basic_toml(s)),
+        TomlValue::Str(s) => toml_str(s),
         TomlValue::Array(items) => {
-            format!("[{}]", items.iter().map(format_toml_value).collect::<Vec<_>>().join(", "))
+            format!("[{}]", items.iter().map(toml_value).collect::<Vec<_>>().join(", "))
         }
     }
 }
 
-fn escape_basic_toml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// A TOML string. Paths and commands are easier to read in single quotes, which leave `\` alone.
+fn toml_str(s: &str) -> String {
+    if !s.contains(['\'', '\n', '\r', '\t']) && (s.contains('\\') || s.contains('"')) {
+        return format!("'{s}'");
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -318,6 +330,7 @@ fn escape_basic_toml(s: &str) -> String {
             c => out.push(c),
         }
     }
+    out.push('"');
     out
 }
 
@@ -326,26 +339,16 @@ fn escape_basic_toml(s: &str) -> String {
 /// - Existing file -> respects `[plugin.auto] enable` / `write_file`; if core sections are missing,
 ///   appends only the missing sections non-destructively.
 pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
-    let env_write = std::env::var("SRS_AUTO_WRITE")
-        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or(true);
-
     if !config_path.exists() {
         let Some(toml) = detect_and_generate(dir) else {
             return AutoAction::NoOp;
         };
-        if env_write {
-            if let Some(parent) = config_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+        if allowed("AUTO_WRITE") {
+            if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(parent);
             }
-            match std::fs::write(config_path, &toml) {
-                Ok(()) => dprintf!("Auto: generated {}\n", config_path.display()),
-                Err(e) => {
-                    dprintf!("Auto: failed to write {}: {e}\n", config_path.display());
-                    return AutoAction::NoOp;
-                }
+            if !write(config_path, &toml, "generated") {
+                return AutoAction::NoOp;
             }
         }
         return AutoAction::Generated;
@@ -355,203 +358,101 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
         return AutoAction::NoOp;
     };
     let doc = TomlDoc::parse(&existing);
-    if !doc.get_bool("plugin.auto.enable", true) || !doc.get_bool("plugin.auto.write_file", true) {
+    if !may_change(&doc) {
         return AutoAction::NoOp;
     }
-
     let Some(found) = find_game_dir(dir) else {
         return AutoAction::NoOp;
     };
-    let patch = build_missing_core_sections(dir, &found, &doc);
+    let patch: String = core_sections(dir, &found)
+        .into_iter()
+        .filter(|(keys, _)| keys.iter().all(|key| doc.get(key).is_none()))
+        .map(|(_, section)| section)
+        .collect();
     if patch.is_empty() {
         return AutoAction::NoOp;
     }
 
-    if env_write {
+    if allowed("AUTO_WRITE") {
         let sep = if existing.ends_with('\n') { "\n" } else { "\n\n" };
-        let merged = format!(
-            "{existing}{sep}# Core sections completed by srs `auto` plugin\n{patch}"
-        );
-        match std::fs::write(config_path, merged) {
-            Ok(()) => dprintf!("Auto: completed missing core sections in {}\n", config_path.display()),
-            Err(e) => {
-                dprintf!("Auto: failed to update {}: {e}\n", config_path.display());
-                return AutoAction::NoOp;
-            }
+        let merged = format!("{existing}{sep}# Core sections completed by srs `auto` plugin\n{patch}");
+        if !write(config_path, &merged, "completed missing core sections in") {
+            return AutoAction::NoOp;
         }
     }
     AutoAction::Completed
 }
 
-fn build_missing_core_sections(root_dir: &Path, found: &FoundGame, doc: &TomlDoc) -> String {
+/// What srs needs to run the game, each with the keys that tell whether `srs.toml` has it already.
+fn core_sections(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str], String)> {
     let profile = found.profile;
-    let mut patch = String::new();
     let am = read_amdaemon_config(&found.game_dir);
     let (game_id, platform_id) = resolve_platform_ids(root_dir, found, &am);
+    let mut sections: Vec<(&'static [&'static str], String)> = Vec::new();
 
-    if doc.get("platform.game_id").is_none() {
-        patch.push_str(&format!(
-            "[platform]\ngame_id = \"{}\"\nplatform_id = \"{}\"\n\n",
-            escape_basic(&game_id),
-            escape_basic(&platform_id)
-        ));
-    }
+    sections.push((
+        &["platform.game_id"],
+        format!("[platform]\ngame_id = {}\nplatform_id = {}\n\n", toml_str(&game_id), toml_str(&platform_id)),
+    ));
 
-    if doc.get("launch.daemon").is_none() && doc.get("launch.game").is_none() {
-        let daemon_cmd = if exists_ci(&found.game_dir, "amdaemon.exe") {
-            build_amdaemon_cmd(&found.game_dir, found.rel_prefix)
-        } else {
-            String::new()
-        };
-        let game_exe = join_rel(found.rel_prefix, profile.exe);
-        let game_cmd = if profile.game_args.is_empty() {
-            game_exe
-        } else {
-            format!("{game_exe} {}", profile.game_args)
-        };
-        patch.push_str("[launch]\n");
-        if !daemon_cmd.is_empty() {
-            patch.push_str(&format!("daemon = '{}'\n", escape_literal(&daemon_cmd)));
-        }
-        patch.push_str(&format!("game = '{}'\n", escape_literal(&game_cmd)));
-        if !daemon_cmd.is_empty() {
-            patch.push_str("game_hook = false\n");
-            patch.push_str(&format!("game_delay_ms = {}\n", profile.game_delay_ms));
-            patch.push_str("game_new_console = true\n");
-        }
-        patch.push('\n');
+    let mut launch = String::from("[launch]\n");
+    let game_exe = join_rel(found.rel_prefix, profile.exe);
+    let game = match profile.game_args {
+        "" => game_exe,
+        args => format!("{game_exe} {args}"),
+    };
+    if exists_ci(&found.game_dir, "amdaemon.exe") {
+        let daemon = build_amdaemon_cmd(&found.game_dir, found.rel_prefix);
+        launch += &format!("daemon = {}\ngame = {}\n", toml_str(&daemon), toml_str(&game));
+        launch += &format!("game_hook = false\ngame_delay_ms = {}\ngame_new_console = true\n", profile.game_delay_ms);
+    } else {
+        launch += &format!("game = {}\n", toml_str(&game));
     }
+    sections.push((&["launch.daemon", "launch.game"], launch + "\n"));
 
-    if doc.get("plugin.devices.io4.type").is_none() {
-        patch.push_str("[plugin.devices.io4]\ntype = \"hid\"\npath = '$io4\\vid_0ca3'\n\n");
-        if am.io4_enable == Some(false) {
-            patch.push_str("[plugin.emulate.io4]\nenable = false\n\n");
-        }
+    let mut io4 = String::from("[plugin.devices.io4]\ntype = \"hid\"\npath = '$io4\\vid_0ca3'\n\n");
+    if am.io4_enable == Some(false) {
+        io4 += "[plugin.emulate.io4]\nenable = false\n\n";
     }
-    if doc.get("plugin.devices.nfc.type").is_none() {
-        let nfc_port = am.nfc_port.unwrap_or(profile.nfc_port);
-        let nfc_baud = if am.nfc_high_baudrate.unwrap_or(true) { 115200 } else { 38400 };
-        patch.push_str(&format!(
-            "[plugin.devices.nfc]\ntype = \"serial\"\nport = {nfc_port}\nbaud = {nfc_baud}\n\n"
-        ));
-        if am.nfc_enable == Some(false) {
-            patch.push_str("[plugin.emulate.nfc]\nenable = false\n\n");
-        }
+    sections.push((&["plugin.devices.io4.type"], io4));
+
+    let nfc_port = am.nfc_port.unwrap_or(profile.nfc_port);
+    let nfc_baud = if am.nfc_high_baudrate.unwrap_or(true) { 115200 } else { 38400 };
+    let mut nfc = format!("[plugin.devices.nfc]\ntype = \"serial\"\nport = {nfc_port}\nbaud = {nfc_baud}\n\n");
+    if am.nfc_enable == Some(false) {
+        nfc += "[plugin.emulate.nfc]\nenable = false\n\n";
     }
-    if !profile.led_ports.is_empty() && doc.get("plugin.devices.led15070.0.type").is_none() {
-        for (i, &port) in profile.led_ports.iter().enumerate() {
-            patch.push_str(&format!(
-                "[plugin.devices.led15070.{i}]\ntype = \"serial\"\nport = {port}\nthrottle_async_read = true\n\n"
-            ));
-        }
-    }
-    if doc.get("plugin.devices.vfd.type").is_none() {
-        let vfd_port = am.vfd_port.unwrap_or(profile.vfd_port);
-        patch.push_str(&format!(
-            "[plugin.devices.vfd]\ntype = \"serial\"\nport = {vfd_port}\n\n"
-        ));
-    }
-    if doc.get("plugin.devices.nusec.type").is_none() {
-        patch.push_str("[plugin.devices.nusec]\ntype = \"ioctl\"\npath = '\\??\\FddDriver'\n\n");
-    }
-    if doc.get("plugin.devices.hwmon.type").is_none() {
-        patch.push_str("[plugin.devices.hwmon]\ntype = \"ioctl\"\npath = '\\\\.\\sghwmonitor'\n\n");
-    }
-    if doc.get("plugin.devices.net.type").is_none() {
-        patch.push_str("[plugin.devices.net]\ntype = \"net\"\n\n");
-    }
-    if doc.get("vfs.amfs").is_none() {
-        patch.push_str("[vfs]\nenable = true\namfs = \"amfs\"\noption = \"option\"\nappdata = \"appdata\"\n\n");
+    sections.push((&["plugin.devices.nfc.type"], nfc));
+
+    if !profile.led_ports.is_empty() {
+        let leds = profile.led_ports.iter().enumerate().map(|(i, port)| {
+            format!("[plugin.devices.led15070.{i}]\ntype = \"serial\"\nport = {port}\nthrottle_async_read = true\n\n")
+        });
+        sections.push((&["plugin.devices.led15070.0.type"], leds.collect()));
     }
 
-    patch
+    let vfd_port = am.vfd_port.unwrap_or(profile.vfd_port);
+    sections.push((&["plugin.devices.vfd.type"], format!("[plugin.devices.vfd]\ntype = \"serial\"\nport = {vfd_port}\n\n")));
+    sections.push((&["plugin.devices.nusec.type"], "[plugin.devices.nusec]\ntype = \"ioctl\"\npath = '\\??\\FddDriver'\n\n".into()));
+    sections.push((&["plugin.devices.hwmon.type"], "[plugin.devices.hwmon]\ntype = \"ioctl\"\npath = '\\\\.\\sghwmonitor'\n\n".into()));
+    sections.push((&["plugin.devices.net.type"], "[plugin.devices.net]\ntype = \"net\"\n\n".into()));
+    sections.push((&["vfs.amfs"], "[vfs]\nenable = true\namfs = \"amfs\"\noption = \"option\"\nappdata = \"appdata\"\n\n".into()));
+    sections
 }
 
 /// Inspects `dir` for known SEGA arcade game files and generates a default `srs.toml`.
 /// Returns `None` if `dir` does not look like a recognized game directory.
 pub fn detect_and_generate(dir: &Path) -> Option<String> {
     let found = find_game_dir(dir)?;
-    let profile = found.profile;
-    let am = read_amdaemon_config(&found.game_dir);
-    let (game_id, platform_id) = resolve_platform_ids(dir, &found, &am);
-    let has_amdaemon = exists_ci(&found.game_dir, "amdaemon.exe");
-
-    let daemon_cmd = if has_amdaemon {
-        build_amdaemon_cmd(&found.game_dir, found.rel_prefix)
-    } else {
-        String::new()
-    };
-    let game_exe = join_rel(found.rel_prefix, profile.exe);
-    let game_cmd = if profile.game_args.is_empty() {
-        game_exe
-    } else {
-        format!("{game_exe} {}", profile.game_args)
-    };
-
-    let io4_enable = am.io4_enable.unwrap_or(true);
-    let nfc_enable = am.nfc_enable.unwrap_or(true);
-    let nfc_port = am.nfc_port.unwrap_or(profile.nfc_port);
-    let high_baudrate = am.nfc_high_baudrate.unwrap_or(true);
-    let vfd_port = am.vfd_port.unwrap_or(profile.vfd_port);
-
-    let mut out = String::with_capacity(2048);
-    out.push_str(&format!(
-        "# Auto-generated by srs `auto` plugin for {game_id} ({})\n\n",
-        profile.exe
-    ));
-
-    out.push_str(&format!(
-        "[platform]\ngame_id = \"{}\"\nplatform_id = \"{}\"\n\n",
-        escape_basic(&game_id),
-        escape_basic(&platform_id)
-    ));
-
-    out.push_str("[launch]\n");
-    if !daemon_cmd.is_empty() {
-        out.push_str(&format!("daemon = '{}'\n", escape_literal(&daemon_cmd)));
-    }
-    out.push_str(&format!("game = '{}'\n", escape_literal(&game_cmd)));
-    if !daemon_cmd.is_empty() {
-        out.push_str("game_hook = false\n");
-        out.push_str(&format!("game_delay_ms = {}\n", profile.game_delay_ms));
-        out.push_str("game_new_console = true\n");
-    }
-    out.push('\n');
-
-    let nfc_baud = if high_baudrate { 115200 } else { 38400 };
-    out.push_str("[plugin.devices.io4]\ntype = \"hid\"\npath = '$io4\\vid_0ca3'\n\n");
-    out.push_str(&format!(
-        "[plugin.devices.nfc]\ntype = \"serial\"\nport = {nfc_port}\nbaud = {nfc_baud}\n\n"
-    ));
-    for (i, &port) in profile.led_ports.iter().enumerate() {
-        out.push_str(&format!(
-            "[plugin.devices.led15070.{i}]\ntype = \"serial\"\nport = {port}\nthrottle_async_read = true\n\n"
-        ));
-    }
-    out.push_str(&format!(
-        "[plugin.devices.vfd]\ntype = \"serial\"\nport = {vfd_port}\n\n"
-    ));
-    out.push_str("[plugin.devices.nusec]\ntype = \"ioctl\"\npath = '\\??\\FddDriver'\n\n");
-    out.push_str("[plugin.devices.hwmon]\ntype = \"ioctl\"\npath = '\\\\.\\sghwmonitor'\n\n");
-    out.push_str("[plugin.devices.net]\ntype = \"net\"\n\n");
-    if !io4_enable {
-        out.push_str("[plugin.emulate.io4]\nenable = false\n\n");
-    }
-    if !nfc_enable {
-        out.push_str("[plugin.emulate.nfc]\nenable = false\n\n");
-    }
-
+    let mut out = format!("# Auto-generated by srs `auto` plugin for {}\n\n", found.profile.exe);
+    out.extend(core_sections(dir, &found).into_iter().map(|(_, section)| section));
     out.push_str(
         "[keychip]\nenable = true\nid = \"A69E-01A88888888\"\nsubnet = \"192.168.100.0\"\nregion = 1\nsystem_flag = 0x64\n\n",
-    );
-    out.push_str(
-        "[vfs]\nenable = true\namfs = \"amfs\"\noption = \"option\"\nappdata = \"appdata\"\n\n",
     );
     out.push_str("[dns]\ndefault = \"127.0.0.1\"\n\n");
     out.push_str("[netenv]\nenable = true\naddr_suffix = 11\nrouter_suffix = 254\n\n");
     out.push_str("[system]\nenable = true\nfreeplay = false\ndipsw1 = true\n\n");
     out.push_str("[clock]\ntimezone = true\ntimewarp = false\nwriteable = false\n");
-
     Some(out)
 }
 
@@ -847,13 +748,6 @@ fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
     }
     val[..digits_len].parse().ok()
 }
-fn escape_basic(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn escape_literal(s: &str) -> String {
-    s.replace('\'', "")
-}
 
 #[cfg(test)]
 mod tests {
@@ -945,6 +839,15 @@ mod tests {
         assert_eq!(doc.get_str("launch.game", ""), r"bin\ChusanApp.exe");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strings_keep_every_character() {
+        for text in ["SDEZ", r"bin\amdaemon.exe -f", r"D:\Games\Maimai's\Sinmai.exe", "a\"b", "tab\there", ""] {
+            let doc = TomlDoc::parse(&format!("key = {}", toml_str(text)));
+            assert_eq!(doc.get_str("key", "?"), text);
+        }
+        assert_eq!(toml_str(r"bin\a.exe"), r"'bin\a.exe'");
     }
 
     #[test]
