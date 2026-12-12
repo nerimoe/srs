@@ -6,7 +6,7 @@ Runs arcade games on a normal Windows PC (x64): emulates the cabinet's system an
 
 - **One `srs.exe` for all games.** `srs.toml` says which game it is and what the cabinet has.
 - **Everything is a plugin.** Built-in plugins (`srs`, `auto`, `devices`, `launch`, `frame.*`, `mux.*`, `emulate.*`, `game.*`) providing flat runtime services (`devices`, `io4`, `nfc`, `net`, `mai2`, ...) and external DLLs run on the same bus with the same ABI (v6). External plugins can feed input, subscribe to events, answer single commands of the game, claim whole devices, or replace any layer in between. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/plugins.md](docs/plugins.md), and [docs/HISTORY.md](docs/HISTORY.md).
-- **Legacy DLLs**: `aimeio.dll` / `mai2io.dll` work as plugins via the built-in `legacy` loader plugin.
+- **segatools DLLs**: `aimeio`, `mai2io` and `mu3io` DLLs work as plugins via the built-in `legacy` loader plugin. A DLL is set up for everything it exports, whatever the game, so the card reader of a `mu3io` DLL works in maimai DX, too.
 - **Not ported yet**: the Unity hook and touch (so maimai DX itself is not covered, only amdaemon), e-payment (Thinca), EWF, hwreset, `dns.replaceHost` and custom ports, and saving the keychip / LED EEPROM state to disk.
 
 ## Use

@@ -111,7 +111,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | **`mux.*`（7 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |
 | **`emulate.*`（7 个）** | `provides = ["<dev>"]`, `uses = ["mux.<dev>"]` | 内置处理器，管理 `[emulate.<dev>.*]` 配置并提供简单抽象 |
 | **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]` | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`，提供机种按键/摇杆语义映射与默认键位 |
-| **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载传统 `aimeio.dll` / `mai2io.dll` 的 `legacy` 插件 |
+| **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载 segatools 的 `aimeio` / `mai2io` / `mu3io` DLL 的 `legacy` 插件（DLL 导出的每一组都会初始化，与游戏无关，因为 DLL 内部可能互相依赖） |
 
 ### 配置
 - 来源只有 `srs.toml`，由内核读取，不可替换。`[srs.*]` 是 srs 自己（游戏进程里的 hook）的设置，其余每一段都属于同名插件，内置和第三方没有区别；插件不能叫 `srs`。插件启动时可以写这个文件（如 `auto`）：全部启动之后内核若发现它变了，就重新读一次再配置，此时游戏还没启动，什么都可以变。
