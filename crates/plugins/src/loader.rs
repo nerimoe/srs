@@ -249,22 +249,6 @@ fn collect_builtin(order: PluginOrder, register: impl FnOnce(&mut Registrar<'_>)
 
 /// A `u32` that tells the plugin's ABI version before anything in it is called.
 const ABI_EXPORT: &str = "srs_plugin_abi";
-/// What plugins exported before there was `srs_plugin_abi`, that is up to ABI 4.
-const OLD_EXPORTS: [&str; 3] = ["srs_plugin_register", "srs_plugin_info", "srs_plugin_init"];
-
-fn wrong_abi(version: Option<u32>) -> String {
-    match version {
-        Some(v) if v > ABI_VERSION => format!(
-            "it was made for a newer srs (plugin ABI {v}, this srs has {ABI_VERSION}), please \
-             update srs"
-        ),
-        _ => format!(
-            "it was made for an older srs (plugin ABI {}, this srs has {ABI_VERSION}), please \
-             update the plugin",
-            version.map_or("4 or older".into(), |v| v.to_string())
-        ),
-    }
-}
 
 /// Loads a DLL that exports `srs_plugin_register`. `Err` says why it is not used.
 fn load_native(path: &Path, order: PluginOrder) -> Result<Spec, String> {
@@ -272,7 +256,9 @@ fn load_native(path: &Path, order: PluginOrder) -> Result<Spec, String> {
     let version = unsafe { lib.symbol::<*const u32>(ABI_EXPORT) }.ok_or("it has no ABI version")?;
     match unsafe { version.read_unaligned() } {
         ABI_VERSION => {}
-        other => return Err(wrong_abi(Some(other))),
+        other => {
+            return Err(format!("it was made for plugin ABI {other}, this srs has {ABI_VERSION}"))
+        }
     }
     let register =
         unsafe { lib.symbol::<RegisterFn>("srs_plugin_register") }.ok_or("it has no register")?;
@@ -368,9 +354,6 @@ fn scan(dir: PathBuf) -> (Vec<Spec>, Vec<Unknown>) {
         let result = match dll {
             Dll::Exports(exports) if exports.iter().any(|e| e == ABI_EXPORT) => {
                 load_native(&path, order)
-            }
-            Dll::Exports(exports) if exports.iter().any(|e| OLD_EXPORTS.contains(&e.as_str())) => {
-                Err(wrong_abi(None))
             }
             Dll::Exports(exports) => {
                 unknown.push(Unknown { path, exports, order });

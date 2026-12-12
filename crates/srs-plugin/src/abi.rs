@@ -1,13 +1,14 @@
 //! The C interface between srs and plugins. Keep in sync with `include/srs_plugin.h`.
 //!
 //! Plugins export their [`ABI_VERSION`] as `srs_plugin_abi`, and srs only loads those that match its
-//! own. Any change to a `#[repr(C)]` type or to a callback signature in here needs a new version.
+//! own. Once srs has been released, any change to a `#[repr(C)]` type or to a callback signature in
+//! here needs a new version. Until then it stays at 1.
 
 use std::ffi::{c_char, c_void};
 
 pub type HResult = i32;
 
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 1;
 
 pub const S_OK: HResult = 0;
 pub const S_FALSE: HResult = 1;
@@ -409,6 +410,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (6, [352, 80, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [352, 80, 56, 96, 32, 56]));
     }
 }

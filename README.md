@@ -39,7 +39,7 @@ crates/
 ├── platform/     # The cabinet's system: registry, file system, network, clock, ...
 ├── bus/          # Connects devices and plugins across processes (IPC)
 ├── plugins/      # Plugin loader and built-in plugins (`auto`, `devices`, `frame.*`, `mux.*`, `emulate.*`, `game.*`, `legacy`, ...)
-└── srs-plugin/   # Rust SDK for writing plugins (ABI v6)
+└── srs-plugin/   # Rust SDK for writing plugins (ABI 1)
 examples/              # Example plugins
-include/srs_plugin.h   # C/C++ header for writing plugins (ABI v6)
+include/srs_plugin.h   # C/C++ header for writing plugins (ABI 1)
 ```

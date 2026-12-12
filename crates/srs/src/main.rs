@@ -41,7 +41,7 @@ fn quote_arg(arg: &str) -> String {
 }
 
 /// Processes can only load code from a file, so the hook DLL inside this exe is written to
-/// `%LOCALAPPDATA%\srs` first. Files of older versions are cleaned up.
+/// `%LOCALAPPDATA%\srs` first. Those of other builds are cleaned up.
 fn extract_hook() -> Result<String, String> {
     static HOOK: &[u8] = include_bytes!(env!("SRS_HOOK_DLL"));
 

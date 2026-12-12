@@ -1,4 +1,4 @@
-/* srs plugin API, version 6.
+/* srs plugin API, version 1.
 
    A plugin is a 64-bit DLL in the `srs_plugins` folder next to srs.exe. It exports one function:
 
@@ -49,7 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SRS_ABI_VERSION 6
+#define SRS_ABI_VERSION 1
 
 /* Single-chain hook flow & outcome flags */
 #define SRS_HOOK_CONTINUE 0

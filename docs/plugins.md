@@ -1,4 +1,4 @@
-# Writing srs Plugins (ABI v6)
+# Writing srs Plugins (ABI 1)
 
 Plugins are 64-bit DLLs placed in `srs_plugins` next to `srs.exe` (or where `[srs] plugins` or `SRS_PLUGINS` say) that export `srs_plugin_register` and `srs_plugin_abi`.
 They run inside `srs.exe` (separate from the game process), communicate with emulated devices and other plugins over the `bus`, and can be written in Rust (`srs-plugin` crate) or C/C++ (`include/srs_plugin.h`).
