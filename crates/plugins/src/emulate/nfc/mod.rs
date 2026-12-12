@@ -284,12 +284,53 @@ impl Reader {
 }
 
 config! {
+    #[name(en = "Card reader", zh = "读卡器", ja = "カードリーダー")]
+    #[doc(
+        en = "Answers the game in place of the card reader. Cards come from the scan key and the card files,
+              from phones, or from card reader plugins in the plugins folder, aimeio DLLs included.
+              Leave it on in nearly every case, with card reader plugins, too.
+              enable = false: the game reports a card reader error, unless a plugin answers instead.",
+        zh = "替游戏应答读卡器。卡片可以来自刷卡键和卡号文件、手机，
+              或放在 plugins 文件夹里的读卡器插件（包括 aimeio DLL）。
+              绝大多数情况都应保持开启，使用读卡器插件时也是。
+              enable = false 时游戏会提示读卡器错误，除非另有插件接手。",
+        ja = "カードリーダーの代わりにゲームに応答します。カードは、スキャンキーとカードファイル、スマホ、
+              plugins フォルダーのカードリーダープラグイン（aimeio DLL を含む）から来ます。
+              ほとんどの場合オンのままにしてください。カードリーダープラグインを使うときもです。
+              enable = false にすると、代わりに応答するプラグインがない限りカードリーダーのエラーになります。",
+    )]
     pub struct Settings {
-        /// Generation of the reader, 1 to 3
+        #[name(en = "Reader model", zh = "读卡器型号", ja = "リーダーの型")]
+        #[doc(
+            en = "The reader that the game gets to see: 1 for the oldest, 3 for the current one. It has to suit the game, or the game reports a card reader error.",
+            zh = "游戏看到的读卡器：1 为最早的型号，3 为现行型号。要和游戏相符，否则游戏会报读卡器错误。",
+            ja = "ゲームに見せるリーダー：1 が最も古い型、3 が現行の型。ゲームに合わないとカードリーダーのエラーになります。",
+        )]
+        #[advanced]
         gen: u8 = 3,
+        #[name(en = "FeliCa as a phone", zh = "FeliCa 视为手机", ja = "FeliCa を携帯として")]
+        #[doc(
+            en = "FeliCa cards look like phones (Osaifu-Keitai) to the game.",
+            zh = "让游戏把 FeliCa 卡当作手机（Osaifu-Keitai）。",
+            ja = "FeliCa カードをゲームにおサイフケータイとして見せます。",
+        )]
+        #[advanced]
         mobile_felica: bool = false,
-        /// E-money: 2 or 3 depending on the game (useProxy in env.json)
+        #[name(en = "E-money flag", zh = "电子支付标志", ja = "電子マネーのフラグ")]
+        #[doc(
+            en = "For e-money: 2 or 3 depending on the game (useProxy in its env.json).",
+            zh = "电子支付用：根据游戏为 2 或 3（游戏 env.json 里的 useProxy）。",
+            ja = "電子マネー用：ゲームによって 2 か 3（ゲームの env.json にある useProxy）。",
+        )]
+        #[advanced]
         proxy_flag: u8 = 2,
+        #[name(en = "E-money file", zh = "电子支付认证文件", ja = "電子マネーの認証ファイル")]
+        #[doc(
+            en = "What the reader hands to the game for e-money.",
+            zh = "电子支付时读卡器交给游戏的认证数据。",
+            ja = "電子マネーでリーダーがゲームに渡す認証データ。",
+        )]
+        #[advanced]
         authdata_path: String = r"DEVICE\authdata.bin",
         card_file: Section<card_file::Settings>,
     }

@@ -170,9 +170,26 @@ impl Boards {
 }
 
 config! {
+    #[name(en = "Light boards", zh = "灯光板", ja = "ライトボード")]
+    #[doc(
+        en = "Answers the game in place of the light boards. Light plugins get the lights from here.",
+        zh = "替游戏应答灯光板。灯光插件从这里拿到灯光。",
+        ja = "ライトボードの代わりにゲームに応答します。ライトのプラグインはここからライトを受け取ります。",
+    )]
     pub struct Settings {
+        #[name(en = "Board number", zh = "板号", ja = "ボード番号")]
+        #[doc(
+            en = "What the game is told about the board. It has to be what the game expects.",
+            zh = "报告给游戏的板子信息，必须和游戏期望的一致。",
+            ja = "ゲームに伝えるボードの情報。ゲームが期待するものと一致する必要があります。",
+        )]
+        #[advanced]
         board_number: String = "15070-04",
+        #[name(en = "Firmware version", zh = "固件版本", ja = "ファームウェアのバージョン")]
+        #[advanced]
         fw_ver: u8 = 0x90,
+        #[name(en = "Firmware checksum", zh = "固件校验和", ja = "ファームウェアのチェックサム")]
+        #[advanced]
         fw_sum: u16 = 0xADF7,
     }
 }

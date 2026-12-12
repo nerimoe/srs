@@ -230,10 +230,35 @@ fn reply_utf16(cmd: &mut Request, text: &str) {
 }
 
 config! {
+    #[name(en = "Keyboard", zh = "键盘", ja = "キーボード")]
+    #[doc(
+        en = "Buttons of the cabinet on the keyboard. Keys such as F1, Enter or A, or codes such as 0x70.",
+        zh = "用键盘按机台上的按钮。按键名如 F1、Enter、A，或按键代码如 0x70。",
+        ja = "筐体のボタンをキーボードで押します。F1、Enter、A のようなキー名、または 0x70 のようなキーコード。",
+    )]
     pub struct Keyboard {
+        #[name(en = "On", zh = "启用", ja = "有効")]
         enable: bool = true,
+        #[name(en = "Test", zh = "测试键", ja = "テスト")]
+        #[doc(
+            en = "Opens the test menu, like the TEST button of the cabinet.",
+            zh = "打开测试菜单，相当于机台上的 TEST 按钮。",
+            ja = "筐体の TEST ボタンのように、テストメニューを開きます。",
+        )]
         test: Key = "F1",
+        #[name(en = "Service", zh = "服务键", ja = "サービス")]
+        #[doc(
+            en = "The SERVICE button of the cabinet, e.g. to choose in the test menu.",
+            zh = "机台上的 SERVICE 按钮，例如在测试菜单里用来选择。",
+            ja = "筐体の SERVICE ボタン。テストメニューでの選択などに使います。",
+        )]
         service: Key = "F2",
+        #[name(en = "Coin", zh = "投币键", ja = "コイン")]
+        #[doc(
+            en = "Each press is a coin.",
+            zh = "每按一次投一枚币。",
+            ja = "押すたびにコインを 1 枚入れます。",
+        )]
         coin: Key = "F3",
     }
 }
@@ -257,7 +282,12 @@ fn all_switches() -> impl Iterator<Item = (usize, u8)> {
 
 impl Config for Settings {
     fn describe() -> Vec<Setting> {
-        let mut all = Section::<Keyboard>::describe("keyboard", &Default::default(), None);
+        let me = Setting::section("")
+            .text("en", "I/O board", "Answers the game in place of the I/O board: the buttons of the keyboard and of plugins, such as for controllers, reach the game through it.")
+            .text("zh", "I/O 板", "替游戏应答 I/O 板：键盘以及手柄等插件的按键都经由它送给游戏。")
+            .text("ja", "I/O ボード", "I/O ボードの代わりにゲームに応答します。キーボードやコントローラーなどのプラグインのボタンは、ここを通ってゲームに届きます。");
+        let mut all = vec![me];
+        all.extend(Section::<Keyboard>::describe("keyboard", &Default::default(), None));
         for (group, bit) in all_switches() {
             all.push(Setting::new::<Key>(format!("switch.{group}.{bit}.key"), None));
             all.push(Setting::new::<bool>(format!("switch.{group}.{bit}.active_low"), None));

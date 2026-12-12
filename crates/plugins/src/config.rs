@@ -88,9 +88,9 @@ pub fn comment(texts: &[Text], level: Level, lang: &str) -> String {
 /// For advanced settings.
 fn warning(lang: &str) -> &'static str {
     match lang {
-        "zh" => "⚠ 进阶设置：不清楚用途请保持默认，改错可能导致游戏报错或无法启动。",
-        "ja" => "⚠ 上級者向け：用途が分からない場合は変更しないでください。誤った値にするとゲームがエラーになったり起動しなくなったりします。",
-        _ => "⚠ Advanced: leave it as it is unless you know what it does. A wrong value may keep the game from starting.",
+        "zh" => "⚠ 进阶：不清楚用途请勿修改，改错可能导致游戏无法启动。",
+        "ja" => "⚠ 上級者向け：分からなければ変更しないでください。ゲームが起動しなくなることがあります。",
+        _ => "⚠ Advanced: change it only if you know what it does. The game may not start otherwise.",
     }
 }
 

@@ -44,16 +44,51 @@ use srs_plugin::{config, Ctx, Event, Plugin, Result, Stop, Update};
 use winhook::dprintf;
 
 config! {
+    #[name(en = "Start the game", zh = "启动游戏", ja = "ゲームの起動")]
+    #[doc(
+        en = "Starts the game when srs runs. What is given on the command line of srs.exe comes first.
+              enable = false: srs starts nothing, and you start the game yourself.",
+        zh = "运行 srs 时自动启动游戏。如果在 srs.exe 的命令行里指定了要启动的程序，则以命令行为准。
+              enable = false 时 srs 什么也不启动，需要你自己启动游戏。",
+        ja = "srs の実行時にゲームを起動します。srs.exe のコマンドラインで指定した場合はそちらが優先です。
+              enable = false なら srs は何も起動しないので、ゲームは自分で起動します。",
+    )]
     pub struct Settings {
-        /// Started first, always with the hook, e.g. amdaemon. Leave it empty for the game alone
+        #[name(en = "amdaemon", zh = "amdaemon", ja = "amdaemon")]
+        #[doc(
+            en = "Started first, usually amdaemon. Empty for the game alone.",
+            zh = "先启动的程序，通常是 amdaemon。留空则只启动游戏。",
+            ja = "最初に起動するもの。普通は amdaemon。空欄ならゲームだけを起動します。",
+        )]
         daemon: String = "",
-        /// The game. When it ends, so does srs
+        #[name(en = "Game", zh = "游戏", ja = "ゲーム")]
+        #[doc(
+            en = "The game itself. When it is closed, so is srs.",
+            zh = "游戏本体。游戏关闭时 srs 也会退出。",
+            ja = "ゲーム本体。ゲームを閉じると srs も終了します。",
+        )]
         game: String = "",
-        /// Whether the game gets the hook, too
+        #[name(en = "srs in the game, too", zh = "游戏本体也加载 srs", ja = "ゲーム本体にも srs を")]
+        #[doc(
+            en = "Off: only amdaemon gets srs, which is how maimai DX and others talk to their devices.",
+            zh = "关闭时只有 amdaemon 加载 srs。maimai DX 等游戏就是由 amdaemon 和设备通信的。",
+            ja = "オフなら srs を読み込むのは amdaemon だけです。maimai DX などは amdaemon がデバイスとやり取りします。",
+        )]
+        #[advanced]
         game_hook: bool = true,
-        /// How long the game waits after the daemon is ready, in milliseconds
+        #[name(en = "Wait before the game", zh = "游戏延迟启动", ja = "ゲーム起動までの待ち時間")]
+        #[doc(
+            en = "Milliseconds to wait after amdaemon is ready.",
+            zh = "amdaemon 准备好之后再等待的毫秒数。",
+            ja = "amdaemon の準備ができてから待つミリ秒数。",
+        )]
         game_delay_ms: u32 = 0,
-        /// Whether the game gets a console window of its own
+        #[name(en = "Window for the game's output", zh = "游戏输出单独开窗口", ja = "ゲームの出力を別ウィンドウに")]
+        #[doc(
+            en = "Shows what the game writes in a console window of its own.",
+            zh = "把游戏输出的文字显示在单独的控制台窗口里。",
+            ja = "ゲームが出力する文字を専用のコンソールウィンドウに表示します。",
+        )]
         game_new_console: bool = false,
     }
 }

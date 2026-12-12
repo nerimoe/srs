@@ -388,6 +388,25 @@ fn scan() -> (Vec<Spec>, Vec<Unknown>) {
     (plugins, unknown)
 }
 
+/// The plugins that are part of srs, in no particular order: what starts when is only a matter of the
+/// services they use.
+fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
+    let all: [&[fn(&mut Registrar<'_>)]; 6] = [
+        &[
+            register::<kernel::Srs>,
+            register::<auto::Auto>,
+            register::<devices::DeviceTable>,
+            register::<launch::Launch>,
+        ],
+        frame::ALL,
+        mux::ALL,
+        &emulate::ALL,
+        &games::ALL,
+        &[legacy::register],
+    ];
+    all.into_iter().flatten().copied()
+}
+
 /// srs, as far as plugins are concerned.
 #[derive(Clone, Copy)]
 pub struct Host {
@@ -435,21 +454,7 @@ impl Host {
         // Whoever waits for plugins, such as the game, waits for all of them.
         let _changing = context.bus.changing();
         let (mut plugins, unknown) = scan();
-        // In no particular order: what starts when is only a matter of the services they use.
-        let builtin: [&[fn(&mut Registrar<'_>)]; 6] = [
-            &[
-                register::<kernel::Srs>,
-                register::<auto::Auto>,
-                register::<devices::DeviceTable>,
-                register::<launch::Launch>,
-            ],
-            frame::ALL,
-            mux::ALL,
-            &emulate::ALL,
-            &games::ALL,
-            &[legacy::register],
-        ];
-        for (position, register) in builtin.into_iter().flatten().enumerate() {
+        for (position, register) in builtin().enumerate() {
             plugins.push(collect_builtin(PluginOrder::builtin(0, position), register));
         }
 
@@ -498,6 +503,32 @@ mod tests {
             reg.name(name);
             reg.on_init(|_| Ok(()));
         })
+    }
+
+    /// Users read about every setting that is written to their config, in their language.
+    #[test]
+    fn built_in_settings_are_told_about_in_every_language() {
+        use crate::config::Level;
+        let (mut missing, mut checked) = (Vec::new(), 0);
+        for register in builtin() {
+            let spec = collect_builtin(PluginOrder::builtin(0, 0), register);
+            let shown = spec.settings.iter().filter(|s| s.level != Level::Hidden && s.key != "*");
+            for setting in shown.filter(|s| s.default.is_some() || s.kind == crate::config::SECTION)
+            {
+                let text = |lang: &str| setting.texts.iter().find(|t| t.lang == lang);
+                let any_doc = setting.texts.iter().any(|t| !t.doc.is_empty());
+                checked += 1;
+                for lang in ["en", "zh", "ja"] {
+                    let ok = text(lang)
+                        .is_some_and(|t| !t.name.is_empty() && (!any_doc || !t.doc.is_empty()));
+                    if !ok {
+                        missing.push(format!("{}.{} {lang}", spec.name, setting.key));
+                    }
+                }
+            }
+        }
+        assert_eq!(missing, [] as [String; 0]);
+        assert!(checked > 80, "{checked}");
     }
 
     #[test]

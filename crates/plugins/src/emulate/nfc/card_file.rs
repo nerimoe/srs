@@ -9,13 +9,42 @@ use srs_plugin::{config, Ctx};
 use crate::emulate::keys::Key;
 
 config! {
+    #[name(en = "Scan key and card files", zh = "刷卡键与卡号文件", ja = "スキャンキーとカードファイル")]
+    #[doc(
+        en = "While the scan key is held, the card of the card files is on the reader.",
+        zh = "按住刷卡键时，卡号文件里的卡就放在读卡器上。",
+        ja = "スキャンキーを押している間、カードファイルのカードがリーダーに置かれます。",
+    )]
     pub struct Settings {
+        #[name(en = "On", zh = "启用", ja = "有効")]
         enable: bool = true,
-        /// The card is on the reader while this key is held.
+        #[name(en = "Scan key", zh = "刷卡键", ja = "スキャンキー")]
+        #[doc(
+            en = "A key such as Enter or F5, or a code such as 0x0D.",
+            zh = "按键名如 Enter、F5，或按键代码如 0x0D。",
+            ja = "Enter や F5 のようなキー名、または 0x0D のようなキーコード。",
+        )]
         scan_key: Key = "Enter",
+        #[name(en = "Aime card file", zh = "Aime 卡号文件", ja = "Aime カードのファイル")]
+        #[doc(
+            en = "Holds the 20 digits of an Aime card. It comes first if both files are there.",
+            zh = "里面写 Aime 卡的 20 位数字。两个文件都在时优先用它。",
+            ja = "Aime カードの 20 桁の数字を書きます。両方のファイルがあればこちらが優先です。",
+        )]
         aime_path: String = r"DEVICE\aime.txt",
-        /// Create aime_path with a random ID if neither file exists
+        #[name(en = "Make up a card", zh = "自动生成卡号", ja = "カードを自動作成")]
+        #[doc(
+            en = "If neither file is there, writes a random Aime card to the Aime card file.",
+            zh = "两个文件都不存在时，随机生成一张 Aime 卡写进 Aime 卡号文件。",
+            ja = "どちらのファイルもなければ、ランダムな Aime カードを Aime カードのファイルに書きます。",
+        )]
         aime_gen: bool = true,
+        #[name(en = "FeliCa card file", zh = "FeliCa 卡号文件", ja = "FeliCa カードのファイル")]
+        #[doc(
+            en = "Holds the IDm of a FeliCa card, 16 hexadecimal digits.",
+            zh = "里面写 FeliCa 卡的 IDm，16 位十六进制数。",
+            ja = "FeliCa カードの IDm（16 桁の 16 進数）を書きます。",
+        )]
         felica_path: String = r"DEVICE\felica.txt",
     }
 }

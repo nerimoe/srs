@@ -154,9 +154,21 @@ impl Keychip {
 }
 
 config! {
+    #[name(en = "Keychip", zh = "Keychip", ja = "キーチップ")]
+    #[doc(
+        en = "Answers the game in place of the keychip, as [srs.keychip] says. These are for billing.",
+        zh = "按 [srs.keychip] 的设置替游戏应答 keychip。下面几项与计费有关。",
+        ja = "[srs.keychip] のとおりにキーチップの代わりにゲームに応答します。以下は課金用です。",
+    )]
     pub struct Settings {
+        #[name(en = "Billing certificate", zh = "计费证书", ja = "課金の証明書")]
+        #[advanced]
         billing_ca: String = r"DEVICE\ca.crt",
+        #[name(en = "Billing key", zh = "计费公钥", ja = "課金の公開鍵")]
+        #[advanced]
         billing_pub: String = r"DEVICE\billing.pub",
+        #[name(en = "Billing type", zh = "计费类型", ja = "課金の種類")]
+        #[advanced]
         billing_type: u16 = 1,
     }
 }

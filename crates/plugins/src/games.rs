@@ -37,10 +37,28 @@ struct Keyboard<G> {
 
 impl<G: Game> Config for Keyboard<G> {
     fn describe() -> Vec<Setting> {
-        let mut all = vec![Setting::new("keyboard.enable", Some(true))];
+        let mut all = vec![
+            Setting::section("keyboard")
+                .text("en", "Keyboard", "Plays the game with the keyboard.")
+                .text("zh", "键盘", "用键盘玩这款游戏。")
+                .text("ja", "キーボード", "キーボードでこのゲームを遊びます。"),
+            Setting::new("keyboard.enable", Some(true))
+                .text("en", "On", "")
+                .text("zh", "启用", "")
+                .text("ja", "有効", ""),
+        ];
         if G::LEVER {
             let lever = Setting::new("keyboard.lever", Some("Mouse".to_string()));
-            all.push(lever.text("en", "Lever", "\"Mouse\", or \"\" for none"));
+            all.push(
+                lever
+                    .text("en", "Lever", "\"Mouse\" to move it with the mouse, \"\" for none.")
+                    .text("zh", "摇杆", "\"Mouse\" 用鼠标左右移动来控制，\"\" 表示不用。")
+                    .text(
+                        "ja",
+                        "レバー",
+                        "\"Mouse\" ならマウスで動かします。\"\" なら使いません。",
+                    ),
+            );
         }
         all.extend(G::BUTTONS.iter().map(|b| {
             let default: Key = b.default_key.into_setting();
