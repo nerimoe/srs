@@ -30,11 +30,28 @@ use windows_sys::Win32::Devices::Communication::{
 };
 
 config! {
+    #[name(en = "Real device", zh = "真实设备", ja = "本物のデバイス")]
+    #[doc(
+        en = "Lets a real device on another port, or on another PC, answer the game. Whenever it is unplugged, srs answers again.",
+        zh = "让接在其他端口或其他电脑上的真实设备应答游戏。设备拔掉时由 srs 接着应答。",
+        ja = "別のポートや別の PC につないだ本物のデバイスにゲームへ応答させます。抜かれている間は srs が応答します。",
+    )]
     struct Settings {
-        /// nfc, vfd, led15070.0 or anything else in [devices.*] that is serial
+        #[name(en = "Device", zh = "设备", ja = "デバイス")]
+        #[doc(
+            en = "nfc, vfd, led15070.0, or any other serial device in [devices].",
+            zh = "nfc、vfd、led15070.0，或 [devices] 里其他串口设备。",
+            ja = "nfc、vfd、led15070.0、または [devices] にある他のシリアルデバイス。",
+        )]
         device: String = "nfc",
-        /// Where the real one is: "COM5", or host:port
+        #[name(en = "Where it is", zh = "所在位置", ja = "場所")]
+        #[doc(
+            en = "A COM port such as COM5, or host:port over the network.",
+            zh = "COM 口如 COM5，或网络上的 主机:端口。",
+            ja = "COM5 のような COM ポート、またはネットワーク上の ホスト:ポート。",
+        )]
         port: String = "",
+        #[name(en = "Speed", zh = "速率", ja = "速度")]
         baud: u32 = 115200,
     }
 }

@@ -13,8 +13,19 @@ use srs_plugin::games::{Mai2, Mu3};
 use srs_plugin::{config, export, Ctx, Plugin, Result, When};
 
 config! {
+    #[name(en = "Web panel", zh = "网页面板", ja = "Web パネル")]
+    #[doc(
+        en = "A web page that shows lights, texts and cards, and has buttons to press.",
+        zh = "显示灯光、文字和卡片，并能按按钮的网页。",
+        ja = "ライト、文字、カードを表示し、ボタンも押せる Web ページ。",
+    )]
     struct Settings {
-        /// 0.0.0.0:8080 lets others on your network in, too. There is no password.
+        #[name(en = "Address", zh = "地址", ja = "アドレス")]
+        #[doc(
+            en = "0.0.0.0:8080 lets others on your network in, too. There is no password.",
+            zh = "填 0.0.0.0:8080 时，同一网络里的其他设备也能打开。没有密码保护。",
+            ja = "0.0.0.0:8080 にすると同じネットワークの他の機器からも開けます。パスワードはありません。",
+        )]
         listen: String = "127.0.0.1:8080",
     }
 }

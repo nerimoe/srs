@@ -9,10 +9,27 @@ use srs_plugin::{config, export, Ctx, Flow, Mux, Plugin, Result};
 const CMD_GET_FW_VERSION: u32 = 0x30;
 
 config! {
+    #[name(en = "Card reader monitor", zh = "读卡器监视", ja = "カードリーダーの監視")]
+    #[doc(
+        en = "Logs what happens at the card reader.",
+        zh = "记录读卡器上发生的事。",
+        ja = "カードリーダーで起きたことを記録します。",
+    )]
     struct Settings {
-        /// Sent to the game as the version of the reader, unless empty
+        #[name(en = "Reader version", zh = "读卡器版本", ja = "リーダーのバージョン")]
+        #[doc(
+            en = "The version of the reader that the game gets to see. Empty for that of srs.",
+            zh = "游戏看到的读卡器版本。留空则使用 srs 的。",
+            ja = "ゲームに見せるリーダーのバージョン。空欄なら srs のもの。",
+        )]
+        #[advanced]
         fw_version: String = "",
-        /// Log every command and its reply
+        #[name(en = "Log commands", zh = "记录指令", ja = "コマンドを記録")]
+        #[doc(
+            en = "Logs every command of the game and its reply.",
+            zh = "记录游戏发出的每条指令和回复。",
+            ja = "ゲームのコマンドと応答をすべて記録します。",
+        )]
         log_commands: bool = false,
     }
 }

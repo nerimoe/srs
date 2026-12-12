@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use srs_plugin::builtin::Srs;
+
+use crate::segatools;
 use srs_plugin::{config, Ctx, Plugin, Result, Update};
 use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
@@ -101,11 +103,13 @@ impl Plugin for Auto {
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let config_path = PathBuf::from(srs.config()?);
+        let import = (!config_path.exists()).then(|| import_segatools(&cwd)).flatten();
         let generated = ensure_config(&cwd, &config_path) == AutoAction::Generated;
         srs.subscribe("srs.settings.declared", move |data| {
             let declared = Declared::decode(data);
+            let lang = srs.language().unwrap_or_default();
             let _ = match generated {
-                true => rewrite(&config_path, &declared, &srs.language().unwrap_or_default()),
+                true => rewrite(&config_path, &declared, &lang, import.as_ref()),
                 false => complete_plugin_defaults(&config_path, &declared),
             };
         })?;
@@ -207,7 +211,12 @@ pub fn complete_plugin_defaults(config_path: &Path, declared: &Declared) -> Auto
 /// Writes a file that this run has generated again, with everything that plugins declare: what is in
 /// it keeps its value, and the rest gets its default. Settings that nobody declares, such as the
 /// devices that only some games have, go next to those that are most alike.
-fn rewrite(config_path: &Path, declared: &Declared, lang: &str) -> AutoAction {
+fn rewrite(
+    config_path: &Path,
+    declared: &Declared,
+    lang: &str,
+    import: Option<&segatools::Import>,
+) -> AutoAction {
     let Some(doc) = TomlDoc::load_file(config_path) else {
         return AutoAction::NoOp;
     };
@@ -232,7 +241,13 @@ fn rewrite(config_path: &Path, declared: &Declared, lang: &str) -> AutoAction {
         let at = entries.iter().rposition(|e| alike(e) == best).map_or(entries.len(), |at| at + 1);
         entries.insert(at, other);
     }
-    let header = header(lang);
+    let mut header = header(lang);
+    if let Some(import) = import {
+        header.push('\n');
+        header.extend(
+            import.note(lang).lines().map(|line| format!("# {line}").trim_end().to_string() + "\n"),
+        );
+    }
     let Some(text) = merge_missing_keys_into_toml(&header, &entries, &declared.sections) else {
         return AutoAction::NoOp;
     };
@@ -569,8 +584,24 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
 pub fn detect_and_generate(dir: &Path) -> Option<String> {
     let found = find_game_dir(dir)?;
     let header = header(crate::config::language(""));
-    let entries: Vec<Default> = detected(dir, &found).into_iter().flat_map(|(_, e)| e).collect();
+    let mut entries: Vec<Default> =
+        detected(dir, &found).into_iter().flat_map(|(_, e)| e).collect();
+    // What the user has set up for segatools knows better.
+    let import = import_segatools(dir).map(|import| import.settings).unwrap_or_default();
+    for (key, value) in import {
+        match entries.iter_mut().find(|(k, ..)| *k == key) {
+            Some(entry) => entry.1 = value,
+            None => entries.push((key, value, String::new())),
+        }
+    }
     merge_missing_keys_into_toml(&header, &entries, &BTreeMap::new())
+}
+
+/// The `segatools.ini` of the game in `dir`, if there is one.
+fn import_segatools(dir: &Path) -> Option<segatools::Import> {
+    let found = find_game_dir(dir)?;
+    let path = segatools::find(&[&found.game_dir, dir])?;
+    segatools::import(&path, found.profile.led_ports.len())
 }
 
 fn exists_ci(dir: &Path, filename: &str) -> bool {
@@ -794,7 +825,7 @@ mod tests {
         assert!(doc.get_str("launch.game", "").starts_with(r"Package\Sinmai.exe"));
         assert!(!doc.get_bool("launch.game_hook", true));
         assert_eq!(doc.get_u32("launch.game_delay_ms", 0), 5000);
-        // What plugins declare is theirs to write, see `srs.defaults.missing`.
+        // What plugins declare is theirs to write, see `srs.settings.declared`.
         assert!(doc.get("devices.nusec.type").is_none() && doc.get("srs.keychip.id").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);

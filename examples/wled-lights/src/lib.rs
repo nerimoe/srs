@@ -28,17 +28,38 @@ const PORT: u16 = 21324;
 const MAX_LEDS: usize = 490;
 
 config! {
+    #[name(en = "WLED strip", zh = "WLED 灯带", ja = "WLED テープ")]
+    #[doc(
+        en = "Shows the button lights on an LED strip with WLED.",
+        zh = "在使用 WLED 的灯带上显示按键灯。",
+        ja = "WLED の LED テープにボタンのライトを表示します。",
+    )]
     struct Settings {
-        /// Of the WLED controller
+        #[name(en = "Address", zh = "地址", ja = "アドレス")]
+        #[doc(en = "Of the WLED controller.", zh = "WLED 控制器的地址。", ja = "WLED コントローラーのアドレス。")]
         address: String = "",
-        /// Number of LEDs on the strip
+        #[name(en = "LEDs", zh = "灯珠数", ja = "LED の数")]
+        #[doc(en = "On the strip.", zh = "灯带上的灯珠数量。", ja = "テープ上の LED の数。")]
         leds: usize = 60,
-        /// Which LED board of the cabinet: 0 for the first player, 1 for the second
+        #[name(en = "Light board", zh = "灯光板", ja = "ライトボード")]
+        #[doc(
+            en = "0 for the first player, 1 for the second.",
+            zh = "0 为 1P，1 为 2P。",
+            ja = "0 が 1P、1 が 2P。",
+        )]
         board: u8 = 0,
-        /// LEDs of that board, spread evenly over the strip
+        #[name(en = "Lights", zh = "灯光", ja = "ライト")]
+        #[doc(
+            en = "Lights of that board, spread evenly over the strip.",
+            zh = "该灯光板上的哪些灯，平均分布在灯带上。",
+            ja = "そのボードのどのライトか。テープに均等に並べます。",
+        )]
         lights: Vec<usize> = [0, 1, 2, 3, 4, 5, 6, 7],
-        /// In percent
+        #[name(en = "Brightness", zh = "亮度", ja = "明るさ")]
+        #[doc(en = "In percent.", zh = "百分比。", ja = "パーセント。")]
         brightness: u32 = 100,
+        #[name(en = "Reverse", zh = "反向", ja = "逆向き")]
+        #[doc(en = "From the other end of the strip.", zh = "从灯带的另一端开始。", ja = "テープの反対側から。")]
         reverse: bool = false,
     }
 }

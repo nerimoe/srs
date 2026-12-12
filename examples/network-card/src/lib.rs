@@ -13,10 +13,22 @@ use srs_plugin::builtin::{Card, Nfc};
 use srs_plugin::{config, export, Ctx, Event, Plugin, Result, Stop};
 
 config! {
+    #[name(en = "Cards over the network", zh = "网络刷卡", ja = "ネットワーク経由のカード")]
+    #[doc(
+        en = "Scans cards that are sent over the network, e.g. by a phone.",
+        zh = "刷从网络发来的卡，例如用手机。",
+        ja = "スマホなどからネットワーク経由で送られたカードを読み取ります。",
+    )]
     struct Settings {
-        /// 0.0.0.0:8765 lets others on your network scan cards, too. There is no password.
+        #[name(en = "Address", zh = "地址", ja = "アドレス")]
+        #[doc(
+            en = "0.0.0.0:8765 lets others on your network scan cards, too. There is no password.",
+            zh = "填 0.0.0.0:8765 时，同一网络里的其他设备也能刷卡。没有密码保护。",
+            ja = "0.0.0.0:8765 にすると同じネットワークの他の機器からもカードを読ませられます。パスワードはありません。",
+        )]
         listen: String = "127.0.0.1:8765",
-        /// How long the card stays on the reader
+        #[name(en = "Time on the reader", zh = "放卡时长", ja = "リーダーに置く時間")]
+        #[doc(en = "In milliseconds.", zh = "单位为毫秒。", ja = "ミリ秒単位。")]
         hold_ms: u64 = 1000,
     }
 }

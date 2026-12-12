@@ -10,11 +10,29 @@ use srs_plugin::{config, export, Ctx, Flow, Plugin, Result};
 const STATUS_OK: u8 = 0;
 
 config! {
+    #[name(en = "Server routing", zh = "服务器转向", ja = "サーバーの振り分け")]
+    #[doc(
+        en = "Sends the game to other servers by name.",
+        zh = "按域名把游戏引向其他服务器。",
+        ja = "名前ごとにゲームを別のサーバーへ向けます。",
+    )]
     struct Settings {
-        /// `from=to`, separated by semicolons
+        #[name(en = "Rules", zh = "规则", ja = "ルール")]
+        #[doc(
+            en = "from=to, separated by semicolons, e.g. naominet.jp=192.168.1.2",
+            zh = "原域名=目标，以分号分隔，例如 naominet.jp=192.168.1.2",
+            ja = "元=先 をセミコロンで区切ります。例：naominet.jp=192.168.1.2",
+        )]
         rules: String = "",
-        /// Names that end with this do not exist, unless empty
+        #[name(en = "Blocked ending", zh = "屏蔽的后缀", ja = "ブロックする末尾")]
+        #[doc(
+            en = "Names that end with this do not exist for the game. Empty for none.",
+            zh = "以此结尾的域名对游戏来说不存在。留空则不屏蔽。",
+            ja = "これで終わる名前はゲームから見えなくなります。空欄ならなし。",
+        )]
         block_suffix: String = "",
+        #[name(en = "Log", zh = "记录日志", ja = "ログ")]
+        #[doc(en = "Logs every name the game looks up.", zh = "记录游戏查询的每个域名。", ja = "ゲームが問い合わせた名前をすべて記録します。")]
         log: bool = false,
     }
 }

@@ -55,9 +55,10 @@ If commands belong together, call `cmd.hold()` with the first one. From then on 
 use srs_plugin::{builtin::Nfc, config, export, Ctx, Flow, Mux, Plugin, Result};
 
 config! {
-    /// What is in [my_plugin] of srs.toml
+    #[name(en = "My plugin", zh = "我的插件")]
     struct Settings {
-        /// Sent to the game as the version of the reader
+        #[name(en = "Reader version", zh = "读卡器版本")]
+        #[doc(en = "The version of the reader that the game gets to see.", zh = "游戏看到的读卡器版本。")]
         version: String = "CUSTOM-FW",
     }
 }
@@ -99,24 +100,29 @@ More examples are in [examples](../examples).
 
 ## Settings
 
-`config!` describes the settings along with their defaults. srs checks what the user has written against it, reports mistakes such as misspelled keys, and adds missing defaults to `srs.toml`, with the comments.
+`config!` describes the settings along with their defaults. srs checks what the user has written against it, reports mistakes such as misspelled keys, and adds missing defaults to `srs.toml`, with what they are called and what they do.
 
 ```rust
 config! {
+    #[name(en = "Card scanner", zh = "扫卡器", ja = "カードスキャナー")]
+    #[doc(en = "Scans cards sent over the network.", zh = "扫描从网络发来的卡。", ja = "...")]
     struct Settings {
-        /// The comments end up in srs.toml
+        #[name(en = "Port", zh = "端口", ja = "ポート")]
+        #[doc(en = "Where it listens.", zh = "监听的端口。", ja = "...")]
         port: u16 = 8765,
         names: Vec<String> = ["a", "b"],
-        /// Without a default, to tell whether it is set
+        // Without a default, to tell whether it is set
         token: Option<String>,
-        /// Not added to srs.toml
-        #[hidden]
+        #[advanced] // Comes with a warning not to change it without knowing why
+        timeout_ms: u32 = 500,
+        #[hidden] // Not added to srs.toml
         debug: bool = false,
-        /// [my_plugin.keyboard]
-        keyboard: Section<Keyboard>,
+        keyboard: Section<Keyboard>, // [my_plugin.keyboard], which says what it is in its own config!
     }
 }
 ```
+
+`name` and `doc` take any number of languages, each written the same way; srs writes the config in the language of `[srs] language`, or of Windows, falling back to English. Write for players: what they have, what they want, and what they get to see when they change it, rather than how the plugin works. `///` comments are only for those who read the code.
 
 When the user changes a setting while the plugin runs, it starts again. Implement `update` to apply settings on the fly instead:
 
@@ -207,7 +213,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 
 - Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_resident`, `srs_reg_on_init`
 - Services in `init`: `srs_open_service(ctx, "name")`, `srs_resolve_service(ctx, "name")`
-- Settings: described with `srs_reg_setting_bool`, `srs_reg_setting_int`, `srs_reg_setting_string`, read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`
+- Settings: described with `srs_reg_setting_bool`, `srs_reg_setting_int`, `srs_reg_setting_string` (with `SRS_SETTING_ADVANCED` or `SRS_SETTING_HIDDEN` if need be) and `srs_reg_text` for each language, read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`. Texts other than ASCII need `cl /utf-8`.
 - Primitives: `srs_state_*`, `srs_add_hook` / `srs_get_hook` / `srs_hook_attach` / `srs_hook_run`, `srs_subscribe` / `srs_get_event` / `srs_event_has_subscribers`, `srs_has_member`
 - Services that come and go: `srs_when`
 - Cleanup: `srs_on_stop`, `srs_is_stopping`
@@ -225,7 +231,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
-| `srs` | `State`: `config`, `command`, `hook`, `dlls`, `debug`; `Input`: `exit`. Use `builtin::Srs` | `srs.hook.ready`, `srs.defaults.missing` |
+| `srs` | `State`: `config`, `command`, `hook`, `dlls`, `debug`, `language`; `Input`: `exit`. Use `builtin::Srs` | `srs.hook.ready`, `srs.settings.declared` |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `devices` | Settings: io4, nfc, vfd, nusec, hwmon and net are there by default, `enable = false` takes one away. `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
@@ -291,8 +297,8 @@ Others attach handlers to a hook, but only the provider of the service runs it. 
 | `net.dns.resolved` | status `u8` as above, host name, `0x00`, target |
 | `net.netenv.queried` | Same as the state `netenv` |
 | `srs.hook.ready` | Nothing |
-| `srs.defaults.missing` | A list of `[key, value, comment]`, as below |
+| `srs.settings.declared` | A list of `[key, default, comment]` for settings and `[table, comment]` for sections, with comments in the language of the config |
 | `launch.process.started` / `launch.process.exited` | `daemon`, `game` or `single`, a tab, command line / exit code in decimal |
 | `commands` of `mux.<device>` | Opcode, unit, status (`u32` each), answered `u8`, request length `u16`, request, reply. See `CommandRecord` |
 
-**Values of settings**, as `srs.defaults.missing` has them in a list of `[key, value, comment]`: `0x01` + `u8` for booleans, `0x02` + `i64` for numbers, `0x03` + UTF-8 for texts, and `0x04` + (`u32` length, value) per item for lists.
+**Values of settings**, as `srs.settings.declared` has them in a list of `[key, value, comment]`: `0x01` + `u8` for booleans, `0x02` + `i64` for numbers, `0x03` + UTF-8 for texts, and `0x04` + (`u32` length, value) per item for lists.

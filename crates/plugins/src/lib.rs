@@ -16,6 +16,7 @@ mod launch;
 mod legacy;
 mod loader;
 mod mux;
+mod segatools;
 
 pub use host::test::TestBus;
 pub use kernel::Kernel;
