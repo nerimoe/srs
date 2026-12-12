@@ -7,10 +7,10 @@
 //!   core sections (`[srs.platform]`, `[launch]`, `[devices.*]`) are missing and
 //!   non-destructively appends only the missing sections without overwriting any user-edited keys.
 //!
-//! srs reads the file again once plugins have started. Later, settings of plugins that are not in
-//! the file yet are added with their defaults (`srs.settings.declared`). A file it has just
-//! generated is written again then, so that everything is in the order and with the comments that
-//! plugins declare.
+//! srs reads the file again once plugins have started. Then, whenever srs starts, `auto` writes the
+//! file again as plugins declare their settings (`srs.settings.declared`): in their order, with what
+//! they say about them in the language of the config, and with defaults for what is missing. What
+//! is set stays, and so do settings that no running plugin declares, along with their comments.
 //!
 //! Any external plugin declaring `provides = ["auto"]` replaces it.
 
@@ -105,13 +105,12 @@ impl Plugin for Auto {
         let config_path = PathBuf::from(srs.config()?);
         let import = (!config_path.exists()).then(|| import_segatools(&cwd)).flatten();
         let generated = ensure_config(&cwd, &config_path) == AutoAction::Generated;
+        let import = import.filter(|_| generated);
         srs.subscribe("srs.settings.declared", move |data| {
             let declared = Declared::decode(data);
             let lang = srs.language().unwrap_or_default();
-            let _ = match generated {
-                true => rewrite(&config_path, &declared, &lang, import.as_ref()),
-                false => complete_plugin_defaults(&config_path, &declared),
-            };
+            let note = import.as_ref().map(|import| import.note(&lang));
+            let _ = refresh(&config_path, &declared, &lang, note.as_deref());
         })?;
         Ok(Self)
     }
@@ -184,8 +183,74 @@ fn write(path: &Path, text: &str, what: &str) -> bool {
     }
 }
 
-/// Non-destructively writes missing external-plugin default keys into an existing `srs.toml`.
-pub fn complete_plugin_defaults(config_path: &Path, declared: &Declared) -> AutoAction {
+/// Comments in a file, by what they are above.
+#[derive(Default)]
+struct Comments {
+    /// At the top, but for what srs writes there.
+    top: Vec<String>,
+    keys: BTreeMap<String, String>,
+    tables: BTreeMap<String, String>,
+}
+
+impl Comments {
+    /// `None` if there is a setting that `doc` has not understood, so that the file must stay as it
+    /// is.
+    fn of(text: &str, doc: &TomlDoc) -> Option<Self> {
+        let ours: Vec<String> = ["en", "zh", "ja"]
+            .iter()
+            .flat_map(|lang| header(lang).lines().map(str::to_string).collect::<Vec<_>>())
+            .collect();
+        let mut comments = Self::default();
+        let (mut table, mut pending, mut depth) = (None::<String>, Vec::<String>::new(), 0i32);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if depth > 0 {
+                depth += brackets(trimmed);
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                pending.push(trimmed.to_string());
+            } else if trimmed.is_empty() {
+                if table.is_none() {
+                    comments.top.extend(pending.drain(..).filter(|l| !ours.contains(l)));
+                }
+                pending.clear();
+            } else if let Some(name) = table_name(trimmed) {
+                if table.is_none() {
+                    comments.top.retain(|l| !ours.contains(l));
+                }
+                let block = std::mem::take(&mut pending).join("\n");
+                comments.tables.insert(name.clone(), block);
+                table = Some(name);
+            } else if let Some((key, value)) = trimmed.split_once('=') {
+                let key = key.trim();
+                let full = table.as_ref().map_or(key.to_string(), |t| format!("{t}.{key}"));
+                doc.peek(&full)?;
+                depth = brackets(value.split('#').next().unwrap_or(""));
+                comments.keys.insert(full, std::mem::take(&mut pending).join("\n"));
+            } else {
+                return None;
+            }
+        }
+        Some(comments)
+    }
+}
+
+/// How many more `[` than `]` there are, which says that a list goes on in the next line.
+fn brackets(text: &str) -> i32 {
+    text.chars()
+        .map(|c| match c {
+            '[' => 1,
+            ']' => -1,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Writes the file again with everything that running plugins declare: in their order, with what
+/// they say about it in `lang`, and what is set or else the default. What no running plugin
+/// declares stays with its comments, next to what is most alike. `note` goes to the top.
+fn refresh(config_path: &Path, declared: &Declared, lang: &str, note: Option<&str>) -> AutoAction {
     if !allowed("AUTO_WRITE") || declared.settings.is_empty() {
         return AutoAction::NoOp;
     }
@@ -196,28 +261,11 @@ pub fn complete_plugin_defaults(config_path: &Path, declared: &Declared) -> Auto
     if !may_change(&doc) {
         return AutoAction::NoOp;
     }
-    let missing: Vec<Default> =
-        declared.settings.iter().filter(|(k, ..)| doc.peek(k).is_none()).cloned().collect();
-    let Some(merged) = merge_missing_keys_into_toml(&existing, &missing, &declared.sections) else {
-        return AutoAction::NoOp;
-    };
-    let what = format!("wrote {} default plugin key(s) to", missing.len());
-    match write(config_path, &merged, &what) {
-        true => AutoAction::Completed,
-        false => AutoAction::NoOp,
-    }
-}
-
-/// Writes a file that this run has generated again, with everything that plugins declare: what is in
-/// it keeps its value, and the rest gets its default. Settings that nobody declares, such as the
-/// devices that only some games have, go next to those that are most alike.
-fn rewrite(
-    config_path: &Path,
-    declared: &Declared,
-    lang: &str,
-    import: Option<&segatools::Import>,
-) -> AutoAction {
-    let Some(doc) = TomlDoc::load_file(config_path) else {
+    let Some(comments) = Comments::of(&existing, &doc) else {
+        dprintf!(
+            "Auto: {} has what srs does not understand, so it stays as it is\n",
+            config_path.display()
+        );
         return AutoAction::NoOp;
     };
     let mut entries: Vec<Default> = declared
@@ -231,7 +279,10 @@ fn rewrite(
     let others =
         doc.keys_with_prefix("").into_iter().filter(|key| !entries.iter().any(|e| &e.0 == key));
     let others: Vec<Default> = others
-        .map(|key| (key.to_string(), doc.peek(key).cloned().expect("listed"), String::new()))
+        .map(|key| {
+            let comment = comments.keys.get(key).map(|c| uncomment(c)).unwrap_or_default();
+            (key.to_string(), doc.peek(key).cloned().expect("listed"), comment)
+        })
         .collect();
     for other in others {
         let alike = |(key, ..): &Default| {
@@ -241,21 +292,48 @@ fn rewrite(
         let at = entries.iter().rposition(|e| alike(e) == best).map_or(entries.len(), |at| at + 1);
         entries.insert(at, other);
     }
-    let mut header = header(lang);
-    if let Some(import) = import {
-        header.push('\n');
-        header.extend(
-            import.note(lang).lines().map(|line| format!("# {line}").trim_end().to_string() + "\n"),
-        );
+    let mut sections = declared.sections.clone();
+    for (table, comment) in &comments.tables {
+        if !sections.contains_key(table) && !comment.is_empty() {
+            sections.insert(table.clone(), uncomment(comment));
+        }
     }
-    let Some(text) = merge_missing_keys_into_toml(&header, &entries, &declared.sections) else {
+    let mut top = header(lang);
+    let mut extra: Vec<String> = note
+        .into_iter()
+        .flat_map(|n| n.lines())
+        .map(|l| format!("# {l}").trim_end().to_string())
+        .collect();
+    for line in &comments.top {
+        if !extra.contains(line) {
+            extra.push(line.clone());
+        }
+    }
+    if !extra.is_empty() {
+        top.push('\n');
+        top.extend(extra.iter().map(|line| format!("{line}\n")));
+    }
+    let Some(text) = merge_missing_keys_into_toml(&top, &entries, &sections) else {
         return AutoAction::NoOp;
     };
-    match allowed("AUTO_WRITE") && write(config_path, &text, "wrote everything plugins declare to")
-    {
+    let nl = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let text = text.replace("\r\n", "\n").replace('\n', nl);
+    if text == existing {
+        return AutoAction::NoOp;
+    }
+    match write(config_path, &text, "brought the settings and what they mean up to date in") {
         true => AutoAction::Completed,
         false => AutoAction::NoOp,
     }
+}
+
+/// A comment block without its `#`.
+fn uncomment(block: &str) -> String {
+    let line = |l: &str| {
+        let l = l.trim_start_matches('#');
+        l.strip_prefix(' ').unwrap_or(l).to_string()
+    };
+    block.lines().map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// What a generated file starts with: what it is, and what to change for what people usually want.
@@ -855,6 +933,48 @@ mod tests {
         );
         assert_eq!(doc.get_str("launch.game", ""), r"bin\ChusanApp.exe");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comments_are_new_whenever_srs_starts_and_what_users_wrote_stays() {
+        let dir = temp_dir("refresh");
+        let cfg = dir.join("srs.toml");
+        std::fs::write(
+            &cfg,
+            "# Mine, at the top\n\n# Old words\n[a]\n# Old words\nport = 5\n\n# Off for now\n[gone]\n\
+             # Do not forget\nx = 1\n",
+        )
+        .unwrap();
+        let declared = Declared {
+            settings: vec![
+                ("a.port".into(), TomlValue::Int(1), "端口\n读卡器所在的口".into()),
+                ("a.on".into(), TomlValue::Bool(true), "启用".into()),
+            ],
+            sections: [("a".to_string(), "甲".to_string())].into(),
+        };
+        assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::Completed);
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let doc = TomlDoc::parse(&text);
+        assert_eq!((doc.get_u32("a.port", 0), doc.get_bool("a.on", false)), (5, true));
+        assert_eq!(doc.get_u32("gone.x", 0), 1);
+        for line in [
+            "# Mine, at the top",
+            "# 甲\n[a]",
+            "# 端口\n# 读卡器所在的口\nport = 5",
+            "# Off for now\n[gone]",
+            "# Do not forget\nx = 1",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert!(!text.contains("Old words"), "{text}");
+        assert!(text.starts_with(&header("zh")), "{text}");
+        // Once it is up to date, it stays as it is.
+        assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::NoOp);
+        // What srs does not understand, it does not touch.
+        std::fs::write(&cfg, "[a]\nport = { x = 1 }\n").unwrap();
+        assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::NoOp);
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "[a]\nport = { x = 1 }\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

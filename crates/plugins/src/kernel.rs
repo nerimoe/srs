@@ -80,11 +80,11 @@ config! {
         #[name(en = "Language of this file", zh = "本文件的语言", ja = "このファイルの言語")]
         #[doc(
             en = "The language of what srs writes to this file: en, zh or ja. Empty for that of Windows.
-                  What is written already stays as it is.",
+                  srs writes all of it anew whenever it starts. Comments of your own stay, unless they are above a setting that srs knows.",
             zh = "srs 往这个文件里写说明时用的语言：en、zh 或 ja。留空则跟随 Windows。
-                  已经写好的说明不会改变。",
+                  每次启动 srs 都会重新写一遍所有说明。你自己写的注释会保留，写在 srs 认识的设置上方的除外。",
             ja = "srs がこのファイルに書く説明の言語：en、zh、ja のいずれか。空欄なら Windows に合わせます。
-                  すでに書かれた説明は変わりません。",
+                  srs は起動のたびに説明をすべて書き直します。自分で書いたコメントは、srs が知っている設定の上にあるもの以外は残ります。",
         )]
         language: String = "",
         platform: Section<PlatformSettings>,

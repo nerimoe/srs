@@ -100,7 +100,7 @@ More examples are in [examples](../examples).
 
 ## Settings
 
-`config!` describes the settings along with their defaults. srs checks what the user has written against it, reports mistakes such as misspelled keys, and adds missing defaults to `srs.toml`, with what they are called and what they do.
+`config!` describes the settings along with their defaults. srs checks what the user has written against it, reports mistakes such as misspelled keys, and whenever it starts writes `srs.toml` in the order of the declarations, with what each setting is called and what it does, and defaults for what is missing. Values that are set stay.
 
 ```rust
 config! {
