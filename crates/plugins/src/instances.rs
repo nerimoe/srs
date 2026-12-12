@@ -1254,9 +1254,18 @@ mod tests {
         for i in 0..1000 {
             c.instances.switch(c, "restless", true);
             assert_eq!(c.instances.running(), ["base", "restless"]);
-            // Mostly stop it while it is hardly running, but let events arrive now and then.
+            // Mostly stop it while it is hardly running, but let events arrive now and then. They
+            // arrive later, and timers of Windows may only tick every 15 ms, so wait for one.
             match i % 10 {
-                0 => std::thread::sleep(Duration::from_millis(2)),
+                0 => {
+                    let seen = || calls[1].load(Ordering::Relaxed);
+                    let (before, until) =
+                        (seen(), std::time::Instant::now() + Duration::from_secs(1));
+                    event.publish(&[1]);
+                    while seen() == before && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 _ => std::thread::yield_now(),
             }
             c.instances.switch(c, "restless", false);
