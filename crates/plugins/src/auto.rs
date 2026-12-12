@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
 use srs_plugin::builtin::Srs;
 use srs_plugin::{config, Ctx, Plugin, Result, Update};
 use winhook::dprintf;
@@ -569,26 +570,6 @@ fn is_four_char_id(s: &str) -> bool {
     s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn extract_json_str(content: &str, keys: &[&str]) -> Option<String> {
-    for key in keys {
-        let needle = format!("\"{key}\"");
-        let mut rest = content;
-        while let Some(pos) = rest.find(&needle) {
-            rest = &rest[pos + needle.len()..];
-            let trimmed = rest.trim_start();
-            let Some(after_colon) = trimmed.strip_prefix(':') else { continue };
-            let after_colon = after_colon.trim_start();
-            let Some(after_quote) = after_colon.strip_prefix('"') else { continue };
-            let Some(end) = after_quote.find('"') else { continue };
-            let val = after_quote[..end].trim();
-            if is_four_char_id(val) {
-                return Some(val.to_ascii_uppercase());
-            }
-        }
-    }
-    None
-}
-
 fn resolve_platform_ids(
     root_dir: &Path,
     found: &FoundGame,
@@ -632,169 +613,57 @@ struct AmdaemonConfig {
     vfd_port: Option<u32>,
 }
 
+/// The first ID of a game or platform under one of `keys`, anywhere in `json`.
+fn find_id(json: &Value, keys: &[&str]) -> Option<String> {
+    match json {
+        Value::Object(map) => {
+            let own = keys.iter().filter_map(|key| map.get(*key)?.as_str());
+            let own = own.map(str::trim).find(|id| is_four_char_id(id));
+            own.map(str::to_ascii_uppercase)
+                .or_else(|| map.values().find_map(|value| find_id(value, keys)))
+        }
+        Value::Array(items) => items.iter().find_map(|value| find_id(value, keys)),
+        _ => None,
+    }
+}
+
 fn read_amdaemon_config(game_dir: &Path) -> AmdaemonConfig {
     let mut cfg = AmdaemonConfig::default();
     for candidate in AMDAEMON_CONFIGS {
         let Ok(content) = std::fs::read_to_string(game_dir.join(candidate)) else {
             continue;
         };
-        if let Some(v) = extract_json_str(&content, &["game_id", "gameId"]) {
+        let json: Value = match serde_json::from_str(content.trim_start_matches('\u{feff}')) {
+            Ok(json) => json,
+            Err(e) => {
+                dprintf!("Auto: cannot read {candidate}: {e}\n");
+                continue;
+            }
+        };
+        let port = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok());
+        if let Some(v) = find_id(&json, &["game_id", "gameId"]) {
             cfg.game_id = Some(v);
         }
-        if let Some(v) = extract_json_str(&content, &["platform_id", "platformId"]) {
+        if let Some(v) = find_id(&json, &["platform_id", "platformId"]) {
             cfg.platform_id = Some(v);
         }
-        if let Some(usb_io) = extract_json_object(&content, "usb_io") {
-            if let Some(v) = extract_json_bool(usb_io, "enable") {
-                cfg.io4_enable = Some(v);
-            }
+        if let Some(v) = json.pointer("/usb_io/enable").and_then(Value::as_bool) {
+            cfg.io4_enable = Some(v);
         }
-        if let Some(aime) = extract_json_object(&content, "aime") {
-            if let Some(v) = extract_json_bool(aime, "enable") {
-                cfg.nfc_enable = Some(v);
-            }
-            if let Some(v) = extract_json_bool(aime, "high_baudrate") {
-                cfg.nfc_high_baudrate = Some(v);
-            }
-            if let Some(port) = extract_json_array(aime, "unit")
-                .and_then(|arr| arr.get(1..))
-                .and_then(|inner| extract_delimited(inner, b'{', b'}'))
-                .and_then(|u0| extract_json_u32(u0, "port"))
-            {
-                cfg.nfc_port = Some(port);
-            }
+        if let Some(v) = json.pointer("/aime/enable").and_then(Value::as_bool) {
+            cfg.nfc_enable = Some(v);
         }
-        if let Some(emoney) = extract_json_object(&content, "emoney") {
-            if let Some(v) = extract_json_u32(emoney, "display_port") {
-                cfg.vfd_port = Some(v);
-            }
+        if let Some(v) = json.pointer("/aime/high_baudrate").and_then(Value::as_bool) {
+            cfg.nfc_high_baudrate = Some(v);
+        }
+        if let Some(v) = json.pointer("/aime/unit/0/port").and_then(port) {
+            cfg.nfc_port = Some(v);
+        }
+        if let Some(v) = json.pointer("/emoney/display_port").and_then(port) {
+            cfg.vfd_port = Some(v);
         }
     }
     cfg
-}
-
-fn extract_delimited(s: &str, open: u8, close: u8) -> Option<&str> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut start = None;
-    let mut depth = 0usize;
-    let mut in_str = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            c if c == open => {
-                if depth == 0 {
-                    start = Some(i);
-                }
-                depth += 1;
-            }
-            c if c == close && depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&s[start?..=i]);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_json_value<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
-    let trimmed = obj.trim_start();
-    let inner = trimmed.strip_prefix('{').unwrap_or(trimmed);
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' | b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' | b']' => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-                i += 1;
-            }
-            b'"' => {
-                let str_start = i + 1;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        break;
-                    }
-                    i += 1;
-                }
-                let str_end = i;
-                i += 1;
-                if depth == 0 && inner.get(str_start..str_end) == Some(key) {
-                    let rest = inner.get(i..)?.trim_start();
-                    if let Some(after_colon) = rest.strip_prefix(':') {
-                        return Some(after_colon.trim_start());
-                    }
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn extract_json_object<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let val = find_json_value(json, key)?;
-    if !val.starts_with('{') {
-        return None;
-    }
-    extract_delimited(val, b'{', b'}')
-}
-
-fn extract_json_array<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let val = find_json_value(json, key)?;
-    if !val.starts_with('[') {
-        return None;
-    }
-    extract_delimited(val, b'[', b']')
-}
-
-fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
-    let val = find_json_value(json, key)?;
-    for (lit, b) in [("true", true), ("false", false)] {
-        if let Some(rest) = val.strip_prefix(lit) {
-            if !rest.as_bytes().first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
-                return Some(b);
-            }
-        }
-    }
-    None
-}
-
-fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
-    let val = find_json_value(json, key)?;
-    let digits_len = val.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits_len == 0 {
-        return None;
-    }
-    val[..digits_len].parse().ok()
 }
 
 #[cfg(test)]
