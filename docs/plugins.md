@@ -14,7 +14,7 @@ Everything in `srs` is built from **3 orthogonal primitives** shared across both
 | Primitive | Semantics |
 |---|---|
 | **`State`** | Multi-source slot (each plugin sets/releases its own value; what that means is up to the plugin that reads it: buttons are merged by OR, of analog axes the one that has changed last applies, of cards that of the plugin loaded last). |
-| **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending `PluginOrder` (built-in plugins naturally sit at the tail). |
+| **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending `PluginOrder` (built-in plugins naturally sit at the tail). Anybody can attach a handler; only the provider runs it. |
 | **`Event`** | Read-only broadcast with lock-free `has_subscribers()` fast path and three-segment names (`<domain>.<object>.<past_verb>`). |
 
 A panic in a callback of a Rust plugin is logged once and then treated as `Flow::Continue` (an error for raw devices); a panic in `start` means the plugin is not used. This needs unwinding, so don't build plugins with `panic = "abort"`.
@@ -192,6 +192,7 @@ srs follows `srs.toml`. Plugins get their new settings, `enable` starts and stop
 Plugins can be stopped at any time, and `start` may run again afterwards.
 
 - Whatever you register through a handle (hooks, subscriptions, states, claims, services) belongs to your plugin and is undone for you. A value you have `set` is released.
+- Asking for the same service, state, hook or event again gives you the same handle, so `io4.switch(0, 9)` costs nothing the second time.
 - Start threads with `ctx.spawn("name", |stop| ...)` instead of `std::thread::spawn`. Use `stop.sleep(...)` to pause; it returns false once the thread has to return. Don't block without a timeout: make sockets non-blocking, and use `recv_timeout` for channels.
 - Hardware that is missing or unplugged is no reason to fail. Keep running, look for it on a thread, and take back what it has set, e.g. the card. Claim a device only once you can answer for it, and `release` it when you cannot any more. `start` returns an error only for what the user has to change, such as a missing setting. See [serial-bridge](../examples/serial-bridge/src/lib.rs).
 - `ctx.on_stop(|| ...)` is for everything else, such as turning off lights. It runs once nothing calls into the plugin any more; the last one added runs first. Services you use still work then, as plugins stop before those they depend on.
@@ -264,6 +265,8 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 | `net` `dns_resolve` | Host name | With `Stop`: status `u8` (0 = use target, 1 = leave the name alone, 2 = use `[dns]`), target (empty blocks) |
 | `net` `get_netenv` | Nothing | With `Stop`: same as the state `netenv` |
 | `devices` `resolve` | Device name | Device name |
+
+Others attach handlers to a hook, but only the provider of the service runs it. Handlers can trust what they are given, such as the address of a command.
 
 **Events**
 

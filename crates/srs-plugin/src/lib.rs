@@ -1090,6 +1090,7 @@ impl Hook {
     }
 
     /// Runs the hook chain in-place on a fixed stack buffer (zero heap allocations for `len <= 128`).
+    /// Only the provider of the service runs its hooks; for anybody else nothing happens.
     pub fn run_in_place(&self, buf: &mut [u8], len: &mut usize) -> HookOutcome {
         let mut provider = 0u32;
         let in_len = (*len).min(buf.len());
@@ -1111,7 +1112,8 @@ impl Hook {
         }
     }
 
-    /// Runs the hook chain and returns `(outcome, output_bytes)`.
+    /// Runs the hook chain and returns `(outcome, output_bytes)`. Only the provider of the service runs
+    /// its hooks; for anybody else nothing happens.
     pub fn run(&self, input: &[u8]) -> (HookOutcome, Vec<u8>) {
         self.run_from(abi::NOBODY, input)
     }

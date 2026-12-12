@@ -1,7 +1,8 @@
 //! Host side of the plugin interface: turns C calls into bus calls.
 
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use windows_sys::core::HRESULT;
@@ -173,7 +174,8 @@ static API: Api = Api {
 struct Object<T> {
     owner: Owner,
     /// `None` once the owner has stopped. Plugins may keep handles, and their threads may use them
-    /// at the wrong time, so these few bytes are never freed.
+    /// at the wrong time, so these few bytes are never freed. See `make_once` for why that adds up
+    /// to little.
     inner: RwLock<Option<T>>,
 }
 
@@ -201,6 +203,26 @@ fn make<T: Send + Sync + 'static>(plugin: &Arc<Plugin>, inner: T) -> *mut Handle
     }));
     plugin.own_handle(move || drop(object.inner.write().unwrap().take()));
     (object as *const Object<T>).cast_mut().cast()
+}
+
+/// Asking for the same thing again gives the same handle, so plugins may ask as often as they like
+/// without using up memory.
+fn make_once<T: Send + Sync + 'static>(
+    plugin: &Arc<Plugin>,
+    of: *const (),
+    inner: impl FnOnce() -> T,
+) -> *mut Handle {
+    static MADE: LazyLock<Mutex<HashMap<(usize, usize), usize>>> = LazyLock::new(Default::default);
+    let key = (Arc::as_ptr(plugin) as usize, of as usize);
+    let mut made = MADE.lock().unwrap();
+    if let Some(&handle) = made.get(&key) {
+        return handle as *mut Handle;
+    }
+    let handle = make(plugin, inner());
+    made.insert(key, handle as usize);
+    drop(made);
+    plugin.own_handle(move || _ = MADE.lock().unwrap().remove(&key));
+    handle
 }
 
 unsafe fn get<T: Clone + 'static>(handle: *mut Handle) -> Option<InUse<T>> {
@@ -285,7 +307,13 @@ impl std::ops::Deref for InterfaceState {
 type InterfaceObject = InterfaceState;
 type StateObject = Arc<State>;
 type EventObject = Arc<Event>;
-type HookObject = Arc<Hook>;
+/// A hook, and whether the handle may run it. Only the provider of a service runs its hooks: what they
+/// carry may be trusted by the handlers, like the address of a command.
+#[derive(Clone)]
+struct HookObject {
+    hook: Arc<Hook>,
+    runs: bool,
+}
 type DeviceObject = DeviceRef;
 
 unsafe fn text<'a>(s: *const c_char) -> &'a str {
@@ -386,7 +414,10 @@ unsafe extern "C" fn open_service(ctx: *mut Handle, name: *const c_char) -> *mut
         return std::ptr::null_mut();
     }
     match ctx.inner.context.bus.provide_service(&ctx.plugin, name) {
-        Some(interface) => make(&ctx.plugin, InterfaceState { interface, bus: ctx.inner.context.bus }),
+        Some(interface) => make_once(&ctx.plugin, Arc::as_ptr(&interface).cast(), || InterfaceState {
+            interface,
+            bus: ctx.inner.context.bus,
+        }),
         None => std::ptr::null_mut(),
     }
 }
@@ -399,7 +430,10 @@ unsafe extern "C" fn resolve_service(ctx: *mut Handle, name: *const c_char) -> *
         return std::ptr::null_mut();
     }
     match ctx.inner.context.bus.service(name) {
-        Some(interface) => make(&ctx.plugin, InterfaceState { interface, bus: ctx.inner.context.bus }),
+        Some(interface) => make_once(&ctx.plugin, Arc::as_ptr(&interface).cast(), || InterfaceState {
+            interface,
+            bus: ctx.inner.context.bus,
+        }),
         None => std::ptr::null_mut(),
     }
 }
@@ -433,9 +467,11 @@ fn missing(interface: &InUse<InterfaceObject>, what: &str, name: &str) {
 
 /// Whatever the plugin sets through the handle goes away with the plugin.
 fn make_state(plugin: &Arc<Plugin>, state: Arc<State>) -> *mut Handle {
-    let (target, owner) = (state.clone(), plugin.clone());
-    plugin.own(move || target.release(&owner));
-    make(plugin, state)
+    make_once(plugin, Arc::as_ptr(&state).cast(), || {
+        let (target, owner) = (state.clone(), plugin.clone());
+        plugin.own(move || target.release(&owner));
+        state
+    })
 }
 
 unsafe extern "C" fn get_state(interface: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -450,7 +486,7 @@ unsafe extern "C" fn get_state(interface: *mut Handle, name: *const c_char) -> *
 unsafe extern "C" fn get_event(interface: *mut Handle, name: *const c_char) -> *mut Handle {
     let (interface, name) = (live!(InterfaceObject, interface), text(name));
     if let Some(Member::Event(event)) = interface.inner.member(name) {
-        return make(&interface.plugin, event);
+        return make_once(&interface.plugin, Arc::as_ptr(&event).cast(), || event);
     }
     missing(&interface, "event", name);
     std::ptr::null_mut()
@@ -459,7 +495,8 @@ unsafe extern "C" fn get_event(interface: *mut Handle, name: *const c_char) -> *
 unsafe extern "C" fn get_hook(interface: *mut Handle, name: *const c_char) -> *mut Handle {
     let (interface, name) = (live!(InterfaceObject, interface), text(name));
     if let Some(Member::Hook(hook)) = interface.inner.member(name) {
-        return make(&interface.plugin, hook);
+        let runs = Arc::ptr_eq(&interface.inner.owner, &interface.plugin);
+        return make_once(&interface.plugin, Arc::as_ptr(&hook).cast(), || HookObject { hook, runs });
     }
     missing(&interface, "hook", name);
     std::ptr::null_mut()
@@ -521,7 +558,7 @@ unsafe extern "C" fn add_state(export: *mut Handle, name: *const c_char) -> *mut
 }
 
 unsafe extern "C" fn add_hook(export: *mut Handle, name: *const c_char) -> *mut Handle {
-    add_hook_object(export, name, HookObject::default())
+    add_hook_object(export, name, Arc::default())
 }
 
 unsafe extern "C" fn add_exclusive_hook(export: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -531,11 +568,11 @@ unsafe extern "C" fn add_exclusive_hook(export: *mut Handle, name: *const c_char
 unsafe fn add_hook_object(
     export: *mut Handle,
     name: *const c_char,
-    hook: HookObject,
+    hook: Arc<Hook>,
 ) -> *mut Handle {
     let export = live!(InterfaceObject, export);
     match export.inner.add(text(name), Member::Hook(hook.clone())) {
-        true => make(&export.plugin, hook),
+        true => make(&export.plugin, HookObject { hook, runs: true }),
         false => std::ptr::null_mut(),
     }
 }
@@ -578,12 +615,12 @@ unsafe extern "C" fn hook_attach(
         };
         if code == HOOK_STOP { HookFlow::Stop } else { HookFlow::Continue }
     });
-    hook.inner.attach(&hook.plugin, handler);
+    hook.inner.hook.attach(&hook.plugin, handler);
     S_OK
 }
 
 unsafe extern "C" fn hook_is_empty(hook: *mut Handle) -> i32 {
-    live!(HookObject, hook).inner.is_empty() as i32
+    live!(HookObject, hook).inner.hook.is_empty() as i32
 }
 
 unsafe extern "C" fn hook_run(
@@ -596,8 +633,12 @@ unsafe extern "C" fn hook_run(
     write_data: *mut c_void,
 ) -> i32 {
     let hook = live!(HookObject, hook);
+    if !hook.inner.runs {
+        dprintf!("Plugins: {}: only the provider of a service may run its hooks\n", hook.plugin.name);
+        return 0;
+    }
     let mut buf = HookBuf::small(bytes(input, input_len));
-    let outcome = hook.inner.run_from((first != NOBODY).then_some(first), &mut buf);
+    let outcome = hook.inner.hook.run_from((first != NOBODY).then_some(first), &mut buf);
     if outcome.modified || outcome.stopped_by.is_some() {
         let out = buf.as_slice();
         write_out(write_data, out.as_ptr(), out.len());
@@ -1109,6 +1150,11 @@ mod tests {
             work.run_from(owner_ctx.id(), &[9, 9]),
             (SdkOutcome { stopped_by: Some(owner_ctx.id()), modified: true }, vec![19, 19])
         );
+        // Only the provider runs its hooks: handlers may trust what they are given.
+        assert_eq!(p1_svc.hook("work").unwrap().run(&[1]), (SdkOutcome { stopped_by: None, modified: false }, vec![]));
+        // Asking again costs nothing.
+        let handle = |h: srs_plugin::Hook| unsafe { std::mem::transmute_copy::<_, usize>(&h) };
+        assert_eq!(handle(p1_svc.hook("work").unwrap()), handle(p1_svc.hook("work").unwrap()));
         let _ = (p1, p2);
     }
 

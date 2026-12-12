@@ -710,7 +710,8 @@ static inline int srs_hook_is_empty(srs_hook *hook)
 
 /* Runs all handlers on `input`. Returns SRS_HOOK_OUT_* flags. If there are any, `write_out` is
    called with the result before this returns. `provider` gets the ID of the plugin that returned
-   SRS_HOOK_STOP, and may be NULL. */
+   SRS_HOOK_STOP, and may be NULL. Only the provider of the service runs its hooks; for anybody else
+   nothing happens and this returns 0. */
 static inline int32_t srs_hook_run(
         srs_hook *hook, const void *input, size_t len, uint32_t *provider,
         srs_write_bytes_fn write_out, void *write_data)

@@ -878,9 +878,8 @@ mod tests {
             reg.name("base").provides("svc");
             reg.on_init(move |ctx| {
                 let seen = seen.clone();
-                ctx.provide("svc")?.hook("bye")?.attach(move |h| {
-                    seen.lock().unwrap().push(String::from_utf8_lossy(h.data()).into_owned());
-                    Flow::Stop
+                ctx.provide("svc")?.event("bye")?.subscribe(move |data| {
+                    seen.lock().unwrap().push(String::from_utf8_lossy(data).into_owned());
                 })
             });
         });
@@ -889,13 +888,17 @@ mod tests {
                 reg.name(name).provides(name).uses("svc").uses(uses);
                 reg.on_init(move |ctx| {
                     ctx.provide(name)?;
-                    let bye = ctx.service("svc")?.hook("bye")?;
-                    ctx.on_stop(move || _ = bye.run(name.as_bytes()));
+                    let bye = ctx.service("svc")?.event("bye")?;
+                    ctx.on_stop(move || bye.publish(name.as_bytes()));
                     Ok(())
                 });
             });
         }
-        let take = || std::mem::take(&mut *log.lock().unwrap());
+        // Events arrive on the thread of the plugin that listens.
+        let take = || {
+            c.bus.find_plugin("base").inspect(|base| base.flush());
+            std::mem::take(&mut *log.lock().unwrap())
+        };
         c.instances.settle(c);
         assert_eq!(c.instances.running(), ["base", "middle", "other", "top"]);
         c.instances.switch(c, "middle", false);
