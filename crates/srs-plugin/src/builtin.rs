@@ -523,6 +523,73 @@ impl VfdState {
     }
 }
 
+/// What srs itself offers (`"srs"`): what it was started with, and a way to end it.
+#[derive(Clone, Copy)]
+pub struct Srs {
+    pub interface: Interface,
+}
+
+impl Deref for Srs {
+    type Target = Interface;
+    fn deref(&self) -> &Interface {
+        &self.interface
+    }
+}
+
+impl Import for Srs {
+    const INTERFACE: &'static str = "srs";
+    fn new(interface: Interface) -> Result<Self> {
+        Ok(Self { interface })
+    }
+}
+
+impl Srs {
+    fn text(&self, state: &str) -> Result<String> {
+        let mut text = String::new();
+        self.interface.state(state)?.for_each(|data| {
+            if text.is_empty() {
+                text = String::from_utf8_lossy(data).into_owned();
+            }
+        });
+        Ok(text)
+    }
+
+    /// The path of `srs.toml`.
+    pub fn config(&self) -> Result<String> {
+        self.text("config")
+    }
+
+    /// What to start, if it was given on the command line of srs. Empty otherwise.
+    pub fn command(&self) -> Result<String> {
+        self.text("command")
+    }
+
+    /// The DLL that connects a process to srs.
+    pub fn hook(&self) -> Result<String> {
+        self.text("hook")
+    }
+
+    /// More DLLs for every process, from the command line of srs.
+    pub fn dlls(&self) -> Result<Vec<String>> {
+        Ok(self.text("dlls")?.lines().map(String::from).collect())
+    }
+
+    /// Whether srs was asked for debug output.
+    pub fn debug(&self) -> Result<bool> {
+        Ok(self.text("debug")? == "1")
+    }
+
+    /// Ends srs, with `code` for whoever started it.
+    pub fn exit(&self, code: u32) -> Result<()> {
+        self.interface.send("exit", &code.to_le_bytes())
+    }
+
+    /// Fired when a process with the hook has read its settings.
+    pub fn on_hook_ready(&self, f: impl Fn() + Send + Sync + 'static) -> Result<()> {
+        self.interface.subscribe("srs.hook.ready", move |_| f())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

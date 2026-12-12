@@ -6,7 +6,7 @@ game_id = "SDEZ"
 platform_id = "ACA1"
 
 # Used when running srs.exe without a target. Both entries are optional.
-[launch]
+[plugin.launch]
 daemon = 'amdaemon.exe -f -c config_common.json config_server.json config_client.json'
 game = 'Sinmai.exe -screen-fullscreen 0'
 # default: true. false starts the game without the hook DLL.

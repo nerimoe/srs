@@ -563,7 +563,7 @@ fn launch_game_hook_false_and_log_commands() {
     let exe = self_exe_quoted();
     dir.write_config(&format!(
         "{BASE_CONFIG}\n\
-         [launch]\n\
+         [plugin.launch]\n\
          daemon = '{exe} --ignored --exact fake_game_daemon --nocapture'\n\
          game = '{exe} --ignored --exact fake_game_unhooked --nocapture'\n\
          game_hook = false\n"
@@ -615,7 +615,7 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
     let exe = self_exe_quoted();
     dir.write_config(&format!(
         "{BASE_CONFIG}\n\
-         [launch]\n\
+         [plugin.launch]\n\
          daemon = '{exe} --ignored --exact fake_game_daemon --nocapture'\n\
          game = '{exe} --ignored --exact fake_game_second_proc --nocapture'\n\
          game_hook = true\n\
@@ -632,7 +632,7 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
         .env("SRS_LOG_STDERR", "1")
         .env("SRS_TEST_DAEMON_READY", &marker)
         .output()
-        .expect("run srs.exe in [launch] mode");
+        .expect("run srs.exe in [plugin.launch] mode");
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -659,7 +659,7 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
 
     // Each config typo must be warned about exactly once, even with two hooked processes.
     assert_eq!(
-        stderr.matches("Config: WARNING: nothing uses 'launch.typo_launch'").count(),
+        stderr.matches("Config: WARNING: nothing uses 'plugin.launch.typo_launch'").count(),
         1,
         "stderr:\n{stderr}"
     );

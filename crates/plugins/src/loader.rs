@@ -22,6 +22,7 @@ use crate::config::Setting;
 use crate::exports::{inspect, Dll};
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
+use crate::kernel::{self, Kernel};
 use crate::{auto, config, devices, emulate, frame, games, launch, legacy, mux};
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
@@ -346,71 +347,97 @@ fn scan() -> (Vec<Spec>, Vec<Unknown>) {
     (plugins, unknown)
 }
 
-/// Output of the plugin startup.
-pub struct LoadedPlugins {
-    pub doc: Arc<TomlDoc>,
-    pub game_id: String,
-    pub(crate) context: &'static Context,
+/// srs, as far as plugins are concerned.
+#[derive(Clone, Copy)]
+pub struct Host {
+    context: &'static Context,
+    config: &'static Path,
 }
 
-impl LoadedPlugins {
-    /// Lets plugins clean up before srs exits.
-    pub fn stopper(&self) -> impl FnOnce() {
+impl Host {
+    /// Reads the settings. Plugins wait for [`Self::start`].
+    pub fn new(bus: &'static Bus, kernel: Kernel) -> Self {
+        let config: &'static Path = Box::leak(kernel.config.clone().into_boxed_path());
+        kernel::set(kernel);
+        let context: &'static Context =
+            Box::leak(Box::new(Context::new(bus, Arc::new(TomlDoc::default()), "")));
+        let host = Self { context, config };
+        host.read();
+        host
+    }
+
+    fn read(&self) {
+        let doc = config::load(self.config).unwrap_or_default();
+        self.context.set_game_id(&doc.get_str("platform.game_id", "SDEZ"));
+        self.context.set_doc(Arc::new(doc));
+    }
+
+    /// The settings as they are now.
+    pub fn doc(&self) -> Arc<TomlDoc> {
+        self.context.doc()
+    }
+
+    pub fn game_id(&self) -> String {
+        self.context.game_id_str()
+    }
+
+    /// Loads all built-in plugins and those in the plugins folder, and starts those that can run.
+    /// From then on they follow changes of the settings.
+    pub fn start(&self) {
         let context = self.context;
-        move || context.instances.stop_all(context)
-    }
-}
+        // Whoever waits for plugins, such as the game, waits for all of them.
+        let _changing = context.bus.changing();
+        let (mut plugins, unknown) = scan();
+        // In no particular order: what starts when is only a matter of the services they use.
+        let builtin: [&[fn(&mut Registrar<'_>)]; 6] = [
+            &[
+                register::<kernel::Srs>,
+                register::<auto::Auto>,
+                register::<devices::DeviceTable>,
+                register::<launch::Launch>,
+            ],
+            frame::ALL,
+            mux::ALL,
+            &emulate::ALL,
+            &games::ALL,
+            &[legacy::register],
+        ];
+        for (position, register) in builtin.into_iter().flatten().enumerate() {
+            plugins.push(collect_builtin(PluginOrder::builtin(0, position), register));
+        }
 
-/// Loads all built-in plugins and those in the plugins folder, and starts those that can run. From then
-/// on they follow changes of `config_path`.
-pub fn load_plugins(bus: &'static Bus, config_path: &Path) -> LoadedPlugins {
-    let context: &'static Context =
-        Box::leak(Box::new(Context::new(bus, Arc::new(TomlDoc::default()), "")));
-    let read = || {
-        let doc = config::load(config_path).unwrap_or_default();
-        context.set_game_id(&doc.get_str("platform.game_id", "SDEZ"));
-        context.set_doc(Arc::new(doc));
-    };
+        let stamp = || std::fs::metadata(self.config).and_then(|m| m.modified()).ok();
+        let before = stamp();
+        context.instances.add(plugins);
+        context.instances.add_unknown(unknown);
+        context.instances.configure(context);
+        // Plugins may write the file as they start, such as `auto`. Nothing runs the game yet, so
+        // everything may change.
+        if stamp() != before {
+            self.read();
+            context.instances.configure(context);
+        }
+        if !self.config.exists() {
+            dprintf!("Config: there is no {}, using defaults\n", self.config.display());
+        }
+        for file in context.instances.unknown_files() {
+            dprintf!("Plugins: {file} is not used: it is not a plugin\n");
+        }
 
-    let (mut plugins, unknown) = scan();
-    // In no particular order: what starts when is only a matter of the services they use.
-    let builtin: [&[fn(&mut Registrar<'_>)]; 6] = [
-        &[register::<auto::Auto>, register::<devices::DeviceTable>, register::<launch::Launch>],
-        frame::ALL,
-        mux::ALL,
-        &emulate::ALL,
-        &games::ALL,
-        &[legacy::register],
-    ];
-    for (position, register) in builtin.into_iter().flatten().enumerate() {
-        plugins.push(collect_builtin(PluginOrder::builtin(0, position), register));
-    }
-
-    // This may write the file, so it goes first. It has settings of its own, though.
-    let early = |spec: &Spec| spec.uses.is_empty() && spec.provides.iter().any(|s| s == "auto");
-    let (first, rest): (Vec<Spec>, Vec<Spec>) = plugins.into_iter().partition(early);
-    read();
-    context.instances.add(first);
-    context.instances.settle(context);
-    read();
-    if !config_path.exists() {
-        dprintf!("Config: there is no {}, using defaults\n", config_path.display());
-    }
-
-    context.instances.add(rest);
-    context.instances.add_unknown(unknown);
-    context.instances.configure(context);
-    for file in context.instances.unknown_files() {
-        dprintf!("Plugins: {file} is not used: it is not a plugin\n");
+        kernel::defaults_missing(context.bus, &context.instances.missing_defaults(context));
+        context.bus.log_handlers();
+        instances::watch(context, self.config.to_path_buf());
     }
 
-    auto::write_defaults(bus, &context.instances.missing_defaults(context));
-    launch::emit_config_resolved(bus, &config_path.to_string_lossy());
-    bus.log_handlers();
+    /// Lets plugins clean up before srs exits.
+    pub fn stop(&self) {
+        self.context.instances.stop_all(self.context);
+    }
 
-    let doc = context.doc();
-    instances::watch(context, config_path.to_path_buf());
-    LoadedPlugins { doc, game_id: context.game_id_str(), context }
+    #[cfg(test)]
+    pub(crate) fn context(&self) -> &'static Context {
+        self.context
+    }
 }
 
 #[cfg(test)]

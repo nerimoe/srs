@@ -3,13 +3,13 @@
 Runs arcade games on a normal Windows PC (x64): emulates the cabinet's system and hardware, in pure Rust.
 
 - **One `srs.exe` for all games.** `srs.toml` says which game it is and what the cabinet has.
-- **Everything is a plugin.** Built-in plugins (`auto`, `devices`, `launch`, `frame.*`, `mux.*`, `emulate.*`, `game.*`) providing flat runtime services (`devices`, `io4`, `nfc`, `net`, `mai2`, ...) and external DLLs run on the same bus with the same ABI (v6). External plugins can feed input, subscribe to events, answer single commands of the game, claim whole devices, or replace any layer in between. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/plugins.md](docs/plugins.md), and [docs/HISTORY.md](docs/HISTORY.md).
+- **Everything is a plugin.** Built-in plugins (`srs`, `auto`, `devices`, `launch`, `frame.*`, `mux.*`, `emulate.*`, `game.*`) providing flat runtime services (`devices`, `io4`, `nfc`, `net`, `mai2`, ...) and external DLLs run on the same bus with the same ABI (v6). External plugins can feed input, subscribe to events, answer single commands of the game, claim whole devices, or replace any layer in between. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/plugins.md](docs/plugins.md), and [docs/HISTORY.md](docs/HISTORY.md).
 - **Legacy DLLs**: `aimeio.dll` / `mai2io.dll` work as plugins via the built-in `legacy` loader plugin.
 - **Not ported yet**: the Unity hook and touch (so maimai DX itself is not covered, only amdaemon), e-payment (Thinca), EWF, hwreset, `dns.replaceHost` and custom ports, and saving the keychip / LED EEPROM state to disk.
 
 ## Use
 
-Copy [config/mai2.example.toml](config/mai2.example.toml) next to amdaemon.exe as `srs.toml`, then run `srs.exe` (uses `[launch]` in `srs.toml`), or pass a target directly:
+Copy [config/mai2.example.toml](config/mai2.example.toml) next to amdaemon.exe as `srs.toml`, then run `srs.exe` (the `launch` plugin uses `[plugin.launch]` in `srs.toml`), or pass a target directly:
 
 ```powershell
 srs.exe

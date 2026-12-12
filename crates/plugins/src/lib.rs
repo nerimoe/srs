@@ -11,10 +11,12 @@ mod games;
 mod host;
 mod icf;
 mod instances;
-pub mod launch;
+pub mod kernel;
+mod launch;
 mod legacy;
 mod loader;
 mod mux;
 
 pub use host::test::TestBus;
-pub use loader::{load_plugins, LoadedPlugins};
+pub use kernel::Kernel;
+pub use loader::Host;

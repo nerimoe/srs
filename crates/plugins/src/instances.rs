@@ -777,7 +777,7 @@ mod tests {
 
     use super::*;
     use crate::host::test::TestBus;
-    use crate::loader::{builtin_spec, load_plugins};
+    use crate::loader::{builtin_spec, Host};
 
     impl Instances {
         /// What `enable` in the config does.
@@ -871,7 +871,10 @@ mod tests {
             let example = include_str!("../../../config/mai2.example.toml");
             std::fs::write(&config, example.replace("SDEZ", game_id)).unwrap();
             let bus: &'static bus::Bus = Box::leak(Box::default());
-            let context = load_plugins(bus, &config).context;
+            let host =
+                Host::new(bus, crate::Kernel { config: config.clone(), ..Default::default() });
+            host.start();
+            let context = host.context();
             let before = registrations(context);
             let names = context.instances.running();
             assert!(
@@ -898,32 +901,27 @@ mod tests {
     fn dependents_stop_first_and_can_still_use_the_service() {
         let c = context();
         let log = Arc::new(Mutex::new(Vec::new()));
-        let seen = log.clone();
         add(c, None, |reg| {
             reg.name("base").provides("svc");
-            reg.on_init(move |ctx| {
-                let seen = seen.clone();
-                ctx.provide("svc")?.event("bye")?.subscribe(move |data| {
-                    seen.lock().unwrap().push(String::from_utf8_lossy(data).into_owned());
-                })
-            });
+            reg.on_init(|ctx| ctx.provide("svc")?.state("bye").map(|_| ()));
         });
         for (name, uses) in [("middle", "svc"), ("top", "middle"), ("other", "svc")] {
+            let seen = log.clone();
             add(c, None, |reg| {
                 reg.name(name).provides(name).uses("svc").uses(uses);
                 reg.on_init(move |ctx| {
                     ctx.provide(name)?;
-                    let bye = ctx.service("svc")?.event("bye")?;
-                    ctx.on_stop(move || bye.publish(name.as_bytes()));
+                    let (svc, seen) = (ctx.service("svc")?, seen.clone());
+                    ctx.on_stop(move || {
+                        if svc.has("bye") {
+                            seen.lock().unwrap().push(name.to_string());
+                        }
+                    });
                     Ok(())
                 });
             });
         }
-        // Events arrive on the thread of the plugin that listens.
-        let take = || {
-            c.bus.find_plugin("base").inspect(|base| base.flush());
-            std::mem::take(&mut *log.lock().unwrap())
-        };
+        let take = || std::mem::take(&mut *log.lock().unwrap());
         c.instances.settle(c);
         assert_eq!(c.instances.running(), ["base", "middle", "other", "top"]);
         c.instances.switch(c, "middle", false);

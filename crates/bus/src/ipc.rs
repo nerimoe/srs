@@ -74,6 +74,8 @@ pub struct DeviceSummary {
 
 /// Callback invoked when a hook reports the config keys it read.
 pub type UsedKeysFn = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+/// The settings as they are when a hook asks for them.
+pub type ConfigFn = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
 
 /// Message buffer that avoids heap allocations for normal-sized commands.
 enum MsgBuf {
@@ -369,13 +371,12 @@ pub struct Server {
 }
 
 impl Server {
-    /// `config` is handed to the hooks as it is, see [`Client::config`].
+    /// What `config` returns is handed to the hooks as it is, see [`Client::config`].
     pub fn start(
         bus: &'static Bus,
-        config: Vec<u8>,
+        config: ConfigFn,
         on_used_keys: Option<UsedKeysFn>,
     ) -> Result<Self, String> {
-        let config: Arc<[u8]> = config.into();
         let pipe_name = random_pipe_name()?;
         let sec = UserSecurity::current_user()?;
         let name_w = to_wide(&pipe_name);
@@ -431,7 +432,7 @@ impl Drop for Server {
 fn serve_connection(
     pipe: PipeHandle,
     bus: &'static Bus,
-    config: &[u8],
+    config: &ConfigFn,
     on_used_keys: Option<UsedKeysFn>,
 ) {
     let Ok(first) = read_message(pipe.0) else {
@@ -453,7 +454,7 @@ fn serve_connection(
                 match data.first() {
                     Some(&OP_CONFIG) => {
                         // Messages must not be empty, so there is a byte in front.
-                        if write_message(pipe.0, &[&[0], config].concat()).is_err() {
+                        if write_message(pipe.0, &[&[0], &config()[..]].concat()).is_err() {
                             break;
                         }
                     }

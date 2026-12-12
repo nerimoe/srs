@@ -183,7 +183,7 @@ Of several plugins that provide the same service, the one with the highest prece
 
 srs follows `srs.toml`. Plugins get their new settings, `enable` starts and stops them, and `use` adds and removes instances. Keep in mind:
 
-- `[launch]`, `[platform]` and everything else outside `[plugin.*]` needs a restart of srs, as do resident plugins that cannot apply new settings.
+- `[platform]` and everything else outside `[plugin.*]` needs a restart of srs, as do resident plugins that cannot apply new settings.
 - The game only gets to know its devices when it starts. New or changed ones in `[plugin.devices.*]` need a restart of the game; the log says so.
 - The game does not notice when plugins that answer commands come and go, see [above](#from-the-device-to-your-plugin).
 
@@ -225,10 +225,11 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
-| `auto` | `Hook`: `write_defaults` *(replaceable via `provide("auto")`)* | — |
+| `srs` | `State`: `config`, `command`, `hook`, `dlls`, `debug`; `Input`: `exit`. Use `builtin::Srs` | `srs.hook.ready`, `srs.defaults.missing` |
+| `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `devices` | `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
-| `launch` | — | `launch.config.resolved`, `launch.process.started`, `launch.process.exited` |
+| `launch` | — *(settings in `[plugin.launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
 | `mux.<device>` | `Hook`: `command`, `reply`. Use `Mux` or `srs_on_command` | `commands` |
 | `frame.<device>` | `Hook`: `commands`, for one plugin alone. Use `Frame` or `srs_claim_commands` | — |
 
@@ -289,8 +290,9 @@ Others attach handlers to a hook, but only the provider of the service runs it. 
 | `nusec.play_count.added` | added `u32`, total `u32` |
 | `net.dns.resolved` | status `u8` as above, host name, `0x00`, target |
 | `net.netenv.queried` | Same as the state `netenv` |
-| `launch.config.resolved` | Path |
+| `srs.hook.ready` | Nothing |
+| `srs.defaults.missing` | A list of `[key, value, comment]`, as below |
 | `launch.process.started` / `launch.process.exited` | `daemon`, `game` or `single`, a tab, command line / exit code in decimal |
 | `commands` of `mux.<device>` | Opcode, unit, status (`u32` each), answered `u8`, request length `u16`, request, reply. See `CommandRecord` |
 
-**Values of settings**, as `write_defaults` gets them in a list of `[key, value, comment]`: `0x01` + `u8` for booleans, `0x02` + `i64` for numbers, `0x03` + UTF-8 for texts, and `0x04` + (`u32` length, value) per item for lists.
+**Values of settings**, as `srs.defaults.missing` has them in a list of `[key, value, comment]`: `0x01` + `u8` for booleans, `0x02` + `i64` for numbers, `0x03` + UTF-8 for texts, and `0x04` + (`u32` length, value) per item for lists.

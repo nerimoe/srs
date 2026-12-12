@@ -1,65 +1,534 @@
-//! Independent built-in `launch` plugin (`provides = ["launch"]`).
+//! Built-in `launch` plugin: starts the game, with the hook of srs in it, and ends srs when the game
+//! ends. Without it, srs only serves whatever is started some other way.
 //!
-//! Pure read-only lifecycle event broadcasts:
-//! - `Event("launch.config.resolved")`
-//! - `Event("launch.process.started")`
-//! - `Event("launch.process.exited")`
+//! What it starts comes from `srs.exe <command>`, or else from `[plugin.launch]`. Events of `launch`:
+//! - `launch.process.started`: `"<role>\t<command line>"`
+//! - `launch.process.exited`: `"<role>\t<exit code>"`
+//!
+//! where the role is `daemon`, `game` or `single`.
 
-use bus::Bus;
-use srs_plugin::{Ctx, Plugin, Result};
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-pub struct Launch;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, GetLastError, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED,
+    DUPLICATE_SAME_ACCESS, HANDLE, MAX_PATH, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    ContinueDebugEvent, DebugActiveProcess, DebugSetProcessKillOnExit, ReadProcessMemory,
+    WaitForDebugEvent, WriteProcessMemory, DEBUG_EVENT, EXCEPTION_DEBUG_EVENT,
+    EXIT_PROCESS_DEBUG_EVENT, OUTPUT_DEBUG_STRING_EVENT,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Memory::{
+    VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, CreateRemoteThread, GetCurrentProcess, GetExitCodeProcess, GetExitCodeThread,
+    ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_SUSPENDED,
+    INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
+};
+
+use srs_plugin::builtin::Srs;
+use srs_plugin::{config, Ctx, Event, Plugin, Result, Stop, Update};
+use winhook::dprintf;
+
+config! {
+    pub struct Settings {
+        /// Started first, always with the hook, e.g. amdaemon. Leave it empty for the game alone
+        daemon: String = "",
+        /// The game. When it ends, so does srs
+        game: String = "",
+        /// Whether the game gets the hook, too
+        game_hook: bool = true,
+        /// How long the game waits after the daemon is ready, in milliseconds
+        game_delay_ms: u32 = 0,
+        /// Whether the game gets a console window of its own
+        game_new_console: bool = false,
+    }
+}
+
+/// What to start.
+#[derive(Clone, PartialEq)]
+enum Plan {
+    Single { command: String, hook: bool },
+    Pair { daemon: String, game: String, game_hook: bool, delay: Duration, new_console: bool },
+}
+
+impl Plan {
+    fn new(command: String, settings: &Settings) -> Option<Self> {
+        if !command.is_empty() {
+            return Some(Plan::Single { command, hook: true });
+        }
+        let daemon = settings.daemon.trim().to_string();
+        let game = settings.game.trim().to_string();
+        match (daemon.is_empty(), game.is_empty()) {
+            (false, false) => Some(Plan::Pair {
+                daemon,
+                game,
+                game_hook: settings.game_hook,
+                delay: Duration::from_millis(settings.game_delay_ms.into()),
+                new_console: settings.game_new_console,
+            }),
+            (false, true) => Some(Plan::Single { command: daemon, hook: true }),
+            (true, false) => Some(Plan::Single { command: game, hook: settings.game_hook }),
+            (true, true) => None,
+        }
+    }
+}
+
+pub struct Launch {
+    /// Ends every process when the plugin stops, or when srs does in whichever way.
+    _job: Option<Job>,
+}
 
 impl Plugin for Launch {
     const NAME: &'static str = "launch";
     const PROVIDES: &'static [&'static str] = &["launch"];
-    type Config = ();
-    type Uses = ();
+    type Config = Settings;
+    type Uses = Srs;
 
-    fn start(ctx: Ctx, (): (), (): ()) -> Result<Self> {
+    fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
         let svc = ctx.provide("launch")?;
-        svc.event("launch.config.resolved")?;
-        svc.event("launch.process.started")?;
-        svc.event("launch.process.exited")?;
-        Ok(Self)
+        let events = (svc.event("launch.process.started")?, svc.event("launch.process.exited")?);
+        let Some(plan) = Plan::new(srs.command()?, &settings) else {
+            dprintf!("Launch: nothing to start, set 'game' in [plugin.launch]\n");
+            return Ok(Self { _job: None });
+        };
+        let job = Job::new()?;
+        let processes = Processes {
+            job: job.0 as usize,
+            hook: srs.hook()?,
+            dlls: srs.dlls()?,
+            debug: srs.debug()?,
+        };
+        let (ready_tx, ready) = mpsc::channel();
+        srs.on_hook_ready(move || _ = ready_tx.send(()))?;
+        ctx.spawn("processes", move |stop| {
+            // The game should find everything in place.
+            ctx.wait_for_changes(Duration::from_secs(30));
+            if stop.is_set() {
+                return;
+            }
+            let code = processes.run(&plan, &stop, &ready, &events);
+            if let Some(code) = code {
+                let _ = srs.exit(code);
+            }
+        })?;
+        Ok(Self { _job: Some(job) })
+    }
+
+    fn update(&mut self, _: Ctx, _: Settings) -> Result<Update> {
+        if self._job.is_some() {
+            dprintf!("Launch: new settings apply the next time srs starts\n");
+            return Ok(Update::Applied);
+        }
+        Ok(Update::Restart)
     }
 }
 
-fn get_event(bus: &Bus, name: &str) -> Option<std::sync::Arc<bus::Event>> {
-    match bus.service("launch")?.member(name)? {
-        bus::Member::Event(ev) => Some(ev),
-        _ => None,
+struct Processes {
+    job: usize,
+    hook: String,
+    dlls: Vec<String>,
+    debug: bool,
+}
+
+impl Processes {
+    fn dlls(&self, hook: bool) -> Vec<String> {
+        let hook = (hook && !self.hook.is_empty()).then(|| self.hook.clone());
+        hook.into_iter().chain(self.dlls.iter().cloned()).collect()
+    }
+
+    fn spawn(&self, command: &str, hook: bool, new_console: bool) -> Option<Child> {
+        match Child::spawn(command, &self.dlls(hook), self.job as HANDLE, self.debug, new_console) {
+            Ok(child) => Some(child),
+            Err(e) => {
+                dprintf!("Launch: {e}\n");
+                None
+            }
+        }
+    }
+
+    /// Runs `plan` until the game ends, and returns its exit code. `None` if the plugin stops first.
+    fn run(
+        &self,
+        plan: &Plan,
+        stop: &Stop,
+        ready: &mpsc::Receiver<()>,
+        (started, exited): &(Event, Event),
+    ) -> Option<u32> {
+        let tell = |event: &Event, role: &str, what: &str| {
+            if event.has_subscribers() {
+                event.publish(format!("{role}\t{what}").as_bytes());
+            }
+        };
+        match plan {
+            Plan::Single { command, hook } => {
+                let Some(child) = self.spawn(command, *hook, false) else {
+                    return Some(1);
+                };
+                tell(started, "single", command);
+                let code = child.wait(stop)?;
+                tell(exited, "single", &code.to_string());
+                Some(code)
+            }
+            Plan::Pair { daemon, game, game_hook, delay, new_console } => {
+                let mut daemon_process = self.spawn(daemon, true, false)?;
+                tell(started, "daemon", daemon);
+                // Let the daemon connect and finish starting the hook before the game comes.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline && !daemon_process.has_exited() {
+                    if stop.is_set() {
+                        return None;
+                    }
+                    if ready.recv_timeout(Duration::from_millis(10)).is_ok() {
+                        break;
+                    }
+                }
+                let until = Instant::now() + *delay;
+                while Instant::now() < until && !daemon_process.has_exited() {
+                    if !stop.sleep(Duration::from_millis(50)) {
+                        return None;
+                    }
+                }
+                let Some(game_process) = self.spawn(game, *game_hook, *new_console) else {
+                    daemon_process.terminate();
+                    return Some(1);
+                };
+                tell(started, "game", game);
+                let code = game_process.wait(stop)?;
+                tell(exited, "game", &code.to_string());
+                daemon_process.terminate();
+                tell(exited, "daemon", "0");
+                Some(code)
+            }
+        }
     }
 }
 
-/// Publishes `launch.config.resolved` with the resolved config path (if anyone is subscribed).
-pub fn emit_config_resolved(bus: &Bus, path: &str) {
-    let Some(ev) = get_event(bus, "launch.config.resolved") else {
-        return;
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn full_path_wide(path: &str) -> std::result::Result<Vec<u16>, String> {
+    let w = to_wide(path);
+    let mut out = vec![0u16; MAX_PATH as usize * 2];
+    let len = unsafe {
+        GetFullPathNameW(w.as_ptr(), out.len() as u32, out.as_mut_ptr(), ptr::null_mut())
     };
-    if ev.has_subscribers() {
-        ev.publish(path.as_bytes());
+    if len == 0 || len as usize >= out.len() {
+        return Err(format!("Failed to resolve full path for '{path}'"));
+    }
+    out.truncate(len as usize + 1);
+    Ok(out)
+}
+
+fn err<T>(what: String) -> Result<T> {
+    Err(std::io::Error::other(what).into())
+}
+
+/// Job object that terminates all processes in it once it is closed, also if srs crashes.
+struct Job(HANDLE);
+
+// A handle may be used by any thread.
+unsafe impl Send for Job {}
+
+impl Job {
+    fn new() -> Result<Self> {
+        unsafe {
+            let handle = CreateJobObjectW(ptr::null(), ptr::null());
+            if handle.is_null() {
+                return err(format!("CreateJobObjectW failed: {}", GetLastError()));
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                let error = GetLastError();
+                CloseHandle(handle);
+                return err(format!("SetInformationJobObject failed: {error}"));
+            }
+            Ok(Self(handle))
+        }
     }
 }
 
-/// Publishes `launch.process.started` with `"<role>\t<cmdline>"`.
-pub fn emit_process_started(bus: &Bus, role: &str, cmdline: &str) {
-    let Some(ev) = get_event(bus, "launch.process.started") else {
-        return;
-    };
-    if ev.has_subscribers() {
-        let msg = format!("{role}\t{cmdline}");
-        ev.publish(msg.as_bytes());
+impl Drop for Job {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
     }
 }
 
-/// Publishes `launch.process.exited` with `"<role>\t<exit_code>"`.
-pub fn emit_process_exited(bus: &Bus, role: &str, code: u32) {
-    let Some(ev) = get_event(bus, "launch.process.exited") else {
-        return;
-    };
-    if ev.has_subscribers() {
-        let msg = format!("{role}\t{code}");
-        ev.publish(msg.as_bytes());
+unsafe fn inject_dll(hproc: HANDLE, dll_path: &str) -> std::result::Result<(), String> {
+    let full_w = full_path_wide(dll_path)?;
+    if !PathBuf::from(String::from_utf16_lossy(&full_w[..full_w.len() - 1])).exists() {
+        return Err(format!("DLL does not exist: {dll_path}"));
+    }
+
+    let k32 = to_wide("kernel32.dll");
+    let hk32 = GetModuleHandleW(k32.as_ptr());
+    if hk32.is_null() {
+        return Err(format!("GetModuleHandleW(kernel32.dll) failed: {}", GetLastError()));
+    }
+    let load_lib = GetProcAddress(hk32, c"LoadLibraryW".as_ptr().cast())
+        .ok_or_else(|| "GetProcAddress(LoadLibraryW) failed".to_string())?;
+
+    let byte_len = full_w.len() * 2;
+    let remote_mem =
+        VirtualAllocEx(hproc, ptr::null(), byte_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if remote_mem.is_null() {
+        return Err(format!("VirtualAllocEx failed: {}", GetLastError()));
+    }
+
+    let mut written = 0usize;
+    let ok = WriteProcessMemory(
+        hproc,
+        remote_mem,
+        full_w.as_ptr() as *const c_void,
+        byte_len,
+        &mut written,
+    );
+    if ok == 0 {
+        VirtualFreeEx(hproc, remote_mem, 0, MEM_RELEASE);
+        return Err(format!("WriteProcessMemory failed: {}", GetLastError()));
+    }
+
+    let start_routine = std::mem::transmute::<
+        unsafe extern "system" fn() -> isize,
+        unsafe extern "system" fn(*mut c_void) -> u32,
+    >(load_lib);
+    let hthread = CreateRemoteThread(
+        hproc,
+        ptr::null(),
+        0,
+        Some(start_routine),
+        remote_mem,
+        0,
+        ptr::null_mut(),
+    );
+    if hthread.is_null() {
+        VirtualFreeEx(hproc, remote_mem, 0, MEM_RELEASE);
+        return Err(format!("CreateRemoteThread failed: {}", GetLastError()));
+    }
+
+    let wait_res = WaitForSingleObject(hthread, INFINITE);
+    let mut exit_code: u32 = 0;
+    GetExitCodeThread(hthread, &mut exit_code);
+    CloseHandle(hthread);
+    VirtualFreeEx(hproc, remote_mem, 0, MEM_RELEASE);
+
+    if wait_res != WAIT_OBJECT_0 || exit_code == 0 {
+        return Err(format!(
+            "Remote LoadLibraryW('{dll_path}') failed (wait={wait_res}, exit=0x{exit_code:x})"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Prints what the process says through `OutputDebugString`.
+unsafe fn run_debug_loop(hproc: HANDLE) {
+    DebugSetProcessKillOnExit(0);
+    let mut evt: DEBUG_EVENT = std::mem::zeroed();
+
+    loop {
+        if WaitForDebugEvent(&mut evt, INFINITE) == 0 {
+            break;
+        }
+        let mut status = DBG_CONTINUE;
+
+        match evt.dwDebugEventCode {
+            OUTPUT_DEBUG_STRING_EVENT => {
+                let info = evt.u.DebugString;
+                let len = info.nDebugStringLength as usize;
+                if len > 0 && !info.lpDebugStringData.is_null() {
+                    if info.fUnicode != 0 {
+                        let mut buf = vec![0u16; len];
+                        let mut read = 0usize;
+                        if ReadProcessMemory(
+                            hproc,
+                            info.lpDebugStringData as *const c_void,
+                            buf.as_mut_ptr() as *mut c_void,
+                            len * 2,
+                            &mut read,
+                        ) != 0
+                        {
+                            let n = (read / 2).min(len);
+                            let s = String::from_utf16_lossy(&buf[..n]);
+                            print!("{}", s.trim_end_matches('\0'));
+                        }
+                    } else {
+                        let mut buf = vec![0u8; len];
+                        let mut read = 0usize;
+                        if ReadProcessMemory(
+                            hproc,
+                            info.lpDebugStringData as *const c_void,
+                            buf.as_mut_ptr() as *mut c_void,
+                            len,
+                            &mut read,
+                        ) != 0
+                        {
+                            let s = String::from_utf8_lossy(&buf[..read]);
+                            print!("{}", s.trim_end_matches('\0'));
+                        }
+                    }
+                }
+            }
+            EXCEPTION_DEBUG_EVENT => {
+                let code = evt.u.Exception.ExceptionRecord.ExceptionCode;
+                // Breakpoint / single-step initial loader breakpoint gets handled;
+                // forward other exceptions to target's own SEH handlers.
+                if code != 0x80000003u32 as i32 && code != 0x4000001fu32 as i32 {
+                    status = DBG_EXCEPTION_NOT_HANDLED;
+                }
+            }
+            EXIT_PROCESS_DEBUG_EVENT => {
+                ContinueDebugEvent(evt.dwProcessId, evt.dwThreadId, status);
+                break;
+            }
+            _ => {}
+        }
+
+        ContinueDebugEvent(evt.dwProcessId, evt.dwThreadId, status);
+    }
+}
+
+struct Child {
+    hproc: HANDLE,
+    hthread: HANDLE,
+    debug_thread: Option<JoinHandle<()>>,
+}
+
+impl Child {
+    fn spawn(
+        cmdline: &str,
+        dlls: &[String],
+        job: HANDLE,
+        debug_mode: bool,
+        new_console: bool,
+    ) -> std::result::Result<Self, String> {
+        let mut cmdline_w = to_wide(cmdline);
+        unsafe {
+            let mut si: STARTUPINFOW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+            // Always create suspended so job assignment and DLL injection finish before OEP runs.
+            let ok = CreateProcessW(
+                ptr::null(),
+                cmdline_w.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                if new_console { 0 } else { 1 },
+                CREATE_SUSPENDED | if new_console { CREATE_NEW_CONSOLE } else { 0 },
+                ptr::null(),
+                ptr::null(),
+                &si,
+                &mut pi,
+            );
+            if ok == 0 {
+                return Err(format!("CreateProcessW failed (err={}): {}", GetLastError(), cmdline));
+            }
+
+            let cleanup = |err: String| -> std::result::Result<Self, String> {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                Err(err)
+            };
+
+            if AssignProcessToJobObject(job, pi.hProcess) == 0 {
+                return cleanup(format!("AssignProcessToJobObject failed: {}", GetLastError()));
+            }
+
+            for dll in dlls {
+                if let Err(e) = inject_dll(pi.hProcess, dll) {
+                    return cleanup(e);
+                }
+            }
+
+            let debug_thread = if debug_mode {
+                let mut dup: HANDLE = ptr::null_mut();
+                let me = GetCurrentProcess();
+                if DuplicateHandle(me, pi.hProcess, me, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) != 0
+                {
+                    let pid = pi.dwProcessId;
+                    let dup_raw = dup as usize;
+                    let (ready_tx, ready_rx) = mpsc::channel();
+                    let handle = std::thread::spawn(move || {
+                        let hproc = dup_raw as HANDLE;
+                        let attached = DebugActiveProcess(pid) != 0;
+                        let _ = ready_tx.send(());
+                        if attached {
+                            run_debug_loop(hproc);
+                        }
+                        CloseHandle(hproc);
+                    });
+                    let _ = ready_rx.recv();
+                    Some(handle)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            ResumeThread(pi.hThread);
+            Ok(Self { hproc: pi.hProcess, hthread: pi.hThread, debug_thread })
+        }
+    }
+
+    fn has_exited(&self) -> bool {
+        unsafe { WaitForSingleObject(self.hproc, 0) == WAIT_OBJECT_0 }
+    }
+
+    /// The exit code, or `None` if the plugin has to stop first.
+    fn wait(mut self, stop: &Stop) -> Option<u32> {
+        while unsafe { WaitForSingleObject(self.hproc, 50) } != WAIT_OBJECT_0 {
+            if stop.is_set() {
+                return None;
+            }
+        }
+        if let Some(t) = self.debug_thread.take() {
+            let _ = t.join();
+        }
+        let mut exit_code: u32 = 0;
+        unsafe { GetExitCodeProcess(self.hproc, &mut exit_code) };
+        Some(exit_code)
+    }
+
+    fn terminate(&mut self) {
+        unsafe {
+            TerminateProcess(self.hproc, 0);
+            WaitForSingleObject(self.hproc, 5000);
+        }
+        if let Some(t) = self.debug_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.hthread);
+            CloseHandle(self.hproc);
+        }
     }
 }

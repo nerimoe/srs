@@ -1,21 +1,23 @@
-//! Independent built-in `auto` plugin (`provides = ["auto"]`, config section `[plugin.auto]`).
-//!
-//! Runs before the config is read:
+//! Built-in `auto` plugin (`provides = ["auto"]`, config section `[plugin.auto]`), which knows
+//! the games and keeps `srs.toml` complete. When it starts:
 //! - If `srs.toml` does not exist and the directory looks like a supported SEGA arcade title, it
 //!   generates and writes a ready-to-run `srs.toml` using native game files (`amdaemon`'s
 //!   `config_*.json` and game profile defaults).
 //! - If `srs.toml` already exists (and `[plugin.auto] enable` is not `false`), it checks whether
-//!   core sections (`[platform]`, `[launch]`, core `[plugin.emulate.*]`) are missing and non-destructively
-//!   appends only the missing sections without overwriting any user-edited keys.
+//!   core sections (`[platform]`, `[plugin.launch]`, `[plugin.devices.*]`) are missing and
+//!   non-destructively appends only the missing sections without overwriting any user-edited keys.
+//!   `[launch]` of older versions becomes `[plugin.launch]`.
 //!
-//! Any external plugin declaring `provides = ["auto"]` starts ahead of built-in `auto` and
-//! replaces it cleanly.
+//! srs reads the file again once plugins have started. Later, settings of plugins that are not in
+//! the file yet are added with their defaults (`srs.defaults.missing`).
+//!
+//! Any external plugin declaring `provides = ["auto"]` replaces it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use bus::{Bus, Member};
-use srs_plugin::{config, Ctx, Flow, Plugin, Result, Update};
+use srs_plugin::builtin::Srs;
+use srs_plugin::{config, Ctx, Plugin, Result, Update};
 use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
@@ -98,14 +100,19 @@ impl Plugin for Auto {
     const NAME: &'static str = "auto";
     const PROVIDES: &'static [&'static str] = &["auto"];
     type Config = Settings;
-    type Uses = ();
+    type Uses = Srs;
 
-    fn start(ctx: Ctx, _: Settings, (): ()) -> Result<Self> {
+    fn start(ctx: Ctx, _: Settings, srs: Srs) -> Result<Self> {
+        ctx.provide("auto")?;
+        if !allowed("AUTO") {
+            return Ok(Self);
+        }
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let config_path = std::env::var_os("SRS_CONFIG")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("srs.toml"));
-        start(ctx, cwd, config_path)?;
+        let config_path = PathBuf::from(srs.config()?);
+        let _ = ensure_config(&cwd, &config_path);
+        srs.subscribe("srs.defaults.missing", move |data| {
+            let _ = complete_plugin_defaults(&config_path, &decode_defaults(data));
+        })?;
         Ok(Self)
     }
 
@@ -113,18 +120,6 @@ impl Plugin for Auto {
     fn update(&mut self, _: Ctx, _: Settings) -> Result<Update> {
         Ok(Update::Applied)
     }
-}
-
-fn start(ctx: Ctx, cwd: PathBuf, config_path: PathBuf) -> Result<()> {
-    let svc = ctx.provide("auto")?;
-    if !allowed("AUTO") {
-        return Ok(());
-    }
-    let _ = ensure_config(&cwd, &config_path);
-    svc.hook("write_defaults")?.attach(move |h| {
-        let _ = complete_plugin_defaults(&config_path, &decode_defaults(h.data()));
-        Flow::Continue
-    })
 }
 
 /// A setting that is not in the config: key, value, and what it means.
@@ -142,25 +137,6 @@ fn decode_defaults(data: &[u8]) -> Vec<Default> {
         _ => None,
     };
     items.into_iter().filter_map(decode).collect()
-}
-
-/// Hands `missing` to whoever provides `auto`, as a list of `[key, value, comment]`.
-pub fn write_defaults(bus: &Bus, missing: &[Default]) {
-    let Some(Member::Hook(hook)) = bus.service("auto").and_then(|s| s.member("write_defaults"))
-    else {
-        return;
-    };
-    if missing.is_empty() {
-        return;
-    }
-    let items = missing.iter().map(|(key, value, doc)| {
-        TomlValue::Array(vec![
-            TomlValue::Str(key.clone()),
-            value.clone(),
-            TomlValue::Str(doc.clone()),
-        ])
-    });
-    hook.run(&TomlValue::Array(items.collect()).encode());
 }
 
 /// Whether srs may touch `srs.toml`: `SRS_<name>` is unset or not `0`, `false` or `no`.
@@ -355,15 +331,24 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
         return AutoAction::Generated;
     }
 
-    let Ok(existing) = std::fs::read_to_string(config_path) else {
+    let Ok(mut existing) = std::fs::read_to_string(config_path) else {
         return AutoAction::NoOp;
     };
-    let doc = TomlDoc::parse(&existing);
+    let mut doc = TomlDoc::parse(&existing);
     if !may_change(&doc) {
         return AutoAction::NoOp;
     }
+    let mut action = AutoAction::NoOp;
+    if let Some(moved) = move_launch(&existing) {
+        if allowed("AUTO_WRITE")
+            && !write(config_path, &moved, "moved [launch] to [plugin.launch] in")
+        {
+            return AutoAction::NoOp;
+        }
+        (existing, doc, action) = (moved.clone(), TomlDoc::parse(&moved), AutoAction::Completed);
+    }
     let Some(found) = find_game_dir(dir) else {
-        return AutoAction::NoOp;
+        return action;
     };
     let patch: String = core_sections(dir, &found)
         .into_iter()
@@ -371,7 +356,7 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
         .map(|(_, section)| section)
         .collect();
     if patch.is_empty() {
-        return AutoAction::NoOp;
+        return action;
     }
 
     if allowed("AUTO_WRITE") {
@@ -383,6 +368,24 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
         }
     }
     AutoAction::Completed
+}
+
+/// `[launch]` is `[plugin.launch]` since `launch` is a plugin.
+fn move_launch(existing: &str) -> Option<String> {
+    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
+    let header = |table: &str| lines.iter().position(|line| strip_toml_comment(line) == table);
+    if header("[plugin.launch]").is_some() {
+        return None;
+    }
+    let at = header("[launch]")?;
+    let mut out = String::with_capacity(existing.len() + 7);
+    for (i, line) in lines.iter().enumerate() {
+        match i == at {
+            true => out.push_str(&line.replacen("[launch]", "[plugin.launch]", 1)),
+            false => out.push_str(line),
+        }
+    }
+    Some(out)
 }
 
 /// What srs needs to run the game, each with the keys that tell whether `srs.toml` has it already.
@@ -401,7 +404,7 @@ fn core_sections(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static 
         ),
     ));
 
-    let mut launch = String::from("[launch]\n");
+    let mut launch = String::from("[plugin.launch]\n");
     let game_exe = join_rel(found.rel_prefix, profile.exe);
     let game = match profile.game_args {
         "" => game_exe,
@@ -417,7 +420,7 @@ fn core_sections(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static 
     } else {
         launch += &format!("game = {}\n", toml_str(&game));
     }
-    sections.push((&["launch.daemon", "launch.game"], launch + "\n"));
+    sections.push((&["plugin.launch.daemon", "plugin.launch.game"], launch + "\n"));
 
     let mut io4 = String::from("[plugin.devices.io4]\ntype = \"hid\"\npath = '$io4\\vid_0ca3'\n\n");
     if am.io4_enable == Some(false) {
@@ -828,12 +831,12 @@ mod tests {
         assert_eq!(doc.get_u32("plugin.devices.nfc.baud", 0), 38400);
         assert_eq!(doc.get_u32("plugin.devices.vfd.port", 0), 7);
         assert_eq!(
-            doc.get_str("launch.daemon", ""),
+            doc.get_str("plugin.launch.daemon", ""),
             r"Package\amdaemon.exe -f -c Package\config_common.json Package\config_server.json"
         );
-        assert!(doc.get_str("launch.game", "").starts_with(r"Package\Sinmai.exe"));
-        assert!(!doc.get_bool("launch.game_hook", true));
-        assert_eq!(doc.get_u32("launch.game_delay_ms", 0), 5000);
+        assert!(doc.get_str("plugin.launch.game", "").starts_with(r"Package\Sinmai.exe"));
+        assert!(!doc.get_bool("plugin.launch.game_hook", true));
+        assert_eq!(doc.get_u32("plugin.launch.game_delay_ms", 0), 5000);
         assert_eq!(doc.get_str("plugin.devices.nusec.type", ""), "ioctl");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -858,12 +861,22 @@ mod tests {
         assert_eq!(doc.get_str("platform.game_id", ""), "SDGS");
         assert_eq!(doc.get_str("platform.platform_id", ""), "ACA2");
         assert_eq!(
-            doc.get_str("launch.daemon", ""),
+            doc.get_str("plugin.launch.daemon", ""),
             r"bin\amdaemon.exe -f -c bin\config_common.json bin\config_cvt.json bin\config_hook.json"
         );
-        assert_eq!(doc.get_str("launch.game", ""), r"bin\ChusanApp.exe");
+        assert_eq!(doc.get_str("plugin.launch.game", ""), r"bin\ChusanApp.exe");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_moves_into_plugins() {
+        let old = "[platform]\ngame_id = 'SDEZ'\n\n[launch] # mine\r\ngame = 'a.exe'\n";
+        let moved = move_launch(old).unwrap();
+        assert_eq!(moved, old.replace("[launch]", "[plugin.launch]"));
+        assert_eq!(TomlDoc::parse(&moved).get_str("plugin.launch.game", ""), "a.exe");
+        assert_eq!(move_launch(&moved), None);
+        assert_eq!(move_launch("[launcher]\n"), None);
     }
 
     #[test]
@@ -904,13 +917,13 @@ mod tests {
         // 2. Complete file -> NoOp.
         assert_eq!(ensure_config(&dir, &cfg), AutoAction::NoOp);
 
-        // 3. Partial file (only [dns], missing [platform]/[launch]/[plugin.emulate.*]) -> non-destructive completion.
+        // 3. Partial file (only [dns], missing [platform]/[plugin.launch]/[plugin.devices.*]) -> non-destructive completion.
         std::fs::write(&cfg, "[dns]\ndefault = \"my.custom.server\"\n").unwrap();
         assert_eq!(ensure_config(&dir, &cfg), AutoAction::Completed);
         let doc = TomlDoc::load_file(&cfg).unwrap();
         assert_eq!(doc.get_str("dns.default", ""), "my.custom.server");
         assert_eq!(doc.get_str("platform.game_id", ""), "SDHD");
-        assert!(doc.get_str("launch.game", "").starts_with("ChusanApp.exe"));
+        assert!(doc.get_str("plugin.launch.game", "").starts_with("ChusanApp.exe"));
         assert_eq!(doc.get_str("plugin.devices.io4.type", ""), "hid");
 
         // 4. Disabled via [plugin.auto] enable = false -> never modifies partial file.
