@@ -381,6 +381,12 @@ impl Host {
         self.context.doc()
     }
 
+    /// The settings of the plugin `name` as it gets them, with defaults where the config has none.
+    pub fn settings_of(&self, name: &str) -> TomlDoc {
+        let values = self.context.instances.settings_of(self.context, name).unwrap_or_default();
+        TomlDoc::from_entries(values)
+    }
+
     pub fn game_id(&self) -> String {
         self.context.game_id_str()
     }

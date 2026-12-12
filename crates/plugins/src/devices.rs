@@ -13,13 +13,36 @@ use winhook::dprintf;
 
 pub struct DeviceTable;
 
-/// Devices may have any name, so their settings cannot be listed.
+/// The devices of every cabinet, and any others the config names.
 pub struct Declared(Settings);
 
 impl Config for Declared {
     fn describe() -> Vec<Setting> {
+        let text =
+            |key: &str, doc: &str, value: &str| Setting::new(key, doc, Some(value.to_string()));
+        let number = |key: &str, doc: &str, value: u32| Setting::new(key, doc, Some(value));
+        let mut all = vec![
+            text(
+                "io4.type",
+                "The I/O board: buttons, coins and lights. `enable = false` for none",
+                "hid",
+            ),
+            text("io4.path", "", r"$io4\vid_0ca3"),
+            text("nfc.type", "The card reader", "serial"),
+            number("nfc.port", "", 1),
+            number("nfc.baud", "38400 for older readers", 115200),
+            text("vfd.type", "The display above the screen", "serial"),
+            number("vfd.port", "", 2),
+            text("nusec.type", "The keychip", "ioctl"),
+            text("nusec.path", "", r"\??\FddDriver"),
+            text("hwmon.type", "Temperatures of the board", "ioctl"),
+            text("hwmon.path", "", r"\\.\sghwmonitor"),
+            text("net.type", "The network, for the router of the shop", "net"),
+        ];
+        // Devices may have any name, so the others cannot be listed.
         let kind = srs_plugin::abi::VALUE_ANY;
-        vec![Setting { kind, ..Setting::new::<bool>("*", "", None) }]
+        all.push(Setting { kind, ..Setting::new::<bool>("*", "", None) });
+        all
     }
     fn read(settings: &Settings) -> Self {
         Self(settings.clone())
@@ -79,6 +102,9 @@ fn register_declared(cfg: &Settings, ctx: Ctx) -> (BTreeSet<String>, Vec<u32>) {
             continue;
         };
         let device = cfg.section(id);
+        if device.get::<bool>("enable") == Some(false) {
+            continue;
+        }
         let kind_str = device.get::<String>("type").unwrap_or_default();
         let transport = match kind_str.as_str() {
             "serial" => {

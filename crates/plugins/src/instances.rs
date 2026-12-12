@@ -700,6 +700,15 @@ impl Instances {
         }
     }
 
+    /// The settings of the plugin `name`, with defaults for those that are not in the config.
+    pub fn settings_of(&self, context: &Context, name: &str) -> Option<config::Values> {
+        let spec = {
+            let units = self.units.lock().unwrap();
+            units.iter().find(|u| u.spec.name == name)?.spec.clone()
+        };
+        Some(self.values(context, &spec))
+    }
+
     /// Defaults that running plugins use and that are not in the config, along with what they mean.
     pub fn missing_defaults(&self, context: &Context) -> Vec<(String, TomlValue, String)> {
         let doc = context.doc();
@@ -873,8 +882,10 @@ mod tests {
         std::env::set_var("SRS_PLUGINS", dir.join("plugins"));
         for game_id in ["SDEZ", "SDDT", "SDHD", "SDBT"] {
             let config = dir.join("srs.toml");
-            let example = include_str!("../../../config/mai2.example.toml");
-            std::fs::write(&config, example.replace("SDEZ", game_id)).unwrap();
+            // Devices come from what `devices` declares, but for the lights.
+            let lights = "[devices.led15070.0]\ntype = 'serial'\nport = 21\n";
+            std::fs::write(&config, format!("[srs.platform]\ngame_id = '{game_id}'\n{lights}"))
+                .unwrap();
             let bus: &'static bus::Bus = Box::leak(Box::default());
             let host =
                 Host::new(bus, crate::Kernel { config: config.clone(), ..Default::default() });

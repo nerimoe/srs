@@ -183,7 +183,7 @@ Of several plugins that provide the same service, the one with the highest prece
 
 srs follows `srs.toml`. Plugins get their new settings, `enable` starts and stops them, and `use` adds and removes instances. Keep in mind:
 
-- `[srs.*]`, the settings of srs itself, need a restart of srs, as do resident plugins that cannot apply new settings.
+- `[srs.*]`, the settings of srs itself, apply to game processes that start afterwards. Resident plugins that cannot apply new settings need a restart of srs.
 - The game only gets to know its devices when it starts. New or changed ones in `[devices.*]` need a restart of the game; the log says so.
 - The game does not notice when plugins that answer commands come and go, see [above](#from-the-device-to-your-plugin).
 
@@ -227,7 +227,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `hwmon` | `State`: `cpu_temp` | — |
 | `srs` | `State`: `config`, `command`, `hook`, `dlls`, `debug`; `Input`: `exit`. Use `builtin::Srs` | `srs.hook.ready`, `srs.defaults.missing` |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
-| `devices` | `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
+| `devices` | Settings: io4, nfc, vfd, nusec, hwmon and net are there by default, `enable = false` takes one away. `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
 | `launch` | — *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
 | `mux.<device>` | `Hook`: `command`, `reply`. Use `Mux` or `srs_on_command` | `commands` |

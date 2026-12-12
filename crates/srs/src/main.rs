@@ -2,13 +2,11 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use bus::Bus;
 use plugins::{Host, Kernel};
 use winhook::dprintf;
-use winhook::toml::TomlDoc;
 
 fn quote_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
@@ -73,14 +71,6 @@ fn extract_hook() -> Result<String, String> {
         }
     }
     Ok(path.to_string_lossy().into_owned())
-}
-
-/// Reports settings of `[srs.*]` that do nothing, most likely because they are misspelled. Those of
-/// plugins have been checked before.
-fn warn_unused(doc: &TomlDoc) {
-    for key in doc.unused_keys().into_iter().filter(|key| key.starts_with("srs.")) {
-        dprintf!("Config: WARNING: nothing uses '{key}'\n");
-    }
 }
 
 fn usage() {
@@ -162,19 +152,9 @@ fn main() {
     );
 
     // Hooks connect here, also those of processes that plugins start, so it comes first.
-    let warned = AtomicBool::new(false);
-    let on_used_keys = Arc::new(move |keys: Vec<String>| {
-        let doc = host.doc();
-        for key in keys {
-            doc.mark_used(&format!("srs.{key}"));
-        }
-        if !warned.swap(true, Ordering::AcqRel) {
-            warn_unused(&doc);
-        }
-        plugins::kernel::hook_ready(bus);
-    });
-    // Hooks get `[srs.*]`, which is for them.
-    let config = Arc::new(move || host.doc().table("srs").to_bytes());
+    let on_used_keys = Arc::new(move |_: Vec<String>| plugins::kernel::hook_ready(bus));
+    // Hooks get the settings of `srs`, which are for them.
+    let config = Arc::new(move || host.settings_of("srs").to_bytes());
     let server = bus::ipc::Server::start(bus, config, Some(on_used_keys)).unwrap_or_else(|e| {
         fail(format!("cannot start IPC server: {e}"));
     });

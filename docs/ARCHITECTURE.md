@@ -104,8 +104,8 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | 插件 / 服务 | 依赖 | 职责 |
 | :--- | :--- | :--- |
 | **`srs`** | `provides = ["srs"]` | 内核对插件的出口：配置路径、命令行、hook DLL 路径、调试开关（`State`），`exit` 输入，`srs.hook.ready`、`srs.defaults.missing` 事件 |
-| **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录，生成或无损补全 `srs.toml`，把旧版本的 `[plugin.<名>]` 改为 `[<名>]`、核心段改进 `[srs.*]`；收到 `srs.defaults.missing` 时写回缺少的默认值及其注释 |
-| **`devices`** | `provides = ["devices"]` | 按 `[devices.*]` 声明机台设备与 OS 通道映射（`serial` / `hid` / `ioctl` / `net`）；通过 `Ctx::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
+| **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录，只写看游戏才知道的：游戏与平台 ID、启动命令、amdaemon 配置里的端口与开关、各游戏的灯板；把旧版本的 `[plugin.<名>]` 改为 `[<名>]`、核心段改进 `[srs.*]`；收到 `srs.defaults.missing` 时写回其余设置的默认值及注释 |
+| **`devices`** | `provides = ["devices"]` | 按 `[devices.*]` 声明机台设备与 OS 通道映射，每台机台都有的 io4、读卡器、VFD、keychip、hwmon、网络是它自己声明的默认值，`enable = false` 去掉一台（`serial` / `hid` / `ioctl` / `net`）；通过 `Ctx::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`launch`** | `provides = ["launch"]`, `uses = ["srs"]` | 按 `[launch]` 或命令行启动 daemon 与游戏、注入 hook、游戏结束时让 srs 退出；广播 `launch.process.started`、`launch.process.exited`。关掉它，srs 只托管设备 |
 | **`frame.*`（7 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
 | **`mux.*`（7 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |
@@ -118,6 +118,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 - 每个 `[<name>]` 对应插件的一个实例；`use = "<插件>"` 为同一插件再开一份。与插件同名的服务随实例改名，其他服务仍只有一份，后来者候补。
 - `plugins::config` 按插件登记的设置项检查配置：类型或范围不符时用默认值并指出该键，拼错的键给出最接近的候选。
 - 配置变化时，受影响的实例先收到 `update`，不能就地应用才重新启动。补写默认值不算变化。
+- 默认值只在声明处写一次：插件的 `config!`，以及内核 `srs` 插件为 `[srs.*]` 声明的设置。hook 拿到的是 `srs` 填好默认值的设置，不再有自己的一份。
 - 平台等段在插件之外。IPC 服务先于插件启动，hook 连接时拿到的是当时的配置，在 IPC 握手时下发给各游戏进程内的 `srs_hook.dll`，后者不自行读取 `srs.toml`；这些段改动后需要重启 `srs`。
 - 点号前缀按组级联 `enable`，例如 `[emulate]`。
 

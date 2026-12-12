@@ -1,4 +1,5 @@
-//! The service `srs`: what srs.exe itself knows, for plugins such as `launch` and `auto`.
+//! The service `srs`: what srs.exe itself knows, for plugins such as `launch` and `auto`. Its
+//! settings, `[srs.*]`, are for the hook in the game.
 //!
 //! - `State`: `config`, `command`, `hook`, `dlls` (one per line), `debug` (`1` or nothing)
 //! - `Input`: `exit`, with a `u32` exit code
@@ -10,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use bus::{Bus, Member};
-use srs_plugin::{Ctx, Plugin, Result};
+use srs_plugin::settings::Section;
+use srs_plugin::{config, Ctx, Plugin, Result, Update};
 use winhook::dprintf;
 use winhook::toml::TomlValue;
 
@@ -62,15 +64,169 @@ pub(crate) fn defaults_missing(bus: &Bus, missing: &[(String, TomlValue, String)
     publish(bus, "srs.defaults.missing", &TomlValue::Array(items.collect()).encode());
 }
 
+config! {
+    /// What the hook does in the game. They are read when a game process starts.
+    pub struct Settings {
+        platform: Section<PlatformSettings>,
+        keychip: Section<Keychip>,
+        vfs: Section<Vfs>,
+        dns: Section<Dns>,
+        netenv: Section<Netenv>,
+        pcbid: Section<Pcbid>,
+        system: Section<System>,
+        clock: Section<Clock>,
+        amvideo: Section<Amvideo>,
+        misc: Section<Misc>,
+        openssl: Section<Openssl>,
+        dvd: Section<Dvd>,
+    }
+}
+
+config! {
+    struct PlatformSettings {
+        /// The game, e.g. SDEZ for maimai DX
+        game_id: String = "SDEZ",
+        /// The kind of cabinet, e.g. ACA1
+        platform_id: String = "ACA1",
+    }
+}
+
+config! {
+    struct Keychip {
+        enable: bool = true,
+        /// The serial number of the keychip
+        id: String = "A69E-01A88888888",
+        /// Empty for that of [srs.platform]
+        game_id: String = "",
+        /// Empty for that of [srs.platform]
+        platform_id: String = "",
+        /// The network of the cabinets of a shop
+        subnet: String = "192.168.100.0",
+        region: u32 = 1,
+        system_flag: u32 = 0x64,
+    }
+}
+
+config! {
+    struct Vfs {
+        enable: bool = true,
+        /// Folders the game takes for drives. Relative to where it runs
+        amfs: String = "",
+        option: String = "",
+        appdata: String = "",
+    }
+}
+
+config! {
+    struct Dns {
+        /// Where the game finds its servers
+        default: String = "127.0.0.1",
+        /// Empty for `default`
+        router: String = "",
+        /// Empty for `default`
+        startup: String = "",
+        /// Empty for `default`
+        billing: String = "",
+        /// Empty for `default`
+        aimedb: String = "",
+    }
+}
+
+config! {
+    struct Netenv {
+        /// Makes the game believe that it is in the network of a shop
+        enable: bool = true,
+        /// The last number of the address of this cabinet
+        addr_suffix: u8 = 11,
+        /// The last number of the address of the router
+        router_suffix: u8 = 254,
+        /// Empty for that of the network card
+        mac_addr: String = "",
+        /// Sends what goes to everyone in the network of the shop to `broadcast` instead
+        redirect_broadcast: bool = true,
+        /// Empty for that of the actual network
+        broadcast: String = "",
+    }
+}
+
+config! {
+    struct Pcbid {
+        enable: bool = true,
+        /// The serial number of the board
+        serial_no: String = "ACAE01A99999999",
+    }
+}
+
+config! {
+    struct System {
+        enable: bool = true,
+        freeplay: bool = false,
+        /// DIP switches of the board. What they mean depends on the game
+        dipsw1: bool = true,
+        dipsw2: bool = false,
+        dipsw3: bool = false,
+        dipsw4: bool = false,
+        dipsw5: bool = false,
+        dipsw6: bool = false,
+        dipsw7: bool = false,
+        dipsw8: bool = false,
+    }
+}
+
+config! {
+    struct Clock {
+        /// Tells the game that it is in Japan
+        timezone: bool = true,
+        /// Squeezes each day into 19 hours, so that the game never gets to its daily maintenance
+        timewarp: bool = false,
+        /// Lets the game change the clock of Windows
+        writeable: bool = false,
+    }
+}
+
+config! {
+    struct Amvideo {
+        enable: bool = true,
+    }
+}
+
+config! {
+    struct Misc {
+        enable: bool = true,
+        /// Lets the game restart Windows
+        allow_reboot: bool = false,
+    }
+}
+
+config! {
+    struct Openssl {
+        /// Works around a bug of OpenSSL on newer Intel CPUs
+        enable: bool = true,
+        force_override: bool = false,
+    }
+}
+
+config! {
+    struct Dvd {
+        enable: bool = true,
+    }
+}
+
 pub struct Srs;
 
 impl Plugin for Srs {
     const NAME: &'static str = "srs";
     const PROVIDES: &'static [&'static str] = &["srs"];
-    type Config = ();
+    type Config = Settings;
     type Uses = ();
 
-    fn start(ctx: Ctx, (): (), (): ()) -> Result<Self> {
+    /// The hook gets its settings when a game process starts, and the others don't change.
+    fn update(&mut self, _: Ctx, _: Settings) -> Result<Update> {
+        dprintf!("srs: new [srs.*] settings apply to game processes that start from now on\n");
+        Ok(Update::Applied)
+    }
+
+    fn start(ctx: Ctx, _: Settings, (): ()) -> Result<Self> {
         let kernel = KERNEL.get().cloned().unwrap_or_default();
         let svc = ctx.provide("srs")?;
         svc.state("config")?.set(kernel.config.to_string_lossy().as_bytes());

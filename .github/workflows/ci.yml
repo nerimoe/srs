@@ -60,7 +60,6 @@ jobs:
           # Examples are not in plugins/, so that none of them runs unless it is copied there.
           New-Item -ItemType Directory -Force dist/examples | Out-Null
           Copy-Item target/release/srs.exe dist/
-          Copy-Item config/mai2.example.toml dist/
           $examples = 'xbox_controller', 'network_card', 'net_router', 'nfc_monitor', 'web_panel',
                      'wled_lights', 'serial_bridge', 'lights'
           foreach ($name in $examples) { Copy-Item "target/release/$name.dll" dist/examples/ }

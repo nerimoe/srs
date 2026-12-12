@@ -103,7 +103,7 @@ impl PlatformConfig {
         }
 
         // Like an unset key, an empty one means the default.
-        let dns_default = doc.get_str("dns.default", "localhost");
+        let dns_default = doc.get_str("dns.default", "127.0.0.1");
         let dns_host = |key: &str| match doc.get_str(&format!("dns.{key}"), "") {
             host if host.is_empty() => dns_default.clone(),
             host => host,

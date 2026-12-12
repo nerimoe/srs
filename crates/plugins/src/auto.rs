@@ -29,8 +29,6 @@ struct GameProfile {
     platform_id: &'static str,
     game_args: &'static str,
     led_ports: &'static [u32],
-    nfc_port: u32,
-    vfd_port: u32,
     game_delay_ms: u32,
 }
 
@@ -41,8 +39,6 @@ const PROFILES: &[GameProfile] = &[
         platform_id: "ACA1",
         game_args: "-screen-fullscreen 0 -popupwindow -screen-width 1080 -screen-height 960",
         led_ports: &[21, 23],
-        nfc_port: 1,
-        vfd_port: 2,
         game_delay_ms: 5000,
     },
     GameProfile {
@@ -51,8 +47,6 @@ const PROFILES: &[GameProfile] = &[
         platform_id: "ACA2",
         game_args: "",
         led_ports: &[20, 21],
-        nfc_port: 1,
-        vfd_port: 2,
         game_delay_ms: 5000,
     },
     GameProfile {
@@ -61,8 +55,6 @@ const PROFILES: &[GameProfile] = &[
         platform_id: "ACA1",
         game_args: "",
         led_ports: &[],
-        nfc_port: 1,
-        vfd_port: 2,
         game_delay_ms: 5000,
     },
     GameProfile {
@@ -71,8 +63,6 @@ const PROFILES: &[GameProfile] = &[
         platform_id: "ACA1",
         game_args: "",
         led_ports: &[20, 21],
-        nfc_port: 1,
-        vfd_port: 2,
         game_delay_ms: 5000,
     },
 ];
@@ -350,29 +340,25 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
     let Some(found) = find_game_dir(dir) else {
         return action;
     };
-    let patch: String = core_sections(dir, &found)
+    let missing: Vec<Default> = detected(dir, &found)
         .into_iter()
         .filter(|(keys, _)| keys.iter().all(|key| doc.get(key).is_none()))
-        .map(|(_, section)| section)
+        .flat_map(|(_, entries)| entries)
         .collect();
-    if patch.is_empty() {
+    let Some(merged) = merge_missing_keys_into_toml(&existing, &missing) else {
         return action;
-    }
-
-    if allowed("AUTO_WRITE") {
-        let sep = if existing.ends_with('\n') { "\n" } else { "\n\n" };
-        let merged =
-            format!("{existing}{sep}# Core sections completed by srs `auto` plugin\n{patch}");
-        if !write(config_path, &merged, "completed missing core sections in") {
-            return AutoAction::NoOp;
-        }
+    };
+    if allowed("AUTO_WRITE") && !write(config_path, &merged, "completed") {
+        return AutoAction::NoOp;
     }
     AutoAction::Completed
 }
 
 /// Tables of srs itself before they were in `[srs.*]`.
-const OLD_CORE: &[&str] =
-    &["platform", "keychip", "vfs", "dns", "netenv", "pcbid", "system", "clock"];
+const OLD_CORE: &[&str] = &[
+    "platform", "keychip", "vfs", "dns", "netenv", "pcbid", "system", "clock", "amvideo", "misc",
+    "openssl", "dvd",
+];
 
 /// Brings a file of an older version up to date: `[plugin.<name>]` is `[<name>]`, and the tables of
 /// srs itself are in `[srs.*]`. `None` if there is nothing to change.
@@ -407,103 +393,90 @@ fn update_tables(existing: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-/// What srs needs to run the game, each with the keys that tell whether `srs.toml` has it already.
-fn core_sections(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str], String)> {
+/// What only a look at the game tells, grouped with the keys that say whether `srs.toml` has it
+/// already. Everything else comes from what plugins declare.
+fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str], Vec<Default>)> {
     let profile = found.profile;
     let am = read_amdaemon_config(&found.game_dir);
     let (game_id, platform_id) = resolve_platform_ids(root_dir, found, &am);
-    let mut sections: Vec<(&'static [&'static str], String)> = Vec::new();
+    let entry = |key: &str, value: TomlValue| (key.to_string(), value, String::new());
+    let text = |key: &str, value: &str| entry(key, TomlValue::Str(value.to_string()));
+    let flag = |key: &str, value: bool| entry(key, TomlValue::Bool(value));
+    let number = |key: &str, value: u32| entry(key, TomlValue::Int(value.into()));
+    let mut all: Vec<(&'static [&'static str], Vec<Default>)> = Vec::new();
 
-    sections.push((
+    all.push((
         &["srs.platform.game_id"],
-        format!(
-            "[srs.platform]\ngame_id = {}\nplatform_id = {}\n\n",
-            toml_str(&game_id),
-            toml_str(&platform_id)
-        ),
+        vec![
+            text("srs.platform.game_id", &game_id),
+            text("srs.platform.platform_id", &platform_id),
+        ],
     ));
 
-    let mut launch = String::from("[launch]\n");
     let game_exe = join_rel(found.rel_prefix, profile.exe);
     let game = match profile.game_args {
         "" => game_exe,
         args => format!("{game_exe} {args}"),
     };
-    if exists_ci(&found.game_dir, "amdaemon.exe") {
-        let daemon = build_amdaemon_cmd(&found.game_dir, found.rel_prefix);
-        launch += &format!("daemon = {}\ngame = {}\n", toml_str(&daemon), toml_str(&game));
-        launch += &format!(
-            "game_hook = false\ngame_delay_ms = {}\ngame_new_console = true\n",
-            profile.game_delay_ms
-        );
-    } else {
-        launch += &format!("game = {}\n", toml_str(&game));
-    }
-    sections.push((&["launch.daemon", "launch.game"], launch + "\n"));
+    let launch = match exists_ci(&found.game_dir, "amdaemon.exe") {
+        true => vec![
+            text("launch.daemon", &build_amdaemon_cmd(&found.game_dir, found.rel_prefix)),
+            text("launch.game", &game),
+            flag("launch.game_hook", false),
+            number("launch.game_delay_ms", profile.game_delay_ms),
+            flag("launch.game_new_console", true),
+        ],
+        false => vec![text("launch.game", &game)],
+    };
+    all.push((&["launch.daemon", "launch.game"], launch));
 
-    let mut io4 = String::from("[devices.io4]\ntype = \"hid\"\npath = '$io4\\vid_0ca3'\n\n");
     if am.io4_enable == Some(false) {
-        io4 += "[emulate.io4]\nenable = false\n\n";
+        all.push((&["emulate.io4.enable"], vec![flag("emulate.io4.enable", false)]));
     }
-    sections.push((&["devices.io4.type"], io4));
-
-    let nfc_port = am.nfc_port.unwrap_or(profile.nfc_port);
-    let nfc_baud = if am.nfc_high_baudrate.unwrap_or(true) { 115200 } else { 38400 };
-    let mut nfc =
-        format!("[devices.nfc]\ntype = \"serial\"\nport = {nfc_port}\nbaud = {nfc_baud}\n\n");
     if am.nfc_enable == Some(false) {
-        nfc += "[emulate.nfc]\nenable = false\n\n";
+        all.push((&["emulate.nfc.enable"], vec![flag("emulate.nfc.enable", false)]));
     }
-    sections.push((&["devices.nfc.type"], nfc));
-
-    if !profile.led_ports.is_empty() {
-        let leds = profile.led_ports.iter().enumerate().map(|(i, port)| {
-            format!("[devices.led15070.{i}]\ntype = \"serial\"\nport = {port}\nthrottle_async_read = true\n\n")
-        });
-        sections.push((&["devices.led15070.0.type"], leds.collect()));
+    if let Some(port) = am.nfc_port {
+        all.push((&["devices.nfc.port"], vec![number("devices.nfc.port", port)]));
+    }
+    if let Some(high) = am.nfc_high_baudrate {
+        let baud = if high { 115200 } else { 38400 };
+        all.push((&["devices.nfc.baud"], vec![number("devices.nfc.baud", baud)]));
+    }
+    if let Some(port) = am.vfd_port {
+        all.push((&["devices.vfd.port"], vec![number("devices.vfd.port", port)]));
+    }
+    let leds = profile.led_ports.iter().enumerate().flat_map(|(i, &port)| {
+        let key = |leaf: &str| format!("devices.led15070.{i}.{leaf}");
+        [
+            text(&key("type"), "serial"),
+            number(&key("port"), port),
+            flag(&key("throttle_async_read"), true),
+        ]
+    });
+    let leds: Vec<Default> = leds.collect();
+    if !leds.is_empty() {
+        all.push((&["devices.led15070.0.type"], leds));
     }
 
-    let vfd_port = am.vfd_port.unwrap_or(profile.vfd_port);
-    sections.push((
-        &["devices.vfd.type"],
-        format!("[devices.vfd]\ntype = \"serial\"\nport = {vfd_port}\n\n"),
-    ));
-    sections.push((
-        &["devices.nusec.type"],
-        "[devices.nusec]\ntype = \"ioctl\"\npath = '\\??\\FddDriver'\n\n".into(),
-    ));
-    sections.push((
-        &["devices.hwmon.type"],
-        "[devices.hwmon]\ntype = \"ioctl\"\npath = '\\\\.\\sghwmonitor'\n\n".into(),
-    ));
-    sections.push((&["devices.net.type"], "[devices.net]\ntype = \"net\"\n\n".into()));
-    sections.push((
-        &["srs.vfs.amfs"],
-        "[srs.vfs]\nenable = true\namfs = \"amfs\"\noption = \"option\"\nappdata = \"appdata\"\n\n"
-            .into(),
-    ));
-    sections
+    // Where SEGA's games keep their drives, next to them.
+    let vfs = ["amfs", "option", "appdata"].map(|dir| text(&format!("srs.vfs.{dir}"), dir));
+    all.push((&["srs.vfs.amfs"], vfs.into()));
+    all
 }
 
-/// Inspects `dir` for known SEGA arcade game files and generates a default `srs.toml`.
-/// Returns `None` if `dir` does not look like a recognized game directory.
+/// Inspects `dir` for known SEGA arcade game files and generates a `srs.toml` with what it finds.
+/// The rest follows once plugins say what they need. `None` if `dir` is not a known game.
 pub fn detect_and_generate(dir: &Path) -> Option<String> {
     let found = find_game_dir(dir)?;
-    let mut out = format!(
+    let header = format!(
         "# Generated by the `auto` plugin of srs for {}\n#\n# [srs.*] are the settings of srs \
          itself. Every other section is a plugin, built in or not:\n# turn it off with `enable = \
-         false`, replace it, or run it twice.\n\n",
+         false`, replace it, or run it twice.\n",
         found.profile.exe
     );
-    out.extend(core_sections(dir, &found).into_iter().map(|(_, section)| section));
-    out.push_str(
-        "[srs.keychip]\nenable = true\nid = \"A69E-01A88888888\"\nsubnet = \"192.168.100.0\"\nregion = 1\nsystem_flag = 0x64\n\n",
-    );
-    out.push_str("[srs.dns]\ndefault = \"127.0.0.1\"\n\n");
-    out.push_str("[srs.netenv]\nenable = true\naddr_suffix = 11\nrouter_suffix = 254\n\n");
-    out.push_str("[srs.system]\nenable = true\nfreeplay = false\ndipsw1 = true\n\n");
-    out.push_str("[srs.clock]\ntimezone = true\ntimewarp = false\nwriteable = false\n");
-    Some(out)
+    let entries: Vec<Default> = detected(dir, &found).into_iter().flat_map(|(_, e)| e).collect();
+    merge_missing_keys_into_toml(&header, &entries)
 }
 
 fn exists_ci(dir: &Path, filename: &str) -> bool {
@@ -727,7 +700,8 @@ mod tests {
         assert!(doc.get_str("launch.game", "").starts_with(r"Package\Sinmai.exe"));
         assert!(!doc.get_bool("launch.game_hook", true));
         assert_eq!(doc.get_u32("launch.game_delay_ms", 0), 5000);
-        assert_eq!(doc.get_str("devices.nusec.type", ""), "ioctl");
+        // What plugins declare is theirs to write, see `srs.defaults.missing`.
+        assert!(doc.get("devices.nusec.type").is_none() && doc.get("srs.keychip.id").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -819,7 +793,7 @@ mod tests {
         assert_eq!(doc.get_str("srs.dns.default", ""), "my.custom.server");
         assert_eq!(doc.get_str("srs.platform.game_id", ""), "SDHD");
         assert!(doc.get_str("launch.game", "").starts_with("ChusanApp.exe"));
-        assert_eq!(doc.get_str("devices.io4.type", ""), "hid");
+        assert!(doc.get("devices.io4.type").is_none());
 
         // 4. Disabled via [auto] enable = false -> never modifies partial file.
         std::fs::write(&cfg, "[auto]\nenable = false\n[srs.dns]\ndefault = \"only.dns\"\n")

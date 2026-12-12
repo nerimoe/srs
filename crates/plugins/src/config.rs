@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use srs_plugin::abi;
-use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::host::Context;
@@ -97,11 +96,8 @@ pub fn resolve(
     (values, complaints)
 }
 
-/// Which plugin a key belongs to.
+/// Which plugin a key belongs to. Those of `[srs.*]` belong to the plugin `srs`.
 pub fn owner<'a>(key: &str, names: &'a BTreeSet<String>) -> Option<&'a str> {
-    if is_core(key) {
-        return None;
-    }
     let owns = |name: &&String| key.strip_prefix(name.as_str()).is_some_and(|k| k.starts_with('.'));
     names.iter().filter(owns).max_by_key(|name| name.len()).map(String::as_str)
 }
@@ -155,11 +151,8 @@ pub fn reload(context: &Context, path: &Path) -> bool {
     };
     let keys: BTreeSet<&str> =
         old.keys_with_prefix("").into_iter().chain(new.keys_with_prefix("")).collect();
-    let changed: Vec<&str> = keys.into_iter().filter(|k| old.peek(k) != new.peek(k)).collect();
-    for key in changed.iter().filter(|key| is_core(key)) {
-        dprintf!("Config: '{key}' has changed, but that needs a restart of srs\n");
-    }
-    let any = !changed.is_empty();
+    // Whether that matters is up to the plugins: `[srs.*]` are those of `srs`.
+    let any = keys.into_iter().any(|k| old.peek(k) != new.peek(k));
     if any {
         context.set_doc(Arc::new(new));
     }

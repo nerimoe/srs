@@ -11,7 +11,7 @@ Runs arcade games on a normal Windows PC (x64): emulates the cabinet's system an
 
 ## Use
 
-Copy [config/mai2.example.toml](config/mai2.example.toml) next to amdaemon.exe as `srs.toml`, then run `srs.exe` (the `launch` plugin uses `[launch]` in `srs.toml`), or pass a target directly:
+Run `srs.exe` where the game is. The first time, it writes `srs.toml` with what it finds out about the game and every setting of srs and its plugins, each with what it means. Then the `launch` plugin starts what `[launch]` says. You can also pass a target directly:
 
 ```powershell
 srs.exe
