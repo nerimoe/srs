@@ -172,6 +172,15 @@ impl TomlDoc {
         Self { entries, used: Mutex::default() }
     }
 
+    /// What is in `[table]`, with keys relative to it.
+    pub fn table(&self, table: &str) -> Self {
+        let prefix = format!("{table}.");
+        let entries = self.entries.iter().filter_map(|(key, value)| {
+            Some((key.strip_prefix(&prefix)?.to_string(), value.clone()))
+        });
+        Self::from_entries(entries)
+    }
+
     pub fn keys_with_prefix(&self, prefix: &str) -> Vec<&str> {
         self.entries.keys().filter(|k| k.starts_with(prefix)).map(String::as_str).collect()
     }

@@ -27,7 +27,7 @@ trait Game {
     const LEVER: bool = false;
 }
 
-/// `[plugin.<name>.keyboard]`
+/// `[<name>.keyboard]`
 struct Keyboard<G> {
     enable: bool,
     keys: Vec<Key>,
@@ -241,8 +241,8 @@ mod tests {
 
     fn setup<G: Plugin<Uses = Io4>>(game_id: &str) -> (TestBus, crate::frame::Io4Board) {
         let config = format!(
-            "[plugin.emulate.io4.keyboard]\nenable = false\n\
-             [plugin.{}.keyboard]\nenable = false\n",
+            "[emulate.io4.keyboard]\nenable = false\n\
+             [{}.keyboard]\nenable = false\n",
             G::NAME
         );
         let t = TestBus::new(game_id, &config);

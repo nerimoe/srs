@@ -153,7 +153,7 @@ typedef struct srs_file {
 
 typedef HRESULT (*srs_init_fn)(void *user_data, srs_ctx *ctx);
 
-/* Describes a setting in [plugin.<name>]. Only has to be valid during the call. */
+/* Describes a setting in [<name>]. Only has to be valid during the call. */
 typedef struct srs_setting {
     uint32_t struct_size;
     uint32_t kind;       /* SRS_VALUE_* */
@@ -416,7 +416,7 @@ static inline HRESULT srs_add_loader(srs_ctx *ctx, srs_loader_fn callback, void 
 
 /* ---- Be the hardware ---- */
 
-/* `devices` is the service of that name. Devices are those in [plugin.devices.*], such as "nfc",
+/* `devices` is the service of that name. Devices are those in [devices.*], such as "nfc",
    "io4" or "led15070.0", or an unused port like "com5". NULL if there is no such device. */
 static inline srs_device *srs_get_device(srs_interface *devices, const char *name)
 {

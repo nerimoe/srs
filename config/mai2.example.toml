@@ -1,12 +1,15 @@
 # srs settings for maimai DX (SDEZ / ACA1)
 # Put this file next to amdaemon.exe as srs.toml, or set SRS_CONFIG=<path>.
+#
+# [srs.*] are the settings of srs itself. Every other section is a plugin, built in or from the
+# plugins folder alike: turn it off with `enable = false`, replace it, or run it twice.
 
-[platform]
+[srs.platform]
 game_id = "SDEZ"
 platform_id = "ACA1"
 
-# Used when running srs.exe without a target. Both entries are optional.
-[plugin.launch]
+# The `launch` plugin starts these when srs.exe runs without a target. Both are optional.
+[launch]
 daemon = 'amdaemon.exe -f -c config_common.json config_server.json config_client.json'
 game = 'Sinmai.exe -screen-fullscreen 0'
 # default: true. false starts the game without the hook DLL.
@@ -17,52 +20,52 @@ game_hook = false
 # Only transports claimed by a protocol plugin (or external plugin) are hooked;
 # unclaimed transports pass straight through to real Windows hardware.
 
-[plugin.devices.io4]
+[devices.io4]
 type = "hid"
 path = '$io4\vid_0ca3'
 
-[plugin.devices.nfc]
+[devices.nfc]
 type = "serial"
 port = 1
 baud = 115200
 
-[plugin.devices.led15070.0]
+[devices.led15070.0]
 type = "serial"
 port = 21
 baud = 115200
 throttle_async_read = true
 
-[plugin.devices.led15070.1]
+[devices.led15070.1]
 type = "serial"
 port = 23
 baud = 115200
 throttle_async_read = true
 
-[plugin.devices.vfd]
+[devices.vfd]
 type = "serial"
 port = 2
 baud = 115200
 
-[plugin.devices.nusec]
+[devices.nusec]
 type = "ioctl"
 path = '\??\FddDriver'
 
-[plugin.devices.hwmon]
+[devices.hwmon]
 type = "ioctl"
 path = '\\.\sghwmonitor'
 
-[plugin.devices.net]
+[devices.net]
 type = "net"
 
 # ---- Built-in Emulation (`emulate.*`) & Game Mappings (`game.*`) ----
-# Dot-separated namespaces cascade `enable`: setting `[plugin.emulate] enable = false`
+# Dot-separated namespaces cascade `enable`: setting `[emulate] enable = false`
 # disables the whole subtree unless a child re-enables itself.
 # External DLLs in the `plugins` folder run on the same bus and can override any service.
 #
-# [plugin.hinata]
+# [hinata]
 # enable = true
 
-[plugin.emulate.io4.keyboard]
+[emulate.io4.keyboard]
 enable = true
 # Standard cabinet operator switches.
 # Keys: letters, digits, F1-F24, Numpad0-Numpad9, Enter, Space, ... or a code like "0x42".
@@ -72,11 +75,11 @@ service = "F2"
 coin = "F3"
 
 # Optional per-bit raw IO4 overrides (for custom / unsupported games, or overriding active_low):
-# [plugin.emulate.io4.switch]
+# [emulate.io4.switch]
 # 0.2.key = "W"
 # 0.2.active_low = true
 
-[plugin.game.mai2.keyboard]
+[game.mai2.keyboard]
 enable = true
 # Buttons that are not listed keep their defaults.
 p1_button1 = "W"
@@ -98,14 +101,14 @@ p2_button7 = "Numpad4"
 p2_button8 = "Numpad7"
 p2_select = "NumpadMultiply"
 
-[plugin.emulate.nfc]
+[emulate.nfc]
 gen = 3
 mobile_felica = false
 # E-money: 2 or 3 depending on the game (useProxy in env.json)
 proxy_flag = 2
 authdata_path = 'DEVICE\authdata.bin'
 
-[plugin.emulate.nfc.card_file]
+[emulate.nfc.card_file]
 enable = true
 scan_key = "Enter"
 aime_path = 'DEVICE\aime.txt'
@@ -113,37 +116,37 @@ aime_path = 'DEVICE\aime.txt'
 aime_gen = true
 felica_path = 'DEVICE\felica.txt'
 
-[plugin.emulate.led15070]
+[emulate.led15070]
 board_number = "15070-04"
 fw_ver = 0x90
 fw_sum = 0xADF7
 
-[plugin.emulate.nusec]
+[emulate.nusec]
 billing_ca = 'DEVICE\ca.crt'
 billing_pub = 'DEVICE\billing.pub'
 billing_type = 1
 
-# ---- System: not up to plugins ----
+# ---- srs itself: what the hook does in the game ----
 
-[keychip]
+[srs.keychip]
 enable = true
 id = "A69E-01A88888888"
 subnet = "192.168.172.0"
 region = 1
 system_flag = 0x64
 
-[vfs]
+[srs.vfs]
 enable = true
 amfs = "amfs"
 option = "option"
 appdata = "appdata"
 
-[dns]
+[srs.dns]
 default = "127.0.0.1"
 # router, startup, billing and aimedb can be set separately
 # aimedb = "127.0.0.1"
 
-[netenv]
+[srs.netenv]
 enable = true
 addr_suffix = 11
 router_suffix = 254
@@ -152,16 +155,16 @@ router_suffix = 254
 # redirect_broadcast = true
 # broadcast = "255.255.255.255"
 
-[pcbid]
+[srs.pcbid]
 enable = true
 serial_no = "ACAE01A99999999"
 
-[system]
+[srs.system]
 enable = true
 freeplay = false
 dipsw1 = true
 
-[clock]
+[srs.clock]
 timezone = true
 timewarp = false
 writeable = false

@@ -41,11 +41,11 @@ struct Panel {
     switches: State,
     /// Cabinet active-low switch masks (`[u16; 2]` LE), merged by bitwise OR and XOR'd last.
     active_low: State,
-    /// Per-bit active-low overrides explicitly set to `true` in `[plugin.emulate.io4.switch]`.
+    /// Per-bit active-low overrides explicitly set to `true` in `[emulate.io4.switch]`.
     force_active_low: [u16; 2],
-    /// Per-bit active-low overrides explicitly set to `false` in `[plugin.emulate.io4.switch]`.
+    /// Per-bit active-low overrides explicitly set to `false` in `[emulate.io4.switch]`.
     force_active_high: [u16; 2],
-    /// Optional per-bit keyboard bindings from `[plugin.emulate.io4.switch]`.
+    /// Optional per-bit keyboard bindings from `[emulate.io4.switch]`.
     switch_keys: Vec<(usize, u8, Key)>,
     adcs: [(State, Latest); 8],
     spinners: [(State, Latest); 4],
@@ -243,7 +243,7 @@ pub struct Settings {
     switches: Vec<SwitchSettings>,
 }
 
-/// `[plugin.emulate.io4.switch]`, e.g. `0.2.key = "W"`: for games without a plugin of their own.
+/// `[emulate.io4.switch]`, e.g. `0.2.key = "W"`: for games without a plugin of their own.
 struct SwitchSettings {
     group: usize,
     bit: u8,
@@ -406,7 +406,7 @@ mod tests {
     use crate::emulate::test::Rig;
 
     fn rig(game_id: &str, config: &str) -> (Rig<crate::frame::Io4Board>, Io4) {
-        let config = format!("[plugin.emulate.io4.keyboard]\nenable = false\n{config}");
+        let config = format!("[emulate.io4.keyboard]\nenable = false\n{config}");
         let rig = Rig::new("io4", &config, game_id, |ch| crate::frame::Io4Board::new(ch));
         let io4 = rig.service_as();
         (rig, io4)
@@ -582,7 +582,7 @@ mod tests {
     fn switch_config_overrides_active_low_per_bit() {
         let (rig, io4) = rig(
             "SDEZ",
-            "[plugin.emulate.io4.switch]\n\
+            "[emulate.io4.switch]\n\
              0.1.active_low = true\n\
              0.2.active_low = false\n\
              0.2.key = \"W\"\n\

@@ -79,7 +79,7 @@ pub struct Plugin {
     pub id: usize,
     /// Runtime priority order, independent of topological startup sequence.
     pub order: PluginOrder,
-    /// Name it chose: `[plugin.<name>]` in the config, and how others import its interfaces.
+    /// Name it chose: `[<name>]` in the config, and how others import its interfaces.
     pub name: String,
     /// Null-terminated name for C ABI `plugin_name`.
     pub c_name: CString,

@@ -1,4 +1,4 @@
-//! Built-in `devices` plugin: reads declarative `[plugin.devices.<id>]`
+//! Built-in `devices` plugin: reads declarative `[devices.<id>]`
 //! entries from the config and registers their raw OS transports via `Ctx::register_transport`.
 //!
 //! Exposes the `devices` service (`Hook("resolve")`), which resolves device names, allows

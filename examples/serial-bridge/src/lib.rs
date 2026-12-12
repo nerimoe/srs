@@ -6,11 +6,11 @@
 //! connected when the game starts, or it does not get to know about them.
 //!
 //! ```toml
-//! [plugin.serial_bridge]
+//! [serial_bridge]
 //! device = "nfc"
 //! port = "COM5"                 # or "192.168.1.20:3000"
 //!
-//! [plugin.left_leds]            # another one
+//! [left_leds]            # another one
 //! use = "serial_bridge"
 //! device = "led15070.0"
 //! port = "COM6"
@@ -31,7 +31,7 @@ use windows_sys::Win32::Devices::Communication::{
 
 config! {
     struct Settings {
-        /// nfc, vfd, led15070.0 or anything else in [plugin.devices.*] that is serial
+        /// nfc, vfd, led15070.0 or anything else in [devices.*] that is serial
         device: String = "nfc",
         /// Where the real one is: "COM5", or host:port
         port: String = "",

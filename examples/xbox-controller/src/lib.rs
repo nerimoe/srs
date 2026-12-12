@@ -4,7 +4,7 @@
 //! Every button can be changed in srs.toml:
 //!
 //! ```toml
-//! [plugin.xbox_controller]
+//! [xbox_controller]
 //! pad = 0                 # 0 to 3
 //! p1_button1 = "RB"       # Up Down Left Right Start Back LS RS LB RB LT RT A B X Y, "" for none
 //! ```
@@ -146,7 +146,7 @@ impl Controller {
     }
 }
 
-/// `[plugin.xbox_controller]`
+/// `[xbox_controller]`
 struct Mapping {
     pad: u32,
     mai2: Vec<(&'static str, u32)>,

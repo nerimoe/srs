@@ -1,4 +1,4 @@
-//! Settings of a plugin: what is in `[plugin.<name>]` of the config, as a struct.
+//! Settings of a plugin: what is in `[<name>]` of the config, as a struct.
 
 use std::ffi::c_void;
 use std::ops::Deref;
@@ -257,7 +257,7 @@ impl<T: Value> Value for Option<T> {
 }
 impl<T: Value> NoDefault for Option<T> {}
 
-/// A section with settings of its own, e.g. `[plugin.example.keyboard]`.
+/// A section with settings of its own, e.g. `[example.keyboard]`.
 pub struct Section<T>(pub T);
 
 impl<T> Deref for Section<T> {

@@ -4,7 +4,7 @@
 //! use srs_plugin::{builtin::Nfc, config, export, Ctx, Flow, Mux, Plugin, Result};
 //!
 //! config! {
-//!     /// What is in [plugin.example] of srs.toml
+//!     /// What is in [example] of srs.toml
 //!     struct Settings {
 //!         /// Where the reader is connected
 //!         port: String = "COM5",

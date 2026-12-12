@@ -5,10 +5,10 @@
 //! is what maimai DX needs for now, that is not the case.
 //!
 //! ```toml
-//! [plugin.wled_lights]
+//! [wled_lights]
 //! address = "192.168.1.30"
 //!
-//! [plugin.wled_p2]              # a second strip for the second player
+//! [wled_p2]              # a second strip for the second player
 //! use = "wled_lights"
 //! address = "192.168.1.31"
 //! board = 1

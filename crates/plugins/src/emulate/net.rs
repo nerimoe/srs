@@ -173,7 +173,7 @@ mod tests {
         let net = rig.service("net");
         let events = rig.record("net", &["net.dns.resolved", "net.netenv.queried"]);
 
-        // Without any plugin rules, falls back to static `[dns]` config.
+        // Without any plugin rules, falls back to static `[srs.dns]` config.
         assert_eq!(resolve(&rig.device, "naominet.jp"), DnsDecision::Fallback);
 
         // Simple State("dns_rules"): redirect, wildcard block, explicit passthrough.

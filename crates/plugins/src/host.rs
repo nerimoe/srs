@@ -1372,7 +1372,7 @@ mod tests {
 
     #[test]
     fn plugins_read_their_own_section() {
-        let config = "[plugin.a]\nport = 'COM3'\nled = 1\n[plugin.a.sub]\nn = 5\n[plugin.b]\nx = 1";
+        let config = "[a]\nport = 'COM3'\nled = 1\n[a.sub]\nn = 5\n[b]\nx = 1";
         let t = TestBus::new("SDEZ", config);
         let (_, ctx) = t.plugin_with("a", &[], &[]);
         let settings = ctx.settings();

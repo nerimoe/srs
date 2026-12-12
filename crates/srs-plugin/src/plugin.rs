@@ -10,7 +10,7 @@ use crate::{Ctx, Registrar, Result, Uses};
 /// The value lives from [`Self::start`] until the plugin stops. By the time it is dropped, nothing
 /// of it runs any more, so put whatever needs cleanup into it.
 pub trait Plugin: Sized + Send + 'static {
-    /// Its settings are in `[plugin.<NAME>]`.
+    /// Its settings are in `[<NAME>]`.
     const NAME: &'static str;
     /// Empty for that of the crate.
     const VERSION: &'static str = "";

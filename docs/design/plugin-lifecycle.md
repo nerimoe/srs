@@ -150,14 +150,14 @@ impl Plugin for Hinata {
 配置由宿主解析后交给实例，插件不再去查。`Service("config")`、`Hook("keys")`、`Hook("default")`、`Config::hidden()` 随之删除。
 
 ```toml
-[plugin.network_card]          # 实例名，默认就是插件名
+[network_card]          # 实例名，默认就是插件名
 listen = "127.0.0.1:8765"
 
-[plugin.second_pad]            # 同一插件的第二份
+[second_pad]            # 同一插件的第二份
 use = "xbox_controller"
 pad = 1
 
-[plugin.emulate]               # 点号前缀仍按组级联 enable
+[emulate]               # 点号前缀仍按组级联 enable
 enable = false
 ```
 
@@ -165,7 +165,7 @@ enable = false
 - 放进 `plugins` 文件夹而没有配置的插件，照旧用默认值启动一份。
 - `config!` 生成结构说明：键、类型、默认值、文档注释。宿主据此检查类型、指出拼错的键，`auto` 据此写入带注释的默认值，不再靠运行时偷记。
 - 监视 `srs.toml`：只有配置真正改变的实例会收到 `update`。返回 `Applied` 表示已就地生效，默认实现返回 `Restart`。文件写到一半或语法有误时保留旧配置并报告。
-- `[platform]`、`[vfs]` 等在游戏进程启动时已经用掉，改动后提示需要重启游戏。
+- `[srs.platform]`、`[srs.vfs]` 等在游戏进程启动时已经用掉，改动后提示需要重启游戏。
 - 配置来源不可替换，只有 `srs.toml`。
 
 ## 5. 热更新与游戏的关系

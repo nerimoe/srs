@@ -282,6 +282,10 @@ fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Option<String> {
     if !valid {
         return Some(format!("'{}' is not a valid name", plugin.name));
     }
+    // `[srs.*]` are the settings of srs itself.
+    if plugin.order.external && config::is_core(&plugin.name) {
+        return Some(format!("the name '{}' belongs to srs itself", plugin.name));
+    }
     let mut wanted = true;
     let mut prefix = String::new();
     for seg in plugin.name.split('.') {
@@ -289,12 +293,12 @@ fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Option<String> {
             prefix.push('.');
         }
         prefix.push_str(seg);
-        wanted = doc.get_bool(&format!("plugin.{prefix}.enable"), wanted);
+        wanted = doc.get_bool(&format!("{prefix}.enable"), wanted);
     }
     if !wanted {
         return Some("it is disabled".into());
     }
-    let own_games = doc.get_string_list(&format!("plugin.{}.games", plugin.name));
+    let own_games = doc.get_string_list(&format!("{}.games", plugin.name));
     let games = if own_games.is_empty() { &plugin.games } else { &own_games };
     if !game_id.is_empty() && !games.is_empty() && !games.iter().any(|g| g == game_id) {
         return Some(format!("it is only for {}", games.join(", ")));
@@ -368,7 +372,7 @@ impl Host {
 
     fn read(&self) {
         let doc = config::load(self.config).unwrap_or_default();
-        self.context.set_game_id(&doc.get_str("platform.game_id", "SDEZ"));
+        self.context.set_game_id(&doc.get_str("srs.platform.game_id", "SDEZ"));
         self.context.set_doc(Arc::new(doc));
     }
 
@@ -410,13 +414,14 @@ impl Host {
         let before = stamp();
         context.instances.add(plugins);
         context.instances.add_unknown(unknown);
-        context.instances.configure(context);
+        context.instances.configure_quietly(context);
         // Plugins may write the file as they start, such as `auto`. Nothing runs the game yet, so
         // everything may change.
         if stamp() != before {
             self.read();
-            context.instances.configure(context);
+            context.instances.configure_quietly(context);
         }
+        context.instances.complain(context);
         if !self.config.exists() {
             dprintf!("Config: there is no {}, using defaults\n", self.config.display());
         }
@@ -461,8 +466,8 @@ mod tests {
         };
         assert!(check(&p, "", "SDGA"));
         assert!(!check(&p, "", "SDDT"));
-        assert!(check(&p, "[plugin.a]\ngames = ['SDDT']", "SDDT"));
-        assert!(!check(&p, "[plugin.a]\nenable = false", "SDEZ"));
+        assert!(check(&p, "[a]\ngames = ['SDDT']", "SDDT"));
+        assert!(!check(&p, "[a]\nenable = false", "SDEZ"));
     }
 
     #[test]
@@ -477,19 +482,19 @@ mod tests {
         let p_other = plugin("game.mai2");
 
         // Disabled at parent namespace cascades to all descendants.
-        let cfg = "[plugin.emulate]\nenable = false\n";
+        let cfg = "[emulate]\nenable = false\n";
         assert!(!check(&p_nfc, cfg, "SDEZ"));
         assert!(!check(&p_io4, cfg, "SDEZ"));
         assert!(!check(&p_nested, cfg, "SDEZ"));
         assert!(check(&p_other, cfg, "SDEZ"));
 
         // Child re-enable overrides parent disable; sibling remains disabled.
-        let cfg = "[plugin.emulate]\nenable = false\n[plugin.emulate.nfc]\nenable = true\n";
+        let cfg = "[emulate]\nenable = false\n[emulate.nfc]\nenable = true\n";
         assert!(check(&p_nfc, cfg, "SDEZ"));
         assert!(!check(&p_io4, cfg, "SDEZ"));
 
         // Intermediate namespace disable cascades to its subtree only.
-        let cfg = "[plugin.emulate.ext]\nenable = false\n";
+        let cfg = "[emulate.ext]\nenable = false\n";
         assert!(!check(&p_nested, cfg, "SDEZ"));
         assert!(check(&p_nfc, cfg, "SDEZ"));
 

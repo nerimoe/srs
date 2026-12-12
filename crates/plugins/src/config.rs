@@ -53,6 +53,14 @@ impl Setting {
 /// The settings of one plugin by key, relative to its section.
 pub type Values = BTreeMap<String, TomlValue>;
 
+/// Settings of srs itself are in `[srs.*]`. Every other table belongs to the plugin of that name.
+pub const CORE: &str = "srs";
+
+/// Whether `key` is one of srs itself.
+pub fn is_core(key: &str) -> bool {
+    key.strip_prefix(CORE).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 /// Picks the settings of the plugin called `name` from the config, and says what is wrong with
 /// them. `names` are those of all plugins, as `emulate.nfc` has nothing to do with `emulate`.
 pub fn resolve(
@@ -64,11 +72,11 @@ pub fn resolve(
     let mut values: Values =
         settings.iter().filter_map(|s| Some((s.key.clone(), s.default.clone()?))).collect();
     let mut complaints = Vec::new();
-    for full in doc.keys_with_prefix(&format!("plugin.{name}.")) {
+    for full in doc.keys_with_prefix(&format!("{name}.")) {
         if owner(full, names) != Some(name) {
             continue;
         }
-        let key = &full["plugin.".len() + name.len() + 1..];
+        let key = &full[name.len() + 1..];
         let value = doc.peek(full).expect("it is in the list");
         if RESERVED.contains(&key) {
             continue;
@@ -91,20 +99,23 @@ pub fn resolve(
 
 /// Which plugin a key belongs to.
 pub fn owner<'a>(key: &str, names: &'a BTreeSet<String>) -> Option<&'a str> {
-    let key = key.strip_prefix("plugin.")?;
+    if is_core(key) {
+        return None;
+    }
     let owns = |name: &&String| key.strip_prefix(name.as_str()).is_some_and(|k| k.starts_with('.'));
     names.iter().filter(owns).max_by_key(|name| name.len()).map(String::as_str)
 }
 
-/// Keys in `[plugin.*]` that belong to no plugin.
+/// Keys outside `[srs.*]` that belong to no plugin.
 pub fn strays(doc: &TomlDoc, names: &BTreeSet<String>) -> Vec<String> {
     let stray = |key: &&str| {
-        // `[plugin.emulate]` may turn off all of `emulate.*`.
-        let group = key.strip_prefix("plugin.").and_then(|key| key.strip_suffix("enable"));
-        owner(key, names).is_none()
+        // `[emulate]` may turn off all of `emulate.*`.
+        let group = key.strip_suffix("enable");
+        !is_core(key)
+            && owner(key, names).is_none()
             && !group.is_some_and(|group| names.iter().any(|name| name.starts_with(group)))
     };
-    let strays = doc.keys_with_prefix("plugin.").into_iter().filter(stray);
+    let strays = doc.keys_with_prefix("").into_iter().filter(stray);
     strays.map(|key| format!("nothing uses '{key}'")).collect()
 }
 
@@ -145,7 +156,7 @@ pub fn reload(context: &Context, path: &Path) -> bool {
     let keys: BTreeSet<&str> =
         old.keys_with_prefix("").into_iter().chain(new.keys_with_prefix("")).collect();
     let changed: Vec<&str> = keys.into_iter().filter(|k| old.peek(k) != new.peek(k)).collect();
-    for key in changed.iter().filter(|key| !key.starts_with("plugin.")) {
+    for key in changed.iter().filter(|key| is_core(key)) {
         dprintf!("Config: '{key}' has changed, but that needs a restart of srs\n");
     }
     let any = !changed.is_empty();
@@ -173,9 +184,9 @@ mod tests {
             setting("on", abi::VALUE_BOOL, None),
         ];
         let doc = TomlDoc::parse(
-            "[plugin.a]\nenable = true\nprot = 3\nname = 7\non = true\nwhatever = 1\n\
-             [plugin.a.keyboard]\ntest = 'F1'\n[plugin.a.b]\nport = 300\n[plugin.ab]\nport = 1\n\
-             [plugin.group]\nenable = false\n[plugin.gone]\nx = 1\n",
+            "[a]\nenable = true\nprot = 3\nname = 7\non = true\nwhatever = 1\n\
+             [a.keyboard]\ntest = 'F1'\n[a.b]\nport = 300\n[ab]\nport = 1\n\
+             [group]\nenable = false\n[gone]\nx = 1\n",
         );
         let names = ["a", "a.b", "group.c"].map(String::from).into();
         let (values, complaints) = resolve("a", &settings, &doc, &names);
@@ -187,17 +198,14 @@ mod tests {
         assert_eq!(
             complaints,
             [
-                "'plugin.a.name' should be a text in quotes",
-                "there is no 'plugin.a.prot', did you mean 'port'?",
-                "nothing uses 'plugin.a.whatever'",
+                "'a.name' should be a text in quotes",
+                "there is no 'a.prot', did you mean 'port'?",
+                "nothing uses 'a.whatever'",
             ]
         );
         let (_, complaints) = resolve("a.b", &settings, &doc, &names);
-        assert_eq!(complaints, ["'plugin.a.b.port' should be a number from 0 to 255"]);
-        assert_eq!(
-            strays(&doc, &names),
-            ["nothing uses 'plugin.ab.port'", "nothing uses 'plugin.gone.x'"]
-        );
+        assert_eq!(complaints, ["'a.b.port' should be a number from 0 to 255"]);
+        assert_eq!(strays(&doc, &names), ["nothing uses 'ab.port'", "nothing uses 'gone.x'"]);
 
         let any = [setting("*", abi::VALUE_ANY, None)];
         let (values, complaints) = resolve("a", &any, &doc, &names);

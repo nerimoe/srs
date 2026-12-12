@@ -443,29 +443,29 @@ fn self_exe_quoted() -> String {
 }
 
 const BASE_CONFIG: &str = r#"
-[platform]
+[srs.platform]
 game_id = "SDEZ"
 platform_id = "ACA1"
 
-[vfs]
+[srs.vfs]
 enable = false
 
-[plugin.devices.io4]
+[devices.io4]
 type = "hid"
 path = "$io4\\vid_0ca3"
 
-[plugin.devices.nfc]
+[devices.nfc]
 type = "serial"
 port = 1
 baud = 38400
 
-[plugin.emulate.io4.keyboard]
+[emulate.io4.keyboard]
 enable = false
 
-[plugin.game.mai2.keyboard]
+[game.mai2.keyboard]
 enable = false
 
-[plugin.emulate.nfc.card_file]
+[emulate.nfc.card_file]
 enable = false
 "#;
 
@@ -477,7 +477,7 @@ enable = false
 fn io4_nfc_and_claimed_com_port_work_over_ipc() {
     let dir = TestDir::new("devices");
     dir.install_test_plugin();
-    dir.write_config(&format!("{BASE_CONFIG}\n[plugin.test_plugin]\npresent_card = true\n"));
+    dir.write_config(&format!("{BASE_CONFIG}\n[test_plugin]\npresent_card = true\n"));
 
     let out = Command::new(srs_exe())
         .current_dir(&dir.0)
@@ -506,12 +506,12 @@ fn panicking_plugins_do_not_take_the_game_with_them() {
     let dir = TestDir::new("panic");
     dir.install_test_plugin();
 
-    dir.write_config(&format!("{BASE_CONFIG}\n[plugin.test_plugin]\npanic_in = 'init'\n"));
+    dir.write_config(&format!("{BASE_CONFIG}\n[test_plugin]\npanic_in = 'init'\n"));
     let log = dir.run("fake_game_plain_nfc");
     assert!(log.contains("test_plugin: cannot start: it panicked: oops in init"), "{log}");
     assert!(log.contains("Plugins: test_plugin.dll is not used"), "{log}");
 
-    dir.write_config(&format!("{BASE_CONFIG}\n[plugin.test_plugin]\npanic_in = 'callbacks'\n"));
+    dir.write_config(&format!("{BASE_CONFIG}\n[test_plugin]\npanic_in = 'callbacks'\n"));
     let log = dir.run("fake_game_plain_nfc");
     for callback in ["on_command", "on_reply", "a subscriber"] {
         let message = format!("test_plugin: a callback panicked: oops in {callback}");
@@ -523,15 +523,15 @@ fn panicking_plugins_do_not_take_the_game_with_them() {
 fn plugins_hear_about_missing_services_and_bad_settings() {
     let dir = TestDir::new("disabled_io4");
     dir.write_config(&format!(
-        "{BASE_CONFIG}\n[plugin.emulate.io4]\nenable = false\n\
-         [plugin.emulate.nfc]\ngen = '3'\n"
+        "{BASE_CONFIG}\n[emulate.io4]\nenable = false\n\
+         [emulate.nfc]\ngen = '3'\n"
     ));
     let log = dir.run("fake_game_plain_nfc");
     assert!(
         log.contains("game.mai2 is not used: it needs service 'io4', which is not running"),
         "{log}"
     );
-    assert!(log.contains("'plugin.emulate.nfc.gen' should be a number"), "{log}");
+    assert!(log.contains("'emulate.nfc.gen' should be a number"), "{log}");
     // Settings of plugins that are off are fine.
     assert_eq!(log.matches("Config: WARNING").count(), 1, "{log}");
 }
@@ -540,7 +540,7 @@ fn plugins_hear_about_missing_services_and_bad_settings() {
 fn settings_take_effect_while_the_game_runs() {
     let dir = TestDir::new("live_config");
     dir.install_test_plugin();
-    dir.write_config(&format!("{BASE_CONFIG}\n[plugin.emulate.nfc]\ngen = 3\n"));
+    dir.write_config(&format!("{BASE_CONFIG}\n[emulate.nfc]\ngen = 3\n"));
     let log = dir.run("fake_game_live_config");
     for line in [
         "emulate.nfc starts again with new settings",
@@ -563,7 +563,7 @@ fn launch_game_hook_false_and_log_commands() {
     let exe = self_exe_quoted();
     dir.write_config(&format!(
         "{BASE_CONFIG}\n\
-         [plugin.launch]\n\
+         [launch]\n\
          daemon = '{exe} --ignored --exact fake_game_daemon --nocapture'\n\
          game = '{exe} --ignored --exact fake_game_unhooked --nocapture'\n\
          game_hook = false\n"
@@ -588,7 +588,7 @@ fn launch_game_hook_false_and_log_commands() {
 fn stuck_nfc_handler_does_not_delay_io4() {
     let dir = TestDir::new("stuck_nfc");
     dir.install_test_plugin();
-    dir.write_config(&format!("{BASE_CONFIG}\n[plugin.test_plugin]\nstall_nfc_ms = 1000\n"));
+    dir.write_config(&format!("{BASE_CONFIG}\n[test_plugin]\nstall_nfc_ms = 1000\n"));
 
     let out = Command::new(srs_exe())
         .current_dir(&dir.0)
@@ -615,13 +615,13 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
     let exe = self_exe_quoted();
     dir.write_config(&format!(
         "{BASE_CONFIG}\n\
-         [plugin.launch]\n\
+         [launch]\n\
          daemon = '{exe} --ignored --exact fake_game_daemon --nocapture'\n\
          game = '{exe} --ignored --exact fake_game_second_proc --nocapture'\n\
          game_hook = true\n\
          typo_launch = 1\n\
          \n\
-         [vfs]\n\
+         [srs.vfs]\n\
          enable = false\n\
          typo_vfs = 'oops'\n"
     ));
@@ -632,7 +632,7 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
         .env("SRS_LOG_STDERR", "1")
         .env("SRS_TEST_DAEMON_READY", &marker)
         .output()
-        .expect("run srs.exe in [plugin.launch] mode");
+        .expect("run srs.exe in [launch] mode");
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -659,12 +659,12 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
 
     // Each config typo must be warned about exactly once, even with two hooked processes.
     assert_eq!(
-        stderr.matches("Config: WARNING: nothing uses 'plugin.launch.typo_launch'").count(),
+        stderr.matches("Config: WARNING: nothing uses 'launch.typo_launch'").count(),
         1,
         "stderr:\n{stderr}"
     );
     assert_eq!(
-        stderr.matches("Config: WARNING: nothing uses 'vfs.typo_vfs'").count(),
+        stderr.matches("Config: WARNING: nothing uses 'srs.vfs.typo_vfs'").count(),
         1,
         "stderr:\n{stderr}"
     );

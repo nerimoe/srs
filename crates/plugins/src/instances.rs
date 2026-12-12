@@ -1,6 +1,6 @@
 //! Decides which plugins run, and starts and stops them.
 //!
-//! Each section `[plugin.<name>]` stands for one instance of a plugin, usually of the plugin with that
+//! Each section `[<name>]` stands for one instance of a plugin, usually of the plugin with that
 //! name, or else of the one that `use` says.
 //!
 //! A plugin runs while all services it uses are there. Of several plugins that provide the same
@@ -549,8 +549,15 @@ impl Instances {
         config::resolve(&spec.name, &spec.settings, &context.doc(), &self.names()).0
     }
 
-    /// Follows the config: which plugins the user wants, how often, and with which settings.
+    /// Follows the config: which plugins the user wants, how often, and with which settings. Then
+    /// tells the user what is wrong with it.
     pub fn configure(&self, context: &'static Context) {
+        self.configure_quietly(context);
+        self.complain(context);
+    }
+
+    /// [`Self::configure`] for a config that may still change, so mistakes in it don't matter yet.
+    pub fn configure_quietly(&self, context: &'static Context) {
         let _busy = self.busy.lock().unwrap();
         let _changing = context.bus.changing();
         self.configure_copies(context);
@@ -592,7 +599,6 @@ impl Instances {
             }
         }
         self.settle_locked(context);
-        self.complain(context);
     }
 
     /// Offers new settings to a running plugin. False if it does not take them.
@@ -610,9 +616,8 @@ impl Instances {
     fn configure_copies(&self, context: &'static Context) {
         let doc = context.doc();
         let mut wanted: Vec<(String, String)> = Vec::new();
-        for key in doc.keys_with_prefix("plugin.") {
-            let Some(name) = key.strip_prefix("plugin.").and_then(|k| k.strip_suffix(".use"))
-            else {
+        for key in doc.keys_with_prefix("") {
+            let Some(name) = key.strip_suffix(".use").filter(|_| !config::is_core(key)) else {
                 continue;
             };
             let plugin = doc.peek(key).and_then(|v| v.as_str()).unwrap_or_default();
@@ -667,12 +672,12 @@ impl Instances {
                     continue;
                 }
             };
-            self.tell(format!("'plugin.{name}.use': {why}"));
+            self.tell(format!("'{name}.use': {why}"));
         }
     }
 
     /// Reports mistakes in the config, each one once.
-    fn complain(&self, context: &'static Context) {
+    pub fn complain(&self, context: &'static Context) {
         let (doc, names) = (context.doc(), self.names());
         let specs: Vec<Arc<Spec>> = {
             let units = self.units.lock().unwrap();
@@ -702,7 +707,7 @@ impl Instances {
         let mut missing = Vec::new();
         for unit in units.iter().filter(|u| u.state == State::Running) {
             for setting in unit.spec.settings.iter().filter(|s| !s.hidden) {
-                let key = format!("plugin.{}.{}", unit.spec.name, setting.key);
+                let key = format!("{}.{}", unit.spec.name, setting.key);
                 if let Some(default) = setting.default.as_ref().filter(|_| doc.peek(&key).is_none())
                 {
                     missing.push((key, default.clone(), setting.doc.clone()));
@@ -1528,23 +1533,23 @@ mod tests {
         assert_eq!(
             keys.iter().map(show).collect::<Vec<_>>(),
             [
-                "plugin.tunable.level Int(1) Can change",
-                "plugin.tunable.port Str(\"COM5\") Cannot",
-                "plugin.tunable.tags Array([Str(\"a\"), Str(\"b\")]) ",
+                "tunable.level Int(1) Can change",
+                "tunable.port Str(\"COM5\") Cannot",
+                "tunable.tags Array([Str(\"a\"), Str(\"b\")]) ",
             ]
         );
         // Writing down the defaults changes nothing.
-        assert_eq!(configure("[plugin.tunable]\nlevel = 1\nport = 'COM5'"), [] as [&str; 0]);
-        assert_eq!(configure("[plugin.tunable]\nlevel = 2"), ["tunable now 2"]);
+        assert_eq!(configure("[tunable]\nlevel = 1\nport = 'COM5'"), [] as [&str; 0]);
+        assert_eq!(configure("[tunable]\nlevel = 2"), ["tunable now 2"]);
         assert_eq!(
-            configure("[plugin.tunable]\nlevel = 2\nport = 'COM6'\nnote = 'x'"),
+            configure("[tunable]\nlevel = 2\nport = 'COM6'\nnote = 'x'"),
             ["tunable 2 COM6 a+b false Some(\"x\")", "tunable gone"]
         );
         assert_eq!(told(), [] as [&str; 0]);
 
-        let second = "[plugin.second]\nuse = 'tunable'\nlevel = 300\ntags = []\nprot = 1\n";
+        let second = "[second]\nuse = 'tunable'\nlevel = 300\ntags = []\nprot = 1\n";
         assert_eq!(
-            configure(&format!("{second}[plugin.tunable]\nport = 'COM6'\nnote = 'x'\nlevel = 2\n")),
+            configure(&format!("{second}[tunable]\nport = 'COM6'\nnote = 'x'\nlevel = 2\n")),
             ["second 1 COM5  false None"]
         );
         assert_eq!(c.instances.running(), ["second", "tunable"]);
@@ -1553,19 +1558,16 @@ mod tests {
         assert_eq!(
             told(),
             [
-                "'plugin.second.level' should be a number from 0 to 255",
-                "there is no 'plugin.second.prot', did you mean 'port'?",
+                "'second.level' should be a number from 0 to 255",
+                "there is no 'second.prot', did you mean 'port'?",
             ]
         );
+        assert_eq!(configure(&format!("{second}[tunable]\nenable = false\n")), ["tunable gone"]);
         assert_eq!(
-            configure(&format!("{second}[plugin.tunable]\nenable = false\n")),
-            ["tunable gone"]
-        );
-        assert_eq!(
-            configure("[plugin.third]\nuse = 'nobody'\n[plugin.tunable]\nenable = false\n"),
+            configure("[third]\nuse = 'nobody'\n[tunable]\nenable = false\n"),
             ["second gone"]
         );
-        assert!(told().contains(&"'plugin.third.use': there is no plugin called 'nobody'".into()));
+        assert!(told().contains(&"'third.use': there is no plugin called 'nobody'".into()));
         assert_eq!(c.instances.running(), [] as [&str; 0]);
     }
 }

@@ -290,7 +290,7 @@ pub struct CFile {
     pub export_count: usize,
 }
 
-/// Describes a setting in `[plugin.<name>]`. Only has to be valid during the call.
+/// Describes a setting in `[<name>]`. Only has to be valid during the call.
 #[repr(C)]
 pub struct CSetting {
     pub struct_size: u32,

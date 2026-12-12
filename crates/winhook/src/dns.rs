@@ -28,9 +28,9 @@ pub enum DnsDecision {
     Redirect(String),
     /// Block resolution (`DNS_ERROR_RCODE_NAME_ERROR` / `WSAHOST_NOT_FOUND`).
     Block,
-    /// Explicitly pass through to Windows DNS without consulting static `[dns]` rules.
+    /// Explicitly pass through to Windows DNS without consulting static `[srs.dns]` rules.
     Passthrough,
-    /// Defer to static `[dns]` rules from `srs.toml`.
+    /// Defer to static `[srs.dns]` rules from `srs.toml`.
     Fallback,
 }
 
@@ -60,7 +60,7 @@ pub fn dns_hook_push(from: &str, to: Option<&str>) {
     }
 }
 
-/// Installs a dynamic DNS resolver callback (called before static `[dns]` rules).
+/// Installs a dynamic DNS resolver callback (called before static `[srs.dns]` rules).
 pub fn dns_hook_set_resolver(f: impl Fn(&str) -> DnsDecision + Send + Sync + 'static) {
     dns_hook_init();
     if let Ok(mut slot) = RESOLVER.get_or_init(|| Mutex::new(None)).lock() {

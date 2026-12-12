@@ -1,7 +1,7 @@
 //! Built-in `launch` plugin: starts the game, with the hook of srs in it, and ends srs when the game
 //! ends. Without it, srs only serves whatever is started some other way.
 //!
-//! What it starts comes from `srs.exe <command>`, or else from `[plugin.launch]`. Events of `launch`:
+//! What it starts comes from `srs.exe <command>`, or else from `[launch]`. Events of `launch`:
 //! - `launch.process.started`: `"<role>\t<command line>"`
 //! - `launch.process.exited`: `"<role>\t<exit code>"`
 //!
@@ -102,7 +102,7 @@ impl Plugin for Launch {
         let svc = ctx.provide("launch")?;
         let events = (svc.event("launch.process.started")?, svc.event("launch.process.exited")?);
         let Some(plan) = Plan::new(srs.command()?, &settings) else {
-            dprintf!("Launch: nothing to start, set 'game' in [plugin.launch]\n");
+            dprintf!("Launch: nothing to start, set 'game' in [launch]\n");
             return Ok(Self { _job: None });
         };
         let job = Job::new()?;

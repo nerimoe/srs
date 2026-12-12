@@ -75,10 +75,10 @@ fn extract_hook() -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// Reports settings that do nothing, most likely because they are misspelled. Those of plugins have
-/// been checked before.
+/// Reports settings of `[srs.*]` that do nothing, most likely because they are misspelled. Those of
+/// plugins have been checked before.
 fn warn_unused(doc: &TomlDoc) {
-    for key in doc.unused_keys().into_iter().filter(|key| !key.starts_with("plugin.")) {
+    for key in doc.unused_keys().into_iter().filter(|key| key.starts_with("srs.")) {
         dprintf!("Config: WARNING: nothing uses '{key}'\n");
     }
 }
@@ -87,7 +87,7 @@ fn usage() {
     eprintln!("Usage: srs [-d] [-k <dll>]... [<target.exe> [args...]]");
     eprintln!("Starts a game with srs. Settings come from srs.toml in the current directory,");
     eprintln!("plugins from the plugins folder next to srs.exe.");
-    eprintln!("Without a target, [plugin.launch] in srs.toml specifies daemon and/or game.");
+    eprintln!("Without a target, [launch] in srs.toml specifies daemon and/or game.");
     eprintln!("  -d         Print debug output");
     eprintln!("  -k <dll>   Also load this DLL before the game starts");
 }
@@ -166,14 +166,15 @@ fn main() {
     let on_used_keys = Arc::new(move |keys: Vec<String>| {
         let doc = host.doc();
         for key in keys {
-            doc.mark_used(&key);
+            doc.mark_used(&format!("srs.{key}"));
         }
         if !warned.swap(true, Ordering::AcqRel) {
             warn_unused(&doc);
         }
         plugins::kernel::hook_ready(bus);
     });
-    let config = Arc::new(move || host.doc().to_bytes());
+    // Hooks get `[srs.*]`, which is for them.
+    let config = Arc::new(move || host.doc().table("srs").to_bytes());
     let server = bus::ipc::Server::start(bus, config, Some(on_used_keys)).unwrap_or_else(|e| {
         fail(format!("cannot start IPC server: {e}"));
     });

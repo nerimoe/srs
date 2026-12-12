@@ -340,7 +340,7 @@ mod tests {
     type NfcRig = Rig<crate::frame::Reader>;
 
     fn rig() -> (NfcRig, Nfc) {
-        let config = "[plugin.emulate.nfc.card_file]\nenable = false";
+        let config = "[emulate.nfc.card_file]\nenable = false";
         let rig = Rig::new("nfc", config, "SDEZ", |ch| crate::frame::Reader::new(ch));
         let nfc = rig.service_as::<Nfc>();
         (rig, nfc)

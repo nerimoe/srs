@@ -55,7 +55,7 @@ If commands belong together, call `cmd.hold()` with the first one. From then on 
 use srs_plugin::{builtin::Nfc, config, export, Ctx, Flow, Mux, Plugin, Result};
 
 config! {
-    /// What is in [plugin.my_plugin] of srs.toml
+    /// What is in [my_plugin] of srs.toml
     struct Settings {
         /// Sent to the game as the version of the reader
         version: String = "CUSTOM-FW",
@@ -112,7 +112,7 @@ config! {
         /// Not added to srs.toml
         #[hidden]
         debug: bool = false,
-        /// [plugin.my_plugin.keyboard]
+        /// [my_plugin.keyboard]
         keyboard: Section<Keyboard>,
     }
 }
@@ -134,17 +134,17 @@ Types of your own can be settings, too, if they implement `settings::Value`. Imp
 
 ### For users
 
-| In `[plugin.<name>]` | |
+| In `[<name>]` | |
 |---|---|
-| `enable = false` | Turns a plugin off, or all of a group such as `[plugin.emulate]` |
+| `enable = false` | Turns a plugin off, or all of a group such as `[emulate]` |
 | `games = ["SDEZ"]` | Which games it is for, instead of what the plugin says |
 | `use = "<plugin>"` | Another instance of a plugin, under a name of your choice and with settings of its own |
 
 ```toml
-[plugin.network_card]
+[network_card]
 listen = "127.0.0.1:8765"
 
-[plugin.for_friends]
+[for_friends]
 use = "network_card"
 listen = "0.0.0.0:8766"
 ```
@@ -183,8 +183,8 @@ Of several plugins that provide the same service, the one with the highest prece
 
 srs follows `srs.toml`. Plugins get their new settings, `enable` starts and stops them, and `use` adds and removes instances. Keep in mind:
 
-- `[platform]` and everything else outside `[plugin.*]` needs a restart of srs, as do resident plugins that cannot apply new settings.
-- The game only gets to know its devices when it starts. New or changed ones in `[plugin.devices.*]` need a restart of the game; the log says so.
+- `[srs.*]`, the settings of srs itself, need a restart of srs, as do resident plugins that cannot apply new settings.
+- The game only gets to know its devices when it starts. New or changed ones in `[devices.*]` need a restart of the game; the log says so.
 - The game does not notice when plugins that answer commands come and go, see [above](#from-the-device-to-your-plugin).
 
 ## Stopping
@@ -229,7 +229,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `devices` | `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
-| `launch` | — *(settings in `[plugin.launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
+| `launch` | — *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
 | `mux.<device>` | `Hook`: `command`, `reply`. Use `Mux` or `srs_on_command` | `commands` |
 | `frame.<device>` | `Hook`: `commands`, for one plugin alone. Use `Frame` or `srs_claim_commands` | — |
 
@@ -263,7 +263,7 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 | Name | In | Out |
 |---|---|---|
 | `io4` `poll` | The 64-byte IN report | The same, changed |
-| `net` `dns_resolve` | Host name | With `Stop`: status `u8` (0 = use target, 1 = leave the name alone, 2 = use `[dns]`), target (empty blocks) |
+| `net` `dns_resolve` | Host name | With `Stop`: status `u8` (0 = use target, 1 = leave the name alone, 2 = use `[srs.dns]`), target (empty blocks) |
 | `net` `get_netenv` | Nothing | With `Stop`: same as the state `netenv` |
 | `devices` `resolve` | Device name | Device name |
 
