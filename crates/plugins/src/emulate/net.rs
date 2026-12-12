@@ -71,12 +71,7 @@ impl Emulator for Net {
     }
 }
 
-fn init(
-    _ctx: Ctx,
-    commands: Handlers,
-    svc: Export,
-    (): (),
-) -> Result<()> {
+fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
     let dns_rules: State = svc.state("dns_rules")?;
     let netenv_state: State = svc.state("netenv")?;
     let dns_resolve_hook: Hook = svc.hook("dns_resolve")?;
@@ -189,10 +184,7 @@ mod tests {
         let rules = net.state("dns_rules").unwrap();
         rules.set(b"naominet.jp=10.0.0.5\n*.blocked.loc=\ndirect.test=*\n");
 
-        assert_eq!(
-            resolve(&rig.device, "naominet.jp"),
-            DnsDecision::Redirect("10.0.0.5".into())
-        );
+        assert_eq!(resolve(&rig.device, "naominet.jp"), DnsDecision::Redirect("10.0.0.5".into()));
         assert_eq!(resolve(&rig.device, "foo.blocked.loc"), DnsDecision::Block);
         assert_eq!(resolve(&rig.device, "direct.test"), DnsDecision::Passthrough);
 

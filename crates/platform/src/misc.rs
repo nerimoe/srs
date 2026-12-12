@@ -51,10 +51,7 @@ pub fn init(cfg: &MiscConfig, platform_id: &str) -> HRESULT {
     reg_hook_push_key(
         HKEY_LOCAL_MACHINE,
         r"SYSTEM\SEGA\SystemProperty\wirelessNetwork",
-        vec![
-            RegValueEntry::sz("main_nic", ""),
-            RegValueEntry::sz("extend_nic", ""),
-        ],
+        vec![RegValueEntry::sz("main_nic", ""), RegValueEntry::sz("extend_nic", "")],
     );
 
     reg_hook_push_key(
@@ -64,11 +61,7 @@ pub fn init(cfg: &MiscConfig, platform_id: &str) -> HRESULT {
     );
 
     if !cfg.allow_reboot {
-        let syms = [HookSymbol::new(
-            "ExitWindowsEx",
-            hook_exit_windows_ex as *const c_void,
-            None,
-        )];
+        let syms = [HookSymbol::new("ExitWindowsEx", hook_exit_windows_ex as *const c_void, None)];
         unsafe {
             hook_table_apply(ptr::null_mut(), "user32.dll", &syms);
         }

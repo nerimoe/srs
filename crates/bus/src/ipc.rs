@@ -19,7 +19,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
@@ -202,7 +204,11 @@ fn random_pipe_name() -> Result<String, String> {
     Ok(format!(r"\\.\pipe\srs-{}-{hex}", std::process::id()))
 }
 
-fn create_pipe_instance(name_w: &[u16], sec: &UserSecurity, first: bool) -> Result<PipeHandle, u32> {
+fn create_pipe_instance(
+    name_w: &[u16],
+    sec: &UserSecurity,
+    first: bool,
+) -> Result<PipeHandle, u32> {
     let sa = sec.attributes();
     let open_mode = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
     let pipe_mode =
@@ -229,13 +235,7 @@ fn read_message(handle: HANDLE) -> Result<MsgBuf, u32> {
     let mut stack = [0u8; INLINE_BUF];
     let mut read = 0u32;
     let ok = unsafe {
-        ReadFile(
-            handle,
-            stack.as_mut_ptr(),
-            stack.len() as u32,
-            &mut read,
-            ptr::null_mut(),
-        )
+        ReadFile(handle, stack.as_mut_ptr(), stack.len() as u32, &mut read, ptr::null_mut())
     };
     if ok != 0 {
         return Ok(MsgBuf::Inline(stack, read as usize));
@@ -258,13 +258,7 @@ fn read_remaining(handle: HANDLE, vec: &mut Vec<u8>) -> Result<(), u32> {
         }
         let mut read = 0u32;
         let ok = unsafe {
-            ReadFile(
-                handle,
-                chunk.as_mut_ptr(),
-                chunk.len() as u32,
-                &mut read,
-                ptr::null_mut(),
-            )
+            ReadFile(handle, chunk.as_mut_ptr(), chunk.len() as u32, &mut read, ptr::null_mut())
         };
         vec.extend_from_slice(&chunk[..read as usize]);
         if ok != 0 {
@@ -280,13 +274,7 @@ fn read_remaining(handle: HANDLE, vec: &mut Vec<u8>) -> Result<(), u32> {
 fn write_message(handle: HANDLE, data: &[u8]) -> Result<(), u32> {
     let mut written = 0u32;
     let ok = unsafe {
-        WriteFile(
-            handle,
-            data.as_ptr(),
-            data.len() as u32,
-            &mut written,
-            ptr::null_mut(),
-        )
+        WriteFile(handle, data.as_ptr(), data.len() as u32, &mut written, ptr::null_mut())
     };
     if ok == 0 || written as usize != data.len() {
         return Err(unsafe { GetLastError() });
@@ -337,8 +325,7 @@ fn connect_pipe(name_w: &[u16]) -> Result<PipeHandle, u32> {
         };
         if handle != INVALID_HANDLE_VALUE {
             let mode = PIPE_READMODE_MESSAGE;
-            if unsafe { SetNamedPipeHandleState(handle, &mode, ptr::null(), ptr::null()) } == 0
-            {
+            if unsafe { SetNamedPipeHandleState(handle, &mode, ptr::null(), ptr::null()) } == 0 {
                 let err = unsafe { GetLastError() };
                 unsafe { CloseHandle(handle) };
                 return Err(err);
@@ -641,7 +628,12 @@ fn serve_device(pipe: PipeHandle, bus: &Bus, id: &str) {
     }
 }
 
-fn handle_raw_read(pipe: HANDLE, raw: Option<Claimed>, req: &[u8], reply_buf: &mut [u8; INLINE_BUF]) -> bool {
+fn handle_raw_read(
+    pipe: HANDLE,
+    raw: Option<Claimed>,
+    req: &[u8],
+    reply_buf: &mut [u8; INLINE_BUF],
+) -> bool {
     let Some(max_len) = le_u32(req, 0).map(|n| (n as usize).min(MAX_MESSAGE)) else {
         return false;
     };
@@ -670,7 +662,12 @@ fn handle_raw_read(pipe: HANDLE, raw: Option<Claimed>, req: &[u8], reply_buf: &m
     }
 }
 
-fn handle_raw_ioctl(pipe: HANDLE, raw: Option<Claimed>, req: &[u8], reply_buf: &mut [u8; INLINE_BUF]) -> bool {
+fn handle_raw_ioctl(
+    pipe: HANDLE,
+    raw: Option<Claimed>,
+    req: &[u8],
+    reply_buf: &mut [u8; INLINE_BUF],
+) -> bool {
     let (Some(code), Some(out_cap)) = (le_u32(req, 0), le_u32(req, 4)) else {
         return false;
     };
@@ -794,16 +791,16 @@ fn decode_hello(mut data: &[u8]) -> Option<Vec<DeviceSummary>> {
                 let plen = le_u16(data, 0)? as usize;
                 let path = std::str::from_utf8(data.get(2..2 + plen)?).ok()?.to_string();
                 data = &data[2 + plen..];
-                if kind == 2 { Transport::Hid { path } } else { Transport::Ioctl { path } }
+                if kind == 2 {
+                    Transport::Hid { path }
+                } else {
+                    Transport::Ioctl { path }
+                }
             }
             4 => Transport::Net,
             _ => return None,
         };
-        devices.push(DeviceSummary {
-            id,
-            claimed: flags & DEV_FLAG_CLAIMED != 0,
-            transport,
-        });
+        devices.push(DeviceSummary { id, claimed: flags & DEV_FLAG_CLAIMED != 0, transport });
     }
     Some(devices)
 }
@@ -840,10 +837,7 @@ impl RawDevice for RemoteRaw {
             req.extend_from_slice(data);
             transact_message(pipe.0, &req)
         };
-        reply
-            .ok()
-            .and_then(|m| le_i32(m.as_slice(), 0))
-            .unwrap_or(E_FAIL)
+        reply.ok().and_then(|m| le_i32(m.as_slice(), 0)).unwrap_or(E_FAIL)
     }
 
     fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {

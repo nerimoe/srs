@@ -4,14 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{
-    SetLastError, BOOL, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FILETIME, HMODULE, SYSTEMTIME,
-    S_OK,
+    SetLastError, BOOL, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FILETIME, HMODULE, SYSTEMTIME, S_OK,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
-use windows_sys::Win32::System::Time::{
-    FileTimeToSystemTime, TIME_ZONE_INFORMATION,
-};
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, TIME_ZONE_INFORMATION};
 
 use winhook::dprintf;
 use winhook::pe::{hook_table_apply, HookSymbol};
@@ -38,10 +35,7 @@ unsafe extern "system" fn my_get_system_time_as_file_time(out: *mut FILETIME) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return;
     }
-    let mut raw = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
+    let mut raw = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     next(&mut raw);
     let real_jiffies = ((raw.dwHighDateTime as i64) << 32) | (raw.dwLowDateTime as i64);
     let biased = real_jiffies + 2 * JIFFIES_PER_HOUR;
@@ -54,10 +48,7 @@ unsafe extern "system" fn my_get_system_time_as_file_time(out: *mut FILETIME) {
 }
 
 unsafe extern "system" fn my_get_local_time(out: *mut SYSTEMTIME) {
-    let mut ft = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
+    let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     my_get_system_time_as_file_time(&mut ft);
     let linear = (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64))
         .wrapping_add(9 * JIFFIES_PER_HOUR as u64);
@@ -67,10 +58,7 @@ unsafe extern "system" fn my_get_local_time(out: *mut SYSTEMTIME) {
 }
 
 unsafe extern "system" fn my_get_system_time(out: *mut SYSTEMTIME) {
-    let mut ft = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
+    let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     my_get_system_time_as_file_time(&mut ft);
     FileTimeToSystemTime(&ft, out);
 }

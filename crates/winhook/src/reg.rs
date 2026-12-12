@@ -67,12 +67,7 @@ impl RegValueEntry {
         reader: Option<RegReadFn>,
         writer: Option<RegWriteFn>,
     ) -> Self {
-        Self {
-            name: name.into(),
-            val_type,
-            reader,
-            writer,
-        }
+        Self { name: name.into(), val_type, reader, writer }
     }
 }
 
@@ -122,18 +117,12 @@ pub fn reg_hook_push_key(root: HKEY, subkey: &str, values: Vec<RegValueEntry>) {
     reg_hook_init();
     let subkey_lower = subkey.trim_matches('\\').to_ascii_lowercase();
     if let Ok(mut st) = state().lock() {
-        if let Some(existing) = st
-            .keys
-            .iter_mut()
-            .find(|k| k.root == root as isize && k.subkey_lower == subkey_lower)
+        if let Some(existing) =
+            st.keys.iter_mut().find(|k| k.root == root as isize && k.subkey_lower == subkey_lower)
         {
             existing.values.extend(values);
         } else {
-            st.keys.push(VirtualKey {
-                root: root as isize,
-                subkey_lower,
-                values,
-            });
+            st.keys.push(VirtualKey { root: root as isize, subkey_lower, values });
         }
     }
 }
@@ -152,16 +141,10 @@ unsafe fn wstr_to_string(p: *const u16) -> String {
 fn try_open_virtual(root: HKEY, subkey: &str) -> Option<HKEY> {
     let norm = subkey.trim_matches('\\').to_ascii_lowercase();
     let mut st = state().lock().ok()?;
-    let idx = st
-        .keys
-        .iter()
-        .position(|k| k.root == root as isize && k.subkey_lower == norm)?;
+    let idx = st.keys.iter().position(|k| k.root == root as isize && k.subkey_lower == norm)?;
     let handle = st.next_handle;
     st.next_handle += 1;
-    st.open_handles.push(OpenVirtualHandle {
-        handle,
-        key_index: idx,
-    });
+    st.open_handles.push(OpenVirtualHandle { handle, key_index: idx });
     Some(handle as HKEY)
 }
 
@@ -323,11 +306,7 @@ fn query_virtual(hkey: HKEY, val_name: &str) -> Option<Result<RegValueData, u32>
     let st = state().lock().ok()?;
     let open = st.open_handles.iter().find(|h| h.handle == hkey as isize)?;
     let key = &st.keys[open.key_index];
-    if let Some(val) = key
-        .values
-        .iter()
-        .find(|v| v.name.eq_ignore_ascii_case(val_name))
-    {
+    if let Some(val) = key.values.iter().find(|v| v.name.eq_ignore_ascii_case(val_name)) {
         if let Some(reader) = &val.reader {
             Some(Ok(reader()))
         } else {
@@ -353,8 +332,14 @@ unsafe extern "system" fn hook_reg_query_w(
             Err(e) => e,
         };
     }
-    let next: unsafe extern "system" fn(HKEY, *const u16, *const u32, *mut u32, *mut u8, *mut u32) -> u32 =
-        std::mem::transmute(NEXT_REG_QUERY_W);
+    let next: unsafe extern "system" fn(
+        HKEY,
+        *const u16,
+        *const u32,
+        *mut u32,
+        *mut u8,
+        *mut u32,
+    ) -> u32 = std::mem::transmute(NEXT_REG_QUERY_W);
     next(hkey, val_name, reserved, ty, data, len)
 }
 
@@ -369,9 +354,7 @@ unsafe extern "system" fn hook_reg_query_a(
     let name = if val_name.is_null() {
         String::new()
     } else {
-        CStr::from_ptr(val_name as *const i8)
-            .to_string_lossy()
-            .into_owned()
+        CStr::from_ptr(val_name as *const i8).to_string_lossy().into_owned()
     };
     if let Some(res) = query_virtual(hkey, &name) {
         return match res {
@@ -379,8 +362,14 @@ unsafe extern "system" fn hook_reg_query_a(
             Err(e) => e,
         };
     }
-    let next: unsafe extern "system" fn(HKEY, *const u8, *const u32, *mut u32, *mut u8, *mut u32) -> u32 =
-        std::mem::transmute(NEXT_REG_QUERY_A);
+    let next: unsafe extern "system" fn(
+        HKEY,
+        *const u8,
+        *const u32,
+        *mut u32,
+        *mut u8,
+        *mut u32,
+    ) -> u32 = std::mem::transmute(NEXT_REG_QUERY_A);
     next(hkey, val_name, reserved, ty, data, len)
 }
 
@@ -399,11 +388,7 @@ unsafe extern "system" fn hook_reg_set_w(
             let open = st.open_handles.iter().find(|h| h.handle == hkey as isize)?;
             let name = wstr_to_string(val_name);
             let key = &st.keys[open.key_index];
-            if let Some(val) = key
-                .values
-                .iter()
-                .find(|v| v.name.eq_ignore_ascii_case(&name))
-            {
+            if let Some(val) = key.values.iter().find(|v| v.name.eq_ignore_ascii_case(&name)) {
                 if let Some(writer) = &val.writer {
                     let slice = if data.is_null() {
                         &[]
@@ -442,16 +427,10 @@ unsafe extern "system" fn hook_reg_set_a(
             let name = if val_name.is_null() {
                 String::new()
             } else {
-                CStr::from_ptr(val_name as *const i8)
-                    .to_string_lossy()
-                    .into_owned()
+                CStr::from_ptr(val_name as *const i8).to_string_lossy().into_owned()
             };
             let key = &st.keys[open.key_index];
-            if let Some(val) = key
-                .values
-                .iter()
-                .find(|v| v.name.eq_ignore_ascii_case(&name))
-            {
+            if let Some(val) = key.values.iter().find(|v| v.name.eq_ignore_ascii_case(&name)) {
                 if let Some(writer) = &val.writer {
                     let slice = if data.is_null() {
                         &[]
@@ -656,17 +635,61 @@ fn reg_hook_init() {
 
 fn hook_symbols() -> [HookSymbol; 11] {
     [
-        HookSymbol::new("RegOpenKeyExA", hook_reg_open_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_OPEN_A))),
-        HookSymbol::new("RegOpenKeyExW", hook_reg_open_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_OPEN_W))),
-        HookSymbol::new("RegCreateKeyExA", hook_reg_create_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_CREATE_A))),
-        HookSymbol::new("RegCreateKeyExW", hook_reg_create_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_CREATE_W))),
-        HookSymbol::new("RegQueryValueExA", hook_reg_query_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_QUERY_A))),
-        HookSymbol::new("RegQueryValueExW", hook_reg_query_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_QUERY_W))),
-        HookSymbol::new("RegSetValueExA", hook_reg_set_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_SET_A))),
-        HookSymbol::new("RegSetValueExW", hook_reg_set_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_SET_W))),
-        HookSymbol::new("RegEnumValueA", hook_reg_enum_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_ENUM_A))),
-        HookSymbol::new("RegEnumValueW", hook_reg_enum_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_ENUM_W))),
-        HookSymbol::new("RegCloseKey", hook_reg_close as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REG_CLOSE))),
+        HookSymbol::new(
+            "RegOpenKeyExA",
+            hook_reg_open_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_OPEN_A)),
+        ),
+        HookSymbol::new(
+            "RegOpenKeyExW",
+            hook_reg_open_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_OPEN_W)),
+        ),
+        HookSymbol::new(
+            "RegCreateKeyExA",
+            hook_reg_create_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_CREATE_A)),
+        ),
+        HookSymbol::new(
+            "RegCreateKeyExW",
+            hook_reg_create_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_CREATE_W)),
+        ),
+        HookSymbol::new(
+            "RegQueryValueExA",
+            hook_reg_query_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_QUERY_A)),
+        ),
+        HookSymbol::new(
+            "RegQueryValueExW",
+            hook_reg_query_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_QUERY_W)),
+        ),
+        HookSymbol::new(
+            "RegSetValueExA",
+            hook_reg_set_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_SET_A)),
+        ),
+        HookSymbol::new(
+            "RegSetValueExW",
+            hook_reg_set_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_SET_W)),
+        ),
+        HookSymbol::new(
+            "RegEnumValueA",
+            hook_reg_enum_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_ENUM_A)),
+        ),
+        HookSymbol::new(
+            "RegEnumValueW",
+            hook_reg_enum_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_ENUM_W)),
+        ),
+        HookSymbol::new(
+            "RegCloseKey",
+            hook_reg_close as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REG_CLOSE)),
+        ),
     ]
 }
 

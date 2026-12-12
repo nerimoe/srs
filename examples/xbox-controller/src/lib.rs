@@ -159,9 +159,11 @@ impl Config for Mapping {
     fn describe() -> Vec<Setting> {
         let mut all = vec![Setting::new("pad", "0 to 3", Some(0u32))];
         let defaults: BTreeMap<_, _> = MU3.iter().chain(MAI2).copied().collect();
-        all.extend(defaults.into_iter().map(|(name, pad)| {
-            Setting::new(name, "", Some(pad.to_string())).hidden()
-        }));
+        all.extend(
+            defaults
+                .into_iter()
+                .map(|(name, pad)| Setting::new(name, "", Some(pad.to_string())).hidden()),
+        );
         all
     }
 
@@ -199,11 +201,7 @@ impl Plugin for XboxController {
     }
 }
 
-fn spawn_worker(
-    ctx: Ctx,
-    pad_index: u32,
-    mut controller: Controller,
-) -> Result<()> {
+fn spawn_worker(ctx: Ctx, pad_index: u32, mut controller: Controller) -> Result<()> {
     // init has to return quickly, so watch the controller on a thread.
     ctx.spawn("pad", move |stop| {
         let mut connected = false;

@@ -190,12 +190,7 @@ impl Emulator for Led15070 {
     }
 }
 
-fn init(
-    _ctx: Ctx,
-    commands: Handlers,
-    iface: Export,
-    config: Settings,
-) -> Result<()> {
+fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
     handle_state(
         commands,
         Boards {
@@ -230,11 +225,7 @@ mod tests {
 
     #[test]
     fn updates_name_the_board_and_start_fades_from_the_old_color() {
-        let rig = Rig::new("led15070", "", "SDEZ", |ch| {
-            [0, 1].map(|i| {
-                Board::new(ch, i)
-            })
-        });
+        let rig = Rig::new("led15070", "", "SDEZ", |ch| [0, 1].map(|i| Board::new(ch, i)));
         let log = rig.record("led15070", &["led15070.fet.updated", "led15070.gs.updated"]);
         rig.device[1].process(&mut request(0x39, &[10, 20, 30]));
         rig.device[1].process(&mut request(0x31, &[0, 1, 2, 3]));

@@ -174,12 +174,7 @@ impl Emulator for Nusec {
     }
 }
 
-fn init(
-    ctx: Ctx,
-    commands: Handlers,
-    iface: Export,
-    config: Settings,
-) -> Result<()> {
+fn init(ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
     handle_state(
         commands,
         Keychip {

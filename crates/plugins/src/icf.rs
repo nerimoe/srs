@@ -6,12 +6,10 @@
 use std::path::Path;
 
 const ICF_KEY: [u8; 16] = [
-    0x09, 0xca, 0x5e, 0xfd, 0x30, 0xc9, 0xaa, 0xef,
-    0x38, 0x04, 0xd0, 0xa7, 0xe3, 0xfa, 0x71, 0x20,
+    0x09, 0xca, 0x5e, 0xfd, 0x30, 0xc9, 0xaa, 0xef, 0x38, 0x04, 0xd0, 0xa7, 0xe3, 0xfa, 0x71, 0x20,
 ];
 const ICF_IV: [u8; 16] = [
-    0xb1, 0x55, 0xc2, 0x2c, 0x2e, 0x7f, 0x04, 0x91,
-    0xfa, 0x7f, 0x0f, 0xdc, 0x21, 0x7a, 0xff, 0x90,
+    0xb1, 0x55, 0xc2, 0x2c, 0x2e, 0x7f, 0x04, 0x91, 0xfa, 0x7f, 0x0f, 0xdc, 0x21, 0x7a, 0xff, 0x90,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,19 +160,28 @@ fn add_round_key(s: &mut [u8; 16], rk: &[u8; 16]) {
 
 fn inv_shift_rows(s: &mut [u8; 16]) {
     let t = *s;
-    s[1] = t[13]; s[5] = t[1];  s[9] = t[5];  s[13] = t[9];
-    s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
-    s[3] = t[7];  s[7] = t[11]; s[11] = t[15]; s[15] = t[3];
+    s[1] = t[13];
+    s[5] = t[1];
+    s[9] = t[5];
+    s[13] = t[9];
+    s[2] = t[10];
+    s[6] = t[14];
+    s[10] = t[2];
+    s[14] = t[6];
+    s[3] = t[7];
+    s[7] = t[11];
+    s[11] = t[15];
+    s[15] = t[3];
 }
 
 fn inv_mix_columns(s: &mut [u8; 16]) {
     for c in 0..4 {
         let i = c * 4;
         let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-        s[i]     = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
-        s[i + 1] = gf_mul(a0, 9)  ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
-        s[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9)  ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
-        s[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9)  ^ gf_mul(a3, 14);
+        s[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+        s[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+        s[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+        s[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
     }
 }
 
@@ -219,16 +226,25 @@ pub(crate) mod tests {
 
     fn shift_rows(s: &mut [u8; 16]) {
         let t = *s;
-        s[1] = t[5];  s[5] = t[9];  s[9] = t[13]; s[13] = t[1];
-        s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
-        s[3] = t[15]; s[7] = t[3];  s[11] = t[7]; s[15] = t[11];
+        s[1] = t[5];
+        s[5] = t[9];
+        s[9] = t[13];
+        s[13] = t[1];
+        s[2] = t[10];
+        s[6] = t[14];
+        s[10] = t[2];
+        s[14] = t[6];
+        s[3] = t[15];
+        s[7] = t[3];
+        s[11] = t[7];
+        s[15] = t[11];
     }
 
     fn mix_columns(s: &mut [u8; 16]) {
         for c in 0..4 {
             let i = c * 4;
             let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-            s[i]     = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
+            s[i] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
             s[i + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
             s[i + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
             s[i + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);

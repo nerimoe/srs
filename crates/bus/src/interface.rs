@@ -13,7 +13,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::plugin::Plugin;
 
 /// Removes everything of `plugin` from a copy-on-write list.
-pub(crate) fn without<T: Clone>(list: &[T], plugin: &Plugin, owner: fn(&T) -> &Arc<Plugin>) -> Arc<[T]> {
+pub(crate) fn without<T: Clone>(
+    list: &[T],
+    plugin: &Plugin,
+    owner: fn(&T) -> &Arc<Plugin>,
+) -> Arc<[T]> {
     list.iter().filter(|e| !std::ptr::eq(Arc::as_ptr(owner(e)), plugin)).cloned().collect()
 }
 
@@ -378,7 +382,8 @@ impl Hook {
         }
         let entries = self.entries.lock().unwrap().clone();
         let is_first = |entry: &&HookEntry| first == Some(entry.0.id as u32);
-        let ordered = entries.iter().filter(is_first).chain(entries.iter().filter(|e| !is_first(e)));
+        let ordered =
+            entries.iter().filter(is_first).chain(entries.iter().filter(|e| !is_first(e)));
         let mut stopped_by = None;
         for (plugin, handler) in ordered {
             let Some(_entered) = plugin.enter() else {
@@ -405,11 +410,7 @@ impl Hook {
 
     pub fn handlers_info(&self) -> Vec<String> {
         let entries = self.entries.lock().unwrap().clone();
-        entries
-            .iter()
-            .filter(|(p, _)| p.alive())
-            .map(|(p, _)| p.file.clone())
-            .collect()
+        entries.iter().filter(|(p, _)| p.alive()).map(|(p, _)| p.file.clone()).collect()
     }
 }
 
@@ -429,11 +430,7 @@ pub struct Interface {
 
 impl Interface {
     pub(crate) fn new(owner: &Arc<Plugin>, name: &str) -> Self {
-        Self {
-            owner: owner.clone(),
-            name: name.to_string(),
-            members: Mutex::default(),
-        }
+        Self { owner: owner.clone(), name: name.to_string(), members: Mutex::default() }
     }
 
     /// False if there already is a member of that name.

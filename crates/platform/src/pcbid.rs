@@ -44,11 +44,8 @@ pub fn init(cfg: &PcbidConfig) -> HRESULT {
         return E_INVALIDARG;
     }
     let _ = SERIAL_NO.set(cfg.serial_no.clone());
-    let syms = [HookSymbol::new(
-        "GetComputerNameA",
-        hook_get_computer_name_a as *const c_void,
-        None,
-    )];
+    let syms =
+        [HookSymbol::new("GetComputerNameA", hook_get_computer_name_a as *const c_void, None)];
     unsafe {
         hook_table_apply(ptr::null_mut(), "kernel32.dll", &syms);
     }

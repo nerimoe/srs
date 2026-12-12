@@ -64,7 +64,11 @@ pub fn set_override(
     let info = NetenvInfo { local_ip, router_ip, subnet, broadcast, mac };
     if let Some(cell) = NETENV.get() {
         *cell.write().unwrap() = info;
-        dprintf!("Netenv: Plugin override Virtual LAN {}/24 (gw {})\n", info.local_ip, info.router_ip);
+        dprintf!(
+            "Netenv: Plugin override Virtual LAN {}/24 (gw {})\n",
+            info.local_ip,
+            info.router_ip
+        );
     } else {
         let _ = NETENV.set(RwLock::new(info));
     }

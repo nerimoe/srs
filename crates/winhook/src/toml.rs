@@ -156,11 +156,8 @@ impl TomlDoc {
             };
             let k = line[..eq].trim();
             let v_str = line[eq + 1..].trim();
-            let full_key = if section.is_empty() {
-                k.to_string()
-            } else {
-                format!("{section}.{k}")
-            };
+            let full_key =
+                if section.is_empty() { k.to_string() } else { format!("{section}.{k}") };
 
             let depth = count_brackets(v_str);
             if depth > 0 {
@@ -172,18 +169,11 @@ impl TomlDoc {
             }
         }
 
-        Self {
-            entries,
-            used: Mutex::default(),
-        }
+        Self { entries, used: Mutex::default() }
     }
 
     pub fn keys_with_prefix(&self, prefix: &str) -> Vec<&str> {
-        self.entries
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .map(String::as_str)
-            .collect()
+        self.entries.keys().filter(|k| k.starts_with(prefix)).map(String::as_str).collect()
     }
 
     pub fn get(&self, key: &str) -> Option<&TomlValue> {
@@ -471,25 +461,20 @@ mod tests {
             "#,
         );
 
-        assert_eq!(
-            doc.get_string_list("plugins"),
-            vec!["my_handcon.dll", r"legacy\aimeio.dll"]
-        );
+        assert_eq!(doc.get_string_list("plugins"), vec!["my_handcon.dll", r"legacy\aimeio.dll"]);
         assert_eq!(doc.get_str("platform.game_id", ""), "SDEZ");
         assert!(doc.get_bool("platform.enable", false));
         assert_eq!(doc.get_u32_list("device.led15070.ports", &[]), vec![21, 23]);
         assert_eq!(doc.get_u32("plugin.example.test", 0), 0x70);
-        assert_eq!(
-            doc.get_u32_list("plugin.example.active_low", &[]),
-            vec![0xF80D, 0xF80D]
-        );
+        assert_eq!(doc.get_u32_list("plugin.example.active_low", &[]), vec![0xF80D, 0xF80D]);
         assert_eq!(doc.unused_keys(), [] as [&str; 0]);
         assert_eq!(TomlDoc::parse("[a]\nb = 1").unused_keys(), ["a.b"]);
     }
 
     #[test]
     fn documents_survive_the_trip_to_another_process() {
-        let doc = TomlDoc::parse("a = -5\nb = true\nc = 'x=1'\n[d]\ne = ['p', 'q']\nf = []\ng = ''");
+        let doc =
+            TomlDoc::parse("a = -5\nb = true\nc = 'x=1'\n[d]\ne = ['p', 'q']\nf = []\ng = ''");
         let bytes = doc.to_bytes();
         let copy = TomlDoc::from_bytes(&bytes).unwrap();
         assert_eq!(copy.entries, doc.entries);

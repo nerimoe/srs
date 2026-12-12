@@ -8,7 +8,6 @@ use srs_plugin::command::Dispatcher;
 use srs_plugin::RawDevice;
 use winhook::dprintf;
 
-
 const OP_WRITE_STATIC: u8 = 0x00;
 const OP_CLEAR_SCREEN: u8 = 0x0C;
 const OP_SET_BRIGHTNESS: u8 = 0x20;
@@ -91,11 +90,7 @@ pub struct Display {
 
 impl Display {
     pub fn new(commands: Dispatcher) -> Self {
-        Self {
-            commands,
-            received: Mutex::new(Vec::new()),
-            readable: Mutex::new(VecDeque::new()),
-        }
+        Self { commands, received: Mutex::new(Vec::new()), readable: Mutex::new(VecDeque::new()) }
     }
 
     pub fn process(&self, received: &mut Vec<u8>) -> Vec<u8> {
@@ -158,7 +153,8 @@ mod tests {
 
     #[test]
     fn splits_commands_by_their_argument_length() {
-        let stream = b"\x1B\x0B\x1B\x0C\x1B\x50\x03a\x1Bb\x1B\x0C\x02\x1B\x5B\x01hi\x1A\x30\x00\x10\x02";
+        let stream =
+            b"\x1B\x0B\x1B\x0C\x1B\x50\x03a\x1Bb\x1B\x0C\x02\x1B\x5B\x01hi\x1A\x30\x00\x10\x02";
         let expected: [(u8, &[u8]); 7] = [
             (0x0B, b""),
             (0x0C, b""),

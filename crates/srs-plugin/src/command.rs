@@ -26,7 +26,9 @@ use std::time::Instant;
 use crate::abi::{self, CCommand, NOBODY};
 pub use crate::mux::serve_mux;
 use crate::mux::TIMEOUT;
-use crate::{err, guard, leak, slice, Callback, Ctx, Event, Flow, Hook, Import, Interface, Result, H};
+use crate::{
+    err, guard, leak, slice, Callback, Ctx, Event, Flow, Hook, Import, Interface, Result, H,
+};
 
 /// The game has opened the device. Like [`OP_CLOSE`], the same for all devices, and there is nothing to
 /// answer.
@@ -119,7 +121,11 @@ pub struct Handlers {
 
 impl Handlers {
     pub fn new(mux: Interface) -> Result<Self> {
-        Ok(Self { command: mux.hook("command")?, reply: mux.hook("reply")?, log: mux.event("commands")? })
+        Ok(Self {
+            command: mux.hook("command")?,
+            reply: mux.hook("reply")?,
+            log: mux.event("commands")?,
+        })
     }
 
     pub fn on_command<F>(&self, f: F) -> Result<()>
@@ -199,7 +205,9 @@ pub(crate) fn run(hook: &Hook, first: u32, raw: &mut CCommand) {
     let address = (raw as *mut CCommand as usize).to_ne_bytes();
     let nothing: *mut std::ffi::c_void = std::ptr::null_mut();
     let run = hook.0.api().hook_run;
-    unsafe { run(hook.0 .0, first, address.as_ptr(), address.len(), nothing.cast(), ignore, nothing) };
+    unsafe {
+        run(hook.0 .0, first, address.as_ptr(), address.len(), nothing.cast(), ignore, nothing)
+    };
 }
 
 /// A command from the game. Framing, escaping and checksums are already handled.
@@ -369,11 +377,7 @@ pub struct Dispatcher {
 
 impl Dispatcher {
     /// Offers the commands of a device as `service`. `names` are for the log.
-    pub fn provide(
-        ctx: Ctx,
-        service: &str,
-        names: &'static [(u32, &'static str)],
-    ) -> Result<Self> {
+    pub fn provide(ctx: Ctx, service: &str, names: &'static [(u32, &'static str)]) -> Result<Self> {
         let commands = ctx.provide(service)?.exclusive_hook("commands")?;
         Ok(Self { ctx, commands, names })
     }

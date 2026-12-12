@@ -19,7 +19,8 @@ const OPBTN_COIN: u8 = 0x04;
 
 /// Bits of the mai2io button mask.
 const BUTTONS: [&str; 9] = [
-    "button1", "button2", "button3", "button4", "button5", "button6", "button7", "button8", "select",
+    "button1", "button2", "button3", "button4", "button5", "button6", "button7", "button8",
+    "select",
 ];
 
 /// Buttons of one mask, from bit 0 up.
@@ -99,7 +100,8 @@ pub fn attach(lib: &Library, ctx: Ctx) -> Result<()> {
         ctx.when_service("led15070", move |_, boards| {
             for (event, f) in leds {
                 if let Some(f) = f {
-                    boards.subscribe(event, move |data| unsafe { f(data[0], data[1..].as_ptr()) })?;
+                    boards
+                        .subscribe(event, move |data| unsafe { f(data[0], data[1..].as_ptr()) })?;
                 }
             }
             Ok(())

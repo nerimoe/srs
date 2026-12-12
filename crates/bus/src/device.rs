@@ -54,11 +54,7 @@ pub enum Transport {
     /// Bus-only device (no Win32 hook in the game process).
     Virtual,
     /// Virtual COM port (`COM<port>`).
-    Serial {
-        port: u32,
-        baud_rate: u32,
-        throttle_async_read: bool,
-    },
+    Serial { port: u32, baud_rate: u32, throttle_async_read: bool },
     /// Virtual HID device registered via SetupAPI under `HID_GUID`.
     Hid { path: String },
     /// Virtual Win32 IOCTL driver path (e.g. `\??\FddDriver`, `\\.\sghwmonitor`).
@@ -104,9 +100,10 @@ impl Device {
     /// The highest-priority live `RawDevice` claiming this channel.
     pub fn raw(&self) -> Option<Claimed> {
         let claims = self.claims.read().unwrap();
-        claims.iter().rev().find_map(|(p, raw)| {
-            Some(Claimed { _entered: p.enter()?, raw: raw.clone() })
-        })
+        claims
+            .iter()
+            .rev()
+            .find_map(|(p, raw)| Some(Claimed { _entered: p.enter()?, raw: raw.clone() }))
     }
 
     /// Live plugins claiming this channel, effective one first.

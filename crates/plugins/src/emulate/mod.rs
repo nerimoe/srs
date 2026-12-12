@@ -74,16 +74,15 @@ pub mod test {
     use std::sync::{Arc, Mutex};
 
     use bus::Plugin;
-    use srs_plugin::settings::Config;
     use srs_plugin::command::{serve_mux, Commands, Dispatcher, HasCommands};
+    use srs_plugin::settings::Config;
     use srs_plugin::{Ctx, Import, Interface, Mux, Result};
 
     use super::Emulator;
     use crate::host::test::TestBus;
 
-    const ALL_SERVICES: &[&str] = &[
-        "hwmon", "io4", "led15070", "net", "nfc", "nusec", "vfd", "mux.io4", "mux.nfc",
-    ];
+    const ALL_SERVICES: &[&str] =
+        &["hwmon", "io4", "led15070", "net", "nfc", "nusec", "vfd", "mux.io4", "mux.nfc"];
 
     pub struct Rig<D> {
         pub device: D,
@@ -146,7 +145,8 @@ pub mod test {
             let interface = self.service(interface);
             for event in events {
                 let (log, name) = (log.clone(), event.to_string());
-                let push = move |data: &[u8]| log.lock().unwrap().push((name.clone(), data.to_vec()));
+                let push =
+                    move |data: &[u8]| log.lock().unwrap().push((name.clone(), data.to_vec()));
                 interface.subscribe(event, push).unwrap();
             }
             log

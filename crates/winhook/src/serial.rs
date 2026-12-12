@@ -70,10 +70,8 @@ impl VirtualUart {
     }
 
     pub fn matches_com_port(name: &str, port_no: u32) -> bool {
-        let trimmed = name
-            .strip_prefix(r"\\.\")
-            .or_else(|| name.strip_prefix(r"\??\"))
-            .unwrap_or(name);
+        let trimmed =
+            name.strip_prefix(r"\\.\").or_else(|| name.strip_prefix(r"\??\")).unwrap_or(name);
         let trimmed = trimmed.strip_suffix(':').unwrap_or(trimmed);
         // Called with every path the game opens, so the split must not assume ASCII.
         let Some((prefix, number)) = trimmed.split_at_checked(3) else {
@@ -192,9 +190,7 @@ impl VirtualUart {
                     }
                     S_OK
                 }
-                IOCTL_SERIAL_WAIT_ON_MASK => {
-                    irp.write_read_bytes(&self.wait_mask.to_le_bytes())
-                }
+                IOCTL_SERIAL_WAIT_ON_MASK => irp.write_read_bytes(&self.wait_mask.to_le_bytes()),
                 IOCTL_SERIAL_SET_DTR
                 | IOCTL_SERIAL_CLR_DTR
                 | IOCTL_SERIAL_SET_RTS

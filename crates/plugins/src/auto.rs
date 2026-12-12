@@ -154,7 +154,11 @@ pub fn write_defaults(bus: &Bus, missing: &[Default]) {
         return;
     }
     let items = missing.iter().map(|(key, value, doc)| {
-        TomlValue::Array(vec![TomlValue::Str(key.clone()), value.clone(), TomlValue::Str(doc.clone())])
+        TomlValue::Array(vec![
+            TomlValue::Str(key.clone()),
+            value.clone(),
+            TomlValue::Str(doc.clone()),
+        ])
     });
     hook.run(&TomlValue::Array(items.collect()).encode());
 }
@@ -210,10 +214,7 @@ pub fn complete_plugin_defaults(config_path: &Path, entries: &[Default]) -> Auto
 
 /// Merges missing dotted keys (`table.leaf`) into `existing` TOML without overwriting existing keys
 /// or creating duplicate `[table]` headers. Returns `None` if nothing needed to be added.
-pub fn merge_missing_keys_into_toml(
-    existing: &str,
-    entries: &[Default],
-) -> Option<String> {
+pub fn merge_missing_keys_into_toml(existing: &str, entries: &[Default]) -> Option<String> {
     let mut table_order: Vec<String> = Vec::new();
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (full_key, val, doc) in entries {
@@ -375,7 +376,8 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
 
     if allowed("AUTO_WRITE") {
         let sep = if existing.ends_with('\n') { "\n" } else { "\n\n" };
-        let merged = format!("{existing}{sep}# Core sections completed by srs `auto` plugin\n{patch}");
+        let merged =
+            format!("{existing}{sep}# Core sections completed by srs `auto` plugin\n{patch}");
         if !write(config_path, &merged, "completed missing core sections in") {
             return AutoAction::NoOp;
         }
@@ -392,7 +394,11 @@ fn core_sections(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static 
 
     sections.push((
         &["platform.game_id"],
-        format!("[platform]\ngame_id = {}\nplatform_id = {}\n\n", toml_str(&game_id), toml_str(&platform_id)),
+        format!(
+            "[platform]\ngame_id = {}\nplatform_id = {}\n\n",
+            toml_str(&game_id),
+            toml_str(&platform_id)
+        ),
     ));
 
     let mut launch = String::from("[launch]\n");
@@ -404,7 +410,10 @@ fn core_sections(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static 
     if exists_ci(&found.game_dir, "amdaemon.exe") {
         let daemon = build_amdaemon_cmd(&found.game_dir, found.rel_prefix);
         launch += &format!("daemon = {}\ngame = {}\n", toml_str(&daemon), toml_str(&game));
-        launch += &format!("game_hook = false\ngame_delay_ms = {}\ngame_new_console = true\n", profile.game_delay_ms);
+        launch += &format!(
+            "game_hook = false\ngame_delay_ms = {}\ngame_new_console = true\n",
+            profile.game_delay_ms
+        );
     } else {
         launch += &format!("game = {}\n", toml_str(&game));
     }
@@ -418,7 +427,9 @@ fn core_sections(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static 
 
     let nfc_port = am.nfc_port.unwrap_or(profile.nfc_port);
     let nfc_baud = if am.nfc_high_baudrate.unwrap_or(true) { 115200 } else { 38400 };
-    let mut nfc = format!("[plugin.devices.nfc]\ntype = \"serial\"\nport = {nfc_port}\nbaud = {nfc_baud}\n\n");
+    let mut nfc = format!(
+        "[plugin.devices.nfc]\ntype = \"serial\"\nport = {nfc_port}\nbaud = {nfc_baud}\n\n"
+    );
     if am.nfc_enable == Some(false) {
         nfc += "[plugin.emulate.nfc]\nenable = false\n\n";
     }
@@ -432,11 +443,25 @@ fn core_sections(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static 
     }
 
     let vfd_port = am.vfd_port.unwrap_or(profile.vfd_port);
-    sections.push((&["plugin.devices.vfd.type"], format!("[plugin.devices.vfd]\ntype = \"serial\"\nport = {vfd_port}\n\n")));
-    sections.push((&["plugin.devices.nusec.type"], "[plugin.devices.nusec]\ntype = \"ioctl\"\npath = '\\??\\FddDriver'\n\n".into()));
-    sections.push((&["plugin.devices.hwmon.type"], "[plugin.devices.hwmon]\ntype = \"ioctl\"\npath = '\\\\.\\sghwmonitor'\n\n".into()));
-    sections.push((&["plugin.devices.net.type"], "[plugin.devices.net]\ntype = \"net\"\n\n".into()));
-    sections.push((&["vfs.amfs"], "[vfs]\nenable = true\namfs = \"amfs\"\noption = \"option\"\nappdata = \"appdata\"\n\n".into()));
+    sections.push((
+        &["plugin.devices.vfd.type"],
+        format!("[plugin.devices.vfd]\ntype = \"serial\"\nport = {vfd_port}\n\n"),
+    ));
+    sections.push((
+        &["plugin.devices.nusec.type"],
+        "[plugin.devices.nusec]\ntype = \"ioctl\"\npath = '\\??\\FddDriver'\n\n".into(),
+    ));
+    sections.push((
+        &["plugin.devices.hwmon.type"],
+        "[plugin.devices.hwmon]\ntype = \"ioctl\"\npath = '\\\\.\\sghwmonitor'\n\n".into(),
+    ));
+    sections
+        .push((&["plugin.devices.net.type"], "[plugin.devices.net]\ntype = \"net\"\n\n".into()));
+    sections.push((
+        &["vfs.amfs"],
+        "[vfs]\nenable = true\namfs = \"amfs\"\noption = \"option\"\nappdata = \"appdata\"\n\n"
+            .into(),
+    ));
     sections
 }
 
@@ -463,9 +488,7 @@ fn exists_ci(dir: &Path, filename: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
-    entries
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(filename))
+    entries.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(filename))
 }
 
 const AMDAEMON_CONFIGS: &[&str] = &[
@@ -556,7 +579,8 @@ fn resolve_platform_ids(
         .or_else(|| am.game_id.clone())
         .unwrap_or_else(|| profile.game_id.to_string());
 
-    let platform_id = if let Some(hdr) = icf.as_ref().filter(|h| (1..=9).contains(&h.platform_gen)) {
+    let platform_id = if let Some(hdr) = icf.as_ref().filter(|h| (1..=9).contains(&h.platform_gen))
+    {
         format!("{}{}", hdr.platform_prefix, hdr.platform_gen)
     } else if let Some(pid) = am.platform_id.as_ref() {
         pid.clone()
@@ -759,7 +783,8 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("srs-auto-test-{tag}-{}-{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("srs-auto-test-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -843,7 +868,14 @@ mod tests {
 
     #[test]
     fn strings_keep_every_character() {
-        for text in ["SDEZ", r"bin\amdaemon.exe -f", r"D:\Games\Maimai's\Sinmai.exe", "a\"b", "tab\there", ""] {
+        for text in [
+            "SDEZ",
+            r"bin\amdaemon.exe -f",
+            r"D:\Games\Maimai's\Sinmai.exe",
+            "a\"b",
+            "tab\there",
+            "",
+        ] {
             let doc = TomlDoc::parse(&format!("key = {}", toml_str(text)));
             assert_eq!(doc.get_str("key", "?"), text);
         }
@@ -882,7 +914,8 @@ mod tests {
         assert_eq!(doc.get_str("plugin.devices.io4.type", ""), "hid");
 
         // 4. Disabled via [plugin.auto] enable = false -> never modifies partial file.
-        std::fs::write(&cfg, "[plugin.auto]\nenable = false\n[dns]\ndefault = \"only.dns\"\n").unwrap();
+        std::fs::write(&cfg, "[plugin.auto]\nenable = false\n[dns]\ndefault = \"only.dns\"\n")
+            .unwrap();
         assert_eq!(ensure_config(&dir, &cfg), AutoAction::NoOp);
         let doc = TomlDoc::load_file(&cfg).unwrap();
         assert!(doc.get("platform.game_id").is_none());
@@ -892,10 +925,19 @@ mod tests {
 
     #[test]
     fn merge_missing_keys_inserts_into_existing_tables_and_appends_new_ones() {
-        let existing = "[plugin.network_card]\nlisten = \"0.0.0.0:8765\"\n\n[dns]\ndefault = \"127.0.0.1\"\n";
+        let existing =
+            "[plugin.network_card]\nlisten = \"0.0.0.0:8765\"\n\n[dns]\ndefault = \"127.0.0.1\"\n";
         let entries = vec![
-            ("plugin.network_card.hold_ms".to_string(), TomlValue::Int(1000), "How long\nit stays".to_string()),
-            ("plugin.net_router.rules".to_string(), TomlValue::Str("a=1\nb=2".to_string()), String::new()),
+            (
+                "plugin.network_card.hold_ms".to_string(),
+                TomlValue::Int(1000),
+                "How long\nit stays".to_string(),
+            ),
+            (
+                "plugin.net_router.rules".to_string(),
+                TomlValue::Str("a=1\nb=2".to_string()),
+                String::new(),
+            ),
             ("plugin.net_router.log".to_string(), TomlValue::Bool(false), String::new()),
             ("plugin.net_router.sub.port".to_string(), TomlValue::Int(8080), String::new()),
         ];

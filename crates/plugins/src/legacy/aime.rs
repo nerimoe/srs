@@ -59,24 +59,24 @@ pub fn attach(lib: &Library, ctx: Ctx) -> Result<()> {
     }
 
     ctx.when(move |ctx, nfc: Nfc| {
-    let my_id = ctx.id();
-    let (tx, rx) = mpsc::channel();
-    let tx_poll = tx.clone();
-    nfc.on_polling_changed(move |polling| {
-        let _ = tx_poll.send(PollMsg::Polling(polling));
-    })?;
+        let my_id = ctx.id();
+        let (tx, rx) = mpsc::channel();
+        let tx_poll = tx.clone();
+        nfc.on_polling_changed(move |polling| {
+            let _ = tx_poll.send(PollMsg::Polling(polling));
+        })?;
 
-    nfc.on_card_read(move |ev| {
-        if ev.source == my_id {
-            let _ = tx.send(PollMsg::CardRead);
-        }
-    })?;
+        nfc.on_card_read(move |ev| {
+            if ev.source == my_id {
+                let _ = tx.send(PollMsg::CardRead);
+            }
+        })?;
 
-    let lock = reader.clone();
-    // Runs on a worker thread: polls immediately on START_POLLING (within the ~300ms window
-    // before CARD_DETECT), retries while polling with no card so cards tapped later are noticed,
-    // and re-polls after CARD_DETECT reads our card so one-shot/removed cards clear cleanly.
-    ctx.spawn("poll", move |stop| {
+        let lock = reader.clone();
+        // Runs on a worker thread: polls immediately on START_POLLING (within the ~300ms window
+        // before CARD_DETECT), retries while polling with no card so cards tapped later are noticed,
+        // and re-polls after CARD_DETECT reads our card so one-shot/removed cards clear cleanly.
+        ctx.spawn("poll", move |stop| {
             let poll_once = || {
                 let _guard = lock.lock().unwrap();
                 if unsafe { poll(UNIT) } < 0 {
@@ -138,18 +138,19 @@ pub fn attach(lib: &Library, ctx: Ctx) -> Result<()> {
                     nfc.set_card(active);
                 }
             }
-    })?;
-
-    if let Some(f) = set_led {
-        let lock = reader.clone();
-        nfc.on_led_changed(move |r, g, b| {
-            let _guard = lock.lock().unwrap();
-            unsafe { f(UNIT, r, g, b) }
         })?;
-    }
-    Ok(())
+
+        if let Some(f) = set_led {
+            let lock = reader.clone();
+            nfc.on_led_changed(move |r, g, b| {
+                let _guard = lock.lock().unwrap();
+                unsafe { f(UNIT, r, g, b) }
+            })?;
+        }
+        Ok(())
     })?;
-    let (set_text, set_state) = (sym!("vfd_set_text", VfdTextFn), sym!("vfd_set_state", VfdStateFn));
+    let (set_text, set_state) =
+        (sym!("vfd_set_text", VfdTextFn), sym!("vfd_set_state", VfdStateFn));
     if set_text.is_some() || set_state.is_some() {
         ctx.when_service("vfd", move |_, vfd| {
             vfd.subscribe("vfd.text.written", move |data| {

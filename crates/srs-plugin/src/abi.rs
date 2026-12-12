@@ -103,8 +103,13 @@ pub struct CRawDevice {
 pub type DataFn = unsafe extern "C" fn(user_data: *mut c_void, data: *const u8, len: usize);
 pub type SourcedDataFn =
     unsafe extern "C" fn(user_data: *mut c_void, sender: u32, data: *const u8, len: usize);
-pub type SourceDataFn =
-    unsafe extern "C" fn(user_data: *mut c_void, source: u32, rev: u64, data: *const u8, len: usize);
+pub type SourceDataFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    source: u32,
+    rev: u64,
+    data: *const u8,
+    len: usize,
+);
 pub type MapStateFn = unsafe extern "C" fn(
     user_data: *mut c_void,
     data: *const u8,
@@ -150,13 +155,22 @@ pub struct Api {
     pub plugin_name: unsafe extern "C" fn(ctx: H) -> Str,
 
     pub get_state: unsafe extern "C" fn(interface: H, name: Str) -> H,
-    pub send: unsafe extern "C" fn(interface: H, input: Str, data: *const u8, len: usize) -> HResult,
-    pub subscribe:
-        unsafe extern "C" fn(interface: H, event: Str, cb: Option<DataFn>, user_data: *mut c_void) -> HResult,
+    pub send:
+        unsafe extern "C" fn(interface: H, input: Str, data: *const u8, len: usize) -> HResult,
+    pub subscribe: unsafe extern "C" fn(
+        interface: H,
+        event: Str,
+        cb: Option<DataFn>,
+        user_data: *mut c_void,
+    ) -> HResult,
 
     pub add_state: unsafe extern "C" fn(export: H, name: Str) -> H,
-    pub on_input:
-        unsafe extern "C" fn(export: H, name: Str, cb: Option<DataFn>, user_data: *mut c_void) -> HResult,
+    pub on_input: unsafe extern "C" fn(
+        export: H,
+        name: Str,
+        cb: Option<DataFn>,
+        user_data: *mut c_void,
+    ) -> HResult,
     pub add_event: unsafe extern "C" fn(export: H, name: Str) -> H,
 
     pub state_set: unsafe extern "C" fn(state: H, data: *const u8, len: usize),
@@ -196,11 +210,8 @@ pub struct Api {
     /// Only its first handler is ever called.
     pub add_exclusive_hook: unsafe extern "C" fn(export: H, name: Str) -> H,
     pub get_hook: unsafe extern "C" fn(interface: H, name: Str) -> H,
-    pub hook_attach: unsafe extern "C" fn(
-        hook: H,
-        cb: Option<HookFn>,
-        user_data: *mut c_void,
-    ) -> HResult,
+    pub hook_attach:
+        unsafe extern "C" fn(hook: H, cb: Option<HookFn>, user_data: *mut c_void) -> HResult,
     pub hook_is_empty: unsafe extern "C" fn(hook: H) -> i32,
     /// `first` is the ID of the plugin whose handlers come before all others, or `NOBODY`.
     pub hook_run: unsafe extern "C" fn(
@@ -214,8 +225,11 @@ pub struct Api {
     ) -> i32,
 
     pub get_event: unsafe extern "C" fn(interface: H, name: Str) -> H,
-    pub event_subscribe_sourced:
-        unsafe extern "C" fn(event: H, cb: Option<SourcedDataFn>, user_data: *mut c_void) -> HResult,
+    pub event_subscribe_sourced: unsafe extern "C" fn(
+        event: H,
+        cb: Option<SourcedDataFn>,
+        user_data: *mut c_void,
+    ) -> HResult,
     pub event_has_subscribers: unsafe extern "C" fn(event: H) -> i32,
 
     pub register_transport: unsafe extern "C" fn(
@@ -320,15 +334,19 @@ pub struct CRegistrar {
     /// The plugin cannot be stopped before srs ends. It cannot use services except in `when`.
     pub set_resident: unsafe extern "C" fn(opaque: *mut c_void),
     /// Sets the `init` callback to run once dependencies are ready.
-    pub set_init: unsafe extern "C" fn(opaque: *mut c_void, init: Option<InitFn>, init_data: *mut c_void),
+    pub set_init:
+        unsafe extern "C" fn(opaque: *mut c_void, init: Option<InitFn>, init_data: *mut c_void),
 }
 
 /// Entrypoint exported by native plugin DLLs (`srs_plugin_register`).
 pub type RegisterFn = unsafe extern "C" fn(reg: *mut CRegistrar) -> HResult;
 
 /// `S_OK` if it registered a plugin in `reg`, `S_FALSE` if it does not know this kind of file.
-pub type LoaderFn =
-    unsafe extern "C" fn(user_data: *mut c_void, file: *const CFile, reg: *mut CRegistrar) -> HResult;
+pub type LoaderFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    file: *const CFile,
+    reg: *mut CRegistrar,
+) -> HResult;
 
 #[cfg(test)]
 mod tests {

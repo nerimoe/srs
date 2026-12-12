@@ -475,7 +475,6 @@ impl Ctx {
         Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
-
     /// Registers a raw OS transport under logical `id` (e.g. `nfc`, `io4`, `led15070.0`, `com7`).
     pub fn register_transport(&self, id: &str, transport: &Transport) -> Result<Device> {
         let c_id = c_str(id);
@@ -495,7 +494,13 @@ impl Ctx {
         let path_ptr = path.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
         let handle = unsafe {
             (self.0.api().register_transport)(
-                self.0 .0, c_id.as_ptr(), kind, path_ptr, port, baud, flags,
+                self.0 .0,
+                c_id.as_ptr(),
+                kind,
+                path_ptr,
+                port,
+                baud,
+                flags,
             )
         };
         H::check(handle, format!("transport '{id}'")).map(Device)
@@ -611,7 +616,6 @@ impl Registrar<'_> {
         self
     }
 
-
     /// Declares a service this plugin provides, see [`Ctx::provide`].
     pub fn provides(&mut self, service: impl AsRef<str>) -> &mut Self {
         let s = c_str(service.as_ref());
@@ -662,7 +666,9 @@ impl Registrar<'_> {
             run_init(ctx, &*(user_data as *const Init))
         }
         let boxed: Init = Box::new(init);
-        unsafe { (self.0.set_init)(self.0.opaque, Some(start), Box::into_raw(Box::new(boxed)).cast()) };
+        unsafe {
+            (self.0.set_init)(self.0.opaque, Some(start), Box::into_raw(Box::new(boxed)).cast())
+        };
     }
 }
 
@@ -820,7 +826,8 @@ impl Interface {
     pub fn subscribe<F: Fn(&[u8]) + Send + Sync + 'static>(&self, event: &str, f: F) -> Result<()> {
         let name = c_str(event);
         let subscribe = self.0.api().subscribe;
-        match unsafe { subscribe(self.0 .0, name.as_ptr(), Some(call_data::<F>), leak(self.0, f)) } {
+        match unsafe { subscribe(self.0 .0, name.as_ptr(), Some(call_data::<F>), leak(self.0, f)) }
+        {
             hr if hr < 0 => err(format!("event '{event}' does not exist")),
             _ => Ok(()),
         }
@@ -896,7 +903,8 @@ impl Export {
     pub fn input<F: Fn(&[u8]) + Send + Sync + 'static>(&self, name: &str, f: F) -> Result<()> {
         let c_name = c_str(name);
         let on_input = self.0.api().on_input;
-        match unsafe { on_input(self.0 .0, c_name.as_ptr(), Some(call_data::<F>), leak(self.0, f)) } {
+        match unsafe { on_input(self.0 .0, c_name.as_ptr(), Some(call_data::<F>), leak(self.0, f)) }
+        {
             hr if hr < 0 => err(format!("input '{name}' is already taken")),
             _ => Ok(()),
         }
@@ -942,7 +950,11 @@ impl State {
 
     /// What all plugins have set, the one loaded last first.
     pub fn for_each(&self, f: impl FnMut(&[u8])) {
-        unsafe extern "C" fn call<F: FnMut(&[u8])>(user_data: *mut c_void, data: *const u8, len: usize) {
+        unsafe extern "C" fn call<F: FnMut(&[u8])>(
+            user_data: *mut c_void,
+            data: *const u8,
+            len: usize,
+        ) {
             (*(user_data as *mut Visitor<F>)).visit(|f| f(slice(data, len)))
         }
         fn thunk<F: FnMut(&[u8])>(_: &Visitor<F>) -> abi::DataFn {
@@ -1070,11 +1082,7 @@ impl Hook {
             write_out: abi::WriteBytesFn,
             write_data: *mut c_void,
         ) -> i32 {
-            let mut hctx = HookCtx {
-                input: slice(input, input_len),
-                write_out,
-                write_data,
-            };
+            let mut hctx = HookCtx { input: slice(input, input_len), write_out, write_data };
             guard(user_data, Flow::Continue, |f: &F| f(&mut hctx)) as i32
         }
         let attach = self.0.api().hook_attach;
@@ -1258,7 +1266,10 @@ impl Device {
             cap: usize,
             out_len: *mut usize,
         ) -> HResult {
-            finish(guard(user_data, Err(abi::E_FAIL), |raw: &R| raw.on_read(out_slice(out, cap))), out_len)
+            finish(
+                guard(user_data, Err(abi::E_FAIL), |raw: &R| raw.on_read(out_slice(out, cap))),
+                out_len,
+            )
         }
         unsafe extern "C" fn ioctl<R: RawDevice>(
             user_data: *mut c_void,

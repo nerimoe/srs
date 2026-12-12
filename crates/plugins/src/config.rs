@@ -61,10 +61,8 @@ pub fn resolve(
     doc: &TomlDoc,
     names: &BTreeSet<String>,
 ) -> (Values, Vec<String>) {
-    let mut values: Values = settings
-        .iter()
-        .filter_map(|s| Some((s.key.clone(), s.default.clone()?)))
-        .collect();
+    let mut values: Values =
+        settings.iter().filter_map(|s| Some((s.key.clone(), s.default.clone()?))).collect();
     let mut complaints = Vec::new();
     for full in doc.keys_with_prefix(&format!("plugin.{name}.")) {
         if owner(full, names) != Some(name) {
@@ -196,7 +194,10 @@ mod tests {
         );
         let (_, complaints) = resolve("a.b", &settings, &doc, &names);
         assert_eq!(complaints, ["'plugin.a.b.port' should be a number from 0 to 255"]);
-        assert_eq!(strays(&doc, &names), ["nothing uses 'plugin.ab.port'", "nothing uses 'plugin.gone.x'"]);
+        assert_eq!(
+            strays(&doc, &names),
+            ["nothing uses 'plugin.ab.port'", "nothing uses 'plugin.gone.x'"]
+        );
 
         let any = [setting("*", abi::VALUE_ANY, None)];
         let (values, complaints) = resolve("a", &any, &doc, &names);

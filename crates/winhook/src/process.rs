@@ -60,13 +60,15 @@ pub unsafe fn process_hijack_startup(
     let entry_ptr = base.add(entry_rva) as *mut u8;
 
     // Save original bytes so trampoline can restore them cleanly before running OEP.
-    ptr::copy_nonoverlapping(entry_ptr, std::ptr::addr_of_mut!(SAVED_PROLOGUE) as *mut u8, DETOUR_SIZE);
+    ptr::copy_nonoverlapping(
+        entry_ptr,
+        std::ptr::addr_of_mut!(SAVED_PROLOGUE) as *mut u8,
+        DETOUR_SIZE,
+    );
 
     ORIG_ENTRY_ADDR.store(entry_ptr as usize, Ordering::Release);
     PRE_STARTUP_FN.store(pre_startup as *mut std::ffi::c_void, Ordering::Release);
-    *orig_entry_out = Some(std::mem::transmute::<usize, ProcessEntryFn>(
-        entry_ptr as usize,
-    ));
+    *orig_entry_out = Some(std::mem::transmute::<usize, ProcessEntryFn>(entry_ptr as usize));
 
     // x64 absolute indirect jump: FF 25 00 00 00 00 <8-byte target address>
     let mut patch = [0u8; DETOUR_SIZE];

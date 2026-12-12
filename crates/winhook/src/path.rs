@@ -4,10 +4,10 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{BOOL, HANDLE, HMODULE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CopyFileA, CopyFileW, CreateDirectoryA, CreateDirectoryW, 
-    DeleteFileA, DeleteFileW, FindFirstFileA, FindFirstFileExA, FindFirstFileExW, FindFirstFileW,
-    GetFileAttributesA, GetFileAttributesExA, GetFileAttributesExW, GetFileAttributesW, MoveFileA,
-    MoveFileExA, MoveFileExW, MoveFileW, RemoveDirectoryA, RemoveDirectoryW, SetFileAttributesA,
+    CopyFileA, CopyFileW, CreateDirectoryA, CreateDirectoryW, DeleteFileA, DeleteFileW,
+    FindFirstFileA, FindFirstFileExA, FindFirstFileExW, FindFirstFileW, GetFileAttributesA,
+    GetFileAttributesExA, GetFileAttributesExW, GetFileAttributesW, MoveFileA, MoveFileExA,
+    MoveFileExW, MoveFileW, RemoveDirectoryA, RemoveDirectoryW, SetFileAttributesA,
     SetFileAttributesW,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -105,10 +105,7 @@ unsafe extern "system" fn hook_create_dir_w(name: *const u16, sec: *const c_void
 
 unsafe extern "system" fn hook_create_dir_a(name: *const u8, sec: *const c_void) -> BOOL {
     let mapped = transform_a(name);
-    let ptr = mapped
-        .as_ref()
-        .map(|v| v.as_ptr() as *const u8)
-        .unwrap_or(name);
+    let ptr = mapped.as_ref().map(|v| v.as_ptr() as *const u8).unwrap_or(name);
     let next: unsafe extern "system" fn(*const u8, *const c_void) -> BOOL =
         std::mem::transmute(NEXT_CREATE_DIR_A);
     next(ptr, sec)
@@ -124,10 +121,7 @@ unsafe extern "system" fn hook_delete_file_w(name: *const u16) -> BOOL {
 
 unsafe extern "system" fn hook_delete_file_a(name: *const u8) -> BOOL {
     let mapped = transform_a(name);
-    let ptr = mapped
-        .as_ref()
-        .map(|v| v.as_ptr() as *const u8)
-        .unwrap_or(name);
+    let ptr = mapped.as_ref().map(|v| v.as_ptr() as *const u8).unwrap_or(name);
     let next: unsafe extern "system" fn(*const u8) -> BOOL =
         std::mem::transmute(NEXT_DELETE_FILE_A);
     next(ptr)
@@ -143,12 +137,8 @@ unsafe extern "system" fn hook_remove_dir_w(name: *const u16) -> BOOL {
 
 unsafe extern "system" fn hook_remove_dir_a(name: *const u8) -> BOOL {
     let mapped = transform_a(name);
-    let ptr = mapped
-        .as_ref()
-        .map(|v| v.as_ptr() as *const u8)
-        .unwrap_or(name);
-    let next: unsafe extern "system" fn(*const u8) -> BOOL =
-        std::mem::transmute(NEXT_REMOVE_DIR_A);
+    let ptr = mapped.as_ref().map(|v| v.as_ptr() as *const u8).unwrap_or(name);
+    let next: unsafe extern "system" fn(*const u8) -> BOOL = std::mem::transmute(NEXT_REMOVE_DIR_A);
     next(ptr)
 }
 
@@ -162,10 +152,7 @@ unsafe extern "system" fn hook_find_first_w(name: *const u16, data: *mut c_void)
 
 unsafe extern "system" fn hook_find_first_a(name: *const u8, data: *mut c_void) -> HANDLE {
     let mapped = transform_a(name);
-    let ptr = mapped
-        .as_ref()
-        .map(|v| v.as_ptr() as *const u8)
-        .unwrap_or(name);
+    let ptr = mapped.as_ref().map(|v| v.as_ptr() as *const u8).unwrap_or(name);
     let next: unsafe extern "system" fn(*const u8, *mut c_void) -> HANDLE =
         std::mem::transmute(NEXT_FIND_FIRST_A);
     next(ptr, data)
@@ -181,8 +168,14 @@ unsafe extern "system" fn hook_find_first_ex_w(
 ) -> HANDLE {
     let mapped = transform_w(name);
     let ptr = mapped.as_ref().map(|v| v.as_ptr()).unwrap_or(name);
-    let next: unsafe extern "system" fn(*const u16, i32, *mut c_void, i32, *mut c_void, u32) -> HANDLE =
-        std::mem::transmute(NEXT_FIND_FIRST_EX_W);
+    let next: unsafe extern "system" fn(
+        *const u16,
+        i32,
+        *mut c_void,
+        i32,
+        *mut c_void,
+        u32,
+    ) -> HANDLE = std::mem::transmute(NEXT_FIND_FIRST_EX_W);
     next(ptr, lvl, data, op, filter, flags)
 }
 
@@ -195,12 +188,15 @@ unsafe extern "system" fn hook_find_first_ex_a(
     flags: u32,
 ) -> HANDLE {
     let mapped = transform_a(name);
-    let ptr = mapped
-        .as_ref()
-        .map(|v| v.as_ptr() as *const u8)
-        .unwrap_or(name);
-    let next: unsafe extern "system" fn(*const u8, i32, *mut c_void, i32, *mut c_void, u32) -> HANDLE =
-        std::mem::transmute(NEXT_FIND_FIRST_EX_A);
+    let ptr = mapped.as_ref().map(|v| v.as_ptr() as *const u8).unwrap_or(name);
+    let next: unsafe extern "system" fn(
+        *const u8,
+        i32,
+        *mut c_void,
+        i32,
+        *mut c_void,
+        u32,
+    ) -> HANDLE = std::mem::transmute(NEXT_FIND_FIRST_EX_A);
     next(ptr, lvl, data, op, filter, flags)
 }
 
@@ -213,10 +209,7 @@ unsafe extern "system" fn hook_get_attr_w(name: *const u16) -> u32 {
 
 unsafe extern "system" fn hook_get_attr_a(name: *const u8) -> u32 {
     let mapped = transform_a(name);
-    let ptr = mapped
-        .as_ref()
-        .map(|v| v.as_ptr() as *const u8)
-        .unwrap_or(name);
+    let ptr = mapped.as_ref().map(|v| v.as_ptr() as *const u8).unwrap_or(name);
     let next: unsafe extern "system" fn(*const u8) -> u32 = std::mem::transmute(NEXT_GET_ATTR_A);
     next(ptr)
 }
@@ -233,16 +226,9 @@ unsafe extern "system" fn hook_get_attr_ex_w(
     next(ptr, lvl, info)
 }
 
-unsafe extern "system" fn hook_get_attr_ex_a(
-    name: *const u8,
-    lvl: i32,
-    info: *mut c_void,
-) -> BOOL {
+unsafe extern "system" fn hook_get_attr_ex_a(name: *const u8, lvl: i32, info: *mut c_void) -> BOOL {
     let mapped = transform_a(name);
-    let ptr = mapped
-        .as_ref()
-        .map(|v| v.as_ptr() as *const u8)
-        .unwrap_or(name);
+    let ptr = mapped.as_ref().map(|v| v.as_ptr() as *const u8).unwrap_or(name);
     let next: unsafe extern "system" fn(*const u8, i32, *mut c_void) -> BOOL =
         std::mem::transmute(NEXT_GET_ATTR_EX_A);
     next(ptr, lvl, info)
@@ -258,10 +244,7 @@ unsafe extern "system" fn hook_set_attr_w(name: *const u16, attr: u32) -> BOOL {
 
 unsafe extern "system" fn hook_set_attr_a(name: *const u8, attr: u32) -> BOOL {
     let mapped = transform_a(name);
-    let ptr = mapped
-        .as_ref()
-        .map(|v| v.as_ptr() as *const u8)
-        .unwrap_or(name);
+    let ptr = mapped.as_ref().map(|v| v.as_ptr() as *const u8).unwrap_or(name);
     let next: unsafe extern "system" fn(*const u8, u32) -> BOOL =
         std::mem::transmute(NEXT_SET_ATTR_A);
     next(ptr, attr)
@@ -287,7 +270,11 @@ unsafe extern "system" fn hook_move_file_a(src: *const u8, dst: *const u8) -> BO
     next(p1, p2)
 }
 
-unsafe extern "system" fn hook_move_file_ex_w(src: *const u16, dst: *const u16, flags: u32) -> BOOL {
+unsafe extern "system" fn hook_move_file_ex_w(
+    src: *const u16,
+    dst: *const u16,
+    flags: u32,
+) -> BOOL {
     let m1 = transform_w(src);
     let m2 = transform_w(dst);
     let p1 = m1.as_ref().map(|v| v.as_ptr()).unwrap_or(src);
@@ -370,28 +357,116 @@ fn path_hook_init() {
 
 pub fn path_hook_insert_hooks(target: HMODULE) {
     let syms = [
-        HookSymbol::new("CreateDirectoryA", hook_create_dir_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_CREATE_DIR_A))),
-        HookSymbol::new("CreateDirectoryW", hook_create_dir_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_CREATE_DIR_W))),
-        HookSymbol::new("DeleteFileA", hook_delete_file_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_DELETE_FILE_A))),
-        HookSymbol::new("DeleteFileW", hook_delete_file_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_DELETE_FILE_W))),
-        HookSymbol::new("RemoveDirectoryA", hook_remove_dir_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REMOVE_DIR_A))),
-        HookSymbol::new("RemoveDirectoryW", hook_remove_dir_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_REMOVE_DIR_W))),
-        HookSymbol::new("FindFirstFileA", hook_find_first_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_FIND_FIRST_A))),
-        HookSymbol::new("FindFirstFileW", hook_find_first_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_FIND_FIRST_W))),
-        HookSymbol::new("FindFirstFileExA", hook_find_first_ex_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_FIND_FIRST_EX_A))),
-        HookSymbol::new("FindFirstFileExW", hook_find_first_ex_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_FIND_FIRST_EX_W))),
-        HookSymbol::new("GetFileAttributesA", hook_get_attr_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_ATTR_A))),
-        HookSymbol::new("GetFileAttributesW", hook_get_attr_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_ATTR_W))),
-        HookSymbol::new("GetFileAttributesExA", hook_get_attr_ex_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_ATTR_EX_A))),
-        HookSymbol::new("GetFileAttributesExW", hook_get_attr_ex_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_ATTR_EX_W))),
-        HookSymbol::new("SetFileAttributesA", hook_set_attr_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_SET_ATTR_A))),
-        HookSymbol::new("SetFileAttributesW", hook_set_attr_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_SET_ATTR_W))),
-        HookSymbol::new("MoveFileA", hook_move_file_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_MOVE_FILE_A))),
-        HookSymbol::new("MoveFileW", hook_move_file_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_MOVE_FILE_W))),
-        HookSymbol::new("MoveFileExA", hook_move_file_ex_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_MOVE_FILE_EX_A))),
-        HookSymbol::new("MoveFileExW", hook_move_file_ex_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_MOVE_FILE_EX_W))),
-        HookSymbol::new("CopyFileA", hook_copy_file_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_COPY_FILE_A))),
-        HookSymbol::new("CopyFileW", hook_copy_file_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_COPY_FILE_W))),
+        HookSymbol::new(
+            "CreateDirectoryA",
+            hook_create_dir_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_CREATE_DIR_A)),
+        ),
+        HookSymbol::new(
+            "CreateDirectoryW",
+            hook_create_dir_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_CREATE_DIR_W)),
+        ),
+        HookSymbol::new(
+            "DeleteFileA",
+            hook_delete_file_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_DELETE_FILE_A)),
+        ),
+        HookSymbol::new(
+            "DeleteFileW",
+            hook_delete_file_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_DELETE_FILE_W)),
+        ),
+        HookSymbol::new(
+            "RemoveDirectoryA",
+            hook_remove_dir_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REMOVE_DIR_A)),
+        ),
+        HookSymbol::new(
+            "RemoveDirectoryW",
+            hook_remove_dir_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_REMOVE_DIR_W)),
+        ),
+        HookSymbol::new(
+            "FindFirstFileA",
+            hook_find_first_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_FIND_FIRST_A)),
+        ),
+        HookSymbol::new(
+            "FindFirstFileW",
+            hook_find_first_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_FIND_FIRST_W)),
+        ),
+        HookSymbol::new(
+            "FindFirstFileExA",
+            hook_find_first_ex_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_FIND_FIRST_EX_A)),
+        ),
+        HookSymbol::new(
+            "FindFirstFileExW",
+            hook_find_first_ex_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_FIND_FIRST_EX_W)),
+        ),
+        HookSymbol::new(
+            "GetFileAttributesA",
+            hook_get_attr_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_ATTR_A)),
+        ),
+        HookSymbol::new(
+            "GetFileAttributesW",
+            hook_get_attr_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_ATTR_W)),
+        ),
+        HookSymbol::new(
+            "GetFileAttributesExA",
+            hook_get_attr_ex_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_ATTR_EX_A)),
+        ),
+        HookSymbol::new(
+            "GetFileAttributesExW",
+            hook_get_attr_ex_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_ATTR_EX_W)),
+        ),
+        HookSymbol::new(
+            "SetFileAttributesA",
+            hook_set_attr_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_SET_ATTR_A)),
+        ),
+        HookSymbol::new(
+            "SetFileAttributesW",
+            hook_set_attr_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_SET_ATTR_W)),
+        ),
+        HookSymbol::new(
+            "MoveFileA",
+            hook_move_file_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_MOVE_FILE_A)),
+        ),
+        HookSymbol::new(
+            "MoveFileW",
+            hook_move_file_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_MOVE_FILE_W)),
+        ),
+        HookSymbol::new(
+            "MoveFileExA",
+            hook_move_file_ex_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_MOVE_FILE_EX_A)),
+        ),
+        HookSymbol::new(
+            "MoveFileExW",
+            hook_move_file_ex_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_MOVE_FILE_EX_W)),
+        ),
+        HookSymbol::new(
+            "CopyFileA",
+            hook_copy_file_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_COPY_FILE_A)),
+        ),
+        HookSymbol::new(
+            "CopyFileW",
+            hook_copy_file_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_COPY_FILE_W)),
+        ),
     ];
     unsafe {
         hook_table_apply(target, "kernel32.dll", &syms);

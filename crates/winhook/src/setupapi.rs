@@ -6,8 +6,8 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsA,
     SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailA, SetupDiGetDeviceInterfaceDetailW,
-    HDEVINFO, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_A,
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SPINT_ACTIVE,
+    HDEVINFO, SPINT_ACTIVE, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_A,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Foundation::{
     SetLastError, BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HMODULE,
@@ -61,10 +61,7 @@ fn guid_eq(a: &GUID, b: &GUID) -> bool {
 pub fn setupapi_add_phantom_dev(guid: GUID, path: impl Into<String>) {
     setupapi_hook_init();
     if let Ok(mut st) = state().lock() {
-        st.devices.push(PhantomDevice {
-            guid,
-            path: path.into(),
-        });
+        st.devices.push(PhantomDevice { guid, path: path.into() });
     }
 }
 
@@ -173,9 +170,7 @@ unsafe extern "system" fn hook_get_detail_w(
         if iface_data.is_null() || (*iface_data).Reserved == 0 {
             return None;
         }
-        st.devices
-            .get((*iface_data).Reserved - 1)
-            .map(|d| d.path.clone())
+        st.devices.get((*iface_data).Reserved - 1).map(|d| d.path.clone())
     });
 
     if let Some(path) = path_opt {
@@ -221,9 +216,7 @@ unsafe extern "system" fn hook_get_detail_a(
         if iface_data.is_null() || (*iface_data).Reserved == 0 {
             return None;
         }
-        st.devices
-            .get((*iface_data).Reserved - 1)
-            .map(|d| d.path.clone())
+        st.devices.get((*iface_data).Reserved - 1).map(|d| d.path.clone())
     });
 
     if let Some(path) = path_opt {
@@ -293,8 +286,16 @@ fn setupapi_hook_init() {
             res!(NEXT_GET_CLASS_DEVS_A, "SetupDiGetClassDevsA", SetupDiGetClassDevsA);
             res!(NEXT_GET_CLASS_DEVS_W, "SetupDiGetClassDevsW", SetupDiGetClassDevsW);
             res!(NEXT_ENUM_INTERFACES, "SetupDiEnumDeviceInterfaces", SetupDiEnumDeviceInterfaces);
-            res!(NEXT_GET_DETAIL_A, "SetupDiGetDeviceInterfaceDetailA", SetupDiGetDeviceInterfaceDetailA);
-            res!(NEXT_GET_DETAIL_W, "SetupDiGetDeviceInterfaceDetailW", SetupDiGetDeviceInterfaceDetailW);
+            res!(
+                NEXT_GET_DETAIL_A,
+                "SetupDiGetDeviceInterfaceDetailA",
+                SetupDiGetDeviceInterfaceDetailA
+            );
+            res!(
+                NEXT_GET_DETAIL_W,
+                "SetupDiGetDeviceInterfaceDetailW",
+                SetupDiGetDeviceInterfaceDetailW
+            );
             res!(NEXT_DESTROY_LIST, "SetupDiDestroyDeviceInfoList", SetupDiDestroyDeviceInfoList);
         }
         setupapi_hook_insert_hooks(ptr::null_mut());
@@ -303,12 +304,36 @@ fn setupapi_hook_init() {
 
 pub fn setupapi_hook_insert_hooks(target: HMODULE) {
     let syms = [
-        HookSymbol::new("SetupDiGetClassDevsA", hook_get_class_devs_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_CLASS_DEVS_A))),
-        HookSymbol::new("SetupDiGetClassDevsW", hook_get_class_devs_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_CLASS_DEVS_W))),
-        HookSymbol::new("SetupDiEnumDeviceInterfaces", hook_enum_interfaces as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_ENUM_INTERFACES))),
-        HookSymbol::new("SetupDiGetDeviceInterfaceDetailA", hook_get_detail_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_DETAIL_A))),
-        HookSymbol::new("SetupDiGetDeviceInterfaceDetailW", hook_get_detail_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_DETAIL_W))),
-        HookSymbol::new("SetupDiDestroyDeviceInfoList", hook_destroy_list as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_DESTROY_LIST))),
+        HookSymbol::new(
+            "SetupDiGetClassDevsA",
+            hook_get_class_devs_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_CLASS_DEVS_A)),
+        ),
+        HookSymbol::new(
+            "SetupDiGetClassDevsW",
+            hook_get_class_devs_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_CLASS_DEVS_W)),
+        ),
+        HookSymbol::new(
+            "SetupDiEnumDeviceInterfaces",
+            hook_enum_interfaces as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_ENUM_INTERFACES)),
+        ),
+        HookSymbol::new(
+            "SetupDiGetDeviceInterfaceDetailA",
+            hook_get_detail_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_DETAIL_A)),
+        ),
+        HookSymbol::new(
+            "SetupDiGetDeviceInterfaceDetailW",
+            hook_get_detail_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_DETAIL_W)),
+        ),
+        HookSymbol::new(
+            "SetupDiDestroyDeviceInfoList",
+            hook_destroy_list as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_DESTROY_LIST)),
+        ),
     ];
     unsafe {
         hook_table_apply(target, "setupapi.dll", &syms);

@@ -10,14 +10,16 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 use bus::{Bus, PluginOrder};
-use srs_plugin::abi::{CFile, CRegistrar, CSetting, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL, SETTING_HIDDEN};
+use srs_plugin::abi::{
+    CFile, CRegistrar, CSetting, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL, SETTING_HIDDEN,
+};
 use srs_plugin::plugin::register;
 use srs_plugin::Registrar;
 use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
-use crate::exports::{inspect, Dll};
 use crate::config::Setting;
+use crate::exports::{inspect, Dll};
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::{auto, config, devices, emulate, frame, games, launch, legacy, mux};
@@ -33,7 +35,10 @@ impl Library {
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
         if module.is_null() {
             let code = unsafe { GetLastError() };
-            return Err(format!("cannot load it: {}", std::io::Error::from_raw_os_error(code as i32)));
+            return Err(format!(
+                "cannot load it: {}",
+                std::io::Error::from_raw_os_error(code as i32)
+            ));
         }
         Ok(Self(module))
     }
@@ -105,7 +110,6 @@ unsafe extern "C" fn reg_set_min_srs(user_data: *mut c_void, min_srs: Str) {
     (*(user_data as *mut RegistrarState)).min_srs = text(min_srs);
 }
 
-
 unsafe extern "C" fn reg_provide_service(user_data: *mut c_void, name: Str) {
     (*(user_data as *mut RegistrarState)).provides.push(text(name));
 }
@@ -132,7 +136,11 @@ unsafe extern "C" fn reg_set_resident(user_data: *mut c_void) {
     (*(user_data as *mut RegistrarState)).resident = true;
 }
 
-unsafe extern "C" fn reg_set_init(user_data: *mut c_void, init: Option<InitFn>, init_data: *mut c_void) {
+unsafe extern "C" fn reg_set_init(
+    user_data: *mut c_void,
+    init: Option<InitFn>,
+    init_data: *mut c_void,
+) {
     let state = &mut *(user_data as *mut RegistrarState);
     state.init = init.map(|init| (init, UserData(init_data)));
 }
@@ -192,10 +200,7 @@ pub fn builtin_spec(register: impl FnOnce(&mut Registrar<'_>)) -> Spec {
     collect_builtin(PluginOrder::builtin(0, 0), register)
 }
 
-fn collect_builtin(
-    order: PluginOrder,
-    register: impl FnOnce(&mut Registrar<'_>),
-) -> Spec {
+fn collect_builtin(order: PluginOrder, register: impl FnOnce(&mut Registrar<'_>)) -> Spec {
     collect_registration(order, String::new(), |c_reg| {
         let mut reg = unsafe { Registrar::from_raw(c_reg) };
         register(&mut reg);
@@ -233,9 +238,7 @@ fn load_native(path: &Path, order: PluginOrder) -> Result<Spec, String> {
     }
     let register =
         unsafe { lib.symbol::<RegisterFn>("srs_plugin_register") }.ok_or("it has no register")?;
-    collect_registration(order, file_name(path), |c_reg| unsafe {
-        register(c_reg)
-    })
+    collect_registration(order, file_name(path), |c_reg| unsafe { register(c_reg) })
 }
 
 /// Asks a loader whether it can make a plugin out of a file.
@@ -271,11 +274,7 @@ pub fn objection(context: &Context, plugin: &Spec) -> Option<String> {
     objection_by(plugin, &context.doc(), &context.game_id_str())
 }
 
-fn objection_by(
-    plugin: &Spec,
-    doc: &TomlDoc,
-    game_id: &str,
-) -> Option<String> {
+fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Option<String> {
     let valid = !plugin.name.is_empty()
         && !plugin.name.contains(' ')
         && plugin.name.split('.').all(|seg| !seg.is_empty());

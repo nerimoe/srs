@@ -100,7 +100,9 @@ mod tests {
         assert_eq!(code("enter"), Some(0x0D));
         assert_eq!(code("0x42"), Some(0x42));
         assert_eq!(code(""), Some(0));
-        for name in ["W", "3", "F1", "F24", "Numpad8", "Enter", "0x42", "0xBA", "", "NumpadMultiply"] {
+        for name in
+            ["W", "3", "F1", "F24", "Numpad8", "Enter", "0x42", "0xBA", "", "NumpadMultiply"]
+        {
             let key = Key::parse(name).unwrap();
             assert_eq!(Key::from_raw(&key.to_raw()).unwrap(), key, "{name}");
         }

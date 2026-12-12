@@ -1,4 +1,3 @@
-
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -61,11 +60,7 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(commands: Dispatcher) -> Self {
-        Self {
-            commands,
-            received: Mutex::default(),
-            readable: Mutex::default(),
-        }
+        Self { commands, received: Mutex::default(), readable: Mutex::default() }
     }
 
     pub fn process(&self, received: &mut Vec<u8>) -> Vec<u8> {
@@ -93,14 +88,8 @@ impl Reader {
         let preset_reply = !matches!(opcode, OP_LED_RGB | OP_LED_THINCA);
 
         let mut out = [0u8; MAX_REPLY];
-        let answer = self.commands.dispatch(
-            0,
-            opcode,
-            payload,
-            &mut out,
-            STATUS_OK as u32,
-            preset_reply,
-        );
+        let answer =
+            self.commands.dispatch(0, opcode, payload, &mut out, STATUS_OK as u32, preset_reply);
         if !answer.reply {
             return None;
         }

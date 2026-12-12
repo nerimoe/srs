@@ -183,12 +183,7 @@ impl Panel {
         buf[0] = 0x01;
         let mut pos = 1;
         let (switches, pressed) = self.switches();
-        let words = [
-            &self.adcs()[..],
-            &self.spinners()[..],
-            &self.chutes()[..],
-            &switches[..],
-        ];
+        let words = [&self.adcs()[..], &self.spinners()[..], &self.chutes()[..], &switches[..]];
         for word in words.into_iter().flatten() {
             buf[pos..pos + 2].copy_from_slice(&word.to_le_bytes());
             pos += 2;
@@ -197,10 +192,14 @@ impl Panel {
         buf[pos + 1] = 0;
         pos += 2;
         let (unique, latest) = &self.unique;
-        latest.with(unique, |_| true, |data| {
-            let n = data.len().min(buf.len() - pos);
-            buf[pos..pos + n].copy_from_slice(&data[..n]);
-        });
+        latest.with(
+            unique,
+            |_| true,
+            |data| {
+                let n = data.len().min(buf.len() - pos);
+                buf[pos..pos + n].copy_from_slice(&data[..n]);
+            },
+        );
         let mut len = buf.len();
         if !self.poll_hook.is_empty() {
             self.poll_hook.run_in_place(&mut buf, &mut len);
@@ -269,9 +268,17 @@ impl Config for Settings {
     fn read(settings: &srs_plugin::settings::Settings) -> Self {
         let switches = all_switches().map(|(group, bit)| {
             let switch = settings.section(&format!("switch.{group}.{bit}"));
-            SwitchSettings { group, bit, key: switch.get("key"), active_low: switch.get("active_low") }
+            SwitchSettings {
+                group,
+                bit,
+                key: switch.get("key"),
+                active_low: switch.get("active_low"),
+            }
         });
-        Self { keyboard: Keyboard::read(&settings.section("keyboard")), switches: switches.collect() }
+        Self {
+            keyboard: Keyboard::read(&settings.section("keyboard")),
+            switches: switches.collect(),
+        }
     }
 }
 
@@ -288,12 +295,7 @@ impl Emulator for Io4Board {
     }
 }
 
-fn init(
-    _ctx: Ctx,
-    commands: Handlers,
-    iface: Export,
-    config: Settings,
-) -> Result<()> {
+fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
     let keyboard = config.keyboard;
     let key = |key: Key| if keyboard.enable { key } else { Key(0) };
     let mut force_active_low = [0u16; 2];
@@ -339,7 +341,8 @@ fn init(
     iface.input("coin", move |data| {
         if let &[chute @ 0..=1, a, b] = data {
             let added = u16::from_le_bytes([a, b]);
-            let total = counter[chute as usize].fetch_add(added, Ordering::Relaxed).wrapping_add(added);
+            let total =
+                counter[chute as usize].fetch_add(added, Ordering::Relaxed).wrapping_add(added);
             if coin_ev.has_subscribers() {
                 let [c, d] = total.to_le_bytes();
                 coin_ev.publish(&[chute, a, b, c, d]);
@@ -408,9 +411,7 @@ mod tests {
 
     fn rig(game_id: &str, config: &str) -> (Rig<crate::frame::Io4Board>, Io4) {
         let config = format!("[plugin.emulate.io4.keyboard]\nenable = false\n{config}");
-        let rig = Rig::new("io4", &config, game_id, |ch| {
-            crate::frame::Io4Board::new(ch)
-        });
+        let rig = Rig::new("io4", &config, game_id, |ch| crate::frame::Io4Board::new(ch));
         let io4 = rig.service_as();
         (rig, io4)
     }
@@ -522,7 +523,8 @@ mod tests {
     fn whoever_moves_the_lever_has_it() {
         let t = crate::host::test::TestBus::new("", "");
         let state = t.plugin_with("io4", &["x"], &[]).1.provide("x").unwrap().state("adc").unwrap();
-        let source = |name| t.plugin_with(name, &[], &["x"]).1.service("x").unwrap().state("adc").unwrap();
+        let source =
+            |name| t.plugin_with(name, &[], &["x"]).1.service("x").unwrap().state("adc").unwrap();
         let (mouse, pad) = (source("mouse"), source("pad"));
         let latest = Latest::default();
         assert_eq!(latest.word(&state), 0);
@@ -596,17 +598,11 @@ mod tests {
         // Plugin declares bits 0.2 and 0.3 active-low: config's explicit `0.2.active_low = false`
         // overrides ONLY bit 0.2, leaving 0.3 active-low and 0.1 / 1.15 forced active-low.
         io4.set_active_low([(1 << 2) | (1 << 3), 0]).unwrap();
-        assert_eq!(
-            words(&rig.device.poll().unwrap(), 29),
-            [(1 << 1) | (1 << 3), 1 << 15]
-        );
+        assert_eq!(words(&rig.device.poll().unwrap(), 29), [(1 << 1) | (1 << 3), 1 << 15]);
 
         // Pressing 0.1 drops it to 0; pressing 0.2 raises it to 1.
         io4.switch(0, 1).unwrap().set(true);
         io4.switch(0, 2).unwrap().set(true);
-        assert_eq!(
-            words(&rig.device.poll().unwrap(), 29),
-            [(1 << 2) | (1 << 3), 1 << 15]
-        );
+        assert_eq!(words(&rig.device.poll().unwrap(), 29), [(1 << 2) | (1 << 3), 1 << 15]);
     }
 }

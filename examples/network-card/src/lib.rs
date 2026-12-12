@@ -26,8 +26,10 @@ export!(NetworkCard);
 
 /// Reads a 20-digit access code.
 fn parse_card(text: &str) -> Option<Card> {
-    let digits: Vec<u8> = text.trim().chars().map(|c| c.to_digit(10).map(|d| d as u8)).collect::<Option<_>>()?;
-    let bytes: Vec<u8> = digits.chunks(2).map(|pair| pair[0] << 4 | pair.get(1).unwrap_or(&0)).collect();
+    let digits: Vec<u8> =
+        text.trim().chars().map(|c| c.to_digit(10).map(|d| d as u8)).collect::<Option<_>>()?;
+    let bytes: Vec<u8> =
+        digits.chunks(2).map(|pair| pair[0] << 4 | pair.get(1).unwrap_or(&0)).collect();
     match digits.len() {
         20 => Some(Card::aime(bytes.try_into().ok()?)),
         _ => None,
@@ -121,7 +123,8 @@ mod tests {
     #[test]
     fn reads_cards_from_requests() {
         let read = |text: &str| read_request(text.as_bytes()).unwrap();
-        let body = read("POST /card HTTP/1.1\r\ncontent-length: 20\r\n\r\n01234567890123456789junk");
+        let body =
+            read("POST /card HTTP/1.1\r\ncontent-length: 20\r\n\r\n01234567890123456789junk");
         assert_eq!(
             parse_card(&body.unwrap()),
             Some(Card::aime([0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x23, 0x45, 0x67, 0x89]))

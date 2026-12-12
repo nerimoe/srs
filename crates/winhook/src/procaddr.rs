@@ -54,10 +54,7 @@ fn module_basename_lower(hmod: HMODULE) -> Option<String> {
         return None;
     }
     let full = String::from_utf16_lossy(&buf[..len]);
-    let base = full
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&full);
+    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
     Some(base.to_ascii_lowercase())
 }
 
@@ -87,9 +84,9 @@ unsafe extern "system" fn hook_get_proc_address(hmod: HMODULE, proc_name: *const
                     name_str.as_deref() == Some(e.sym_name.as_str())
                 };
                 if matched {
-                    return Some(std::mem::transmute::<usize, unsafe extern "system" fn() -> isize>(
-                        e.patch,
-                    ));
+                    return Some(
+                        std::mem::transmute::<usize, unsafe extern "system" fn() -> isize>(e.patch),
+                    );
                 }
             }
         }

@@ -1,7 +1,7 @@
 //! Host side of the plugin interface: turns C calls into bus calls.
 
-use std::ffi::{c_char, c_void, CStr, CString};
 use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
@@ -9,14 +9,14 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
-    Bus, DeviceRef, Event, Hook, HookBuf, HookFlow,
-    HookOutcome, Interface, MapFn, Member, Plugin, RawDevice, State, Transport,
+    Bus, DeviceRef, Event, Hook, HookBuf, HookFlow, HookOutcome, Interface, MapFn, Member, Plugin,
+    RawDevice, State, Transport,
 };
 use srs_plugin::abi::{
-    Api, CRawDevice, DataFn, Handle, HookFn, InitFn, LoaderFn, MapStateFn,
-    SourceDataFn, SourcedDataFn, StopFn, UpdateFn, WriteBytesFn, ABI_VERSION, NOBODY, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
-    HOOK_STOP, TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL,
-    TRANSPORT_NET, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
+    Api, CRawDevice, DataFn, Handle, HookFn, InitFn, LoaderFn, MapStateFn, SourceDataFn,
+    SourcedDataFn, StopFn, UpdateFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED,
+    HOOK_OUT_STOPPED, HOOK_STOP, NOBODY, TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID,
+    TRANSPORT_IOCTL, TRANSPORT_NET, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -414,9 +414,8 @@ unsafe extern "C" fn open_service(ctx: *mut Handle, name: *const c_char) -> *mut
         return std::ptr::null_mut();
     }
     match ctx.inner.context.bus.provide_service(ctx.plugin, name) {
-        Some(interface) => make_once(ctx.plugin, Arc::as_ptr(&interface).cast(), || InterfaceState {
-            interface,
-            bus: ctx.inner.context.bus,
+        Some(interface) => make_once(ctx.plugin, Arc::as_ptr(&interface).cast(), || {
+            InterfaceState { interface, bus: ctx.inner.context.bus }
         }),
         None => std::ptr::null_mut(),
     }
@@ -430,9 +429,8 @@ unsafe extern "C" fn resolve_service(ctx: *mut Handle, name: *const c_char) -> *
         return std::ptr::null_mut();
     }
     match ctx.inner.context.bus.service(name) {
-        Some(interface) => make_once(ctx.plugin, Arc::as_ptr(&interface).cast(), || InterfaceState {
-            interface,
-            bus: ctx.inner.context.bus,
+        Some(interface) => make_once(ctx.plugin, Arc::as_ptr(&interface).cast(), || {
+            InterfaceState { interface, bus: ctx.inner.context.bus }
         }),
         None => std::ptr::null_mut(),
     }
@@ -450,7 +448,6 @@ unsafe extern "C" fn service_provider(
         None => 0,
     }
 }
-
 
 /// Logs what a plugin looked for in vain.
 fn missing(interface: &InUse<InterfaceObject>, what: &str, name: &str) {
@@ -496,7 +493,10 @@ unsafe extern "C" fn get_hook(interface: *mut Handle, name: *const c_char) -> *m
     let (interface, name) = (live!(InterfaceObject, interface), text(name));
     if let Some(Member::Hook(hook)) = interface.inner.member(name) {
         let runs = Arc::ptr_eq(&interface.inner.owner, interface.plugin);
-        return make_once(interface.plugin, Arc::as_ptr(&hook).cast(), || HookObject { hook, runs });
+        return make_once(interface.plugin, Arc::as_ptr(&hook).cast(), || HookObject {
+            hook,
+            runs,
+        });
     }
     missing(&interface, "hook", name);
     std::ptr::null_mut()
@@ -547,7 +547,6 @@ unsafe extern "C" fn event_subscribe_sourced(
 unsafe extern "C" fn event_has_subscribers(event: *mut Handle) -> i32 {
     live!(EventObject, event).inner.has_subscribers() as i32
 }
-
 
 unsafe extern "C" fn add_state(export: *mut Handle, name: *const c_char) -> *mut Handle {
     let (export, state) = (live!(InterfaceObject, export), StateObject::default());
@@ -613,7 +612,11 @@ unsafe extern "C" fn hook_attach(
                 buf as *mut HookBuf<'_> as *mut c_void,
             )
         };
-        if code == HOOK_STOP { HookFlow::Stop } else { HookFlow::Continue }
+        if code == HOOK_STOP {
+            HookFlow::Stop
+        } else {
+            HookFlow::Continue
+        }
     });
     hook.inner.hook.attach(hook.plugin, handler);
     S_OK
@@ -634,7 +637,10 @@ unsafe extern "C" fn hook_run(
 ) -> i32 {
     let hook = live!(HookObject, hook);
     if !hook.inner.runs {
-        dprintf!("Plugins: {}: only the provider of a service may run its hooks\n", hook.plugin.name);
+        dprintf!(
+            "Plugins: {}: only the provider of a service may run its hooks\n",
+            hook.plugin.name
+        );
         return 0;
     }
     let mut buf = HookBuf::small(bytes(input, input_len));
@@ -718,9 +724,15 @@ unsafe extern "C" fn state_release(state: *mut Handle) {
     state.inner.release(state.plugin);
 }
 
-unsafe extern "C" fn state_for_each(state: *mut Handle, cb: Option<DataFn>, user_data: *mut c_void) {
+unsafe extern "C" fn state_for_each(
+    state: *mut Handle,
+    cb: Option<DataFn>,
+    user_data: *mut c_void,
+) {
     if let Some(cb) = cb {
-        live!(StateObject, state).inner.for_each(|_, _, value| cb(user_data, value.as_ptr(), value.len()));
+        live!(StateObject, state)
+            .inner
+            .for_each(|_, _, value| cb(user_data, value.as_ptr(), value.len()));
     }
 }
 
@@ -1011,12 +1023,7 @@ pub mod test {
                 let mut spec = crate::loader::builtin_spec(|reg| reg.on_init(|_| Ok(())));
                 spec.provides = provides.iter().map(|s| s.to_string()).collect();
                 spec.uses = imports.iter().map(|s| s.to_string()).collect();
-                Ctx::from_raw(make_ctx(
-                    &plugin,
-                    self.context,
-                    Arc::new(Live::new(values)),
-                    &spec,
-                ))
+                Ctx::from_raw(make_ctx(&plugin, self.context, Arc::new(Live::new(values)), &spec))
             };
             (plugin, ctx)
         }
@@ -1045,7 +1052,9 @@ mod tests {
 
         let remote = user_ctx.service("remote").unwrap();
         let seen = log.clone();
-        remote.subscribe("connected", move |data| seen.lock().unwrap().push(data.to_vec())).unwrap();
+        remote
+            .subscribe("connected", move |data| seen.lock().unwrap().push(data.to_vec()))
+            .unwrap();
         remote.send("vibrate", &[1]).unwrap();
         phone.flush();
         connected.publish(&[2]);
@@ -1132,7 +1141,8 @@ mod tests {
                 SdkFlow::Continue
             })
             .unwrap();
-        p2_ctx.service("demo")
+        p2_ctx
+            .service("demo")
             .unwrap()
             .on_hook("work", |h| {
                 let out: Vec<u8> = h.data().iter().map(|b| b * 2).collect();
@@ -1151,7 +1161,10 @@ mod tests {
             (SdkOutcome { stopped_by: Some(owner_ctx.id()), modified: true }, vec![19, 19])
         );
         // Only the provider runs its hooks: handlers may trust what they are given.
-        assert_eq!(p1_svc.hook("work").unwrap().run(&[1]), (SdkOutcome { stopped_by: None, modified: false }, vec![]));
+        assert_eq!(
+            p1_svc.hook("work").unwrap().run(&[1]),
+            (SdkOutcome { stopped_by: None, modified: false }, vec![])
+        );
         // Asking again costs nothing.
         let handle = |h: srs_plugin::Hook| unsafe { std::mem::transmute_copy::<_, usize>(&h) };
         assert_eq!(handle(p1_svc.hook("work").unwrap()), handle(p1_svc.hook("work").unwrap()));
@@ -1223,7 +1236,8 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         last.on_done(move |r| {
-            let record = (r.opcode, r.unit, r.status, r.answered, r.request.to_vec(), r.reply.to_vec());
+            let record =
+                (r.opcode, r.unit, r.status, r.answered, r.request.to_vec(), r.reply.to_vec());
             let _ = tx.send(record);
         })
         .unwrap();
@@ -1237,7 +1251,8 @@ mod tests {
     #[test]
     fn the_game_gets_answers_while_nobody_is_there() {
         let t = TestBus::new("", "");
-        let x = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[]).unwrap();
+        let x = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[])
+            .unwrap();
         let (mux_plugin, mux) = t.plugin_with("mux", &["mux.x"], &["frame.x"]);
         serve_mux(mux, "mux.x", Commands::new(mux.service("frame.x").unwrap()).unwrap()).unwrap();
         const LOOK: u32 = 1;
@@ -1299,7 +1314,8 @@ mod tests {
     #[test]
     fn holding_a_command_keeps_others_out_until_it_is_over() {
         let t = TestBus::new("", "");
-        let x = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[]).unwrap();
+        let x = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[])
+            .unwrap();
         let (_, mux) = t.plugin_with("mux", &["mux.x"], &["frame.x"]);
         serve_mux(mux, "mux.x", Commands::new(mux.service("frame.x").unwrap()).unwrap()).unwrap();
         const BEGIN: u32 = 1;

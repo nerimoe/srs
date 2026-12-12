@@ -65,13 +65,19 @@ impl Plugin for TestPlugin {
     type Config = Settings;
     type Uses = (Devices, Nfc, Mux<Nfc>);
 
-    fn start(ctx: Ctx, config: Settings, (devices, nfc, mux): (Devices, Nfc, Mux<Nfc>)) -> Result<Self> {
+    fn start(
+        ctx: Ctx,
+        config: Settings,
+        (devices, nfc, mux): (Devices, Nfc, Mux<Nfc>),
+    ) -> Result<Self> {
         // Claim an otherwise unused COM port.
         let com7 = devices.get("com7")?;
         com7.claim(EchoPort { buf: Mutex::default() })?;
 
         if config.present_card {
-            nfc.set_card(Some(Card::aime([0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x23, 0x45, 0x67, 0x89])));
+            nfc.set_card(Some(Card::aime([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x23, 0x45, 0x67, 0x89,
+            ])));
         }
 
         let stall_ms = config.stall_nfc_ms;

@@ -123,9 +123,13 @@ impl Cabinet {
             self.io4.get().is_some(),
             optional(self.reader.get().map(|color| rgb(*color.lock().unwrap()))),
             optional(self.display.get().map(|text| quote(&text.lock().unwrap()))),
-            list(&mut boards.lock().unwrap().values().map(|leds| {
-                list(&mut leds.iter().map(|&[r, g, b, _]| rgb([r, g, b])))
-            })),
+            list(
+                &mut boards
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .map(|leds| { list(&mut leds.iter().map(|&[r, g, b, _]| rgb([r, g, b]))) })
+            ),
             list(&mut self.log.0.lock().unwrap().iter().map(|line| quote(line))),
         )
     }
@@ -143,7 +147,9 @@ impl Cabinet {
         match path.trim_start_matches('/').split_once('/') {
             Some(("press", name)) => button(name, true),
             Some(("release", name)) => button(name, false),
-            None if path == "/coin" => self.io4.get().is_some_and(|io4| io4.insert_coin(0, 1).is_ok()),
+            None if path == "/coin" => {
+                self.io4.get().is_some_and(|io4| io4.insert_coin(0, 1).is_ok())
+            }
             _ => false,
         }
     }

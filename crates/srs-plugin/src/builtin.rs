@@ -44,11 +44,7 @@ impl Card {
         let mut buf = [0u8; 7];
         let len = uid.len().min(7);
         buf[..len].copy_from_slice(&uid[..len]);
-        Card::Mifare {
-            uid: buf,
-            uid_len: len as u8,
-            sector0,
-        }
+        Card::Mifare { uid: buf, uid_len: len as u8, sector0 }
     }
 
     /// MIFARE card constructed from blocks 1 and 2 (32 bytes, e.g. Banapassport).
@@ -207,7 +203,6 @@ impl Nfc {
     pub fn release_card(&self) {
         self.card.release();
     }
-
 
     /// Fired on `START_POLLING` (`true`) and `STOP_POLLING` (`false`).
     pub fn on_polling_changed(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
@@ -395,10 +390,7 @@ impl Io4Frame {
     }
 
     pub fn switches(&self) -> [u16; 2] {
-        [
-            u16::from_le_bytes([self.0[29], self.0[30]]),
-            u16::from_le_bytes([self.0[31], self.0[32]]),
-        ]
+        [u16::from_le_bytes([self.0[29], self.0[30]]), u16::from_le_bytes([self.0[31], self.0[32]])]
     }
 
     pub fn set_switches(&mut self, groups: [u16; 2]) {
@@ -458,7 +450,10 @@ const _: () = assert!(std::mem::size_of::<VfdState>() == 24);
 
 impl Vfd {
     /// The game has written a text. It continues at the cursor unless the state says otherwise.
-    pub fn on_text_written(&self, f: impl Fn(VfdState, &str) + Send + Sync + 'static) -> Result<()> {
+    pub fn on_text_written(
+        &self,
+        f: impl Fn(VfdState, &str) + Send + Sync + 'static,
+    ) -> Result<()> {
         self.subscribe("vfd.text.written", move |data| {
             if let Some((state, text)) = VfdState::split_from(data) {
                 f(state, &state.decode(text));
@@ -515,7 +510,9 @@ impl VfdState {
         // No encoding has more UTF-16 units than bytes.
         let mut wide = vec![0; text.len()];
         let (len, cap) = (text.len() as i32, wide.len() as i32);
-        let n = unsafe { MultiByteToWideChar(code_page, 0, text.as_ptr(), len, wide.as_mut_ptr(), cap) };
+        let n = unsafe {
+            MultiByteToWideChar(code_page, 0, text.as_ptr(), len, wide.as_mut_ptr(), cap)
+        };
         String::from_utf16_lossy(&wide[..n as usize])
     }
 
@@ -550,12 +547,12 @@ mod tests {
         assert_eq!(Card::from_bytes(&[CARD_TYPE_FELICA; 12]), None);
         assert_eq!(Card::from_bytes(&[0x99; 11]), None);
         assert_eq!(CardEvent::from_bytes(&[0; 11]), None);
-
     }
 
     #[test]
     fn texts_are_in_the_encoding_of_the_display() {
-        let decode = |encoding, text: &[u8]| VfdState { encoding, ..Default::default() }.decode(text);
+        let decode =
+            |encoding, text: &[u8]| VfdState { encoding, ..Default::default() }.decode(text);
         assert_eq!(decode(2, b"\x83e\x83X\x83g 1"), "テスト 1");
         assert_eq!(decode(0, b"\xD6\xD0"), "中");
         assert_eq!(decode(2, b""), "");

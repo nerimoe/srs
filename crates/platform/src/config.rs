@@ -127,9 +127,13 @@ impl PlatformConfig {
                 enable: doc.get_bool("netenv.enable", true),
                 addr_suffix: doc.get_u32("netenv.addr_suffix", 11) as u8,
                 router_suffix: doc.get_u32("netenv.router_suffix", 254) as u8,
-                mac_addr: parse_mac(&doc.get_str("netenv.mac_addr", "")).unwrap_or([1, 2, 3, 4, 5, 6]),
+                mac_addr: parse_mac(&doc.get_str("netenv.mac_addr", ""))
+                    .unwrap_or([1, 2, 3, 4, 5, 6]),
                 redirect_broadcast: doc.get_bool("netenv.redirect_broadcast", true),
-                broadcast: doc.get_str("netenv.broadcast", "").parse().unwrap_or(Ipv4Addr::BROADCAST),
+                broadcast: doc
+                    .get_str("netenv.broadcast", "")
+                    .parse()
+                    .unwrap_or(Ipv4Addr::BROADCAST),
             },
             pcbid: PcbidConfig {
                 enable: doc.get_bool("pcbid.enable", true),
@@ -145,9 +149,7 @@ impl PlatformConfig {
                 timewarp: doc.get_bool("clock.timewarp", false),
                 writeable: doc.get_bool("clock.writeable", false),
             },
-            amvideo: AmvideoConfig {
-                enable: doc.get_bool("amvideo.enable", true),
-            },
+            amvideo: AmvideoConfig { enable: doc.get_bool("amvideo.enable", true) },
             misc: MiscConfig {
                 enable: doc.get_bool("misc.enable", true),
                 allow_reboot: doc.get_bool("misc.allow_reboot", false),
@@ -156,9 +158,7 @@ impl PlatformConfig {
                 enable: doc.get_bool("openssl.enable", true),
                 force_override: doc.get_bool("openssl.force_override", false),
             },
-            dvd: DvdConfig {
-                enable: doc.get_bool("dvd.enable", true),
-            },
+            dvd: DvdConfig { enable: doc.get_bool("dvd.enable", true) },
         }
     }
 }

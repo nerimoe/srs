@@ -14,10 +14,7 @@ struct Display {
 }
 
 fn initial() -> VfdState {
-    VfdState {
-        encoding: ENC_SHIFT_JIS,
-        ..VfdState::default()
-    }
+    VfdState { encoding: ENC_SHIFT_JIS, ..VfdState::default() }
 }
 
 impl Display {
@@ -114,12 +111,7 @@ impl Emulator for Vfd {
     }
 }
 
-fn init(
-    _ctx: Ctx,
-    commands: Handlers,
-    iface: Export,
-    (): (),
-) -> Result<()> {
+fn init(_ctx: Ctx, commands: Handlers, iface: Export, (): ()) -> Result<()> {
     handle_state(
         commands,
         Display {
@@ -139,9 +131,7 @@ mod tests {
 
     #[test]
     fn text_event_carries_the_state() {
-        let rig = Rig::new("vfd", "", "SDEZ", |ch| {
-            crate::frame::Display::new(ch)
-        });
+        let rig = Rig::new("vfd", "", "SDEZ", |ch| crate::frame::Display::new(ch));
         let log = rig.record("vfd", &["vfd.text.written"]);
         let reply = rig.device.process(&mut b"\x1B\x41\x09\x1B\x50\x02hi\x1B\x5B\x01".to_vec());
         assert_eq!(reply, b"01.20\x01");

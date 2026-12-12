@@ -58,7 +58,13 @@ extern "system" fn pre_startup() -> u32 {
     // 2. Devices: pure raw Win32 I/O proxies backed by srs.exe over IPC
     match transport::init(&client) {
         Ok(Some(ov)) => {
-            platform::netenv::set_override(ov.local_ip, ov.router_ip, ov.subnet, ov.broadcast, ov.mac);
+            platform::netenv::set_override(
+                ov.local_ip,
+                ov.router_ip,
+                ov.subnet,
+                ov.broadcast,
+                ov.mac,
+            );
         }
         Ok(None) => {}
         Err(hr) => check("transport", hr),
@@ -83,11 +89,7 @@ extern "system" fn pre_startup() -> u32 {
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn DllMain(
-    hmod: HMODULE,
-    reason: u32,
-    _reserved: *mut c_void,
-) -> BOOL {
+pub unsafe extern "system" fn DllMain(hmod: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
     if reason != DLL_PROCESS_ATTACH {
         return 1;
     }
@@ -97,7 +99,11 @@ pub unsafe extern "system" fn DllMain(
     if let Some(f) = orig {
         ORIG_STARTUP.store(f as usize, Ordering::Release);
     }
-    if hr >= 0 { 1 } else { 0 }
+    if hr >= 0 {
+        1
+    } else {
+        0
+    }
 }
 
 // ============================================================================

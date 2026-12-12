@@ -1,10 +1,12 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
-use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, E_FAIL, S_OK};
 use srs_plugin::command::Dispatcher;
 use srs_plugin::RawDevice;
+use windows_sys::core::HRESULT;
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, E_FAIL, S_OK,
+};
 use winhook::iobuf::failed;
 use winhook::{dprintf, hr_from_win32};
 

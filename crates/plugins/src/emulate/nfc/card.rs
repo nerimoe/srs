@@ -48,11 +48,7 @@ pub struct FeliCaCard {
 
 impl Default for FeliCaCard {
     fn default() -> Self {
-        Self {
-            idm: 0,
-            pmm: Self::amusement_ic_pmm(false),
-            system_code: 0x88B4,
-        }
+        Self { idm: 0, pmm: Self::amusement_ic_pmm(false), system_code: 0x88B4 }
     }
 }
 

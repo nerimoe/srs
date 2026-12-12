@@ -42,7 +42,8 @@ impl Plugin for DeviceTable {
             };
             let mut registered = registered.lock().unwrap();
             if !registered.contains(name) {
-                if let Some(port_no) = name.strip_prefix("com").and_then(|n| n.parse::<u32>().ok()) {
+                if let Some(port_no) = name.strip_prefix("com").and_then(|n| n.parse::<u32>().ok())
+                {
                     if port_no > 0 {
                         if used_ports.contains(&port_no) {
                             dprintf!(
@@ -86,8 +87,7 @@ fn register_declared(cfg: &Settings, ctx: Ctx) -> (BTreeSet<String>, Vec<u32>) {
                     continue;
                 }
                 let baud_rate = device.get("baud").unwrap_or(115200);
-                let throttle_async_read =
-                    device.get("throttle_async_read").unwrap_or(false);
+                let throttle_async_read = device.get("throttle_async_read").unwrap_or(false);
                 used_ports.push(port);
                 Transport::Serial { port, baud_rate, throttle_async_read }
             }

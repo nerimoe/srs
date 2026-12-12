@@ -117,7 +117,13 @@ const MAI2_BUTTONS: &[ButtonSpec] = &[
     ButtonSpec { name: "p2_button6", group: 1, bit: 13, active_low: true, default_key: "Numpad1" },
     ButtonSpec { name: "p2_button7", group: 1, bit: 12, active_low: true, default_key: "Numpad4" },
     ButtonSpec { name: "p2_button8", group: 1, bit: 11, active_low: true, default_key: "Numpad7" },
-    ButtonSpec { name: "p2_select", group: 1, bit: 4, active_low: false, default_key: "NumpadMultiply" },
+    ButtonSpec {
+        name: "p2_select",
+        group: 1,
+        bit: 4,
+        active_low: false,
+        default_key: "NumpadMultiply",
+    },
 ];
 
 const MU3_BUTTONS: &[ButtonSpec] = &[
@@ -181,11 +187,7 @@ fn start<G: Game>(ctx: Ctx, config: Keyboard<G>, io4: Io4) -> Result<()> {
     spawn_keyboard_poll(ctx, keys, mouse_lever)
 }
 
-fn spawn_keyboard_poll(
-    ctx: Ctx,
-    keys: Vec<(Key, Button)>,
-    mouse_lever: Option<Adc>,
-) -> Result<()> {
+fn spawn_keyboard_poll(ctx: Ctx, keys: Vec<(Key, Button)>, mouse_lever: Option<Adc>) -> Result<()> {
     if keys.is_empty() && mouse_lever.is_none() {
         return Ok(());
     }
@@ -253,11 +255,9 @@ mod tests {
 
     #[test]
     fn game_tables_have_valid_unique_keys_and_bits() {
-        for (name, specs) in [
-            ("mai2", MAI2_BUTTONS),
-            ("mu3", MU3_BUTTONS),
-            ("chusan", CHUNI_IR_BUTTONS),
-        ] {
+        for (name, specs) in
+            [("mai2", MAI2_BUTTONS), ("mu3", MU3_BUTTONS), ("chusan", CHUNI_IR_BUTTONS)]
+        {
             for (i, a) in specs.iter().enumerate() {
                 assert!(Key::parse(a.default_key).is_some(), "{name}.{}: bad key", a.name);
                 for b in &specs[..i] {
@@ -298,11 +298,7 @@ mod tests {
 
         let (_, raw_plug) = t.plugin_with("raw_plug", &[], &["io4"]);
         let (_, xbox_plug) = t.plugin_with("xbox_plug", &[], &["mu3"]);
-        let raw_adc0 =
-            raw_plug.service_as::<Io4>()
-                .unwrap()
-                .adc(0)
-                .unwrap();
+        let raw_adc0 = raw_plug.service_as::<Io4>().unwrap().adc(0).unwrap();
         let lever = xbox_plug.service_as::<Mu3>().unwrap().lever().unwrap();
 
         // Lower-priority raw_plug sets adc.0; higher-priority xbox_plug writes via mu3.lever.

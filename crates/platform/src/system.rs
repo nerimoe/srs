@@ -32,7 +32,9 @@ pub fn init(cfg: &SystemConfig, vfs_cfg: &VfsConfig) -> HRESULT {
 
     let sys_path = Path::new(&vfs_cfg.amfs).join("sysfile.dat");
     let Ok(mut data) = std::fs::read(&sys_path) else {
-        dprintf!("System: First run detected (sysfile.dat missing); settings apply after first run\n");
+        dprintf!(
+            "System: First run detected (sysfile.dat missing); settings apply after first run\n"
+        );
         return S_OK;
     };
 

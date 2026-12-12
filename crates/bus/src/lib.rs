@@ -207,7 +207,8 @@ impl Bus {
     pub fn displaced(&self) -> Vec<Displaced> {
         let claims = self.claims();
         let same = |a: &Arc<Plugin>, b: &Arc<Plugin>| Arc::ptr_eq(a, b);
-        let winners: Vec<_> = claims.iter().filter_map(|(_, owners)| owners.first().cloned()).collect();
+        let winners: Vec<_> =
+            claims.iter().filter_map(|(_, owners)| owners.first().cloned()).collect();
         let mut displaced: Vec<Displaced> = Vec::new();
         for (what, owners) in &claims {
             for plugin in owners.iter().skip(1) {
@@ -227,7 +228,8 @@ impl Bus {
     /// Whether `plugin` still has what it has kept from another, see [`Displaced::lost`].
     pub fn still_has(&self, plugin: &Arc<Plugin>, what: &str) -> bool {
         let claims = self.claims();
-        let owner = claims.iter().find(|(name, _)| name == what).and_then(|(_, owners)| owners.first());
+        let owner =
+            claims.iter().find(|(name, _)| name == what).and_then(|(_, owners)| owners.first());
         owner.is_some_and(|owner| Arc::ptr_eq(owner, plugin))
     }
 
@@ -385,11 +387,23 @@ mod tests {
         };
 
         bus.device(&low, "x").unwrap().claim(&low, Arc::new(DummyRaw));
-        port.attach(&low, Arc::new(|buf| { buf.set(b"low"); HookFlow::Continue }));
+        port.attach(
+            &low,
+            Arc::new(|buf| {
+                buf.set(b"low");
+                HookFlow::Continue
+            }),
+        );
         assert!(displaced().is_empty());
         assert_eq!(port.run(&[]).1, b"low");
 
-        port.attach(&high, Arc::new(|buf| { buf.set(b"high"); HookFlow::Continue }));
+        port.attach(
+            &high,
+            Arc::new(|buf| {
+                buf.set(b"high");
+                HookFlow::Continue
+            }),
+        );
         assert_eq!(port.run(&[]).1, b"high", "nobody else is asked");
         assert!(displaced().is_empty(), "it still has the device");
         bus.device(&high, "x").unwrap().claim(&high, Arc::new(DummyRaw));
@@ -478,7 +492,10 @@ mod tests {
         let [_base, _game, raw_plug, high_plug] =
             ["builtin", "game", "raw", "high"].map(|n| bus.add_plugin(n, n).unwrap());
         let target = Arc::new(State::default());
-        let mapped = State::mapped(target.clone(), Some((_game.clone(), Arc::new(|d| Some(vec![d[0] + 10])))));
+        let mapped = State::mapped(
+            target.clone(),
+            Some((_game.clone(), Arc::new(|d| Some(vec![d[0] + 10])))),
+        );
 
         target.set(&raw_plug, &[5]);
         mapped.set(&high_plug, &[7]);
@@ -564,10 +581,7 @@ mod tests {
             hook.run(&[5]),
             (HookOutcome { stopped_by: Some(hw.id as u32), modified: true }, vec![b'H', 6])
         );
-        assert_eq!(
-            hook.run(&[98]),
-            (HookOutcome { stopped_by: None, modified: true }, vec![99])
-        );
+        assert_eq!(hook.run(&[98]), (HookOutcome { stopped_by: None, modified: true }, vec![99]));
         let mut data = vec![9];
         let outcome = hook.run_from(Some(sw.id as u32), &mut HookBuf::dynamic(&mut data));
         assert_eq!(outcome.stopped_by, Some(sw.id as u32), "it is asked before all others");
@@ -589,9 +603,12 @@ mod tests {
         assert!(!event.has_subscribers());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
-        event.subscribe_sourced(&a, Arc::new(move |sender, data| {
-            log.lock().unwrap().push((sender, data.to_vec()));
-        }));
+        event.subscribe_sourced(
+            &a,
+            Arc::new(move |sender, data| {
+                log.lock().unwrap().push((sender, data.to_vec()));
+            }),
+        );
         assert!(event.has_subscribers());
         event.publish_from(b.id as u32, b"hi");
         a.flush();
@@ -610,12 +627,15 @@ mod tests {
         let (entered, in_hook) = mpsc::channel();
         let sentinel = Arc::new(());
         let held = sentinel.clone();
-        hook.attach(&a, Arc::new(move |_| {
-            let _held = &held;
-            entered.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            HookFlow::Stop
-        }));
+        hook.attach(
+            &a,
+            Arc::new(move |_| {
+                let _held = &held;
+                entered.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                HookFlow::Stop
+            }),
+        );
         let held = sentinel.clone();
         event.subscribe(&a, Arc::new(move |_| _ = &held));
         bus.register_device_of(&a, "dev", Transport::Net);
@@ -626,7 +646,10 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         for i in 0..2 {
             let order = order.clone();
-            a.on_stop(move || { order.lock().unwrap().push(i); true });
+            a.on_stop(move || {
+                order.lock().unwrap().push(i);
+                true
+            });
         }
         let running = hook.clone();
         let call = std::thread::spawn(move || running.run(&[]).0.stopped_by);
@@ -656,11 +679,14 @@ mod tests {
         let (entered, in_hook) = mpsc::channel();
         let (release, wait) = mpsc::channel::<()>();
         let wait = Mutex::new(wait);
-        hook.attach(&a, Arc::new(move |_| {
-            entered.send(()).unwrap();
-            let _ = wait.lock().unwrap().recv();
-            HookFlow::Continue
-        }));
+        hook.attach(
+            &a,
+            Arc::new(move |_| {
+                entered.send(()).unwrap();
+                let _ = wait.lock().unwrap().recv();
+                HookFlow::Continue
+            }),
+        );
         a.on_stop(|| panic!("the plugin is still using what this would free"));
         let running = hook.clone();
         let call = std::thread::spawn(move || running.run(&[]));
@@ -676,9 +702,13 @@ mod tests {
         let x = bus.add_device("x");
         // External high-priority provider starts FIRST (smallest id), followed by lower-priority
         // external plugin, followed by a built-in plugin (largest id).
-        let ext_high = bus.add_plugin_ordered("ext_high", "ext_high.dll", PluginOrder::external(10, 0)).unwrap();
-        let ext_low = bus.add_plugin_ordered("ext_low", "ext_low.dll", PluginOrder::external(0, 1)).unwrap();
-        let builtin_late = bus.add_plugin_ordered("mai2", "mai2", PluginOrder::builtin(1, 0)).unwrap();
+        let ext_high = bus
+            .add_plugin_ordered("ext_high", "ext_high.dll", PluginOrder::external(10, 0))
+            .unwrap();
+        let ext_low =
+            bus.add_plugin_ordered("ext_low", "ext_low.dll", PluginOrder::external(0, 1)).unwrap();
+        let builtin_late =
+            bus.add_plugin_ordered("mai2", "mai2", PluginOrder::builtin(1, 0)).unwrap();
         assert!(ext_high.id < ext_low.id && ext_low.id < builtin_late.id);
 
         // State ordering: ext_high > ext_low > builtin_late
@@ -691,15 +721,42 @@ mod tests {
 
         // Hook ordering: ext_high > ext_low > builtin_late
         let hook = Arc::new(Hook::default());
-        hook.attach(&builtin_late, Arc::new(|buf| { let mut v = buf.as_slice().to_vec(); v.push(1); buf.set(&v); HookFlow::Continue }));
-        hook.attach(&ext_low, Arc::new(|buf| { let mut v = buf.as_slice().to_vec(); v.push(2); buf.set(&v); HookFlow::Continue }));
-        hook.attach(&ext_high, Arc::new(|buf| { let mut v = buf.as_slice().to_vec(); v.push(3); buf.set(&v); HookFlow::Continue }));
+        hook.attach(
+            &builtin_late,
+            Arc::new(|buf| {
+                let mut v = buf.as_slice().to_vec();
+                v.push(1);
+                buf.set(&v);
+                HookFlow::Continue
+            }),
+        );
+        hook.attach(
+            &ext_low,
+            Arc::new(|buf| {
+                let mut v = buf.as_slice().to_vec();
+                v.push(2);
+                buf.set(&v);
+                HookFlow::Continue
+            }),
+        );
+        hook.attach(
+            &ext_high,
+            Arc::new(|buf| {
+                let mut v = buf.as_slice().to_vec();
+                v.push(3);
+                buf.set(&v);
+                HookFlow::Continue
+            }),
+        );
         assert_eq!(hook.run(&[]).1, vec![3, 2, 1]);
 
         let dev = bus.device(&ext_high, "x").unwrap();
         assert!(dev.claim(&builtin_late, Arc::new(DummyRaw)));
         assert!(dev.claim(&ext_low, Arc::new(DummyRaw)));
         assert!(dev.claim(&ext_high, Arc::new(DummyRaw)));
-        assert_eq!(x.claimants().iter().map(|p| p.id).collect::<Vec<_>>(), vec![ext_high.id, ext_low.id, builtin_late.id]);
+        assert_eq!(
+            x.claimants().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![ext_high.id, ext_low.id, builtin_late.id]
+        );
     }
 }

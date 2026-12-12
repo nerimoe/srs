@@ -1,11 +1,9 @@
 mod card;
 mod card_file;
 
-use srs_plugin::builtin::{
-    Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFARE,
-};
-use srs_plugin::settings::Section;
+use srs_plugin::builtin::{Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFARE};
 use srs_plugin::command::Handlers;
+use srs_plugin::settings::Section;
 use srs_plugin::{config, Ctx, Event, Export, Flow, Hook, Request, Result, State};
 use winhook::iobuf::{failed, ConstIoBuf, IoBuf};
 
@@ -270,9 +268,11 @@ impl Reader {
             }
             (0x051 | 0x055, _) => return cmd.set_status(STATUS_INVALID_DATA),
             (0x052, &[_, _, _, _, block]) => self.read_block(block).map(Vec::from),
-            (0x053, &[_, _, _, _, block, ref data @ ..]) => {
-                data.try_into().ok().and_then(|data| self.mifare.write_block(block, data)).map(|_| Vec::new())
-            }
+            (0x053, &[_, _, _, _, block, ref data @ ..]) => data
+                .try_into()
+                .ok()
+                .and_then(|data| self.mifare.write_block(block, data))
+                .map(|_| Vec::new()),
             (0x071, data) => self.nfc_through(data),
             _ => None,
         };
@@ -345,9 +345,7 @@ mod tests {
 
     fn rig() -> (NfcRig, Nfc) {
         let config = "[plugin.emulate.nfc.card_file]\nenable = false";
-        let rig = Rig::new("nfc", config, "SDEZ", |ch| {
-            crate::frame::Reader::new(ch)
-        });
+        let rig = Rig::new("nfc", config, "SDEZ", |ch| crate::frame::Reader::new(ch));
         let nfc = rig.service_as::<Nfc>();
         (rig, nfc)
     }
@@ -363,7 +361,10 @@ mod tests {
     #[test]
     fn card_detect_requires_polling_and_reports_source_and_rev() {
         let (rig, nfc) = rig();
-        let log = rig.record("nfc", &["nfc.polling.changed", "nfc.card.detected", "nfc.card.removed", "nfc.card.read"]);
+        let log = rig.record(
+            "nfc",
+            &["nfc.polling.changed", "nfc.card.detected", "nfc.card.removed", "nfc.card.read"],
+        );
 
         assert_eq!(run(&rig, 0, 0x42, &[]), Some((STATUS_NO_ACCEPT, vec![])));
 
@@ -418,7 +419,10 @@ mod tests {
         nfc.set_card(Some(Card::aime_with_uid(luid, &[0x11, 0x22, 0x33, 0x44])));
         assert_eq!(run(&rig, 0, 0x42, &[]), Some((0, vec![1, 0x10, 4, 0x11, 0x22, 0x33, 0x44])));
         assert_eq!(run(&rig, 0, 0x55, &[0x11, 0x22, 0x33, 0x44, 2]), Some((0, vec![])));
-        assert_eq!(run(&rig, 0, 0x51, &[0x11, 0x22, 0x33, 0x44, 1]), Some((STATUS_CARD_ERROR, vec![])));
+        assert_eq!(
+            run(&rig, 0, 0x51, &[0x11, 0x22, 0x33, 0x44, 1]),
+            Some((STATUS_CARD_ERROR, vec![]))
+        );
         // Sector >= 1 (e-money block 4) allows Key A/B auth directly.
         assert_eq!(run(&rig, 0, 0x51, &[0x11, 0x22, 0x33, 0x44, 4]), Some((0, vec![])));
 
@@ -427,7 +431,10 @@ mod tests {
         single[0..16].fill(0x5A);
         nfc.set_card(Some(Card::mifare_blocks(&[0xDE, 0xAD, 0xBE, 0xEF], single)));
         assert_eq!(run(&rig, 0, 0x42, &[]), Some((0, vec![1, 0x10, 4, 0xDE, 0xAD, 0xBE, 0xEF])));
-        assert_eq!(run(&rig, 0, 0x55, &[0xDE, 0xAD, 0xBE, 0xEF, 2]), Some((STATUS_CARD_ERROR, vec![])));
+        assert_eq!(
+            run(&rig, 0, 0x55, &[0xDE, 0xAD, 0xBE, 0xEF, 2]),
+            Some((STATUS_CARD_ERROR, vec![]))
+        );
         assert_eq!(run(&rig, 0, 0x51, &[0xDE, 0xAD, 0xBE, 0xEF, 1]), Some((0, vec![])));
         assert_eq!(run(&rig, 0, 0x52, &[0xDE, 0xAD, 0xBE, 0xEF, 1]), Some((0, vec![0x5A; 16])));
         assert_eq!(run(&rig, 0, 0x52, &[0xDE, 0xAD, 0xBE, 0xEF, 2]), Some((0, vec![0x00; 16])));
@@ -449,7 +456,8 @@ mod tests {
         let (rig, nfc) = rig();
         assert_eq!(run(&rig, 0, 0x40, &[]), Some((0, vec![])));
         let mut sector0 = [0u8; 64];
-        sector0[0..16].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        sector0[0..16]
+            .copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         sector0[16..32].fill(0x22);
         sector0[32..48].fill(0x33);
         sector0[48..64].fill(0x44);
@@ -469,10 +477,14 @@ mod tests {
         run(&rig, 0, 0x40, &[]);
         let uid = [1, 2, 3, 4];
         let write = [&uid[..], &[2], &[7; 16]].concat();
-        let fails = |code, data: &[u8]| run(&rig, 0, code, data) == Some((STATUS_CARD_ERROR, vec![]));
+        let fails =
+            |code, data: &[u8]| run(&rig, 0, code, data) == Some((STATUS_CARD_ERROR, vec![]));
         let all = || {
-            fails(0x43, &uid) && fails(0x44, &uid) && fails(0x55, &[1, 2, 3, 4, 2])
-                && fails(0x52, &[1, 2, 3, 4, 2]) && fails(0x53, &write)
+            fails(0x43, &uid)
+                && fails(0x44, &uid)
+                && fails(0x55, &[1, 2, 3, 4, 2])
+                && fails(0x52, &[1, 2, 3, 4, 2])
+                && fails(0x53, &write)
         };
         assert!(all());
         nfc.set_card(Some(Card::aime([1; 10])));

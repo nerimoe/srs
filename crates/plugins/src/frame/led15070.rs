@@ -9,7 +9,6 @@ use srs_plugin::command::Dispatcher;
 use srs_plugin::RawDevice;
 use winhook::{dprintf, hr_from_win32};
 
-
 const FRAME_SYNC: u8 = 0xE0;
 const FRAME_ESC: u8 = 0xD0;
 const HOST_ADDR: u8 = 0x01;
@@ -88,9 +87,7 @@ fn decode_frame(src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, HRESULT> {
             let payload_len = out[3] as usize;
             let expected_total = payload_len + 5;
             if out.len() == expected_total {
-                let sum: u8 = out[1..out.len() - 1]
-                    .iter()
-                    .fold(0u8, |acc, &b| acc.wrapping_add(b));
+                let sum: u8 = out[1..out.len() - 1].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
                 src.drain(..consumed);
                 if sum != *out.last().unwrap() {
                     return Err(hr_from_win32(ERROR_CRC));
@@ -254,10 +251,12 @@ mod tests {
         let board = Board::new(Dispatcher::provide(ctx, "frame", COMMANDS).unwrap(), 0);
         let (_, ctx) = t.plugin_with("handler", &[], &["frame"]);
         let commands = srs_plugin::command::Commands::new(ctx.service("frame").unwrap()).unwrap();
-        commands.claim(|cmd| match cmd.opcode {
-            0x10 | 0x31 | 0xF1 => srs_plugin::Flow::Stop,
-            _ => srs_plugin::Flow::Continue,
-        }).unwrap();
+        commands
+            .claim(|cmd| match cmd.opcode {
+                0x10 | 0x31 | 0xF1 => srs_plugin::Flow::Stop,
+                _ => srs_plugin::Flow::Continue,
+            })
+            .unwrap();
         assert!(board.process(&mut request(0x31, &[0, 1, 2, 3])).is_empty());
         assert!(!board.process(&mut request(0x10, &[])).is_empty());
         assert!(!board.process(&mut request(0x31, &[0, 1, 2, 3])).is_empty());

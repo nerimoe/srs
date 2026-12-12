@@ -30,8 +30,8 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, CreateRemoteThread, GetCurrentProcess, GetExitCodeProcess, GetExitCodeThread,
-    ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_SUSPENDED, INFINITE,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_SUSPENDED,
+    INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 use bus::Bus;
@@ -45,7 +45,9 @@ fn to_wide(s: &str) -> Vec<u16> {
 fn full_path_wide(path: &str) -> Result<Vec<u16>, String> {
     let w = to_wide(path);
     let mut out = vec![0u16; MAX_PATH as usize * 2];
-    let len = unsafe { GetFullPathNameW(w.as_ptr(), out.len() as u32, out.as_mut_ptr(), ptr::null_mut()) };
+    let len = unsafe {
+        GetFullPathNameW(w.as_ptr(), out.len() as u32, out.as_mut_ptr(), ptr::null_mut())
+    };
     if len == 0 || len as usize >= out.len() {
         return Err(format!("Failed to resolve full path for '{path}'"));
     }
@@ -144,13 +146,8 @@ unsafe fn inject_dll(hproc: HANDLE, dll_path: &str) -> Result<(), String> {
         .ok_or_else(|| "GetProcAddress(LoadLibraryW) failed".to_string())?;
 
     let byte_len = full_w.len() * 2;
-    let remote_mem = VirtualAllocEx(
-        hproc,
-        ptr::null(),
-        byte_len,
-        MEM_COMMIT | MEM_RESERVE,
-        PAGE_READWRITE,
-    );
+    let remote_mem =
+        VirtualAllocEx(hproc, ptr::null(), byte_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if remote_mem.is_null() {
         return Err(format!("VirtualAllocEx failed: {}", GetLastError()));
     }
@@ -299,11 +296,7 @@ impl ChildProcess {
                 &mut pi,
             );
             if ok == 0 {
-                return Err(format!(
-                    "CreateProcessW failed (err={}): {}",
-                    GetLastError(),
-                    cmdline
-                ));
+                return Err(format!("CreateProcessW failed (err={}): {}", GetLastError(), cmdline));
             }
 
             let cleanup = |err: String| -> Result<Self, String> {
@@ -350,11 +343,7 @@ impl ChildProcess {
             };
 
             ResumeThread(pi.hThread);
-            Ok(Self {
-                hproc: pi.hProcess,
-                hthread: pi.hThread,
-                debug_thread,
-            })
+            Ok(Self { hproc: pi.hProcess, hthread: pi.hThread, debug_thread })
         }
     }
 
@@ -454,8 +443,17 @@ fn usage() {
 use plugins::launch;
 
 enum LaunchPlan {
-    Single { cmdline: String, hook: bool },
-    Pair { daemon: String, game: String, game_hook: bool, game_delay_ms: u64, game_new_console: bool },
+    Single {
+        cmdline: String,
+        hook: bool,
+    },
+    Pair {
+        daemon: String,
+        game: String,
+        game_hook: bool,
+        game_delay_ms: u64,
+        game_new_console: bool,
+    },
 }
 
 fn main() {
@@ -514,8 +512,7 @@ fn main() {
     let cfg_game = doc.get_str("launch.game", "");
     let cfg_game_hook = doc.get_bool("launch.game_hook", true);
     let cfg_game_delay_ms = doc.get_u32("launch.game_delay_ms", 0) as u64;
-    let cfg_game_new_console =
-        doc.get_bool("launch.game_new_console", false);
+    let cfg_game_new_console = doc.get_bool("launch.game_new_console", false);
 
     let plan = if idx < args.len() {
         let cmdline = args[idx..].iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
@@ -556,10 +553,11 @@ fn main() {
         }
     });
 
-    let server = bus::ipc::Server::start(bus, doc.to_bytes(), Some(on_used_keys)).unwrap_or_else(|e| {
-        eprintln!("srs: cannot start IPC server: {e}");
-        std::process::exit(1);
-    });
+    let server =
+        bus::ipc::Server::start(bus, doc.to_bytes(), Some(on_used_keys)).unwrap_or_else(|e| {
+            eprintln!("srs: cannot start IPC server: {e}");
+            std::process::exit(1);
+        });
     std::env::set_var("SRS_IPC", server.pipe_name());
     dprintf!("---  End  srs startup (game={game_id}) ---\n");
 
@@ -598,22 +596,24 @@ fn main() {
 
     let exit_code = match plan {
         LaunchPlan::Single { cmdline, hook: use_hook } => {
-            let child = ChildProcess::spawn(&cmdline, &make_dlls(use_hook), &job, debug_mode, false)
-                .unwrap_or_else(|e| {
-                    eprintln!("srs: {e}");
-                    std::process::exit(1);
-                });
+            let child =
+                ChildProcess::spawn(&cmdline, &make_dlls(use_hook), &job, debug_mode, false)
+                    .unwrap_or_else(|e| {
+                        eprintln!("srs: {e}");
+                        std::process::exit(1);
+                    });
             launch::emit_process_started(bus, "single", &cmdline);
             let code = child.wait();
             launch::emit_process_exited(bus, "single", code);
             code
         }
         LaunchPlan::Pair { daemon, game, game_hook, game_delay_ms, game_new_console } => {
-            let mut daemon_proc = ChildProcess::spawn(&daemon, &make_dlls(true), &job, debug_mode, false)
-                .unwrap_or_else(|e| {
-                    eprintln!("srs: {e}");
-                    std::process::exit(1);
-                });
+            let mut daemon_proc =
+                ChildProcess::spawn(&daemon, &make_dlls(true), &job, debug_mode, false)
+                    .unwrap_or_else(|e| {
+                        eprintln!("srs: {e}");
+                        std::process::exit(1);
+                    });
             launch::emit_process_started(bus, "daemon", &daemon);
             // Let the daemon connect and finish hook startup before launching the game.
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -630,12 +630,18 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            let game_proc = ChildProcess::spawn(&game, &make_dlls(game_hook), &job, debug_mode, game_new_console)
-                .unwrap_or_else(|e| {
-                    eprintln!("srs: {e}");
-                    daemon_proc.terminate();
-                    std::process::exit(1);
-                });
+            let game_proc = ChildProcess::spawn(
+                &game,
+                &make_dlls(game_hook),
+                &job,
+                debug_mode,
+                game_new_console,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("srs: {e}");
+                daemon_proc.terminate();
+                std::process::exit(1);
+            });
             launch::emit_process_started(bus, "game", &game);
             let code = game_proc.wait();
             launch::emit_process_exited(bus, "game", code);

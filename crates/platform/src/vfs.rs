@@ -61,15 +61,11 @@ fn replace_prefix_ci(src: &str, prefix: &str, replacement: &str) -> Option<Strin
 }
 
 unsafe extern "C" fn hook_app_root_path() -> *const u16 {
-    VFS.get()
-        .map(|v| v.app_root_wide.as_ptr())
-        .unwrap_or(ptr::null())
+    VFS.get().map(|v| v.app_root_wide.as_ptr()).unwrap_or(ptr::null())
 }
 
 unsafe extern "C" fn hook_option_mount_root_path() -> *const u16 {
-    VFS.get()
-        .map(|v| v.option_wide.as_ptr())
-        .unwrap_or(ptr::null())
+    VFS.get().map(|v| v.option_wide.as_ptr()).unwrap_or(ptr::null())
 }
 
 pub fn init(cfg: &VfsConfig, _game_id: &str) -> HRESULT {
@@ -143,7 +139,8 @@ pub fn init(cfg: &VfsConfig, _game_id: &str) -> HRESULT {
                 _ => {}
             }
         }
-        if let Some(m) = replace_prefix_ci(src, r"C:\Documents and Settings\AppUser", &v.user_home) {
+        if let Some(m) = replace_prefix_ci(src, r"C:\Documents and Settings\AppUser", &v.user_home)
+        {
             return Some(m);
         }
         if let Some(m) = replace_prefix_ci(src, r"C:\Users\AppUser", &v.user_home) {
@@ -160,18 +157,11 @@ pub fn init(cfg: &VfsConfig, _game_id: &str) -> HRESULT {
     reg_hook_push_key(
         HKEY_LOCAL_MACHINE,
         r"SYSTEM\SEGA\SystemProperty\mount",
-        vec![
-            RegValueEntry::sz("AMFS", amfs),
-            RegValueEntry::sz("APPDATA", appdata),
-        ],
+        vec![RegValueEntry::sz("AMFS", amfs), RegValueEntry::sz("APPDATA", appdata)],
     );
 
     let amdaemon_syms = [
-        HookSymbol::new(
-            "System_getAppRootPath",
-            hook_app_root_path as *const c_void,
-            None,
-        ),
+        HookSymbol::new("System_getAppRootPath", hook_app_root_path as *const c_void, None),
         HookSymbol::new(
             "AppImage_getOptionMountRootPath",
             hook_option_mount_root_path as *const c_void,

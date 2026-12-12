@@ -15,8 +15,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+};
 use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
 const TEST_IOCTL: u32 = 0x8000_2000;
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -48,12 +50,9 @@ fn open_device(path: &str) -> Handle {
             ptr::null_mut(),
         )
     };
-    assert_ne!(
-        h,
-        INVALID_HANDLE_VALUE,
-        "CreateFileW('{path}') failed: {}",
-        unsafe { GetLastError() }
-    );
+    assert_ne!(h, INVALID_HANDLE_VALUE, "CreateFileW('{path}') failed: {}", unsafe {
+        GetLastError()
+    });
     Handle(h)
 }
 
@@ -372,12 +371,8 @@ struct TestDir(PathBuf);
 impl TestDir {
     fn new(name: &str) -> Self {
         let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "srs_integ_{}_{}_{}",
-            std::process::id(),
-            id,
-            name
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("srs_integ_{}_{}_{}", std::process::id(), id, name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("plugins")).expect("create test dir");
         Self(dir)
@@ -482,9 +477,7 @@ enable = false
 fn io4_nfc_and_claimed_com_port_work_over_ipc() {
     let dir = TestDir::new("devices");
     dir.install_test_plugin();
-    dir.write_config(&format!(
-        "{BASE_CONFIG}\n[plugin.test_plugin]\npresent_card = true\n"
-    ));
+    dir.write_config(&format!("{BASE_CONFIG}\n[plugin.test_plugin]\npresent_card = true\n"));
 
     let out = Command::new(srs_exe())
         .current_dir(&dir.0)
@@ -538,10 +531,7 @@ fn plugins_hear_about_missing_services_and_bad_settings() {
         log.contains("game.mai2 is not used: it needs service 'io4', which is not running"),
         "{log}"
     );
-    assert!(
-        log.contains("'plugin.emulate.nfc.gen' should be a number"),
-        "{log}"
-    );
+    assert!(log.contains("'plugin.emulate.nfc.gen' should be a number"), "{log}");
     // Settings of plugins that are off are fine.
     assert_eq!(log.matches("Config: WARNING").count(), 1, "{log}");
 }
@@ -598,9 +588,7 @@ fn launch_game_hook_false_and_log_commands() {
 fn stuck_nfc_handler_does_not_delay_io4() {
     let dir = TestDir::new("stuck_nfc");
     dir.install_test_plugin();
-    dir.write_config(&format!(
-        "{BASE_CONFIG}\n[plugin.test_plugin]\nstall_nfc_ms = 1000\n"
-    ));
+    dir.write_config(&format!("{BASE_CONFIG}\n[plugin.test_plugin]\nstall_nfc_ms = 1000\n"));
 
     let out = Command::new(srs_exe())
         .current_dir(&dir.0)

@@ -56,10 +56,7 @@ fn rules() -> &'static Mutex<Vec<DnsRule>> {
 pub fn dns_hook_push(from: &str, to: Option<&str>) {
     dns_hook_init();
     if let Ok(mut g) = rules().lock() {
-        g.push(DnsRule {
-            from_lower: from.to_ascii_lowercase(),
-            to: to.unwrap_or("").to_string(),
-        });
+        g.push(DnsRule { from_lower: from.to_ascii_lowercase(), to: to.unwrap_or("").to_string() });
     }
 }
 
@@ -162,10 +159,7 @@ unsafe extern "system" fn hook_dns_query_a(
             mapped = CString::new(to).ok();
         }
     }
-    let ptr = mapped
-        .as_ref()
-        .map(|v| v.as_ptr() as *const u8)
-        .unwrap_or(name);
+    let ptr = mapped.as_ref().map(|v| v.as_ptr() as *const u8).unwrap_or(name);
     let next: unsafe extern "system" fn(
         *const u8,
         u16,
@@ -194,12 +188,13 @@ unsafe extern "system" fn hook_getaddrinfo(
             mapped = CString::new(to).ok();
         }
     }
-    let ptr = mapped
-        .as_ref()
-        .map(|v| v.as_ptr() as *const u8)
-        .unwrap_or(node);
-    let next: unsafe extern "system" fn(*const u8, *const u8, *const c_void, *mut *mut c_void) -> i32 =
-        std::mem::transmute(NEXT_GETADDRINFO);
+    let ptr = mapped.as_ref().map(|v| v.as_ptr() as *const u8).unwrap_or(node);
+    let next: unsafe extern "system" fn(
+        *const u8,
+        *const u8,
+        *const c_void,
+        *mut *mut c_void,
+    ) -> i32 = std::mem::transmute(NEXT_GETADDRINFO);
     next(ptr, service, hints, res)
 }
 
@@ -221,8 +216,12 @@ unsafe extern "system" fn hook_getaddrinfo_w(
         }
     }
     let ptr = mapped.as_ref().map(|v| v.as_ptr()).unwrap_or(node);
-    let next: unsafe extern "system" fn(*const u16, *const u16, *const c_void, *mut *mut c_void) -> i32 =
-        std::mem::transmute(NEXT_GETADDRINFO_W);
+    let next: unsafe extern "system" fn(
+        *const u16,
+        *const u16,
+        *const c_void,
+        *mut *mut c_void,
+    ) -> i32 = std::mem::transmute(NEXT_GETADDRINFO_W);
     next(ptr, service, hints, res)
 }
 
@@ -362,26 +361,52 @@ fn dns_hook_init() {
             resolve("ws2_32.dll", "GetAddrInfoExW", GetAddrInfoExW as *const c_void);
         NEXT_GETADDRINFO = resolve("ws2_32.dll", "getaddrinfo", getaddrinfo as *const c_void);
         NEXT_GETADDRINFO_W = resolve("ws2_32.dll", "GetAddrInfoW", GetAddrInfoW as *const c_void);
-        NEXT_WINHTTP_CONNECT = resolve(
-            "winhttp.dll",
-            "WinHttpConnect",
-            WinHttpConnect as *const c_void,
-        );
+        NEXT_WINHTTP_CONNECT =
+            resolve("winhttp.dll", "WinHttpConnect", WinHttpConnect as *const c_void);
         dns_hook_apply_hooks(ptr::null_mut());
     });
 }
 
 pub fn dns_hook_apply_hooks(target: HMODULE) {
     let dns_syms = [
-        HookSymbol::new("DnsQuery_A", hook_dns_query_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_DNS_QUERY_A))),
-        HookSymbol::new("DnsQuery_W", hook_dns_query_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_DNS_QUERY_W))),
-        HookSymbol::new("DnsQueryEx", hook_dns_query_ex as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_DNS_QUERY_EX))),
+        HookSymbol::new(
+            "DnsQuery_A",
+            hook_dns_query_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_DNS_QUERY_A)),
+        ),
+        HookSymbol::new(
+            "DnsQuery_W",
+            hook_dns_query_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_DNS_QUERY_W)),
+        ),
+        HookSymbol::new(
+            "DnsQueryEx",
+            hook_dns_query_ex as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_DNS_QUERY_EX)),
+        ),
     ];
     let ws2_syms = [
-        HookSymbol::with_ordinal("getaddrinfo", 176, hook_getaddrinfo as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GETADDRINFO))),
-        HookSymbol::new("GetAddrInfoW", hook_getaddrinfo_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GETADDRINFO_W))),
-        HookSymbol::new("GetAddrInfoExA", hook_getaddrinfo_ex_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GETADDRINFO_EX_A))),
-        HookSymbol::new("GetAddrInfoExW", hook_getaddrinfo_ex_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GETADDRINFO_EX_W))),
+        HookSymbol::with_ordinal(
+            "getaddrinfo",
+            176,
+            hook_getaddrinfo as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GETADDRINFO)),
+        ),
+        HookSymbol::new(
+            "GetAddrInfoW",
+            hook_getaddrinfo_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GETADDRINFO_W)),
+        ),
+        HookSymbol::new(
+            "GetAddrInfoExA",
+            hook_getaddrinfo_ex_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GETADDRINFO_EX_A)),
+        ),
+        HookSymbol::new(
+            "GetAddrInfoExW",
+            hook_getaddrinfo_ex_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GETADDRINFO_EX_W)),
+        ),
     ];
     let http_syms = [HookSymbol::new(
         "WinHttpConnect",

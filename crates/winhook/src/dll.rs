@@ -34,10 +34,7 @@ fn redirs() -> &'static Mutex<Vec<DllRedir>> {
 
 fn search_redir(name: &str) -> Option<HMODULE> {
     let lower = name.to_ascii_lowercase();
-    let base = lower
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&lower);
+    let base = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
     let guard = redirs().lock().ok()?;
     for r in guard.iter() {
         if r.name_lower == lower || r.name_lower == base {
@@ -49,10 +46,7 @@ fn search_redir(name: &str) -> Option<HMODULE> {
 
 fn is_redir_mod(hmod: HMODULE) -> bool {
     let val = hmod as usize;
-    redirs()
-        .lock()
-        .map(|g| g.iter().any(|r| r.redir_mod == val))
-        .unwrap_or(false)
+    redirs().lock().map(|g| g.iter().any(|r| r.redir_mod == val)).unwrap_or(false)
 }
 
 unsafe fn wstr_to_string(ptr: *const u16) -> String {

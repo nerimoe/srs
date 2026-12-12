@@ -271,9 +271,10 @@ impl Instances {
         let mut units = self.units.lock().unwrap();
         let scope = matches!(parent, Some(Parent::Scope(_)));
         if !scope {
-            if let Some(other) = units.iter().find(|u| {
-                u.spec.name == spec.name && !matches!(u.parent, Some(Parent::Scope(_)))
-            }) {
+            if let Some(other) = units
+                .iter()
+                .find(|u| u.spec.name == spec.name && !matches!(u.parent, Some(Parent::Scope(_))))
+            {
                 dprintf!(
                     "Plugins: {}: {} is already called '{}'\n",
                     spec.file,
@@ -292,7 +293,16 @@ impl Instances {
         } else {
             State::Waiting
         };
-        units.push(Unit { id: *next_id, spec: Arc::new(spec), parent, state, run: None, live: None, displaced_by: Vec::new(), told: None });
+        units.push(Unit {
+            id: *next_id,
+            spec: Arc::new(spec),
+            parent,
+            state,
+            run: None,
+            live: None,
+            displaced_by: Vec::new(),
+            told: None,
+        });
         true
     }
 
@@ -387,7 +397,9 @@ impl Instances {
         let (spec, parent) = self.with(id, |u| (u.spec.clone(), u.parent));
         let scope = matches!(parent, Some(Parent::Scope(_)));
         let live = match parent {
-            Some(Parent::Scope(parent)) => self.with(parent, |u| u.live.clone()).expect("the parent runs"),
+            Some(Parent::Scope(parent)) => {
+                self.with(parent, |u| u.live.clone()).expect("the parent runs")
+            }
             _ => Arc::new(Live::new(self.values(context, &spec))),
         };
         if !scope {
@@ -548,7 +560,8 @@ impl Instances {
             top.map(|u| u.id).collect()
         };
         for id in ids {
-            let (spec, state, live) = self.with(id, |u| (u.spec.clone(), u.state.clone(), u.live.clone()));
+            let (spec, state, live) =
+                self.with(id, |u| (u.spec.clone(), u.state.clone(), u.live.clone()));
             match (loader::objection(context, &spec), state, live) {
                 (Some(why), State::Running, _) if spec.resident => {
                     dprintf!("Plugins: {}: {why}, but that needs a restart of srs\n", spec.name);
@@ -598,7 +611,8 @@ impl Instances {
         let doc = context.doc();
         let mut wanted: Vec<(String, String)> = Vec::new();
         for key in doc.keys_with_prefix("plugin.") {
-            let Some(name) = key.strip_prefix("plugin.").and_then(|k| k.strip_suffix(".use")) else {
+            let Some(name) = key.strip_prefix("plugin.").and_then(|k| k.strip_suffix(".use"))
+            else {
                 continue;
             };
             let plugin = doc.peek(key).and_then(|v| v.as_str()).unwrap_or_default();
@@ -608,7 +622,9 @@ impl Instances {
         }
         let copies: Vec<(usize, String, String)> = {
             let units = self.units.lock().unwrap();
-            let copies = units.iter().filter_map(|u| Some((u.id, u.spec.name.clone(), u.spec.copy_of.clone()?)));
+            let copies = units
+                .iter()
+                .filter_map(|u| Some((u.id, u.spec.name.clone(), u.spec.copy_of.clone()?)));
             copies.collect()
         };
         for (id, name, plugin) in copies {
@@ -638,7 +654,8 @@ impl Instances {
                     // A service named after the plugin is its own rather than a role it plays, so each
                     // instance has one.
                     let provides = spec.provides.iter();
-                    let provides = provides.map(|s| if *s == plugin { name.clone() } else { s.clone() });
+                    let provides =
+                        provides.map(|s| if *s == plugin { name.clone() } else { s.clone() });
                     let copy = Spec {
                         name: name.clone(),
                         file: format!("{} ({name})", spec.file),
@@ -686,7 +703,8 @@ impl Instances {
         for unit in units.iter().filter(|u| u.state == State::Running) {
             for setting in unit.spec.settings.iter().filter(|s| !s.hidden) {
                 let key = format!("plugin.{}.{}", unit.spec.name, setting.key);
-                if let Some(default) = setting.default.as_ref().filter(|_| doc.peek(&key).is_none()) {
+                if let Some(default) = setting.default.as_ref().filter(|_| doc.peek(&key).is_none())
+                {
                     missing.push((key, default.clone(), setting.doc.clone()));
                 }
             }
@@ -833,8 +851,12 @@ mod tests {
 
     /// What is registered, and by whom.
     fn registrations(context: &Context) -> Vec<(String, String)> {
-        let mut all: Vec<_> =
-            context.bus.registrations().into_iter().map(|(what, p)| (what, p.name.clone())).collect();
+        let mut all: Vec<_> = context
+            .bus
+            .registrations()
+            .into_iter()
+            .map(|(what, p)| (what, p.name.clone()))
+            .collect();
         all.sort();
         all
     }
@@ -852,7 +874,10 @@ mod tests {
             let context = load_plugins(bus, &config).context;
             let before = registrations(context);
             let names = context.instances.running();
-            assert!(names.len() >= 12 && before.iter().any(|(what, _)| what == "dev.nfc"), "{names:?}");
+            assert!(
+                names.len() >= 12 && before.iter().any(|(what, _)| what == "dev.nfc"),
+                "{names:?}"
+            );
             for name in &names {
                 context.instances.switch(context, name, false);
                 let left = context.instances.running();
@@ -902,7 +927,10 @@ mod tests {
         c.instances.settle(c);
         assert_eq!(c.instances.running(), ["base", "middle", "other", "top"]);
         c.instances.switch(c, "middle", false);
-        assert_eq!((take(), c.instances.running()), (vec!["top".into(), "middle".into()], vec!["base".into(), "other".into()]));
+        assert_eq!(
+            (take(), c.instances.running()),
+            (vec!["top".into(), "middle".into()], vec!["base".into(), "other".into()])
+        );
         c.instances.switch(c, "middle", true);
         c.instances.switch(c, "base", false);
         assert_eq!(take().len(), 3);
@@ -1067,8 +1095,11 @@ mod tests {
         add(c, None, |reg| {
             reg.name("user").resident();
             reg.on_init(move |ctx| {
-                let state = ctx.when_service("one", |_, svc| Ok((svc.state("state")?, Arc::new(()))))?;
-                let broken = ctx.when_service("one", |_, _| Err::<(), _>("broken".parse::<u8>().unwrap_err().into()))?;
+                let state =
+                    ctx.when_service("one", |_, svc| Ok((svc.state("state")?, Arc::new(()))))?;
+                let broken = ctx.when_service("one", |_, _| {
+                    Err::<(), _>("broken".parse::<u8>().unwrap_err().into())
+                })?;
                 assert!(state.get().is_none());
                 Ok(tx.lock().unwrap().send((state, broken))?)
             });
@@ -1225,7 +1256,12 @@ mod tests {
             fn on_read(&self, _: &mut [u8]) -> std::result::Result<usize, i32> {
                 Ok(0)
             }
-            fn on_ioctl(&self, code: u32, data: &[u8], out: &mut [u8]) -> Option<std::result::Result<usize, i32>> {
+            fn on_ioctl(
+                &self,
+                code: u32,
+                data: &[u8],
+                out: &mut [u8],
+            ) -> Option<std::result::Result<usize, i32>> {
                 let answer = self.0.dispatch(0, code, data, out, 0, true);
                 answer.answered.then_some(Ok(answer.len))
             }
@@ -1296,7 +1332,10 @@ mod tests {
             });
         });
         c.instances.settle(c);
-        assert_eq!((layers::ask(c, b"mine"), layers::ask(c, b"")), ("beside".into(), "emulate.x".into()));
+        assert_eq!(
+            (layers::ask(c, b"mine"), layers::ask(c, b"")),
+            ("beside".into(), "emulate.x".into())
+        );
         c.instances.switch(c, "emulate.x", false);
         assert_eq!(running(), "beside frame.x mux.x");
         assert_eq!((layers::ask(c, b"mine"), layers::ask(c, b"")), ("beside".into(), "".into()));
@@ -1306,12 +1345,15 @@ mod tests {
 
         // All commands for itself
         add(c, Some(2), |reg| {
-            reg.name("greedy").uses("frame.x").on_init(|ctx| {
-                Commands::new(ctx.service("frame.x")?)?.claim(layers::answer(ctx))
-            });
+            reg.name("greedy")
+                .uses("frame.x")
+                .on_init(|ctx| Commands::new(ctx.service("frame.x")?)?.claim(layers::answer(ctx)));
         });
         c.instances.settle(c);
-        assert_eq!((running().as_str(), layers::ask(c, &[]).as_str()), ("frame.x greedy", "greedy"));
+        assert_eq!(
+            (running().as_str(), layers::ask(c, &[]).as_str()),
+            ("frame.x greedy", "greedy")
+        );
         let why = |name: &str| {
             let units = c.instances.units.lock().unwrap();
             units.iter().find(|u| u.spec.name == name).unwrap().told.clone().unwrap_or_default()
@@ -1339,7 +1381,12 @@ mod tests {
             fn on_read(&self, _: &mut [u8]) -> std::result::Result<usize, i32> {
                 Ok(0)
             }
-            fn on_ioctl(&self, _: u32, _: &[u8], out: &mut [u8]) -> Option<std::result::Result<usize, i32>> {
+            fn on_ioctl(
+                &self,
+                _: u32,
+                _: &[u8],
+                out: &mut [u8],
+            ) -> Option<std::result::Result<usize, i32>> {
                 out[..3].copy_from_slice(b"raw");
                 Some(Ok(3))
             }
@@ -1369,9 +1416,10 @@ mod tests {
     fn nobody_can_saw_off_the_branch_they_sit_on() {
         let c = layers::context();
         add(c, Some(6), |reg| {
-            reg.name("silly").uses("frame.x").uses("mux.x").on_init(|ctx| {
-                Commands::new(ctx.service("frame.x")?)?.claim(layers::answer(ctx))
-            });
+            reg.name("silly")
+                .uses("frame.x")
+                .uses("mux.x")
+                .on_init(|ctx| Commands::new(ctx.service("frame.x")?)?.claim(layers::answer(ctx)));
         });
         c.instances.settle(c);
         assert_eq!(c.instances.running(), ["emulate.x", "frame.x", "mux.x", "user"]);
@@ -1442,7 +1490,12 @@ mod tests {
             ctx.provide("tunable")?;
             let line = format!(
                 "{} {} {} {} {} {:?}",
-                ctx.name(), c.level, c.port, c.tags.join("+"), c.secret, c.note
+                ctx.name(),
+                c.level,
+                c.port,
+                c.tags.join("+"),
+                c.secret,
+                c.note
             );
             LOG.lock().unwrap().push(line);
             Ok(Self { name: ctx.name(), port: c.port })
@@ -1472,7 +1525,8 @@ mod tests {
 
         assert_eq!(configure(""), ["tunable 1 COM5 a+b false None"]);
         let keys: Vec<_> = c.instances.missing_defaults(c);
-        let show = |(key, value, doc): &(String, TomlValue, String)| format!("{key} {value:?} {doc}");
+        let show =
+            |(key, value, doc): &(String, TomlValue, String)| format!("{key} {value:?} {doc}");
         assert_eq!(
             keys.iter().map(show).collect::<Vec<_>>(),
             [
@@ -1509,7 +1563,10 @@ mod tests {
             configure(&format!("{second}[plugin.tunable]\nenable = false\n")),
             ["tunable gone"]
         );
-        assert_eq!(configure("[plugin.third]\nuse = 'nobody'\n[plugin.tunable]\nenable = false\n"), ["second gone"]);
+        assert_eq!(
+            configure("[plugin.third]\nuse = 'nobody'\n[plugin.tunable]\nenable = false\n"),
+            ["second gone"]
+        );
         assert!(told().contains(&"'plugin.third.use': there is no plugin called 'nobody'".into()));
         assert_eq!(c.instances.running(), [] as [&str; 0]);
     }

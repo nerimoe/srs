@@ -18,9 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::Threading::{
-    SetEvent, WaitForSingleObject, INFINITE,
-};
+use windows_sys::Win32::System::Threading::{SetEvent, WaitForSingleObject, INFINITE};
 use windows_sys::Win32::System::IO::{
     CancelIo, CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
 };
@@ -115,10 +113,7 @@ impl Irp {
         } else {
             std::slice::from_raw_parts_mut(self.read_ptr, self.read_len)
         };
-        IoBuf {
-            bytes: slice,
-            pos: self.read_pos,
-        }
+        IoBuf { bytes: slice, pos: self.read_pos }
     }
 
     pub unsafe fn write_read_bytes(&mut self, data: &[u8]) -> HRESULT {
@@ -132,7 +127,10 @@ impl Irp {
         if self.write_ptr.is_null() || self.write_len == 0 {
             &[]
         } else {
-            std::slice::from_raw_parts(self.write_ptr.add(self.write_pos), self.write_len - self.write_pos)
+            std::slice::from_raw_parts(
+                self.write_ptr.add(self.write_pos),
+                self.write_len - self.write_pos,
+            )
         }
     }
 }
@@ -180,10 +178,7 @@ pub fn is_virtual_fd(fd: HANDLE) -> bool {
         return false;
     }
     let val = fd as usize;
-    virtual_fds()
-        .lock()
-        .map(|g| g.contains(&val))
-        .unwrap_or(false)
+    virtual_fds().lock().map(|g| g.contains(&val)).unwrap_or(false)
 }
 
 fn register_virtual_fd(fd: HANDLE) {
@@ -315,11 +310,7 @@ fn dispatch_real_irp(irp: &mut Irp) -> HRESULT {
                     irp.fd,
                     irp.read_ptr as *mut c_void,
                     irp.read_len as u32,
-                    if irp.ovl.is_null() {
-                        &mut nread
-                    } else {
-                        ptr::null_mut()
-                    },
+                    if irp.ovl.is_null() { &mut nread } else { ptr::null_mut() },
                     irp.ovl,
                 );
                 if ok != 0 {
@@ -342,11 +333,7 @@ fn dispatch_real_irp(irp: &mut Irp) -> HRESULT {
                     irp.fd,
                     irp.write_ptr as *const c_void,
                     irp.write_len as u32,
-                    if irp.ovl.is_null() {
-                        &mut nwritten
-                    } else {
-                        ptr::null_mut()
-                    },
+                    if irp.ovl.is_null() { &mut nwritten } else { ptr::null_mut() },
                     irp.ovl,
                 );
                 if ok != 0 {
@@ -601,11 +588,7 @@ unsafe extern "system" fn hook_write_file(
     }
 
     if succeeded(hr) {
-        let written = if irp.write_pos > 0 {
-            irp.write_pos
-        } else {
-            irp.write_len
-        };
+        let written = if irp.write_pos > 0 { irp.write_pos } else { irp.write_len };
         if !nwritten.is_null() {
             *nwritten = written as u32;
         }
@@ -723,7 +706,12 @@ unsafe extern "system" fn hook_cancel_io(fd: HANDLE) -> BOOL {
     let mut irp = Irp::new(IrpOp::Cancel);
     irp.fd = fd;
     let hr = dispatch_irp(&mut irp);
-    if succeeded(hr) { 1 } else { SetLastError(hr_to_win32(hr)); 0 }
+    if succeeded(hr) {
+        1
+    } else {
+        SetLastError(hr_to_win32(hr));
+        0
+    }
 }
 
 unsafe extern "system" fn hook_cancel_io_ex(fd: HANDLE, ovl: *const OVERLAPPED) -> BOOL {
@@ -736,7 +724,12 @@ unsafe extern "system" fn hook_cancel_io_ex(fd: HANDLE, ovl: *const OVERLAPPED) 
     irp.fd = fd;
     irp.ovl = ovl as *mut OVERLAPPED;
     let hr = dispatch_irp(&mut irp);
-    if succeeded(hr) { 1 } else { SetLastError(hr_to_win32(hr)); 0 }
+    if succeeded(hr) {
+        1
+    } else {
+        SetLastError(hr_to_win32(hr));
+        0
+    }
 }
 
 unsafe extern "system" fn hook_get_file_type(fd: HANDLE) -> u32 {
@@ -902,7 +895,12 @@ unsafe extern "system" fn hook_set_comm_timeouts(fd: HANDLE, to: *const COMMTIME
     }
     let input = std::slice::from_raw_parts(to as *const u8, std::mem::size_of::<COMMTIMEOUTS>());
     let hr = call_virtual_ioctl(fd, IOCTL_SERIAL_SET_TIMEOUTS, input, &mut []);
-    if succeeded(hr) { 1 } else { SetLastError(hr_to_win32(hr)); 0 }
+    if succeeded(hr) {
+        1
+    } else {
+        SetLastError(hr_to_win32(hr));
+        0
+    }
 }
 
 unsafe extern "system" fn hook_clear_comm_error(
@@ -942,7 +940,12 @@ unsafe extern "system" fn hook_purge_comm(fd: HANDLE, flags: u32) -> BOOL {
         return next(fd, flags);
     }
     let hr = call_virtual_ioctl(fd, IOCTL_SERIAL_PURGE, &flags.to_le_bytes(), &mut []);
-    if succeeded(hr) { 1 } else { SetLastError(hr_to_win32(hr)); 0 }
+    if succeeded(hr) {
+        1
+    } else {
+        SetLastError(hr_to_win32(hr));
+        0
+    }
 }
 
 unsafe extern "system" fn hook_setup_comm(fd: HANDLE, in_q: u32, out_q: u32) -> BOOL {
@@ -955,7 +958,12 @@ unsafe extern "system" fn hook_setup_comm(fd: HANDLE, in_q: u32, out_q: u32) -> 
     q[0..4].copy_from_slice(&in_q.to_le_bytes());
     q[4..8].copy_from_slice(&out_q.to_le_bytes());
     let hr = call_virtual_ioctl(fd, IOCTL_SERIAL_SET_QUEUE_SIZE, &q, &mut []);
-    if succeeded(hr) { 1 } else { SetLastError(hr_to_win32(hr)); 0 }
+    if succeeded(hr) {
+        1
+    } else {
+        SetLastError(hr_to_win32(hr));
+        0
+    }
 }
 
 unsafe extern "system" fn hook_escape_comm_function(fd: HANDLE, func: u32) -> BOOL {
@@ -972,7 +980,12 @@ unsafe extern "system" fn hook_escape_comm_function(fd: HANDLE, func: u32) -> BO
         _ => return 1,
     };
     let hr = call_virtual_ioctl(fd, ioctl, &[], &mut []);
-    if succeeded(hr) { 1 } else { SetLastError(hr_to_win32(hr)); 0 }
+    if succeeded(hr) {
+        1
+    } else {
+        SetLastError(hr_to_win32(hr));
+        0
+    }
 }
 
 unsafe extern "system" fn hook_get_comm_modem_status(fd: HANDLE, status: *mut u32) -> BOOL {
@@ -1039,11 +1052,7 @@ pub(crate) fn iohook_init() {
             resolve!(NEXT_GET_FILE_TYPE, "GetFileType", GetFileType);
             resolve!(NEXT_SET_FILE_POINTER, "SetFilePointer", SetFilePointer);
             resolve!(NEXT_SET_FILE_POINTER_EX, "SetFilePointerEx", SetFilePointerEx);
-            resolve!(
-                NEXT_GET_OVERLAPPED_RESULT,
-                "GetOverlappedResult",
-                GetOverlappedResult
-            );
+            resolve!(NEXT_GET_OVERLAPPED_RESULT, "GetOverlappedResult", GetOverlappedResult);
             resolve!(NEXT_CANCEL_IO, "CancelIo", CancelIo);
             resolve!(NEXT_CANCEL_IO_EX, "CancelIoEx", CancelIoEx);
             resolve!(NEXT_GET_COMM_STATE, "GetCommState", GetCommState);
@@ -1053,16 +1062,8 @@ pub(crate) fn iohook_init() {
             resolve!(NEXT_CLEAR_COMM_ERROR, "ClearCommError", ClearCommError);
             resolve!(NEXT_PURGE_COMM, "PurgeComm", PurgeComm);
             resolve!(NEXT_SETUP_COMM, "SetupComm", SetupComm);
-            resolve!(
-                NEXT_ESCAPE_COMM_FUNCTION,
-                "EscapeCommFunction",
-                EscapeCommFunction
-            );
-            resolve!(
-                NEXT_GET_COMM_MODEM_STATUS,
-                "GetCommModemStatus",
-                GetCommModemStatus
-            );
+            resolve!(NEXT_ESCAPE_COMM_FUNCTION, "EscapeCommFunction", EscapeCommFunction);
+            resolve!(NEXT_GET_COMM_MODEM_STATUS, "GetCommModemStatus", GetCommModemStatus);
             resolve!(NEXT_SET_COMM_MASK, "SetCommMask", SetCommMask);
             resolve!(NEXT_WAIT_COMM_EVENT, "WaitCommEvent", WaitCommEvent);
         }
@@ -1075,29 +1076,121 @@ pub(crate) fn iohook_init() {
 
 fn hook_symbols() -> [HookSymbol; 23] {
     [
-        HookSymbol::new("CreateFileA", hook_create_file_a as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_CREATE_FILE_A))),
-        HookSymbol::new("CreateFileW", hook_create_file_w as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_CREATE_FILE_W))),
-        HookSymbol::new("CloseHandle", hook_close_handle as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_CLOSE_HANDLE))),
-        HookSymbol::new("ReadFile", hook_read_file as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_READ_FILE))),
-        HookSymbol::new("WriteFile", hook_write_file as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_WRITE_FILE))),
-        HookSymbol::new("DeviceIoControl", hook_device_io_control as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_DEVICE_IO_CONTROL))),
-        HookSymbol::new("GetFileType", hook_get_file_type as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_FILE_TYPE))),
-        HookSymbol::new("SetFilePointer", hook_set_file_pointer as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_SET_FILE_POINTER))),
-        HookSymbol::new("SetFilePointerEx", hook_set_file_pointer_ex as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_SET_FILE_POINTER_EX))),
-        HookSymbol::new("GetOverlappedResult", hook_get_overlapped_result as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_OVERLAPPED_RESULT))),
-        HookSymbol::new("CancelIo", hook_cancel_io as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_CANCEL_IO))),
-        HookSymbol::new("CancelIoEx", hook_cancel_io_ex as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_CANCEL_IO_EX))),
-        HookSymbol::new("GetCommState", hook_get_comm_state as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_COMM_STATE))),
-        HookSymbol::new("SetCommState", hook_set_comm_state as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_SET_COMM_STATE))),
-        HookSymbol::new("GetCommTimeouts", hook_get_comm_timeouts as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_COMM_TIMEOUTS))),
-        HookSymbol::new("SetCommTimeouts", hook_set_comm_timeouts as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_SET_COMM_TIMEOUTS))),
-        HookSymbol::new("ClearCommError", hook_clear_comm_error as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_CLEAR_COMM_ERROR))),
-        HookSymbol::new("PurgeComm", hook_purge_comm as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_PURGE_COMM))),
-        HookSymbol::new("SetupComm", hook_setup_comm as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_SETUP_COMM))),
-        HookSymbol::new("EscapeCommFunction", hook_escape_comm_function as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_ESCAPE_COMM_FUNCTION))),
-        HookSymbol::new("GetCommModemStatus", hook_get_comm_modem_status as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_GET_COMM_MODEM_STATUS))),
-        HookSymbol::new("SetCommMask", hook_set_comm_mask as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_SET_COMM_MASK))),
-        HookSymbol::new("WaitCommEvent", hook_wait_comm_event as *const c_void, Some(std::ptr::addr_of_mut!(NEXT_WAIT_COMM_EVENT))),
+        HookSymbol::new(
+            "CreateFileA",
+            hook_create_file_a as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_CREATE_FILE_A)),
+        ),
+        HookSymbol::new(
+            "CreateFileW",
+            hook_create_file_w as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_CREATE_FILE_W)),
+        ),
+        HookSymbol::new(
+            "CloseHandle",
+            hook_close_handle as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_CLOSE_HANDLE)),
+        ),
+        HookSymbol::new(
+            "ReadFile",
+            hook_read_file as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_READ_FILE)),
+        ),
+        HookSymbol::new(
+            "WriteFile",
+            hook_write_file as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_WRITE_FILE)),
+        ),
+        HookSymbol::new(
+            "DeviceIoControl",
+            hook_device_io_control as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_DEVICE_IO_CONTROL)),
+        ),
+        HookSymbol::new(
+            "GetFileType",
+            hook_get_file_type as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_FILE_TYPE)),
+        ),
+        HookSymbol::new(
+            "SetFilePointer",
+            hook_set_file_pointer as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_SET_FILE_POINTER)),
+        ),
+        HookSymbol::new(
+            "SetFilePointerEx",
+            hook_set_file_pointer_ex as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_SET_FILE_POINTER_EX)),
+        ),
+        HookSymbol::new(
+            "GetOverlappedResult",
+            hook_get_overlapped_result as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_OVERLAPPED_RESULT)),
+        ),
+        HookSymbol::new(
+            "CancelIo",
+            hook_cancel_io as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_CANCEL_IO)),
+        ),
+        HookSymbol::new(
+            "CancelIoEx",
+            hook_cancel_io_ex as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_CANCEL_IO_EX)),
+        ),
+        HookSymbol::new(
+            "GetCommState",
+            hook_get_comm_state as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_COMM_STATE)),
+        ),
+        HookSymbol::new(
+            "SetCommState",
+            hook_set_comm_state as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_SET_COMM_STATE)),
+        ),
+        HookSymbol::new(
+            "GetCommTimeouts",
+            hook_get_comm_timeouts as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_COMM_TIMEOUTS)),
+        ),
+        HookSymbol::new(
+            "SetCommTimeouts",
+            hook_set_comm_timeouts as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_SET_COMM_TIMEOUTS)),
+        ),
+        HookSymbol::new(
+            "ClearCommError",
+            hook_clear_comm_error as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_CLEAR_COMM_ERROR)),
+        ),
+        HookSymbol::new(
+            "PurgeComm",
+            hook_purge_comm as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_PURGE_COMM)),
+        ),
+        HookSymbol::new(
+            "SetupComm",
+            hook_setup_comm as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_SETUP_COMM)),
+        ),
+        HookSymbol::new(
+            "EscapeCommFunction",
+            hook_escape_comm_function as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_ESCAPE_COMM_FUNCTION)),
+        ),
+        HookSymbol::new(
+            "GetCommModemStatus",
+            hook_get_comm_modem_status as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_GET_COMM_MODEM_STATUS)),
+        ),
+        HookSymbol::new(
+            "SetCommMask",
+            hook_set_comm_mask as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_SET_COMM_MASK)),
+        ),
+        HookSymbol::new(
+            "WaitCommEvent",
+            hook_wait_comm_event as *const c_void,
+            Some(std::ptr::addr_of_mut!(NEXT_WAIT_COMM_EVENT)),
+        ),
     ]
 }
 

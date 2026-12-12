@@ -37,11 +37,7 @@ struct Owned {
 
 impl Default for Owned {
     fn default() -> Self {
-        Self {
-            registrations: Some(Vec::new()),
-            stop: Some(Vec::new()),
-            handles: Some(Vec::new()),
-        }
+        Self { registrations: Some(Vec::new()), stop: Some(Vec::new()), handles: Some(Vec::new()) }
     }
 }
 
@@ -141,7 +137,9 @@ impl Plugin {
 
     /// Undoes a registration when the plugin stops. If it already has, that is right now.
     pub fn own(&self, undo: impl FnOnce() + Send + 'static) {
-        if let Some(list) = &mut self.owned.lock().unwrap().registrations { return list.push(Box::new(undo)) }
+        if let Some(list) = &mut self.owned.lock().unwrap().registrations {
+            return list.push(Box::new(undo));
+        }
         undo();
     }
 
@@ -159,7 +157,9 @@ impl Plugin {
 
     /// Invalidates a handle at the very end.
     pub fn own_handle(&self, invalidate: impl FnOnce() + Send + 'static) {
-        if let Some(list) = &mut self.owned.lock().unwrap().handles { return list.push(Box::new(invalidate)) }
+        if let Some(list) = &mut self.owned.lock().unwrap().handles {
+            return list.push(Box::new(invalidate));
+        }
         invalidate();
     }
 

@@ -31,10 +31,7 @@ pub fn init(cfg: &DnsConfig) -> HRESULT {
                 "*.d-amlog.sys-all.net",
             ],
         ),
-        (
-            &cfg.billing,
-            &["ib.naominet.jp", "vo.anbzvarg.wc", "bl.sys-all.cn", "bl.sys-allnet.cn"],
-        ),
+        (&cfg.billing, &["ib.naominet.jp", "vo.anbzvarg.wc", "bl.sys-all.cn", "bl.sys-allnet.cn"]),
         (
             &cfg.aimedb,
             &["aime.naominet.jp", "nvzr.anbzvarg.wc", "ai.sys-all.cn", "ai.sys-allnet.cn"],

@@ -7,8 +7,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     FlushInstructionCache, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_NT_HEADERS64,
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleA, GetModuleHandleExW, GetModuleHandleW,
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleHandleA, GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules;
@@ -37,12 +37,7 @@ impl HookSymbol {
         patch: *const c_void,
         link: Option<*mut *const c_void>,
     ) -> Self {
-        Self {
-            name,
-            ordinal: 0,
-            patch,
-            link,
-        }
+        Self { name, ordinal: 0, patch, link }
     }
 
     pub const fn with_ordinal(
@@ -51,12 +46,7 @@ impl HookSymbol {
         patch: *const c_void,
         link: Option<*mut *const c_void>,
     ) -> Self {
-        Self {
-            name,
-            ordinal,
-            patch,
-            link,
-        }
+        Self { name, ordinal, patch, link }
     }
 }
 
@@ -67,12 +57,8 @@ pub unsafe fn pe_patch(target: *mut u8, data: &[u8]) -> HRESULT {
     }
 
     let mut old_protect: u32 = 0;
-    if VirtualProtect(
-        target as *const c_void,
-        data.len(),
-        PAGE_EXECUTE_READWRITE,
-        &mut old_protect,
-    ) == 0
+    if VirtualProtect(target as *const c_void, data.len(), PAGE_EXECUTE_READWRITE, &mut old_protect)
+        == 0
     {
         return hr_from_win32(GetLastError());
     }
@@ -81,23 +67,14 @@ pub unsafe fn pe_patch(target: *mut u8, data: &[u8]) -> HRESULT {
     FlushInstructionCache(GetCurrentProcess(), target as *const c_void, data.len());
 
     let mut _discard: u32 = 0;
-    VirtualProtect(
-        target as *const c_void,
-        data.len(),
-        old_protect,
-        &mut _discard,
-    );
+    VirtualProtect(target as *const c_void, data.len(), old_protect, &mut _discard);
 
     S_OK
 }
 
 /// Returns the base address and NT headers of `target`, or of the host EXE if null.
 pub unsafe fn get_nt_headers(target: HMODULE) -> Option<(*const u8, *const IMAGE_NT_HEADERS64)> {
-    let hmod = if target.is_null() {
-        GetModuleHandleW(ptr::null())
-    } else {
-        target
-    };
+    let hmod = if target.is_null() { GetModuleHandleW(ptr::null()) } else { target };
     if hmod.is_null() {
         return None;
     }

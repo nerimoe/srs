@@ -20,12 +20,7 @@ impl Emulator for Hwmon {
     }
 }
 
-fn init(
-    _ctx: Ctx,
-    commands: Handlers,
-    svc: Export,
-    (): (),
-) -> Result<()> {
+fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
     let cpu_temp = svc.state("cpu_temp")?;
     commands.on_command(move |cmd| match cmd.opcode {
         GET_CPU_TEMP => {

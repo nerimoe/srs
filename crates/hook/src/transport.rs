@@ -83,7 +83,12 @@ struct SerialProxy {
 }
 
 impl SerialProxy {
-    fn new(port_no: u32, baud_rate: u32, throttle_async_read: bool, raw: Arc<dyn RawDevice>) -> Result<Self, HRESULT> {
+    fn new(
+        port_no: u32,
+        baud_rate: u32,
+        throttle_async_read: bool,
+        raw: Arc<dyn RawDevice>,
+    ) -> Result<Self, HRESULT> {
         let mut uart = VirtualUart::new(port_no)?;
         uart.baud_rate = baud_rate;
         Ok(Self { port_no, throttle_async_read, fd: uart.fd as usize, raw, uart: Mutex::new(uart) })
@@ -104,19 +109,29 @@ impl SerialProxy {
         {
             std::thread::sleep(Duration::from_millis(1));
         }
-        
+
         if irp.op == IrpOp::Write {
             let data = unsafe { irp.read_write_bytes() }.to_vec();
             irp.write_pos = irp.write_len;
             return self.raw.on_write(&data);
         }
         match irp.op {
-            IrpOp::Open => { let hr = self.raw.on_open(); if failed(hr) { return hr; } }
+            IrpOp::Open => {
+                let hr = self.raw.on_open();
+                if failed(hr) {
+                    return hr;
+                }
+            }
             IrpOp::Close => self.raw.on_close(),
-            IrpOp::Ioctl => { if let Some(hr) = raw_ioctl(&*self.raw, irp) { return hr; } }
+            IrpOp::Ioctl => {
+                if let Some(hr) = raw_ioctl(&*self.raw, irp) {
+                    return hr;
+                }
+            }
             _ => {}
         }
-        let wants_data = irp.op == IrpOp::Read || irp.op == IrpOp::Ioctl && irp.ioctl == IOCTL_SERIAL_GET_COMMSTATUS;
+        let wants_data = irp.op == IrpOp::Read
+            || irp.op == IrpOp::Ioctl && irp.ioctl == IOCTL_SERIAL_GET_COMMSTATUS;
         if wants_data && self.uart.lock().unwrap().readable.is_empty() {
             let mut buf = [0; 512];
             match self.raw.on_read(&mut buf) {
@@ -147,7 +162,6 @@ impl IoctlProxy {
     }
 
     fn handle_irp(&self, irp: &mut Irp) -> HRESULT {
-        
         match irp.op {
             IrpOp::Open => {
                 let hr = self.raw.on_open();
@@ -160,7 +174,9 @@ impl IoctlProxy {
                 self.raw.on_close();
                 S_OK
             }
-            IrpOp::Ioctl => raw_ioctl(&*self.raw, irp).unwrap_or_else(|| hr_from_win32(ERROR_INVALID_FUNCTION)),
+            IrpOp::Ioctl => {
+                raw_ioctl(&*self.raw, irp).unwrap_or_else(|| hr_from_win32(ERROR_INVALID_FUNCTION))
+            }
             _ => hr_from_win32(ERROR_INVALID_FUNCTION),
         }
     }
@@ -210,7 +226,12 @@ impl HidProxy {
         }
     }
 
-    fn wait_raw_read(&self, len: usize, keep_waiting: impl Fn() -> bool, report: &mut Vec<u8>) -> Result<(), HRESULT> {
+    fn wait_raw_read(
+        &self,
+        len: usize,
+        keep_waiting: impl Fn() -> bool,
+        report: &mut Vec<u8>,
+    ) -> Result<(), HRESULT> {
         loop {
             report.clear();
             report.resize(len, 0);
@@ -277,7 +298,6 @@ impl HidProxy {
     }
 
     fn handle_irp(&self, irp: &mut Irp) -> HRESULT {
-        
         match irp.op {
             IrpOp::Open => {
                 let hr = self.raw.on_open();

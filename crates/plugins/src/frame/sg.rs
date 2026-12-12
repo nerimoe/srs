@@ -49,9 +49,7 @@ pub fn decode_frame(src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, HRESULT> {
         }
 
         if out.len() == frame_len + 1 {
-            let sum: u8 = out[..frame_len]
-                .iter()
-                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            let sum: u8 = out[..frame_len].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
             let expected = out.pop().unwrap();
             src.drain(..consumed);
             if sum != expected {

@@ -1,5 +1,5 @@
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, E_FAIL, S_OK};
 use windows_sys::core::HRESULT;
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, E_FAIL, S_OK};
 
 #[inline]
 pub const fn hr_from_win32(err: u32) -> HRESULT {
@@ -129,36 +129,60 @@ impl<'a> ConstIoBuf<'a> {
     pub fn read_u8(&mut self) -> Result<u8, HRESULT> {
         let mut b = [0u8; 1];
         let hr = self.read_exact(&mut b);
-        if failed(hr) { Err(hr) } else { Ok(b[0]) }
+        if failed(hr) {
+            Err(hr)
+        } else {
+            Ok(b[0])
+        }
     }
 
     pub fn read_le16(&mut self) -> Result<u16, HRESULT> {
         let mut b = [0u8; 2];
         let hr = self.read_exact(&mut b);
-        if failed(hr) { Err(hr) } else { Ok(u16::from_le_bytes(b)) }
+        if failed(hr) {
+            Err(hr)
+        } else {
+            Ok(u16::from_le_bytes(b))
+        }
     }
 
     pub fn read_be16(&mut self) -> Result<u16, HRESULT> {
         let mut b = [0u8; 2];
         let hr = self.read_exact(&mut b);
-        if failed(hr) { Err(hr) } else { Ok(u16::from_be_bytes(b)) }
+        if failed(hr) {
+            Err(hr)
+        } else {
+            Ok(u16::from_be_bytes(b))
+        }
     }
 
     pub fn read_le32(&mut self) -> Result<u32, HRESULT> {
         let mut b = [0u8; 4];
         let hr = self.read_exact(&mut b);
-        if failed(hr) { Err(hr) } else { Ok(u32::from_le_bytes(b)) }
+        if failed(hr) {
+            Err(hr)
+        } else {
+            Ok(u32::from_le_bytes(b))
+        }
     }
 
     pub fn read_be32(&mut self) -> Result<u32, HRESULT> {
         let mut b = [0u8; 4];
         let hr = self.read_exact(&mut b);
-        if failed(hr) { Err(hr) } else { Ok(u32::from_be_bytes(b)) }
+        if failed(hr) {
+            Err(hr)
+        } else {
+            Ok(u32::from_be_bytes(b))
+        }
     }
 
     pub fn read_be64(&mut self) -> Result<u64, HRESULT> {
         let mut b = [0u8; 8];
         let hr = self.read_exact(&mut b);
-        if failed(hr) { Err(hr) } else { Ok(u64::from_be_bytes(b)) }
+        if failed(hr) {
+            Err(hr)
+        } else {
+            Ok(u64::from_be_bytes(b))
+        }
     }
 }
