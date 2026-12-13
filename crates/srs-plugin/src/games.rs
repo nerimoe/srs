@@ -136,6 +136,11 @@ impl Chusan {
     pub fn ir(&self, index: u8) -> Result<Button> {
         self.interface.state(&format!("ir{index}")).map(Button)
     }
+
+    /// The slider, as [`crate::builtin::Slider::touch`].
+    pub fn touch(&self) -> Result<State> {
+        self.interface.state("touch")
+    }
 }
 
 /// Legacy CHUNITHM (`SDBT`) cabinet controls (`Service("chuni")`).

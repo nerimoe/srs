@@ -112,8 +112,10 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("io4", "coin", "emulate.io4.keyboard.coin", As::Key),
 ];
 
-/// Reads `path`. `lights` are the light boards of the game, which `[led15070] enable` is about.
-pub fn import(path: &Path, lights: usize) -> Option<Import> {
+/// Reads `path`. `lights` are the kind and number of light boards of the game, which `[led15070]`
+/// or `[led15093] enable` is about.
+pub fn import(path: &Path, lights: (&str, usize)) -> Option<Import> {
+    let (board, lights) = lights;
     let text = std::fs::read(path).ok()?;
     let mut import = Import { file: path.to_path_buf(), ..Import::default() };
     let all = parse(&String::from_utf8_lossy(&text));
@@ -147,11 +149,13 @@ pub fn import(path: &Path, lights: usize) -> Option<Import> {
                     n.zip(flag(&value))
                         .map(|(n, on)| vec![(format!("srs.system.dipsw{n}"), TomlValue::Bool(on))])
                 }
-                ("led15070", "enable") => flag(&value).map(|on| {
+                (section, "enable") if section == board => flag(&value).map(|on| {
                     (0..lights)
-                        .map(|i| (format!("devices.led15070.{i}.enable"), TomlValue::Bool(on)))
+                        .map(|i| (format!("devices.{board}.{i}.enable"), TomlValue::Bool(on)))
                         .collect()
                 }),
+                ("slider", "enable") => flag(&value)
+                    .map(|on| vec![("devices.slider.enable".into(), TomlValue::Bool(on))]),
                 (_, "path") if section.ends_with("io") => {
                     import.dlls.push(value.clone());
                     continue;
@@ -222,7 +226,7 @@ mod tests {
              [led15070]\nenable=1\n[io4]\ntest=0x70\n[aimeio]\npath=hinata.dll\nserverUrl=x\n[touch]\np1Enable=1\n",
         )
         .unwrap();
-        let import = import(&ini, 2).unwrap();
+        let import = import(&ini, ("led15070", 2)).unwrap();
         let get =
             |key: &str| import.settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(get("srs.vfs.amfs"), Some(TomlValue::Str("amfs".into())));

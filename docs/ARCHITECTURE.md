@@ -104,13 +104,13 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | 插件 / 服务 | 依赖 | 职责 |
 | :--- | :--- | :--- |
 | **`srs`** | `provides = ["srs"]` | 内核对插件的出口：配置路径、命令行、hook DLL 路径（`hooks`，x64 与 x86 各一）、调试开关、配置语言（`State`），`exit` 输入，`srs.hook.ready`、`srs.settings.declared` 事件 |
-| **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录，只写看游戏才知道的：游戏与平台 ID、启动命令、amdaemon 配置里的端口与开关、各游戏的灯板，以及 `segatools.ini` 里的设置；每次启动收到 `srs.settings.declared` 时都按声明把整个文件重写一遍：顺序与多语言说明来自声明，值保留用户写的，缺的补默认值；没有运行中插件声明的项及其注释、文件开头用户自己的注释都原样保留；有读不懂的内容时不动文件 |
+| **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录，只写看游戏才知道的：游戏与平台 ID、启动命令、amdaemon 配置里的端口与开关、各游戏的灯板和滑条，以及 `segatools.ini` 里的设置；每次启动收到 `srs.settings.declared` 时都按声明把整个文件重写一遍：顺序与多语言说明来自声明，值保留用户写的，缺的补默认值；没有运行中插件声明的项及其注释、文件开头用户自己的注释都原样保留；有读不懂的内容时不动文件 |
 | **`devices`** | `provides = ["devices"]` | 按 `[devices.*]` 声明机台设备与 OS 通道映射，每台机台都有的 io4、读卡器、VFD、keychip、hwmon、网络是它自己声明的默认值，`enable = false` 去掉一台（`serial` / `hid` / `ioctl` / `net`）；通过 `Ctx::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`launch`** | `provides = ["launch"]`, `uses = ["srs"]` | 按 `[launch]` 或命令行启动 daemon 与游戏、注入 hook、游戏结束时让 srs 退出；广播 `launch.process.started`、`launch.process.exited`。关掉它，srs 只托管设备 |
-| **`frame.*`（7 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
-| **`mux.*`（7 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |
-| **`emulate.*`（7 个）** | `provides = ["<dev>"]`, `uses = ["mux.<dev>"]` | 内置处理器，管理 `[emulate.<dev>.*]` 配置并提供简单抽象 |
-| **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]` | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`，提供机种按键/摇杆语义映射与默认键位 |
+| **`frame.*`（9 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
+| **`mux.*`（9 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |
+| **`emulate.*`（9 个）** | `provides = ["<dev>"]`, `uses = ["mux.<dev>"]` | 内置处理器，管理 `[emulate.<dev>.*]` 配置并提供简单抽象 |
+| **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]`（`game.chusan` 另加 `slider`） | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`，提供机种按键/摇杆/滑条语义映射与默认键位 |
 | **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载 segatools 的 `aimeio` / `mai2io` / `mu3io` DLL 的 `legacy` 插件（DLL 导出的每一组都会初始化，与游戏无关，因为 DLL 内部可能互相依赖） |
 
 ### 配置
@@ -141,6 +141,8 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | `io4` | `io4.pwm.changed` | OUT 报告 `0x05` PWM 载荷 |
 | `io4` | `io4.unique.changed` | OUT 报告 `0x41` Unique 载荷 |
 | `led15070` | `led15070.fet.updated` / `led15070.dc.updated` / `led15070.gs.updated` | 灯光板更新 |
+| `led15093` | `led15093.updated` | 中二灯光板（看板、AIR 塔）更新 |
+| `slider` | `slider.lights` | 中二滑条灯光更新 |
 | `vfd` | `vfd.state.changed` / `vfd.text.written` / `vfd.image.drawn` | VFD 显示更新 |
 | `nusec` | `nusec.play_count.added` | 游玩次数增加 |
 | `net` | `net.dns.resolved` / `net.netenv.queried` | DNS 解析结果与虚拟局域网参数查询 |

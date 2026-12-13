@@ -228,13 +228,15 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `nfc` | `State`: `card`; `Hook`: `emulate` | `nfc.polling.changed`, `nfc.card.detected`, `nfc.card.read`, `nfc.card.removed`, `nfc.led.changed`, `nfc.led.thinca`, `nfc.mode.normal` |
 | `net` | `State`: `dns_rules`, `netenv`; `Hook`: `dns_resolve`, `get_netenv` | `net.dns.resolved`, `net.netenv.queried` |
 | `led15070` | — | `led15070.fet.updated`, `led15070.dc.updated`, `led15070.gs.updated` |
+| `led15093` | — *(the light boards of CHUNITHM)* | `led15093.updated` |
+| `slider` | `State`: `touch` *(the slider of CHUNITHM)* | `slider.lights` |
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
-| `srs` | `State`: `config`, `command`, `hook`, `dlls`, `debug`, `language`; `Input`: `exit`. Use `builtin::Srs` | `srs.hook.ready`, `srs.settings.declared` |
+| `srs` | `State`: `config`, `command`, `hooks`, `dlls`, `debug`, `language`; `Input`: `exit`. Use `builtin::Srs` | `srs.hook.ready`, `srs.settings.declared` |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `devices` | Settings: io4, nfc, vfd, nusec, hwmon and net are there by default, `enable = false` takes one away. `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
-| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`)* | — |
+| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`, and the `touch` of `chusan` onto `slider`)* | — |
 | `launch` | — *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
 | `mux.<device>` | `Hook`: `command`, `reply`. Use `Mux` or `srs_on_command` | `commands` |
 | `frame.<device>` | `Hook`: `commands`, for one plugin alone. Use `Frame` or `srs_claim_commands` | — |
@@ -260,6 +262,7 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 | `io4` `unique` | Up to 29 raw bytes of the report |
 | `io4` input `coin` | chute `u8` (0 or 1), count `u16` |
 | `mu3` `lever` | `i16`: left to right |
+| `slider` `touch`, `chusan` `touch` | `[u8; 32]`: how hard each cell is pressed, 0 for not at all (keys press with 128). 16 columns of 2 cells from the right, the upper cell first. What all plugins set is merged, the highest value counts |
 | `net` `dns_rules` | Text, one `from=to` per line. `from` may start with `*`; an empty `to` blocks, `*` leaves the name alone |
 | `net` `netenv` | 23 bytes: local, router and subnet IP (4 each), whether there is a broadcast IP `u8`, broadcast IP (4), MAC (6). IPs are in the usual order |
 | `hwmon` `cpu_temp` | `u32`, as the driver would return it |
@@ -290,6 +293,8 @@ Others attach handlers to a hook, but only the provider of the service runs it. 
 | `led15070.fet.updated` | Board `u8`, 3 values |
 | `led15070.dc.updated` | Board `u8`, R, G, B for each of 32 LEDs |
 | `led15070.gs.updated` | Board `u8`, R, G, B, fade speed (0 = at once) for each of 32 LEDs |
+| `led15093.updated` | Board `u8`, R, G, B for each LED the game has sent, up to 66 |
+| `slider.lights` | B, R, G for each LED of the slider from the right, as the game sends them (96 bytes, of which 31 LEDs are used) |
 | `vfd.state.changed` | 24-byte state, see `VfdState` in [builtin.rs](../crates/srs-plugin/src/builtin.rs) |
 | `vfd.text.written` | The same state, then the text in the encoding the state names |
 | `vfd.image.drawn` | x `u16`, first line `u8`, width `u16`, last line `u8`, pixels. **Big endian** |

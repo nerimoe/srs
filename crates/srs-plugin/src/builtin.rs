@@ -406,6 +406,10 @@ crate::service! {
     pub struct Vfd("vfd");
     /// The LED boards
     pub struct Led15070("led15070");
+    /// The LED boards of CHUNITHM
+    pub struct Led15093("led15093");
+    /// The ground slider of CHUNITHM
+    pub struct Slider("slider");
     /// The keychip, as far as it counts credits
     pub struct Nusec("nusec");
     /// Temperatures
@@ -416,7 +420,9 @@ crate::commands! {
     Hwmon = "hwmon",
     Io4 = "io4",
     Led15070 = "led15070",
+    Led15093 = "led15093",
     Net = "net",
+    Slider = "slider",
     Nfc = "nfc",
     Nusec = "nusec",
     Vfd = "vfd",
@@ -480,6 +486,35 @@ impl Led15070 {
                 f(board, leds.as_chunks().0);
             }
         })
+    }
+}
+
+impl Led15093 {
+    /// The board shows new colors: board, then R, G and B of each LED, in the order the board
+    /// drives them.
+    pub fn on_updated(&self, f: impl Fn(u8, &[[u8; 3]]) + Send + Sync + 'static) -> Result<()> {
+        self.subscribe("led15093.updated", move |data| {
+            if let Some((&board, leds)) = data.split_first() {
+                f(board, leds.as_chunks().0);
+            }
+        })
+    }
+}
+
+/// How many touch cells the slider has: 16 columns of 2, from the right, the upper one first.
+pub const SLIDER_CELLS: usize = 32;
+
+impl Slider {
+    /// How hard each cell is pressed, 0 for not at all: `[u8; SLIDER_CELLS]`. What all plugins set
+    /// is merged, the highest value counts.
+    pub fn touch(&self) -> Result<State> {
+        self.state("touch")
+    }
+
+    /// The slider shows new colors: B, R and G of each of its 31 LEDs, from the right, as the
+    /// game sends them.
+    pub fn on_lights(&self, f: impl Fn(&[[u8; 3]]) + Send + Sync + 'static) -> Result<()> {
+        self.subscribe("slider.lights", move |data| f(data.as_chunks().0))
     }
 }
 

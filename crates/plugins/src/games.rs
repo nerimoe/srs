@@ -2,17 +2,18 @@
 //!
 //! Each game plugin provides a global service (`mai2`, `mu3`, `chusan`, `chuni`) whose states are mapped directly onto
 //! `io4` hardware channels under the calling plugin's own ID, so game-level plugins and
-//! raw hardware plugins obey load-order priority cleanly with zero inversion.
+//! raw hardware plugins obey load-order priority cleanly with zero inversion. The `touch` of
+//! `chusan` is that of `slider` in the same way.
 
 use std::marker::PhantomData;
 
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN};
 
-use srs_plugin::builtin::{Adc, Button, Io4};
+use srs_plugin::builtin::{Adc, Button, Io4, Slider, SLIDER_CELLS};
 use srs_plugin::plugin::register;
 use srs_plugin::settings::{Config, IntoSetting, Setting, Settings};
-use srs_plugin::{Ctx, Plugin, Registrar, Result};
+use srs_plugin::{Ctx, Plugin, Registrar, Result, State};
 
 use crate::emulate::keys::Key;
 
@@ -25,13 +26,45 @@ trait Game {
     const BUTTONS: &'static [ButtonSpec];
     /// Whether there is a lever, like that of O.N.G.E.K.I.
     const LEVER: bool = false;
+    /// Whether there is a slider, like that of CHUNITHM.
+    const SLIDER: bool = false;
 }
+
+/// The devices whose controls a game has.
+trait Controls: srs_plugin::Uses + 'static {
+    fn io4(&self) -> Io4;
+    fn slider(&self) -> Option<Slider> {
+        None
+    }
+}
+
+impl Controls for Io4 {
+    fn io4(&self) -> Io4 {
+        *self
+    }
+}
+
+impl Controls for (Io4, Slider) {
+    fn io4(&self) -> Io4 {
+        self.0
+    }
+    fn slider(&self) -> Option<Slider> {
+        Some(self.1)
+    }
+}
+
+/// Keys of the slider from the left, each for a column of two cells.
+const SLIDER_KEYS: [&str; 16] =
+    ["Z", "S", "X", "D", "C", "F", "V", "G", "B", "H", "N", "J", "M", "K", "0xBC", "L"];
+/// How hard a key presses.
+const KEY_PRESSURE: u8 = 128;
 
 /// `[<name>.keyboard]`
 struct Keyboard<G> {
     enable: bool,
     keys: Vec<Key>,
     lever: Option<String>,
+    slider: Vec<Key>,
     game: PhantomData<fn() -> G>,
 }
 
@@ -64,6 +97,12 @@ impl<G: Game> Config for Keyboard<G> {
             let default: Key = b.default_key.into_setting();
             Setting::new(format!("keyboard.{}", b.name), Some(default)).hidden()
         }));
+        if G::SLIDER {
+            all.extend(SLIDER_KEYS.iter().enumerate().map(|(i, key)| {
+                let default: Key = key.into_setting();
+                Setting::new(format!("keyboard.slider{}", i + 1), Some(default)).hidden()
+            }));
+        }
         all
     }
 
@@ -74,19 +113,31 @@ impl<G: Game> Config for Keyboard<G> {
             enable: keyboard.get("enable").unwrap_or(true),
             keys: G::BUTTONS.iter().map(key).collect(),
             lever: G::LEVER.then(|| keyboard.get("lever").unwrap_or("Mouse".into())),
+            slider: match G::SLIDER {
+                true => (0..16)
+                    .map(|i| {
+                        let default = SLIDER_KEYS[i].into_setting();
+                        keyboard.get(&format!("slider{}", i + 1)).unwrap_or(default)
+                    })
+                    .collect(),
+                false => Vec::new(),
+            },
             game: PhantomData,
         }
     }
 }
 
 macro_rules! game {
-    ($game:ident, $name:literal, $service:literal, $ids:expr, $buttons:expr $(, $lever:expr)?) => {
+    (
+        $game:ident, $name:literal, $service:literal, $ids:expr, $buttons:expr, $uses:ty
+        $(, $flag:ident)?
+    ) => {
         struct $game;
 
         impl Game for $game {
             const SERVICE: &'static str = $service;
             const BUTTONS: &'static [ButtonSpec] = $buttons;
-            $(const LEVER: bool = $lever;)?
+            $(const $flag: bool = true;)?
         }
 
         impl Plugin for $game {
@@ -94,20 +145,28 @@ macro_rules! game {
             const GAMES: &'static [&'static str] = &$ids;
             const PROVIDES: &'static [&'static str] = &[$service];
             type Config = Keyboard<Self>;
-            type Uses = Io4;
+            type Uses = $uses;
 
-            fn start(ctx: Ctx, config: Keyboard<Self>, io4: Io4) -> Result<Self> {
-                start(ctx, config, io4)?;
+            fn start(ctx: Ctx, config: Keyboard<Self>, devices: $uses) -> Result<Self> {
+                start(ctx, config, devices)?;
                 Ok(Self)
             }
         }
     };
 }
 
-game!(Mai2Game, "game.mai2", "mai2", ["SDEZ", "SDGA", "SDGB"], MAI2_BUTTONS);
-game!(Mu3Game, "game.mu3", "mu3", ["SDDT"], MU3_BUTTONS, true);
-game!(ChusanGame, "game.chusan", "chusan", ["SDHD", "SDGS"], CHUNI_IR_BUTTONS);
-game!(ChuniGame, "game.chuni", "chuni", ["SDBT"], CHUNI_IR_BUTTONS);
+game!(Mai2Game, "game.mai2", "mai2", ["SDEZ", "SDGA", "SDGB"], MAI2_BUTTONS, Io4);
+game!(Mu3Game, "game.mu3", "mu3", ["SDDT"], MU3_BUTTONS, Io4, LEVER);
+game!(
+    ChusanGame,
+    "game.chusan",
+    "chusan",
+    ["SDHD", "SDGS"],
+    CHUNI_IR_BUTTONS,
+    (Io4, Slider),
+    SLIDER
+);
+game!(ChuniGame, "game.chuni", "chuni", ["SDBT"], CHUNI_IR_BUTTONS, Io4);
 
 struct ButtonSpec {
     name: &'static str,
@@ -176,7 +235,8 @@ fn active_low_mask(specs: &[ButtonSpec]) -> [u16; 2] {
     masks
 }
 
-fn start<G: Game>(ctx: Ctx, config: Keyboard<G>, io4: Io4) -> Result<()> {
+fn start<G: Game>(ctx: Ctx, config: Keyboard<G>, devices: impl Controls) -> Result<()> {
+    let io4 = devices.io4();
     let svc = ctx.provide(G::SERVICE)?;
     io4.set_active_low(active_low_mask(G::BUTTONS))?;
     let mut keys = Vec::new();
@@ -202,16 +262,39 @@ fn start<G: Game>(ctx: Ctx, config: Keyboard<G>, io4: Io4) -> Result<()> {
         adc0.set(lever_to_adc(0));
         mouse_lever = (config.enable && lever.eq_ignore_ascii_case("mouse")).then_some(adc0);
     }
-    spawn_keyboard_poll(ctx, keys, mouse_lever)
+    let mut slider = None;
+    if let Some(device) = devices.slider() {
+        let touch = svc.alias_state("touch", device.touch()?)?;
+        let bound = config.slider.iter().any(|key| key.0 != 0);
+        slider = (config.enable && bound).then(|| (config.slider.clone(), touch));
+    }
+    spawn_keyboard_poll(ctx, keys, mouse_lever, slider)
 }
 
-fn spawn_keyboard_poll(ctx: Ctx, keys: Vec<(Key, Button)>, mouse_lever: Option<Adc>) -> Result<()> {
-    if keys.is_empty() && mouse_lever.is_none() {
+/// Cells of the slider that the keys press, as the slider reports them: from the right, the
+/// upper one of a column first.
+fn slider_cells(keys: &[Key]) -> [u8; SLIDER_CELLS] {
+    let mut cells = [0u8; SLIDER_CELLS];
+    for (column, _) in keys.iter().enumerate().filter(|(_, key)| key.down()) {
+        let at = (15 - column) * 2;
+        cells[at..at + 2].fill(KEY_PRESSURE);
+    }
+    cells
+}
+
+fn spawn_keyboard_poll(
+    ctx: Ctx,
+    keys: Vec<(Key, Button)>,
+    mouse_lever: Option<Adc>,
+    slider: Option<(Vec<Key>, State)>,
+) -> Result<()> {
+    if keys.is_empty() && mouse_lever.is_none() && slider.is_none() {
         return Ok(());
     }
     ctx.spawn("keyboard", move |stop| {
         let mut last_keys = vec![false; keys.len()];
         let mut last_adc = None;
+        let mut last_cells = [0u8; SLIDER_CELLS];
         while stop.sleep(std::time::Duration::from_millis(2)) {
             for ((key, button), last) in keys.iter().zip(&mut last_keys) {
                 let down = key.down();
@@ -225,6 +308,13 @@ fn spawn_keyboard_poll(ctx: Ctx, keys: Vec<(Key, Button)>, mouse_lever: Option<A
                 if last_adc != Some(val) {
                     last_adc = Some(val);
                     adc.set(val);
+                }
+            }
+            if let Some((keys, touch)) = &slider {
+                let cells = slider_cells(keys);
+                if last_cells != cells {
+                    last_cells = cells;
+                    touch.set(&cells);
                 }
             }
         }
@@ -257,7 +347,7 @@ mod tests {
         [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
     }
 
-    fn setup<G: Plugin<Uses = Io4>>(game_id: &str) -> (TestBus, crate::frame::Io4Board) {
+    fn setup<G: Plugin>(game_id: &str) -> (TestBus, crate::frame::Io4Board) {
         let config = format!(
             "[emulate.io4.keyboard]\nenable = false\n\
              [{}.keyboard]\nenable = false\n",
@@ -266,8 +356,13 @@ mod tests {
         let t = TestBus::new(game_id, &config);
         let ch = crate::emulate::test::init_io4_for_test(&t);
         let board = crate::frame::Io4Board::new(ch);
-        let (_, ctx) = t.plugin_with(G::NAME, G::PROVIDES, &["io4"]);
-        G::start(ctx, G::Config::read(&ctx.settings()), ctx.service_as().unwrap()).unwrap();
+        let uses = <G::Uses as srs_plugin::Uses>::names();
+        if uses.contains(&"slider") {
+            crate::emulate::test::init_slider_for_test(&t);
+        }
+        let (_, ctx) = t.plugin_with(G::NAME, G::PROVIDES, &uses);
+        let devices = <G::Uses as srs_plugin::Uses>::get(ctx).unwrap();
+        G::start(ctx, G::Config::read(&ctx.settings()), devices).unwrap();
         (t, board)
     }
 
@@ -351,5 +446,32 @@ mod tests {
         let chuni_old = user2.service_as::<Chuni>().unwrap();
         chuni_old.ir(1).unwrap().set(true);
         assert_eq!(words(&board2.poll().unwrap(), 29), [0x1800, 0x3800]);
+    }
+
+    #[test]
+    fn chusan_touch_is_that_of_the_slider() {
+        use crate::frame::slider::{frames, request, Slider as Frame};
+        use srs_plugin::RawDevice;
+
+        let t = TestBus::new("SDHD", "[game.chusan.keyboard]\nenable = false\n");
+        crate::emulate::test::init_io4_for_test(&t);
+        let slider = Frame::new(crate::emulate::test::init_slider_for_test(&t));
+        let (_, ctx) = t.plugin_with("game.chusan", &["chusan"], &["io4", "slider"]);
+        let devices = ctx.service_as::<Io4>().unwrap();
+        start::<ChusanGame>(
+            ctx,
+            Keyboard::read(&ctx.settings()),
+            (devices, ctx.service_as().unwrap()),
+        )
+        .unwrap();
+
+        let (_, user) = t.plugin_with("user", &[], &["chusan"]);
+        let mut cells = [0u8; SLIDER_CELLS];
+        cells[5] = 200;
+        user.service_as::<Chusan>().unwrap().touch().unwrap().set(&cells);
+        slider.process(&request(0x03, &[]));
+        let mut out = [0u8; 64];
+        let n = slider.on_read(&mut out).unwrap();
+        assert_eq!(frames(&out[..n])[0].1, cells);
     }
 }

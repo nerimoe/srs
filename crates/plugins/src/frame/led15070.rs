@@ -9,7 +9,7 @@ use srs_plugin::command::Dispatcher;
 use srs_plugin::RawDevice;
 use winhook::{dprintf, hr_from_win32};
 
-const FRAME_SYNC: u8 = 0xE0;
+pub(super) const FRAME_SYNC: u8 = 0xE0;
 const FRAME_ESC: u8 = 0xD0;
 const HOST_ADDR: u8 = 0x01;
 const BOARD_ADDR: u8 = 0x11;
@@ -52,8 +52,9 @@ pub const COMMANDS: &[(u32, &str)] = &[
     (0xFE, "fw_update"),
 ];
 
-/// Takes the next complete frame off `src`, unescaped. After an error, try again.
-fn decode_frame(src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, HRESULT> {
+/// Takes the next complete frame off `src`, unescaped. After an error, try again. The boards of
+/// 837-15093 frame the same way.
+pub(super) fn decode_frame(src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, HRESULT> {
     if let Some(pos) = src.iter().position(|&b| b == FRAME_SYNC) {
         if pos > 0 {
             src.drain(..pos);
@@ -100,7 +101,7 @@ fn decode_frame(src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, HRESULT> {
     Ok(None)
 }
 
-fn encode_frame(dest: &mut Vec<u8>, body: &[u8]) {
+pub(super) fn encode_frame(dest: &mut Vec<u8>, body: &[u8]) {
     debug_assert!(body.len() >= 4 && body[0] == FRAME_SYNC);
     dest.push(FRAME_SYNC);
     let mut checksum = 0u8;

@@ -1,4 +1,5 @@
-//! Built-in `emulate.*` plugins (`hwmon`, `io4`, `led15070`, `net`, `nfc`, `nusec`, `vfd`).
+//! Built-in `emulate.*` plugins (`hwmon`, `io4`, `led15070`, `led15093`, `net`, `nfc`, `nusec`,
+//! `slider`, `vfd`).
 //!
 //! Each answers the commands of one device, and offers a service through which other plugins can
 //! take part without knowing any of them, e.g. by pressing a button. To `mux.*` they are like any
@@ -8,11 +9,13 @@ mod hwmon;
 mod io4;
 pub(crate) mod keys;
 mod led15070;
+mod led15093;
 mod net;
 #[cfg(test)]
 mod net_wire;
 mod nfc;
 mod nusec;
+mod slider;
 mod vfd;
 
 use std::marker::PhantomData;
@@ -50,13 +53,15 @@ impl<E: Emulator> Plugin for Emulate<E> {
     }
 }
 
-pub const ALL: [fn(&mut Registrar<'_>); 7] = [
+pub const ALL: [fn(&mut Registrar<'_>); 9] = [
     register::<Emulate<hwmon::Hwmon>>,
     register::<Emulate<io4::Io4Board>>,
     register::<Emulate<led15070::Led15070>>,
+    register::<Emulate<led15093::Led15093>>,
     register::<Emulate<net::Net>>,
     register::<Emulate<nfc::NfcReader>>,
     register::<Emulate<nusec::Nusec>>,
+    register::<Emulate<slider::Slider>>,
     register::<Emulate<vfd::Vfd>>,
 ];
 
@@ -81,14 +86,17 @@ pub mod test {
     use super::Emulator;
     use crate::host::test::TestBus;
 
-    const ALL_SERVICES: &[&str] =
-        &["hwmon", "io4", "led15070", "net", "nfc", "nusec", "vfd", "mux.io4", "mux.nfc"];
+    const ALL_SERVICES: &[&str] = &[
+        "hwmon", "io4", "led15070", "led15093", "net", "nfc", "nusec", "slider", "vfd", "mux.io4",
+        "mux.nfc",
+    ];
 
     pub struct Rig<D> {
         pub device: D,
         pub plugin: Arc<Plugin>,
         pub ctx: Ctx,
         pub builtin: Arc<Plugin>,
+        bus: TestBus,
     }
 
     pub type Log = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
@@ -109,6 +117,10 @@ pub mod test {
         init::<super::io4::Io4Board>(t).unwrap().1
     }
 
+    pub(crate) fn init_slider_for_test(t: &TestBus) -> Dispatcher {
+        init::<super::slider::Slider>(t).unwrap().1
+    }
+
     impl<D> Rig<D> {
         pub fn new(
             dev_name: &str,
@@ -120,6 +132,8 @@ pub mod test {
             let init = match dev_name {
                 "io4" => init::<super::io4::Io4Board>,
                 "led15070" => init::<super::led15070::Led15070>,
+                "led15093" => init::<super::led15093::Led15093>,
+                "slider" => init::<super::slider::Slider>,
                 "net" => init::<super::net::Net>,
                 "nfc" => init::<super::nfc::NfcReader>,
                 "vfd" => init::<super::vfd::Vfd>,
@@ -129,7 +143,12 @@ pub mod test {
             let device = make_device(commands);
 
             let (plugin, ctx) = t.plugin_with("test", &[], ALL_SERVICES);
-            Self { device, plugin, ctx, builtin }
+            Self { device, plugin, ctx, builtin, bus: t }
+        }
+
+        /// Another plugin, which uses `services`.
+        pub fn plugin_using(&self, name: &str, services: &[&str]) -> (Arc<Plugin>, Ctx) {
+            self.bus.plugin_with(name, &[], services)
         }
 
         pub fn service(&self, name: &str) -> Interface {

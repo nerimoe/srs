@@ -3,7 +3,7 @@
 
 use std::marker::PhantomData;
 
-use srs_plugin::builtin::{Hwmon, Io4, Led15070, Net, Nfc, Nusec, Vfd};
+use srs_plugin::builtin::{Hwmon, Io4, Led15070, Led15093, Net, Nfc, Nusec, Slider, Vfd};
 use srs_plugin::command::{serve_mux, HasCommands};
 use srs_plugin::plugin::register;
 use srs_plugin::{Ctx, Frame, Plugin, Registrar, Result};
@@ -26,8 +26,10 @@ pub const ALL: &[fn(&mut Registrar<'_>)] = &[
     register::<Multiplexer<Hwmon>>,
     register::<Multiplexer<Io4>>,
     register::<Multiplexer<Led15070>>,
+    register::<Multiplexer<Led15093>>,
     register::<Multiplexer<Net>>,
     register::<Multiplexer<Nfc>>,
     register::<Multiplexer<Nusec>>,
+    register::<Multiplexer<Slider>>,
     register::<Multiplexer<Vfd>>,
 ];

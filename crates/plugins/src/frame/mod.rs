@@ -4,8 +4,10 @@
 mod io4;
 mod ioctl;
 pub mod led15070;
+pub mod led15093;
 mod nfc;
 mod sg;
+pub mod slider;
 mod vfd;
 
 use std::marker::PhantomData;
@@ -77,8 +79,10 @@ parsers! {
     Hwmon: "hwmon", ioctl::HWMON, ioctl::Ioctls, |c, _| ioctl::Ioctls(c);
     Io4: "io4", io4::COMMANDS, io4::Board, |c, _| io4::Board::new(c);
     Led15070: "led15070", led15070::COMMANDS, led15070::Board, led15070::Board::new, units: true;
+    Led15093: "led15093", led15093::COMMANDS, led15093::Board, led15093::Board::new, units: true;
     Net: "net", ioctl::NET, ioctl::Ioctls, |c, _| ioctl::Ioctls(c);
     Nfc: "nfc", nfc::COMMANDS, nfc::Reader, |c, _| nfc::Reader::new(c);
     Nusec: "nusec", ioctl::NUSEC, ioctl::Ioctls, |c, _| ioctl::Ioctls(c);
+    Slider: "slider", slider::COMMANDS, slider::Slider, |c, _| slider::Slider::new(c);
     Vfd: "vfd", vfd::COMMANDS, vfd::Display, |c, _| vfd::Display::new(c);
 }

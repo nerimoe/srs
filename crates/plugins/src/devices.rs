@@ -140,6 +140,16 @@ impl Config for Declared {
             kind("net", "net"),
             section("led15070.0", LIGHTS[0]),
             section("led15070.1", LIGHTS[1]),
+            section("led15093.0", LIGHTS[0]),
+            section("led15093.1", LIGHTS[1]),
+            section("slider", [
+                ("en", "Slider", "The touch slider of CHUNITHM, and its lights.
+                    enable = false only for a real slider, or one that works like it, on this port. The keyboard and slider plugins do nothing then."),
+                ("zh", "滑条", "中二节奏的触摸滑条，以及它的灯光。
+                    只有在这个口上接了真实滑条或兼容滑条时才写 enable = false。那之后键盘和滑条插件都不再起作用。"),
+                ("ja", "スライダー", "CHUNITHM のタッチスライダーとそのライト。
+                    enable = false にするのは、このポートに本物か互換品のスライダーをつなぐときだけです。その場合キーボードやスライダーのプラグインは働きません。"),
+            ]),
         ];
         // Devices may have any name, so the others cannot be listed.
         let kind = srs_plugin::abi::VALUE_ANY;

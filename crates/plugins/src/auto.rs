@@ -30,7 +30,11 @@ struct GameProfile {
     game_id: &'static str,
     platform_id: &'static str,
     game_args: &'static str,
+    /// The kind of light board, `led15070` or `led15093`, and where they are.
+    led_board: &'static str,
     led_ports: &'static [u32],
+    /// Where the slider is, 0 for none.
+    slider_port: u32,
     game_delay_ms: u32,
     /// Whether the game talks to devices itself, too, and so needs srs as well as amdaemon.
     game_hook: bool,
@@ -42,7 +46,9 @@ const PROFILES: &[GameProfile] = &[
         game_id: "SDEZ",
         platform_id: "ACA1",
         game_args: "-screen-fullscreen 0 -popupwindow -screen-width 1080 -screen-height 960",
+        led_board: "led15070",
         led_ports: &[21, 23],
+        slider_port: 0,
         game_delay_ms: 5000,
         game_hook: false,
     },
@@ -51,7 +57,9 @@ const PROFILES: &[GameProfile] = &[
         game_id: "SDHD",
         platform_id: "ACA2",
         game_args: "",
+        led_board: "led15093",
         led_ports: &[20, 21],
+        slider_port: 1,
         game_delay_ms: 5000,
         game_hook: true,
     },
@@ -60,7 +68,9 @@ const PROFILES: &[GameProfile] = &[
         game_id: "SDBT",
         platform_id: "ACA1",
         game_args: "",
+        led_board: "led15070",
         led_ports: &[],
+        slider_port: 0,
         game_delay_ms: 5000,
         game_hook: true,
     },
@@ -69,7 +79,9 @@ const PROFILES: &[GameProfile] = &[
         game_id: "SDDT",
         platform_id: "ACA1",
         game_args: "",
+        led_board: "led15070",
         led_ports: &[20, 21],
+        slider_port: 0,
         game_delay_ms: 5000,
         game_hook: false,
     },
@@ -644,8 +656,9 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
     if let Some(port) = am.vfd_port {
         all.push((&["devices.vfd.port"], vec![number("devices.vfd.port", port)]));
     }
+    let board = profile.led_board;
     let leds = profile.led_ports.iter().enumerate().flat_map(|(i, &port)| {
-        let key = |leaf: &str| format!("devices.led15070.{i}.{leaf}");
+        let key = |leaf: &str| format!("devices.{board}.{i}.{leaf}");
         [
             text(&key("type"), "serial"),
             number(&key("port"), port),
@@ -654,7 +667,19 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
     });
     let leds: Vec<Default> = leds.collect();
     if !leds.is_empty() {
-        all.push((&["devices.led15070.0.type"], leds));
+        let first: &'static [&'static str] = match board {
+            "led15093" => &["devices.led15093.0.type"],
+            _ => &["devices.led15070.0.type"],
+        };
+        all.push((first, leds));
+    }
+    if profile.slider_port != 0 {
+        let slider = vec![
+            text("devices.slider.type", "serial"),
+            number("devices.slider.port", profile.slider_port),
+            flag("devices.slider.throttle_async_read", true),
+        ];
+        all.push((&["devices.slider.type"], slider));
     }
 
     // Where SEGA's games keep their drives, next to them.
@@ -685,7 +710,7 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
 fn import_segatools(dir: &Path) -> Option<segatools::Import> {
     let found = find_game_dir(dir)?;
     let path = segatools::find(&[&found.game_dir, dir])?;
-    segatools::import(&path, found.profile.led_ports.len())
+    segatools::import(&path, (found.profile.led_board, found.profile.led_ports.len()))
 }
 
 fn exists_ci(dir: &Path, filename: &str) -> bool {
@@ -940,6 +965,9 @@ mod tests {
         assert_eq!(doc.get_str("launch.game", ""), r"bin\ChusanApp.exe");
         // The x86 game talks to the slider and lights itself.
         assert!(doc.get_bool("launch.game_hook", false));
+        assert_eq!(doc.get_u32("devices.led15093.1.port", 0), 21);
+        assert_eq!(doc.get_u32("devices.slider.port", 0), 1);
+        assert!(doc.get("devices.led15070.0.type").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
