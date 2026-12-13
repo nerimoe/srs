@@ -7,8 +7,8 @@
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::{fence, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
@@ -189,13 +189,40 @@ struct PendingRead {
     session: u32,
 }
 
+/// The report of a HID device as `srs.exe` has given it last.
+#[derive(Default)]
+struct Latest {
+    report: Vec<u8>,
+    at: Option<Instant>,
+    /// When the game has asked for one last: reports are only fetched while it does.
+    wanted: Option<Instant>,
+    /// When the game has written to the device last: the next report should say what came of it.
+    written: Option<Instant>,
+}
+
+/// A real HID device has an input report ready all the time, and games such as the amdaemon of
+/// CHUNITHM give up on one that has none for a few dozen of their updates (error 6401). So reads
+/// are not answered with a round trip to `srs.exe` each, which may be held up for a while: a
+/// thread keeps fetching reports, and reads get the latest one, as long as it is not [`STALE`].
 struct HidProxy {
     path: String,
     fd: usize,
     raw: Arc<dyn RawDevice>,
     reads: Mutex<mpsc::Sender<PendingRead>>,
     session: AtomicU32,
+    latest: Mutex<Latest>,
+    fresh: Condvar,
 }
+
+/// How old the latest report may be. Beyond that the device counts as gone, as the game should
+/// learn.
+const STALE: Duration = Duration::from_secs(3);
+/// How long fetching goes on after the last read.
+const IDLE: Duration = Duration::from_secs(1);
+/// How long a read waits for a report that knows of the last write, before it takes the latest.
+const AFTER_WRITE: Duration = Duration::from_millis(20);
+/// What a HID report may hold, here and for the games of SEGA.
+const REPORT_MAX: usize = 64;
 
 impl HidProxy {
     fn new(path: String, raw: Arc<dyn RawDevice>) -> Result<Arc<Self>, HRESULT> {
@@ -207,14 +234,17 @@ impl HidProxy {
             raw,
             reads: Mutex::new(tx),
             session: AtomicU32::new(0),
+            latest: Mutex::default(),
+            fresh: Condvar::new(),
         });
         let worker = proxy.clone();
         std::thread::spawn(move || {
-            let mut report = Vec::new();
             for read in rx {
-                worker.complete_read(read, &mut report);
+                worker.complete_read(read);
             }
         });
+        let fetcher = proxy.clone();
+        std::thread::spawn(move || fetcher.fetch());
         setupapi_add_phantom_dev(HID_GUID, &path);
         Ok(proxy)
     }
@@ -226,31 +256,76 @@ impl HidProxy {
         }
     }
 
-    fn wait_raw_read(
-        &self,
-        len: usize,
-        keep_waiting: impl Fn() -> bool,
-        report: &mut Vec<u8>,
-    ) -> Result<(), HRESULT> {
+    /// Fetches reports from `srs.exe` while the game reads, one each millisecond or so.
+    fn fetch(&self) {
+        let mut report = vec![0u8; REPORT_MAX];
         loop {
-            report.clear();
-            report.resize(len, 0);
-            let n = self.raw.on_read(report)?;
-            report.truncate(n);
-            if !report.is_empty() {
-                return Ok(());
+            {
+                let mut latest = self.latest.lock().unwrap();
+                while latest.wanted.is_none_or(|at| at.elapsed() > IDLE) {
+                    latest = self.fresh.wait(latest).unwrap();
+                }
             }
-            if !keep_waiting() {
-                return Err(hr_from_win32(ERROR_OPERATION_ABORTED));
+            report.resize(REPORT_MAX, 0);
+            let asked = Instant::now();
+            let got = self.raw.on_read(&mut report);
+            let took = asked.elapsed();
+            if took > Duration::from_millis(100) {
+                dprintf!(
+                    "Transport: '{}' took {} ms to give a report\n",
+                    self.path,
+                    took.as_millis()
+                );
+            }
+            if let Ok(n @ 1..) = got {
+                let mut latest = self.latest.lock().unwrap();
+                latest.report.clear();
+                latest.report.extend_from_slice(&report[..n]);
+                latest.at = Some(Instant::now());
+                self.fresh.notify_all();
             }
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
-    fn complete_read(&self, read: PendingRead, report: &mut Vec<u8>) {
+    /// The latest report, once there is one that is not stale, unless `keep_waiting` says no.
+    fn wait_report(
+        &self,
+        keep_waiting: impl Fn() -> bool,
+        report: &mut Vec<u8>,
+    ) -> Result<(), HRESULT> {
+        let asked = Instant::now();
+        let mut latest = self.latest.lock().unwrap();
+        latest.wanted = Some(asked);
+        self.fresh.notify_all();
+        loop {
+            let after_write = |at: Instant| latest.written.is_none_or(|w| at >= w);
+            let usable = |at: Instant| after_write(at) || asked.elapsed() > AFTER_WRITE;
+            if latest.at.is_some_and(|at| at.elapsed() <= STALE && usable(at)) {
+                report.clear();
+                report.extend_from_slice(&latest.report);
+                return Ok(());
+            }
+            if !keep_waiting() {
+                return Err(hr_from_win32(ERROR_OPERATION_ABORTED));
+            }
+            latest = self.fresh.wait_timeout(latest, Duration::from_millis(5)).unwrap().0;
+            latest.wanted = Some(Instant::now());
+        }
+    }
+
+    fn write(&self, data: &[u8]) -> HRESULT {
+        let hr = self.raw.on_write(data);
+        self.latest.lock().unwrap().written = Some(Instant::now());
+        hr
+    }
+
+    fn complete_read(&self, read: PendingRead) {
+        // As often as a real device has a report.
         std::thread::sleep(Duration::from_millis(1));
         let current = || self.session.load(Ordering::Acquire) == read.session;
-        let result = self.wait_raw_read(read.len, current, report);
+        let mut report = Vec::new();
+        let result = self.wait_report(current, &mut report);
         let ovl = read.ovl as *mut OVERLAPPED;
         unsafe {
             let status = match result {
@@ -276,8 +351,10 @@ impl HidProxy {
         if irp.ovl.is_null() {
             let current = || self.session.load(Ordering::Acquire) == session;
             let mut report = Vec::new();
-            return match self.wait_raw_read(irp.read_len, current, &mut report) {
-                Ok(()) => unsafe { irp.write_read_bytes(&report) },
+            return match self.wait_report(current, &mut report) {
+                Ok(()) => unsafe {
+                    irp.write_read_bytes(&report[..report.len().min(irp.read_len)])
+                },
                 Err(hr) => hr,
             };
         }
@@ -308,6 +385,7 @@ impl HidProxy {
             }
             IrpOp::Close => {
                 self.session.fetch_add(1, Ordering::AcqRel);
+                *self.latest.lock().unwrap() = Latest::default();
                 self.raw.on_close();
                 S_OK
             }
@@ -318,7 +396,7 @@ impl HidProxy {
             IrpOp::Read => self.handle_read(irp),
             IrpOp::Write => {
                 let data = unsafe { irp.read_write_bytes() };
-                self.raw.on_write(data)
+                self.write(data)
             }
             IrpOp::Ioctl => {
                 if let Some(hr) = raw_ioctl(&*self.raw, irp) {
@@ -328,7 +406,7 @@ impl HidProxy {
                     IOCTL_HID_GET_INPUT_REPORT => self.handle_read(irp),
                     IOCTL_HID_SET_OUTPUT_REPORT => {
                         let data = unsafe { irp.read_write_bytes() };
-                        self.raw.on_write(data)
+                        self.write(data)
                     }
                     _ => hr_from_win32(ERROR_INVALID_FUNCTION),
                 }

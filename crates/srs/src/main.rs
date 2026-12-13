@@ -133,6 +133,7 @@ fn parse_args() -> Args {
 }
 
 fn fail(e: impl std::fmt::Display) -> ! {
+    winhook::log::flush();
     eprintln!("srs: {e}");
     std::process::exit(1);
 }
@@ -153,6 +154,8 @@ fn main() {
     if args.debug {
         winhook::log::enable_stderr();
     }
+    // Devices are not to wait for the console or the file.
+    winhook::log::write_in_background();
 
     dprintf!("--- Begin srs startup ---\n");
     let bus: &'static Bus = Box::leak(Box::default());
@@ -182,6 +185,7 @@ fn main() {
         plugins::kernel::handshake(bus);
         print!("{}", bus.describe());
         host.stop();
+        winhook::log::flush();
         return;
     }
 
@@ -204,5 +208,6 @@ fn main() {
     let code = exit.recv().unwrap_or(0);
     drop(server);
     host.stop();
+    winhook::log::flush();
     std::process::exit(code as i32);
 }

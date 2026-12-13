@@ -21,7 +21,7 @@
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::abi::{self, CCommand, NOBODY};
 pub use crate::mux::serve_mux;
@@ -367,6 +367,9 @@ pub struct Answer {
     pub len: usize,
 }
 
+/// How long a command may take before it is worth a line in the log.
+const SLOW: Duration = Duration::from_millis(100);
+
 /// The side of the frame parser
 #[derive(Clone, Copy)]
 pub struct Dispatcher {
@@ -398,11 +401,17 @@ impl Dispatcher {
         if !answer.answered && self.ctx.wait_for_changes(TIMEOUT.saturating_sub(start.elapsed())) {
             answer = self.ask(unit, opcode, data, out, status, reply);
         }
+        let name = || match self.names.iter().find(|(op, _)| *op == opcode) {
+            Some((_, name)) => name.to_string(),
+            None => format!("0x{opcode:02x}"),
+        };
+        // Games give up on devices that keep them waiting.
+        let took = start.elapsed();
+        if took > SLOW {
+            self.ctx.log(format!("{}[{unit}] took {} ms", name(), took.as_millis()));
+        }
         if log_commands() {
-            let name = match self.names.iter().find(|(op, _)| *op == opcode) {
-                Some((_, name)) => name.to_string(),
-                None => format!("0x{opcode:02x}"),
-            };
+            let name = name();
             match answer.answered {
                 true => self.ctx.log(format!(
                     "{name}[{unit}] {data:02x?} -> status={} {:02x?}",

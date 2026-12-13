@@ -2,14 +2,19 @@
 //! processes that srs starts share, and in one file, `SRS_LOG_FILE`, which srs.exe makes anew each
 //! time and the others add to. Lines in the file say when and which process.
 //!
+//! srs.exe writes on a thread of its own (see [`write_in_background`]): a console that is slow,
+//! or a file that is busy, must not hold up devices, as games give up on those that do not answer.
+//!
 //! - `SRS_LOG_STDERR=0`: not on the console.
 //! - `SRS_LOG_COMMANDS=1`: also every command the game sends to a device.
 
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
@@ -21,6 +26,60 @@ static LOG_COMMANDS: AtomicBool = AtomicBool::new(false);
 static FILE: Mutex<Option<File>> = Mutex::new(None);
 /// Whether the next text starts a line, which then gets a time and the process in the file.
 static LINE_START: AtomicBool = AtomicBool::new(true);
+/// Where text goes when it is written in the background.
+static WRITER: OnceLock<SyncSender<Queued>> = OnceLock::new();
+/// Text that did not fit into the queue, as the writer did not keep up.
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+/// How much text may wait for the writer.
+const QUEUE: usize = 16 * 1024;
+
+enum Queued {
+    Text { console: Option<String>, file: String },
+    Flush(SyncSender<()>),
+}
+
+/// From now on, writes text on a thread of its own, so that whoever logs never waits for the
+/// console or the file. What does not fit into the queue is dropped, and said so.
+pub fn write_in_background() {
+    let (tx, rx) = mpsc::sync_channel::<Queued>(QUEUE);
+    if WRITER.set(tx).is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for write in rx {
+            match write {
+                Queued::Text { console, file } => {
+                    let dropped = DROPPED.swap(0, Ordering::Relaxed);
+                    let note = (dropped > 0).then(|| format!("[log] {dropped} messages dropped\n"));
+                    if let Some(note) = &note {
+                        put(Some(note), note);
+                    }
+                    put(console.as_deref(), &file);
+                }
+                Queued::Flush(done) => _ = done.send(()),
+            }
+        }
+    });
+}
+
+/// Waits a moment for what is queued to be written, before the process ends.
+pub fn flush() {
+    let Some(writer) = WRITER.get() else { return };
+    let (tx, rx) = mpsc::sync_channel(1);
+    if writer.send(Queued::Flush(tx)).is_ok() {
+        let _ = rx.recv_timeout(Duration::from_secs(1));
+    }
+}
+
+fn put(console: Option<&str>, file: &str) {
+    if let Some(text) = console {
+        eprint!("{text}");
+    }
+    if let Some(f) = FILE.lock().unwrap().as_mut() {
+        // One write, so that lines of processes do not mix.
+        let _ = f.write_all(file.as_bytes());
+    }
+}
 
 fn flag(var: &str) -> Option<bool> {
     std::env::var(var).ok().map(|v| v != "0")
@@ -126,11 +185,6 @@ fn line_prefix() -> String {
 }
 
 pub fn log_str(msg: &str) {
-    if LOG_STDERR.load(Ordering::Relaxed) {
-        eprint!("{msg}");
-    }
-    let mut file = FILE.lock().unwrap();
-    let Some(file) = file.as_mut() else { return };
     let mut text = String::with_capacity(msg.len() + 32);
     for line in msg.split_inclusive('\n') {
         if LINE_START.load(Ordering::Relaxed) {
@@ -139,8 +193,15 @@ pub fn log_str(msg: &str) {
         text.push_str(line);
         LINE_START.store(line.ends_with('\n'), Ordering::Relaxed);
     }
-    // One write, so that lines of processes do not mix.
-    let _ = file.write_all(text.as_bytes());
+    let console = LOG_STDERR.load(Ordering::Relaxed).then(|| msg.to_string());
+    match WRITER.get() {
+        Some(writer) => match writer.try_send(Queued::Text { console, file: text }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => _ = DROPPED.fetch_add(1, Ordering::Relaxed),
+            Err(TrySendError::Disconnected(_)) => {}
+        },
+        None => put(console.as_deref(), &text),
+    }
 }
 
 #[macro_export]
