@@ -133,7 +133,13 @@ fn fail(e: impl std::fmt::Display) -> ! {
 
 fn main() {
     let args = parse_args();
-    winhook::log::init_logging();
+    let config = std::env::var_os("SRS_CONFIG").map_or_else(|| "srs.toml".into(), PathBuf::from);
+    // Next to the config, made anew each time; the processes srs starts add to it.
+    let log = config.with_file_name("srs.log");
+    if let Err(e) = winhook::log::start_file(&log) {
+        winhook::log::init_logging();
+        eprintln!("srs: cannot write {}: {e}", log.display());
+    }
     if args.debug {
         winhook::log::enable_stderr();
     }
@@ -144,7 +150,7 @@ fn main() {
     let host = Host::new(
         bus,
         Kernel {
-            config: std::env::var_os("SRS_CONFIG").map_or_else(|| "srs.toml".into(), PathBuf::from),
+            config,
             plugins: std::env::current_exe()
                 .ok()
                 .as_deref()

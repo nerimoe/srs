@@ -23,7 +23,7 @@ Plugins and the bus run once inside `srs.exe`, shared by all game processes it s
 
 A lightweight hook DLL (`srs_hook.dll`, embedded in `srs.exe` and extracted to `%LOCALAPPDATA%\srs`) runs inside each game process, x64 or x86 alike: `srs.exe` carries one of each and loads the one that fits, so the x64 amdaemon and the x86 game of CHUNITHM run with the same `srs.exe`. It is there to handle Win32 platform hooks and forward raw COM/HID/IOCTL I/O to `srs.exe` over Named Pipe IPC. Protocol codecs and device emulation run inside `srs.exe`.
 
-Set `SRS_LOG_STDERR=1` to log to the console, and `SRS_LOG_COMMANDS=1` to also log every command the game sends to a device.
+srs logs to its console, where the game processes log, too, and to `srs.log` next to `srs.toml`, which starts anew each time; each line there says when and which process. `SRS_LOG_STDERR=0` keeps the console quiet, `SRS_LOG_COMMANDS=1` also logs every command the game sends to a device, and `srs.exe -d` adds what the game itself says through `OutputDebugString`.
 
 ## Build
 

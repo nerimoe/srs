@@ -395,7 +395,7 @@ unsafe fn run_debug_loop(hproc: HANDLE) {
                         {
                             let n = (read / 2).min(len);
                             let s = String::from_utf16_lossy(&buf[..n]);
-                            print!("{}", s.trim_end_matches('\0'));
+                            winhook::log::log_str(s.trim_end_matches('\0'));
                         }
                     } else {
                         let mut buf = vec![0u8; len];
@@ -409,7 +409,7 @@ unsafe fn run_debug_loop(hproc: HANDLE) {
                         ) != 0
                         {
                             let s = String::from_utf8_lossy(&buf[..read]);
-                            print!("{}", s.trim_end_matches('\0'));
+                            winhook::log::log_str(s.trim_end_matches('\0'));
                         }
                     }
                 }
