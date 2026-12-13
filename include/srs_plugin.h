@@ -99,8 +99,9 @@ typedef struct srs_hook { const srs_api *api; } srs_hook;
 typedef struct srs_command srs_command;
 struct srs_command {
     uint32_t struct_size;
-    uint32_t opcode;     /* Device opcode (e.g. 0x042 on nfc, 0x100 for io4 poll, or IOCTL code) */
+    uint32_t opcode;     /* Device opcode (e.g. 0x42 on nfc, 0x100 for io4 poll, or IOCTL code) */
     uint32_t unit;       /* LED board index; 0 for everything else */
+    uint32_t addr;       /* Where on the line the board is: 0x08 for the LED board of the card reader, 0 for most */
     uint32_t status;     /* Protocol status byte (serial) or Win32 error code (IOCTL), preset 0 */
     uint32_t reply;      /* Whether to send a reply. Preset to what the hardware does */
     uint32_t handled;    /* Whether it has been answered, see srs_answer */

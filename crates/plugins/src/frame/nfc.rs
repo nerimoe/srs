@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
+use srs_plugin::builtin;
 use srs_plugin::command::Dispatcher;
 use srs_plugin::RawDevice;
 use winhook::dprintf;
@@ -11,16 +12,18 @@ use winhook::dprintf;
 use super::sg;
 
 const ADDR_NFC: u8 = 0x00;
-const ADDR_LED: u8 = 0x08;
+const ADDR_LED: u8 = builtin::Nfc::LED_BOARD as u8;
 
-const OP_LED_RGB: u32 = 0x881;
-const OP_LED_THINCA: u32 = 0x882;
+const OP_LED_RGB: u32 = 0x81;
+const OP_LED_THINCA: u32 = 0x82;
 
 const MAX_REPLY: usize = 249;
 
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_INVALID_COMMAND: u8 = 3;
 
+/// Those of the card reader, at address 0, and of its LED board, at [`ADDR_LED`]. They are not
+/// the same.
 pub const COMMANDS: &[(u32, &str)] = &[
     (0x030, "get_fw_version"),
     (0x032, "get_hw_version"),
@@ -42,14 +45,14 @@ pub const COMMANDS: &[(u32, &str)] = &[
     (0x064, "send_bindata_exec"),
     (0x070, "felica_push"),
     (0x071, "nfc_through"),
-    (0x880, "led_set"),
+    (0x80, "led_set"),
     (OP_LED_RGB, "led_rgb"),
     (OP_LED_THINCA, "led_thinca"),
-    (0x8F0, "led_board_info"),
-    (0x8F2, "led_firm_sum"),
-    (0x8F3, "led_send_hex_data"),
-    (0x8F4, "led_to_boot_mode"),
-    (0x8F5, "led_to_normal_mode"),
+    (0xF0, "led_board_info"),
+    (0xF2, "led_firm_sum"),
+    (0xF3, "led_send_hex_data"),
+    (0xF4, "led_to_boot_mode"),
+    (0xF5, "led_to_normal_mode"),
 ];
 
 pub struct Reader {
@@ -84,12 +87,13 @@ impl Reader {
             return None;
         };
         let payload = &payload[..payload.len().min(len as usize)];
-        let opcode = (addr as u32) << 8 | code as u32;
-        let preset_reply = !matches!(opcode, OP_LED_RGB | OP_LED_THINCA);
+        let opcode = code as u32;
+        let preset_reply = !(addr == ADDR_LED && matches!(opcode, OP_LED_RGB | OP_LED_THINCA));
 
         let mut out = [0u8; MAX_REPLY];
+        let (addr32, status) = (addr as u32, STATUS_OK as u32);
         let answer =
-            self.commands.dispatch(0, opcode, payload, &mut out, STATUS_OK as u32, preset_reply);
+            self.commands.dispatch_at(0, addr32, opcode, payload, &mut out, status, preset_reply);
         if !answer.reply {
             return None;
         }

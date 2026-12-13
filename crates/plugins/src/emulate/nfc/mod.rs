@@ -55,6 +55,41 @@ struct Reader {
 
 impl Reader {
     fn handle(&mut self, cmd: &mut Request) -> Flow {
+        match cmd.addr {
+            0 => self.reader(cmd),
+            Nfc::LED_BOARD => self.led_board(cmd),
+            _ => Flow::Continue,
+        }
+    }
+
+    /// The LED board of the reader, on the same line.
+    fn led_board(&mut self, cmd: &mut Request) -> Flow {
+        match cmd.opcode {
+            0x80 => {}
+            0x81 => {
+                if let Some(rgb) = cmd.data.get(..3) {
+                    self.led_changed.publish(rgb);
+                }
+            }
+            0x82 => {
+                self.led_thinca.publish(cmd.data);
+                if let Some(rgb) = cmd.data.get(..3) {
+                    self.led_changed.publish(rgb);
+                }
+            }
+            0xF0 => cmd.reply(match self.gen {
+                1 => b"15084\xFF\x10\x00\x12",
+                _ => b"000-00000\xFF\x11\x40",
+            }),
+            0xF5 => cmd.reply(&[0]),
+            _ => return Flow::Continue,
+        }
+        // None of this depends on a card.
+        cmd.keep();
+        Flow::Stop
+    }
+
+    fn reader(&mut self, cmd: &mut Request) -> Flow {
         match cmd.opcode {
             0x030 => cmd.reply(match self.gen {
                 1 => b"TN32MSEC003S F/W Ver1.2",
@@ -90,7 +125,7 @@ impl Reader {
                 }
                 return Flow::Stop;
             }
-            0x060 | 0x063 | 0x070 | 0x880 => {}
+            0x060 | 0x063 | 0x070 => {}
             0x061 => {
                 // Tells the updater that the 3rd-gen reader already has this firmware.
                 if cmd.data.len() == 0x2B {
@@ -102,22 +137,6 @@ impl Reader {
                 self.to_normal_mode.publish(&[]);
             }
             0x064 => cmd.set_status(STATUS_SEND_FIN),
-            0x881 => {
-                if let Some(rgb) = cmd.data.get(..3) {
-                    self.led_changed.publish(rgb);
-                }
-            }
-            0x882 => {
-                self.led_thinca.publish(cmd.data);
-                if let Some(rgb) = cmd.data.get(..3) {
-                    self.led_changed.publish(rgb);
-                }
-            }
-            0x8F0 => cmd.reply(match self.gen {
-                1 => b"15084\xFF\x10\x00\x12",
-                _ => b"000-00000\xFF\x11\x40",
-            }),
-            0x8F5 => cmd.reply(&[0]),
             _ => return Flow::Continue,
         }
         // None of this depends on a card.

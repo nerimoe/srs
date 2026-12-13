@@ -63,6 +63,9 @@ pub struct CCommand {
     pub struct_size: u32,
     pub opcode: u32,
     pub unit: u32,
+    /// Where on the line the board is that it is for, as the protocol says: 0x08 for the LED board
+    /// of the card reader, 0 for most.
+    pub addr: u32,
     pub status: u32,
     pub reply: u32,
     /// Whether somebody has answered it
@@ -410,6 +413,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [352, 80, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [352, 88, 56, 96, 32, 56]));
     }
 }

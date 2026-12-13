@@ -1343,20 +1343,30 @@ mod tests {
             let answer = x.dispatch(unit, opcode, data, &mut out, 0, true);
             out[..answer.len].to_vec()
         };
+        let ask_at = |addr, opcode, data: &[u8]| {
+            let mut out = [0; 2];
+            let answer = x.dispatch_at(0, addr, opcode, data, &mut out, 0, true);
+            out[..answer.len].to_vec()
+        };
         assert_eq!(ask(0, GO_ON, &[]), [2, 0], "the usual order");
         assert_eq!(ask(0, BEGIN, &[1]), [1]);
         assert_eq!(ask(0, GO_ON, &[]), [1, 1], "it goes on with what it has begun");
         assert_eq!(ask(1, GO_ON, &[]), [2, 0], "another unit has nothing to do with it");
+        assert_eq!(ask_at(8, GO_ON, &[]), [2, 0], "nor has another board on the line");
+        assert_eq!(ask_at(8, BEGIN, &[1]), [1]);
+        assert_eq!(ask_at(8, GO_ON, &[]), [1, 1], "which can be held, too");
         ask(0, END, &[]);
         assert_eq!(ask(0, GO_ON, &[]), [2, 0]);
         // It also ends when somebody else begins something,
         ask(0, BEGIN, &[1]);
         assert_eq!(ask(0, BEGIN, &[2]), [2]);
         assert_eq!(ask(0, GO_ON, &[]), [2, 1]);
-        // when the game opens the device again,
+        // when the game opens the device again, whatever board it was,
         ask(0, BEGIN, &[1]);
+        ask_at(8, BEGIN, &[1]);
         x.opened(0, true);
         assert_eq!(ask(0, GO_ON, &[]), [2, 0]);
+        assert_eq!(ask_at(8, GO_ON, &[]), [2, 0]);
         // and when the plugin stops.
         ask(0, BEGIN, &[1]);
         t.bus.remove_plugin(&low);

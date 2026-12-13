@@ -215,6 +215,9 @@ pub struct Request<'a> {
     pub opcode: u32,
     /// LED board index; 0 for everything else.
     pub unit: u32,
+    /// Where on the line the board is that it is for, as the protocol says: 0x08 for the LED board
+    /// of the card reader, 0 for most.
+    pub addr: u32,
     pub data: &'a [u8],
     pub(crate) raw: &'a mut CCommand,
     me: u32,
@@ -223,7 +226,7 @@ pub struct Request<'a> {
 impl<'a> Request<'a> {
     fn new(raw: &'a mut CCommand, me: u32) -> Self {
         let data = unsafe { slice(raw.data, raw.len) };
-        Self { opcode: raw.opcode, unit: raw.unit, data, raw, me }
+        Self { opcode: raw.opcode, unit: raw.unit, addr: raw.addr, data, raw, me }
     }
 
     /// Answers the command, if there is nothing else to say.
@@ -322,6 +325,7 @@ impl<'a> Request<'a> {
 pub struct CommandRecord<'a> {
     pub opcode: u32,
     pub unit: u32,
+    pub addr: u32,
     pub status: u32,
     pub answered: bool,
     pub request: &'a [u8],
@@ -331,13 +335,14 @@ pub struct CommandRecord<'a> {
 impl<'a> CommandRecord<'a> {
     pub fn from_bytes(data: &'a [u8]) -> Option<Self> {
         let word = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
-        let request_len = u16::from_le_bytes(data.get(13..15)?.try_into().ok()?) as usize;
-        let (request, reply) = data[15..].split_at_checked(request_len)?;
+        let request_len = u16::from_le_bytes(data.get(17..19)?.try_into().ok()?) as usize;
+        let (request, reply) = data[19..].split_at_checked(request_len)?;
         Some(Self {
             opcode: word(0)?,
             unit: word(4)?,
-            status: word(8)?,
-            answered: data[12] != 0,
+            addr: word(8)?,
+            status: word(12)?,
+            answered: data[16] != 0,
             request,
             reply,
         })
@@ -345,8 +350,8 @@ impl<'a> CommandRecord<'a> {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let request = &self.request[..self.request.len().min(u16::MAX as usize)];
-        let mut out = Vec::with_capacity(15 + request.len() + self.reply.len());
-        for word in [self.opcode, self.unit, self.status] {
+        let mut out = Vec::with_capacity(19 + request.len() + self.reply.len());
+        for word in [self.opcode, self.unit, self.addr, self.status] {
             out.extend_from_slice(&word.to_le_bytes());
         }
         out.push(self.answered as u8);
@@ -395,15 +400,36 @@ impl Dispatcher {
         status: u32,
         reply: bool,
     ) -> Answer {
+        self.dispatch_at(unit, 0, opcode, data, out, status, reply)
+    }
+
+    /// The same, for the board at `addr` on the line, as the protocol says.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_at(
+        &self,
+        unit: u32,
+        addr: u32,
+        opcode: u32,
+        data: &[u8],
+        out: &mut [u8],
+        status: u32,
+        reply: bool,
+    ) -> Answer {
         let start = Instant::now();
-        let mut answer = self.ask(unit, opcode, data, out, status, reply);
+        let mut answer = self.ask(unit, addr, opcode, data, out, status, reply);
         // Whoever is going to answer it may just be starting.
         if !answer.answered && self.ctx.wait_for_changes(TIMEOUT.saturating_sub(start.elapsed())) {
-            answer = self.ask(unit, opcode, data, out, status, reply);
+            answer = self.ask(unit, addr, opcode, data, out, status, reply);
         }
-        let name = || match self.names.iter().find(|(op, _)| *op == opcode) {
-            Some((_, name)) => name.to_string(),
-            None => format!("0x{opcode:02x}"),
+        let name = || {
+            let name = match self.names.iter().find(|(op, _)| *op == opcode) {
+                Some((_, name)) => name.to_string(),
+                None => format!("0x{opcode:02x}"),
+            };
+            match addr {
+                0 => name,
+                addr => format!("{name}@{addr:02x}"),
+            }
         };
         // Games give up on devices that keep them waiting.
         let took = start.elapsed();
@@ -427,19 +453,21 @@ impl Dispatcher {
     /// The game has opened or closed the device.
     pub fn opened(&self, unit: u32, open: bool) {
         let opcode = if open { OP_OPEN } else { OP_CLOSE };
-        self.ask(unit, opcode, &[], &mut [], 0, false);
+        self.ask(unit, 0, opcode, &[], &mut [], 0, false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ask(
         &self,
         unit: u32,
+        addr: u32,
         opcode: u32,
         data: &[u8],
         out: &mut [u8],
         status: u32,
         reply: bool,
     ) -> Answer {
-        let mut raw = raw_command(unit, opcode, data, out, status, reply);
+        let mut raw = raw_command(unit, addr, opcode, data, out, status, reply);
         run(&self.commands, NOBODY, &mut raw);
         Answer {
             answered: raw.handled != 0,
@@ -452,6 +480,7 @@ impl Dispatcher {
 
 pub(crate) fn raw_command(
     unit: u32,
+    addr: u32,
     opcode: u32,
     data: &[u8],
     out: &mut [u8],
@@ -462,6 +491,7 @@ pub(crate) fn raw_command(
         struct_size: size_of::<CCommand>() as u32,
         opcode,
         unit,
+        addr,
         status,
         reply: reply as u32,
         handled: 0,

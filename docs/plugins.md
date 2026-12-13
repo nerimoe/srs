@@ -43,7 +43,9 @@ If you also provide the service of what you replace, e.g. `mux.nfc` with `serve_
 - `Flow::Continue` after `cmd.reply`, `cmd.answer` and the like: that is the answer unless somebody behind you has another one. For what others should know about, too.
 - `Flow::Continue` otherwise: not yours.
 
-If commands belong together, call `cmd.hold()` with the first one. From then on you are asked before everybody else, until `cmd.release()`, or until somebody else does the same. Unanswered commands are errors for the game, so never answer what you did not do.
+Each command has its `opcode` as the protocol says, the `unit` for devices of more than one board, such as the LED boards of `led15093`, and the `addr` of the board on the line, also as the protocol says: the LED board of the card reader is at `Nfc::LED_BOARD` (0x08), so its 0x81 is not the reader's. Most devices have one board, at 0.
+
+If commands belong together, call `cmd.hold()` with the first one. From then on you are asked before everybody else, until `cmd.release()`, or until somebody else does the same; for that board only, so holding the card reader does not hold its LED board. Unanswered commands are errors for the game, so never answer what you did not do.
 
 **Games give up on a device that does not answer for 2 seconds**, often for good. So commands wait while plugins start and stop, and a handler that takes more than 1.5 seconds is given up on. While there is nobody to answer, the game gets the last answer that was marked with `cmd.keep()`. Mark what the device says when it has nothing to do, such as "no card", but nothing that depends on a card being there.
 
@@ -308,6 +310,6 @@ Others attach handlers to a hook, but only the provider of the service runs it. 
 | `srs.hook.ready` | Nothing |
 | `srs.settings.declared` | A list of `[key, default, comment]` for settings and `[table, comment]` for sections, with comments in the language of the config |
 | `launch.process.started` / `launch.process.exited` | `daemon`, `game` or `single`, a tab, command line / exit code in decimal |
-| `commands` of `mux.<device>` | Opcode, unit, status (`u32` each), answered `u8`, request length `u16`, request, reply. See `CommandRecord` |
+| `commands` of `mux.<device>` | Opcode, unit, address, status (`u32` each), answered `u8`, request length `u16`, request, reply. See `CommandRecord` |
 
 **Values of settings**, as `srs.settings.declared` has them in a list of `[key, value, comment]`: `0x01` + `u8` for booleans, `0x02` + `i64` for numbers, `0x03` + UTF-8 for texts, and `0x04` + (`u32` length, value) per item for lists.

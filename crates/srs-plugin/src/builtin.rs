@@ -187,6 +187,12 @@ impl Import for Nfc {
 }
 
 impl Nfc {
+    /// The address of the LED board of the card reader on its line, see [`Request::addr`]: its
+    /// commands are those from 0x80 on. Those of the reader itself are at 0.
+    ///
+    /// [`Request::addr`]: crate::Request::addr
+    pub const LED_BOARD: u32 = 0x08;
+
     /// Puts a card on the reader until changed or released. Returns the monotonic state revision
     /// (> 0) for `Some`, or `0` after releasing for `None`.
     pub fn set_card(&self, card: Option<Card>) -> u64 {

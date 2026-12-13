@@ -50,10 +50,10 @@ struct Multiplexer {
     command: Hook,
     reply: Hook,
     log: Event,
-    /// By unit
-    holders: Mutex<BTreeMap<u32, u32>>,
-    /// By unit and opcode
-    kept: Mutex<BTreeMap<(u32, u32), Kept>>,
+    /// By unit and address: holding the card reader does not hold its LED board.
+    holders: Mutex<BTreeMap<(u32, u32), u32>>,
+    /// By unit, address and opcode
+    kept: Mutex<BTreeMap<(u32, u32, u32), Kept>>,
     job: Mutex<Job>,
     changed: Condvar,
 }
@@ -74,6 +74,7 @@ struct Job {
     closed: bool,
     opcode: u32,
     unit: u32,
+    addr: u32,
     status: u32,
     reply: u32,
     handled: bool,
@@ -106,7 +107,7 @@ impl Multiplexer {
             return;
         }
         let mut kept = self.kept.lock().unwrap();
-        let Some(kept) = kept.get_mut(&(raw.unit, raw.opcode)) else { return };
+        let Some(kept) = kept.get_mut(&(raw.unit, raw.addr, raw.opcode)) else { return };
         if !std::mem::replace(&mut kept.used, true) {
             self.ctx.log(format!("nobody answers 0x{:02x}, so the last answer stays", raw.opcode));
         }
@@ -116,7 +117,7 @@ impl Multiplexer {
     }
 
     fn remember(&self, raw: &CCommand) {
-        let key = (raw.unit, raw.opcode);
+        let key = (raw.unit, raw.addr, raw.opcode);
         let mut all = self.kept.lock().unwrap();
         if raw.keep != 0 {
             let kept = all.entry(key).or_default();
@@ -141,7 +142,7 @@ impl Multiplexer {
             job = self.changed.wait_timeout(job, left).unwrap().0;
         }
         job.phase = Phase::Waiting;
-        (job.opcode, job.unit) = (raw.opcode, raw.unit);
+        (job.opcode, job.unit, job.addr) = (raw.opcode, raw.unit, raw.addr);
         (job.status, job.reply) = (raw.default_status, raw.default_reply);
         job.data.clear();
         job.data.extend_from_slice(unsafe { slice(raw.data, raw.len) });
@@ -178,8 +179,15 @@ impl Multiplexer {
             }
             job.phase = Phase::Running;
             let (data, mut out) = (std::mem::take(&mut job.data), std::mem::take(&mut job.out));
-            let mut raw =
-                raw_command(job.unit, job.opcode, &data, &mut out, job.status, job.reply != 0);
+            let mut raw = raw_command(
+                job.unit,
+                job.addr,
+                job.opcode,
+                &data,
+                &mut out,
+                job.status,
+                job.reply != 0,
+            );
             drop(job);
             self.run(&mut raw);
             // Whoever is going to answer it may just be starting.
@@ -201,15 +209,21 @@ impl Multiplexer {
 
     /// Runs on the thread of the worker.
     fn run(&self, raw: &mut CCommand) {
+        let key = (raw.unit, raw.addr);
         let holder = match raw.opcode {
             OP_OPEN | OP_CLOSE => NOBODY,
-            _ => self.holders.lock().unwrap().get(&raw.unit).copied().unwrap_or(NOBODY),
+            _ => self.holders.lock().unwrap().get(&key).copied().unwrap_or(NOBODY),
         };
         raw.holder = holder;
         run(&self.command, holder, raw);
-        if raw.holder != holder || matches!(raw.opcode, OP_OPEN | OP_CLOSE) {
-            self.holders.lock().unwrap().insert(raw.unit, raw.holder);
+        let mut holders = self.holders.lock().unwrap();
+        if matches!(raw.opcode, OP_OPEN | OP_CLOSE) {
+            // The whole device, whatever is on its line.
+            holders.retain(|&(unit, _), _| unit != raw.unit);
+        } else if raw.holder != holder {
+            holders.insert(key, raw.holder);
         }
+        drop(holders);
         if raw.handled != 0 && !self.reply.is_empty() {
             run(&self.reply, NOBODY, raw);
         }
@@ -217,6 +231,7 @@ impl Multiplexer {
             let record = CommandRecord {
                 opcode: raw.opcode,
                 unit: raw.unit,
+                addr: raw.addr,
                 status: raw.status,
                 answered: raw.handled != 0,
                 request: unsafe { slice(raw.data, raw.len) },
