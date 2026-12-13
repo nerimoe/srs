@@ -314,6 +314,46 @@ impl Bus {
         self.service(name).map(|i| i.owner.name.clone())
     }
 
+    /// What plugins say on the bus now: by service, every state with each value and the plugin
+    /// that set it, the one that counts first, and who is on each hook, in the order they run.
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        for (name, svc) in self.services.read().unwrap().iter() {
+            if !svc.owner.alive() {
+                continue;
+            }
+            let mut lines = String::new();
+            for (state, values) in svc.states() {
+                for (plugin, data) in values.sources() {
+                    let shown = shown(&data);
+                    if let [line] = shown.as_slice() {
+                        lines.push_str(&format!("  {state} = {line}  <- {plugin}\n"));
+                        continue;
+                    }
+                    lines.push_str(&format!("  {state}  <- {plugin}\n"));
+                    for line in shown {
+                        lines.push_str(&format!("    {line}\n"));
+                    }
+                }
+            }
+            for (hook, handlers) in svc.hooks() {
+                let handlers: Vec<String> = handlers
+                    .owners()
+                    .iter()
+                    .filter(|p| p.alive())
+                    .map(|p| p.name.clone())
+                    .collect();
+                if !handlers.is_empty() {
+                    lines.push_str(&format!("  hook {hook}: {}\n", handlers.join(" -> ")));
+                }
+            }
+            if !lines.is_empty() {
+                out.push_str(&format!("[{name}]  ({})\n{lines}", svc.owner.name));
+            }
+        }
+        out
+    }
+
     /// Logs who handles what, so users can see why two plugins don't mix.
     pub fn log_handlers(&self) {
         for (name, svc) in self.services.read().unwrap().iter() {
@@ -348,6 +388,17 @@ impl Bus {
                 }
             }
         }
+    }
+}
+
+/// A value as people read it: its lines if it is text, else its bytes.
+fn shown(data: &[u8]) -> Vec<String> {
+    match std::str::from_utf8(data) {
+        Ok("") => vec!["\"\"".to_string()],
+        Ok(text) if !text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') => {
+            text.lines().map(String::from).collect()
+        }
+        _ => vec![data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")],
     }
 }
 
@@ -472,6 +523,20 @@ mod tests {
         bus.remove_plugin(&a);
         assert!(bus.service("svc").is_none());
         assert!(bus.provide_service(&b, "svc").is_some());
+    }
+
+    #[test]
+    fn describe_says_who_said_what() {
+        let bus = Bus::default();
+        let [a, b] = ["a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&a, "svc").unwrap();
+        bus.provide_service(&a, "quiet").unwrap();
+        let state = Arc::new(State::default());
+        svc.add("lines", Member::State(state.clone()));
+        svc.add("empty", Member::State(Arc::default()));
+        state.set(&a, b"x\ny");
+        state.set(&b, &[1]);
+        assert_eq!(bus.describe(), "[svc]  (a)\n  lines = 01  <- b\n  lines  <- a\n    x\n    y\n");
     }
 
     #[test]

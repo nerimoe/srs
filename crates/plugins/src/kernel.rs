@@ -1,7 +1,8 @@
 //! The service `srs`: what srs.exe itself knows, for plugins such as `launch` and `auto`. Its
 //! settings, `[srs.*]`, are for the hook in the game.
 //!
-//! - `State`: `config`, `command`, `hooks` and `dlls` (one per line), `debug` (`1` or nothing)
+//! - `State`: `config`, `command`, `hooks` and `dlls` (one per line), `debug` (`1` or nothing),
+//!   `describe` (`1` when srs only says what plugins say, and starts nothing)
 //! - `Input`: `exit`, with a `u32` exit code
 //! - `Event`: `srs.hook.ready`, when a process with the hook has read its settings
 //! - `State`: `language` of what srs writes to the config, e.g. `zh`
@@ -40,6 +41,8 @@ pub struct Kernel {
     /// More DLLs to load into every process.
     pub dlls: Vec<String>,
     pub debug: bool,
+    /// Only to say what plugins say, see `srs.exe --describe`. Nothing is started.
+    pub describe: bool,
     /// Ends srs with an exit code.
     pub exit: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
@@ -588,6 +591,7 @@ impl Plugin for Srs {
         svc.state("hooks")?.set(kernel.hooks.join("\n").as_bytes());
         svc.state("dlls")?.set(kernel.dlls.join("\n").as_bytes());
         svc.state("debug")?.set(if kernel.debug { b"1" } else { b"" });
+        svc.state("describe")?.set(if kernel.describe { b"1" } else { b"" });
         svc.event("srs.hook.ready")?;
         svc.event("srs.settings.declared")?;
         svc.hook("handshake")?;

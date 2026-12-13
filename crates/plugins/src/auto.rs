@@ -17,7 +17,7 @@
 //!
 //! Any external plugin declaring `provides = ["auto"]` replaces it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -213,7 +213,7 @@ struct Comments {
 impl Comments {
     /// `None` if there is a setting that `doc` has not understood, so that the file must stay as it
     /// is.
-    fn of(text: &str, doc: &TomlDoc) -> Option<Self> {
+    fn of(text: &str, doc: &TomlDoc, declared: &BTreeSet<&str>) -> Option<Self> {
         let ours: Vec<String> = ["en", "zh", "ja"]
             .iter()
             .flat_map(|lang| header(lang).lines().map(str::to_string).collect::<Vec<_>>())
@@ -227,6 +227,15 @@ impl Comments {
                 continue;
             }
             if trimmed.starts_with('#') {
+                // A default that srs writes, with what it says about it above.
+                let default = trimmed.trim_start_matches('#').split_once('=').map(|(key, _)| {
+                    let key = key.trim();
+                    table.as_ref().map_or(key.to_string(), |t| format!("{t}.{key}"))
+                });
+                if default.is_some_and(|key| declared.contains(key.as_str())) {
+                    pending.clear();
+                    continue;
+                }
                 pending.push(trimmed.to_string());
             } else if trimmed.is_empty() {
                 if table.is_none() {
@@ -279,7 +288,8 @@ fn refresh(config_path: &Path, declared: &Declared, lang: &str, note: Option<&st
     if !may_change(&doc) {
         return AutoAction::NoOp;
     }
-    let Some(comments) = Comments::of(&existing, &doc) else {
+    let keys: BTreeSet<&str> = declared.settings.iter().map(|(key, ..)| key.as_str()).collect();
+    let Some(comments) = Comments::of(&existing, &doc, &keys) else {
         dprintf!(
             "Auto: {} has what srs does not understand, so it stays as it is\n",
             config_path.display()
@@ -294,6 +304,9 @@ fn refresh(config_path: &Path, declared: &Declared, lang: &str, note: Option<&st
             (key.clone(), value, comment.clone())
         })
         .collect();
+    // What the player has not set is written as a comment, so that it is plain what they have.
+    let defaults: BTreeSet<String> =
+        keys.iter().filter(|key| doc.peek(key).is_none()).map(|key| key.to_string()).collect();
     let others =
         doc.keys_with_prefix("").into_iter().filter(|key| !entries.iter().any(|e| &e.0 == key));
     let others: Vec<Default> = others
@@ -331,7 +344,7 @@ fn refresh(config_path: &Path, declared: &Declared, lang: &str, note: Option<&st
         top.push('\n');
         top.extend(extra.iter().map(|line| format!("{line}\n")));
     }
-    let Some(text) = merge_missing_keys_into_toml(&top, &entries, &sections) else {
+    let Some(text) = merge_missing_keys_into_toml(&top, &entries, &sections, &defaults) else {
         return AutoAction::NoOp;
     };
     let nl = if existing.contains("\r\n") { "\r\n" } else { "\n" };
@@ -361,6 +374,7 @@ fn header(lang: &str) -> String {
 
 [srs.*] 是 srs 本身的设置，其余每一段都是一个插件（内置或第三方都一样）：
 可以用 enable = false 关掉，也可以换成别的插件。插件的设置改完立即生效，[srs.*] 要重启游戏。
+前面带 # 的 键 = 值 是默认值，去掉 # 再改才算你的设置；没去掉的，默认值变了也会跟着变。
 
 常见情况
 - 用键盘玩：保持默认即可。按键在 [keyboard.<游戏>]，如 [keyboard.chusan]。
@@ -374,6 +388,7 @@ fn header(lang: &str) -> String {
 
 [srs.*] は srs 本体の設定です。それ以外の各セクションはプラグインで（内蔵も外部も同じ）、
 enable = false で無効にしたり、別のプラグインに置き換えたりできます。プラグインの設定は変更するとすぐ反映され、[srs.*] はゲームの再起動が必要です。
+# が付いた キー = 値 は初期値です。# を外して変えるとあなたの設定になります。付いたままなら、初期値が変わればそれに従います。
 
 よくある使い方
 - キーボードで遊ぶ：そのままで大丈夫です。キーは [keyboard.<ゲーム>]（[keyboard.chusan] など）にあります。
@@ -387,6 +402,7 @@ enable = false で無効にしたり、別のプラグインに置き換えた�
 
 [srs.*] are the settings of srs itself. Every other section is a plugin, built in or not:
 turn it off with enable = false, or replace it with another one. Settings of plugins apply at once, those of [srs.*] when the game starts again.
+A key = value after # is a default. Take the # away to make it yours; while it is there, it follows the default.
 
 What people usually want
 - Play with the keyboard: nothing to change. The keys are in [keyboard.<game>], such as [keyboard.chusan].
@@ -402,11 +418,13 @@ What people usually want
 
 /// Merges missing dotted keys (`table.leaf`) into `existing` TOML without overwriting existing keys
 /// or creating duplicate `[table]` headers. New tables get what `sections` say about them and about
-/// the tables they are in. Returns `None` if nothing needed to be added.
+/// the tables they are in, and the keys in `defaults` are written as comments. Returns `None` if
+/// nothing needed to be added.
 pub fn merge_missing_keys_into_toml(
     existing: &str,
     entries: &[Default],
     sections: &BTreeMap<String, String>,
+    defaults: &BTreeSet<String>,
 ) -> Option<String> {
     let mut table_order: Vec<String> = Vec::new();
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -425,7 +443,8 @@ pub fn merge_missing_keys_into_toml(
             lines.push(String::new());
         }
         lines.extend(doc.lines().map(|line| format!("# {line}").trim_end().to_string()));
-        lines.push(format!("{leaf} = {}", toml_value(val)));
+        let hash = if defaults.contains(full_key) { "# " } else { "" };
+        lines.push(format!("{hash}{leaf} = {}", toml_value(val)));
     }
     if table_order.is_empty() {
         return None;
@@ -594,7 +613,9 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
         .filter(|(keys, _)| keys.iter().all(|key| doc.get(key).is_none()))
         .flat_map(|(_, entries)| entries)
         .collect();
-    let Some(merged) = merge_missing_keys_into_toml(&existing, &missing, &BTreeMap::new()) else {
+    let Some(merged) =
+        merge_missing_keys_into_toml(&existing, &missing, &BTreeMap::new(), &BTreeSet::new())
+    else {
         return AutoAction::NoOp;
     };
     if allowed("AUTO_WRITE") && !write(config_path, &merged, "completed") {
@@ -641,7 +662,7 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
             None => entries.push((key, value, String::new())),
         }
     }
-    merge_missing_keys_into_toml(&header, &entries, &BTreeMap::new())
+    merge_missing_keys_into_toml(&header, &entries, &BTreeMap::new(), &BTreeSet::new())
 }
 
 /// The `segatools.ini` of the game in `dir`, if there is one.
@@ -887,7 +908,9 @@ mod tests {
         assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::Completed);
         let text = std::fs::read_to_string(&cfg).unwrap();
         let doc = TomlDoc::parse(&text);
-        assert_eq!((doc.get_u32("a.port", 0), doc.get_bool("a.on", false)), (5, true));
+        assert_eq!(doc.get_u32("a.port", 0), 5);
+        // What is not set is there to read, but not set.
+        assert!(doc.get("a.on").is_none());
         assert_eq!(doc.get_u32("gone.x", 0), 1);
         for line in [
             "# Mine, at the top",
@@ -895,6 +918,7 @@ mod tests {
             "# 端口\n# 读卡器所在的口\nport = 5",
             "# Off for now\n[gone]",
             "# Do not forget\nx = 1",
+            "# 启用\n# on = true",
         ] {
             assert!(text.contains(line), "{line}\n{text}");
         }
@@ -902,6 +926,11 @@ mod tests {
         assert!(text.starts_with(&header("zh")), "{text}");
         // Once it is up to date, it stays as it is.
         assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::NoOp);
+        // What the player sets is theirs, even when it is the default.
+        let set = std::fs::read_to_string(&cfg).unwrap().replace("# on = true", "on = true");
+        std::fs::write(&cfg, &set).unwrap();
+        assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::NoOp);
+        assert!(TomlDoc::parse(&std::fs::read_to_string(&cfg).unwrap()).get_bool("a.on", false));
         // What srs does not understand, it does not touch.
         std::fs::write(&cfg, "[a]\nport = { x = 1 }\n").unwrap();
         assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::NoOp);
@@ -979,7 +1008,9 @@ mod tests {
             ("net_router.log".to_string(), TomlValue::Bool(false), String::new()),
             ("net_router.sub.port".to_string(), TomlValue::Int(8080), String::new()),
         ];
-        let merged = merge_missing_keys_into_toml(existing, &entries, &BTreeMap::new()).unwrap();
+        let merged =
+            merge_missing_keys_into_toml(existing, &entries, &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
         // Should NOT create a duplicate `[network_card]` header.
         assert_eq!(merged.matches("[network_card]").count(), 1);
         let doc = TomlDoc::parse(&merged);

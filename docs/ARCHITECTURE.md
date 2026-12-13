@@ -107,6 +107,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录。找到的游戏（带参数）写进 `launch` 的状态 `game`，amdaemon 的位置写进 `amdaemon` 的状态 `path`；只往文件里写游戏与平台 ID、vfs 目录和 `segatools.ini` 里玩家的设置；每次启动收到 `srs.settings.declared` 时都按声明把整个文件重写一遍：顺序与多语言说明来自声明，值保留用户写的，缺的补默认值；没有运行中插件声明的项及其注释、文件开头用户自己的注释都原样保留；有读不懂的内容时不动文件 |
 | **`devices`** | `provides = ["devices"]`, `uses = ["srs"]` | 设备由插件经状态 `declare` 声明（`Devices::declare`，每行 `<id> serial <口> <速率> [throttled]` / `hid` / `ioctl` / `net` / `off`），同一设备取最后加载的插件的；每台机台都有的 io4、读卡器、VFD、keychip、hwmon、网络是它自己声明的。玩家只能写 `[devices.<id>] enable = false`，表示接了真设备、srs 别管。游戏握手时（`srs` 的 `handshake`）按当时的声明注册裸传输，插件可以在声明之前就 `claim`；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`launch`** | `provides = ["launch"]`, `uses = ["srs"]`，`amdaemon` 可有可无 | 按命令行或 `[launch]` 启动 daemon 与游戏、注入 hook（进程注入本身在 `winhook::inject`，x64 / x86 都由它处理）、游戏结束时让 srs 退出；`game` 留空时用状态 `game`（`auto` 找到的），`daemon` 留空时运行自己的钩子 `daemon`（`amdaemon` 在上面填命令行），游戏本体是否加载 hook 看状态 `game_hook`（游戏插件给的）；`game_dlls` / `daemon_dlls`（配置加上插件经同名状态添加的）按角色注入、按位数筛选；广播 `launch.process.started`、`launch.process.exited`。关掉它，srs 只托管设备 |
+| **`data`** | 加载器 | 插件目录里的每个 `.toml` 是一个不写代码的插件 `data.<文件名>`：表是服务，键是状态，原样写到总线上（字符串、字符串列表按行、`true`/`false`、字节或字节列表）；`games = [...]` 限定游戏。它在内置插件之后加载，所以它的值优先；放进去就生效，删掉就恢复 |
 | **`duolinguo`** | 加载器 | 在插件目录里认出 duolinguo（中二的 mod，没有导出、含 `duolinguo_init`，不看文件名），把它加进 `launch` 的 `game_dlls`，注入游戏本体，不在 srs 里加载 |
 | **`amdaemon`** | `provides = ["amdaemon"]` | 设置只有 `delivery`（server / client → dipsw1）。状态 `path`（`auto` 给）、`change`（游戏插件给，每行 `key = <JSON>`）。amdaemon 旁边的 JSON 全部交给它，由文件里的 `condition.dipsw` 自己挑；改动写成 JSON 放到 `%LOCALAPPDATA%\srs`、排在最后，经 `launch` 的钩子 `daemon` 交出命令行；游戏握手时按当时的 DIP 开关算出生效的配置，把读卡器的口与速率声明给 `devices`。srs 不往游戏目录写文件 |
 | **`frame.*`（9 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
@@ -151,16 +152,20 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 
 ### 机台描述
 
-机台描述不是一份文档，而是各服务下一组带名字的状态，每个值都知道是谁给的。`srs.exe --describe` 打印最终生效的值及其来源：
+机台描述不是一份文档，而是各服务下一组带名字的状态，每个值都知道是谁给的。`srs.exe --describe` 启动全部插件、什么进程都不启动，按服务打印总线上的每个值及其来源，生效的排在前面（列表则全部有效），再列出每个钩子上有谁：
 
 ```
-devices.led15093.0  serial COM22 throttled   ← my-cabinet（盖过 game.chusan：COM2）
-devices.slider      serial COM1  throttled   ← game.chusan
-devices.nfc         serial COM4  38400       ← amdaemon（来自 config_cvt.json）
-srs.dipsw.1         off                      ← amdaemon（delivery = "client"）
-srs.dipsw.2/3       on                       ← game.chusan（cabinet = "cvt"）
-amdaemon.change     allnet_auth.type = "1.0" ← game.chusan
-launch.game_dlls    duolinguo.dll            ← duolinguo
+[devices]  (devices)
+  declare = led15093.0 serial 22 115200 throttled  <- data.my-cabinet
+  declare  <- game.chusan
+    led15093.0 serial 20 115200 throttled
+    slider serial 1 115200 throttled
+  declare = nfc serial 4 115200  <- amdaemon
+[srs]  (srs)
+  dipsw.1 = 00  <- data.my-cabinet
+  dipsw.1 = 01  <- amdaemon
+  dipsw.2 = 00  <- game.chusan
+  hook handshake: amdaemon -> devices
 ```
 
 ### 各插件的分工
@@ -189,10 +194,8 @@ launch.game_dlls    duolinguo.dll            ← duolinguo
 
 - ~~`devices`、`launch`、内核从总线读结构类的值；`auto` 不再写；`game.chusan` 的 `cabinet`、`amdaemon` 的 `delivery`。~~ 已完成。`[launch] daemon` 和 `game` 一样留作玩家的选择，留空时用插件给的。
 - ~~键盘移到 `keyboard` 插件；`emulate.slider` 按列的状态。~~ 已完成。
-- 刷新时没被玩家设置的项以注释列出。
-- `srs.exe --describe`。
-- 不写代码的改写插件：`srs_plugins` 里的 `.toml` 数据文件。
-- 游戏 ID、vfs 目录仍由 `auto` 写进文件；`[emulate.io4.switch] active_low` 仍是配置。
+- ~~刷新时没被玩家设置的项以注释列出；`srs.exe --describe`；`srs_plugins` 里的 `.toml` 数据插件（`data`）；`io4` 的 `active_low` 改成状态，取最后加载的插件的，`[emulate.io4.switch]` 去掉。~~ 已完成。
+- 游戏 ID、vfs 目录仍由 `auto` 写进文件：选哪些游戏插件在插件启动之前就要知道。
 
 ## 7. 全项目事件命名规范与性能红线
 

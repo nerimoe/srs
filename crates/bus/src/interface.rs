@@ -130,6 +130,19 @@ impl State {
         entries
     }
 
+    /// Current values with the names of the plugins that set them, the plugin loaded last first.
+    pub fn sources(&self) -> Vec<(String, Arc<[u8]>)> {
+        let entries = match &self.0 {
+            StateKind::Owned(store) => store.lock().unwrap().entries.clone(),
+            StateKind::Mapped { target, .. } => return target.sources(),
+        };
+        entries
+            .iter()
+            .filter(|(p, ..)| p.alive())
+            .map(|(p, _, d)| (p.name.clone(), d.clone()))
+            .collect()
+    }
+
     pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
         match &self.0 {
             StateKind::Owned(store) => {
@@ -470,6 +483,18 @@ impl Interface {
             all.extend(owners.into_iter().map(|p| (format!("{}.{name}", self.name), p)));
         }
         all
+    }
+
+    pub fn states(&self) -> Vec<(String, Arc<State>)> {
+        self.members
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(name, member)| match member {
+                Member::State(s) => Some((name.clone(), s.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn hooks(&self) -> Vec<(String, Arc<Hook>)> {

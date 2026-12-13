@@ -4,6 +4,7 @@
 mod amdaemon;
 mod auto;
 mod config;
+mod data;
 mod devices;
 mod duolinguo;
 mod emulate;

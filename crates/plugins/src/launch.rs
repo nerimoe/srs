@@ -15,7 +15,7 @@
 //!   as `[launch]` has them too. Only those of the kind of the process are loaded.
 //!
 //! Its hook `daemon` runs when it is about to start the processes: a plugin that knows what to
-//! start before the game sets it, as a command line.
+//! start before the game sets it, as a command line. With `srs.exe --describe` it starts nothing.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -174,6 +174,9 @@ impl Plugin for Launch {
             roles: [settings.daemon_dlls.clone(), settings.game_dlls.clone()],
             debug: srs.debug()?,
         };
+        if srs.describing()? {
+            return Ok(Self { _job: Some(job) });
+        }
         let (ready_tx, ready) = mpsc::channel();
         srs.on_hook_ready(move || _ = ready_tx.send(()))?;
         ctx.spawn("processes", move |stop| {

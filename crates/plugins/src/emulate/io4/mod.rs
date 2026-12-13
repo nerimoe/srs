@@ -6,8 +6,7 @@ use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
 use srs_plugin::builtin;
 use srs_plugin::command::Handlers;
-use srs_plugin::settings::{Config, Setting};
-use srs_plugin::{Ctx, Event, Export, Hook, Request, Result, State};
+use srs_plugin::{config, Ctx, Event, Export, Hook, Request, Result, State};
 
 use super::Emulator;
 
@@ -39,12 +38,9 @@ struct Panel {
     bits: [[State; 16]; 2],
     /// Bitmask switches (`[u16; 2]` LE), merged by bitwise OR.
     switches: State,
-    /// Cabinet active-low switch masks (`[u16; 2]` LE), merged by bitwise OR and XOR'd last.
+    /// Which switches of the cabinet are low while pressed (`[u16; 2]` LE), as the plugin loaded
+    /// last says, such as an override in the plugins folder. XOR'd last.
     active_low: State,
-    /// Per-bit active-low overrides explicitly set to `true` in `[emulate.io4.switch]`.
-    force_active_low: [u16; 2],
-    /// Per-bit active-low overrides explicitly set to `false` in `[emulate.io4.switch]`.
-    force_active_high: [u16; 2],
     adcs: [(State, Latest); 8],
     spinners: [(State, Latest); 4],
     unique: (State, Latest),
@@ -117,6 +113,17 @@ fn or_words(state: &State) -> [u16; 2] {
     groups
 }
 
+/// What the plugin loaded last says, as words.
+fn first_words(state: &State) -> [u16; 2] {
+    let mut words = None;
+    state.for_each(|data| {
+        if let (None, &[a, b, c, d]) = (words, data) {
+            words = Some([u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])]);
+        }
+    });
+    words.unwrap_or_default()
+}
+
 impl Panel {
     /// As bits, and whether any are pressed
     fn switches(&self) -> ([u16; 2], bool) {
@@ -130,11 +137,7 @@ impl Panel {
                 }
             }
         }
-        let plugin_active_low = or_words(&self.active_low);
-        let active_low = [
-            (plugin_active_low[0] | self.force_active_low[0]) & !self.force_active_high[0],
-            (plugin_active_low[1] | self.force_active_low[1]) & !self.force_active_high[1],
-        ];
+        let active_low = first_words(&self.active_low);
         ([groups[0] ^ active_low[0], groups[1] ^ active_low[1]], groups != [0, 0])
     }
 
@@ -202,41 +205,14 @@ fn reply_utf16(cmd: &mut Request, text: &str) {
     cmd.reply(&bytes);
 }
 
-pub struct Settings {
-    switches: Vec<SwitchSettings>,
-}
-
-/// `[emulate.io4.switch]`, e.g. `0.2.active_low = true`.
-struct SwitchSettings {
-    group: usize,
-    bit: u8,
-    active_low: Option<bool>,
-}
-
-fn all_switches() -> impl Iterator<Item = (usize, u8)> {
-    (0..2).flat_map(|group| (0..16).map(move |bit| (group, bit)))
-}
-
-impl Config for Settings {
-    fn describe() -> Vec<Setting> {
-        let me = Setting::section("")
-            .text("en", "I/O board", "Answers the game in place of the I/O board: the buttons of the keyboard and of plugins, such as for controllers, reach the game through it.")
-            .text("zh", "I/O 板", "替游戏应答 I/O 板：键盘以及手柄等插件的按键都经由它送给游戏。")
-            .text("ja", "I/O ボード", "I/O ボードの代わりにゲームに応答します。キーボードやコントローラーなどのプラグインのボタンは、ここを通ってゲームに届きます。");
-        let mut all = vec![me];
-        for (group, bit) in all_switches() {
-            all.push(Setting::new::<bool>(format!("switch.{group}.{bit}.active_low"), None));
-        }
-        all
-    }
-
-    fn read(settings: &srs_plugin::settings::Settings) -> Self {
-        let switches = all_switches().map(|(group, bit)| {
-            let switch = settings.section(&format!("switch.{group}.{bit}"));
-            SwitchSettings { group, bit, active_low: switch.get("active_low") }
-        });
-        Self { switches: switches.collect() }
-    }
+config! {
+    #[name(en = "I/O board", zh = "I/O 板", ja = "I/O ボード")]
+    #[doc(
+        en = "Answers the game in place of the I/O board: the buttons of the keyboard and of plugins, such as for controllers, reach the game through it.",
+        zh = "替游戏应答 I/O 板：键盘以及手柄等插件的按键都经由它送给游戏。",
+        ja = "I/O ボードの代わりにゲームに応答します。キーボードやコントローラーなどのプラグインのボタンは、ここを通ってゲームに届きます。",
+    )]
+    pub struct Settings {}
 }
 
 pub struct Io4Board;
@@ -247,18 +223,7 @@ impl Emulator for Io4Board {
     type Device = builtin::Io4;
     type Config = Settings;
 
-    fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
-        let mut force_active_low = [0u16; 2];
-        let mut force_active_high = [0u16; 2];
-        for switch in config.switches {
-            let bit = 1 << switch.bit;
-            match switch.active_low {
-                Some(true) => force_active_low[switch.group] |= bit,
-                Some(false) => force_active_high[switch.group] |= bit,
-                None => {}
-            }
-        }
-
+    fn init(_ctx: Ctx, commands: Handlers, iface: Export, _: Settings) -> Result<()> {
         let mut bits_vec: Vec<[State; 16]> = Vec::with_capacity(2);
         for group in 0..2 {
             let mut group_bits = Vec::with_capacity(16);
@@ -308,8 +273,6 @@ impl Emulator for Io4Board {
             bits,
             switches: iface.state("switches")?,
             active_low: iface.state("active_low")?,
-            force_active_low,
-            force_active_high,
             adcs: adcs.try_into().ok().unwrap(),
             spinners: spinners.try_into().ok().unwrap(),
             unique: (iface.state("unique")?, Latest::default()),
@@ -522,26 +485,17 @@ mod tests {
     }
 
     #[test]
-    fn switch_config_overrides_active_low_per_bit() {
-        let (rig, io4) = rig(
-            "SDEZ",
-            "[emulate.io4.switch]\n\
-             0.1.active_low = true\n\
-             0.2.active_low = false\n\
-             0.2.key = \"W\"\n\
-             1.15.active_low = true\n",
-        );
-        // Without any plugin mask: configured true bits idle high (1).
-        assert_eq!(words(&rig.device.poll().unwrap(), 29), [1 << 1, 1 << 15]);
-
-        // Plugin declares bits 0.2 and 0.3 active-low: config's explicit `0.2.active_low = false`
-        // overrides ONLY bit 0.2, leaving 0.3 active-low and 0.1 / 1.15 forced active-low.
+    fn active_low_is_what_the_plugin_loaded_last_says() {
+        let (rig, io4) = rig("SDEZ", "");
         io4.set_active_low([(1 << 2) | (1 << 3), 0]).unwrap();
-        assert_eq!(words(&rig.device.poll().unwrap(), 29), [(1 << 1) | (1 << 3), 1 << 15]);
-
-        // Pressing 0.1 drops it to 0; pressing 0.2 raises it to 1.
-        io4.switch(0, 1).unwrap().set(true);
+        assert_eq!(words(&rig.device.poll().unwrap(), 29), [(1 << 2) | (1 << 3), 0]);
+        // Pressing 0.2 drops it to 0.
         io4.switch(0, 2).unwrap().set(true);
-        assert_eq!(words(&rig.device.poll().unwrap(), 29), [(1 << 2) | (1 << 3), 1 << 15]);
+        assert_eq!(words(&rig.device.poll().unwrap(), 29), [1 << 3, 0]);
+        // An override, such as one in the plugins folder, has the whole say.
+        let (_, ctx) = rig.plugin_using("override", &["io4"]);
+        let other: Io4 = srs_plugin::Import::new(ctx.service("io4").unwrap()).unwrap();
+        other.set_active_low([1 << 1, 1 << 15]).unwrap();
+        assert_eq!(words(&rig.device.poll().unwrap(), 29), [(1 << 1) | (1 << 2), 1 << 15]);
     }
 }

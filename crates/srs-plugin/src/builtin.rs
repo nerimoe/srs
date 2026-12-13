@@ -635,6 +635,11 @@ impl Srs {
         Ok(self.text("debug")? == "1")
     }
 
+    /// Whether srs only says what plugins say (`srs.exe --describe`), so that nothing is to start.
+    pub fn describing(&self) -> Result<bool> {
+        Ok(self.text("describe")? == "1")
+    }
+
     /// Ends srs, with `code` for whoever started it.
     pub fn exit(&self, code: u32) -> Result<()> {
         self.interface.send("exit", &code.to_le_bytes())

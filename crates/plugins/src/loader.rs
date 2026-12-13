@@ -25,8 +25,8 @@ use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::kernel::{self, Kernel};
 use crate::{
-    amdaemon, auto, config, devices, duolinguo, emulate, frame, games, keyboard, launch, legacy,
-    mux,
+    amdaemon, auto, config, data, devices, duolinguo, emulate, frame, games, keyboard, launch,
+    legacy, mux,
 };
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
@@ -391,7 +391,7 @@ fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
         &emulate::ALL,
         &games::ALL,
         &keyboard::ALL,
-        &[legacy::register, duolinguo::register],
+        &[legacy::register, duolinguo::register, data::register],
     ];
     all.into_iter().flatten().copied()
 }

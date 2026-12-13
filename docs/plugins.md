@@ -100,7 +100,7 @@ More examples are in [examples](../examples).
 
 ## Settings
 
-`config!` describes the settings along with their defaults. srs checks what the user has written against it, reports mistakes such as misspelled keys, and whenever it starts writes `srs.toml` in the order of the declarations, with what each setting is called and what it does, and defaults for what is missing. Values that are set stay.
+`config!` describes the settings along with their defaults. srs checks what the user has written against it, reports mistakes such as misspelled keys, and whenever it starts writes `srs.toml` in the order of the declarations, with what each setting is called and what it does, and the defaults of what the user has not set as comments, `# key = value`. Values that are set stay, even when they are the defaults; those that are not follow the defaults as they change.
 
 ```rust
 config! {
@@ -261,7 +261,7 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 | `io4` `switch.<group>.<bit>`, `test`, `service`, and all buttons of `mai2` / `mu3` / `chusan` / `chuni` | `u8`: 1 = pressed |
 | `slider` `column.<n>`, `chusan` `slider.<n>` | `u8`: how hard column `n` (1 to 16, from the left as the player sees it) is pressed, both of its cells |
 | `coin` of `mai2` / `mu3` / `chusan` / `chuni` | Nothing for one coin, or chute `u8` and count `u16` as `io4` has it |
-| `io4` `switches`, `active_low` | `[u16; 2]`: one bit per switch of each group |
+| `io4` `switches`, `active_low` | `[u16; 2]`: one bit per switch of each group. `switches` of all plugins add up, `active_low` is that of the plugin loaded last |
 | `io4` `adc.<n>`, `spinner.<n>` | `u16` |
 | `io4` `unique` | Up to 29 raw bytes of the report |
 | `io4` input `coin` | chute `u8` (0 or 1), count `u16` |

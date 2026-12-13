@@ -84,16 +84,21 @@ fn extract_hooks() -> Result<Vec<String>, String> {
 
 fn usage() {
     eprintln!("Usage: srs [-d] [-k <dll>]... [<target.exe> [args...]]");
+    eprintln!("       srs --describe");
     eprintln!("Starts a game with srs. Settings come from srs.toml in the current directory,");
     eprintln!("plugins from the srs_plugins folder next to srs.exe.");
     eprintln!("Without a target, [launch] in srs.toml specifies daemon and/or game.");
     eprintln!("  -d         Print debug output");
     eprintln!("  -k <dll>   Also load this DLL before the game starts");
+    eprintln!("  --describe Start nothing, and print what plugins say: each value on the bus,");
+    eprintln!("             and which plugin said it. The first value of a state is the one");
+    eprintln!("             that counts, unless it is a list.");
 }
 
 /// What the command line asks for.
 struct Args {
     debug: bool,
+    describe: bool,
     dlls: Vec<String>,
     /// What to start instead of what the config says.
     command: String,
@@ -101,10 +106,11 @@ struct Args {
 
 fn parse_args() -> Args {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut debug, mut dlls, mut idx) = (false, Vec::new(), 0);
+    let (mut debug, mut describe, mut dlls, mut idx) = (false, false, Vec::new(), 0);
     while idx < args.len() {
         match args[idx].as_str() {
             "-d" => debug = true,
+            "--describe" => describe = true,
             "-k" => {
                 let Some(dll) = args.get(idx + 1) else {
                     eprintln!("srs: -k requires a DLL path");
@@ -123,7 +129,7 @@ fn parse_args() -> Args {
         idx += 1;
     }
     let command = args[idx..].iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
-    Args { debug, dlls, command }
+    Args { debug, describe, dlls, command }
 }
 
 fn fail(e: impl std::fmt::Display) -> ! {
@@ -136,7 +142,11 @@ fn main() {
     let config = std::env::var_os("SRS_CONFIG").map_or_else(|| "srs.toml".into(), PathBuf::from);
     // Next to the config, made anew each time; the processes srs starts add to it.
     let log = config.with_file_name("srs.log");
-    if let Err(e) = winhook::log::start_file(&log) {
+    if args.describe {
+        // What the game said last time stays, and only what is asked for is printed.
+        winhook::log::init_logging();
+        winhook::log::disable_stderr();
+    } else if let Err(e) = winhook::log::start_file(&log) {
         winhook::log::init_logging();
         eprintln!("srs: cannot write {}: {e}", log.display());
     }
@@ -161,9 +171,19 @@ fn main() {
             hooks: extract_hooks().unwrap_or_else(|e| fail(e)),
             dlls: args.dlls,
             debug: args.debug,
+            describe: args.describe,
             exit: Some(Arc::new(move |code| _ = exit_tx.send(code))),
         },
     );
+
+    if args.describe {
+        host.start();
+        // What plugins say when the game connects belongs to it, too.
+        plugins::kernel::handshake(bus);
+        print!("{}", bus.describe());
+        host.stop();
+        return;
+    }
 
     // Hooks connect here, also those of processes that plugins start, so it comes first.
     let handshake = bus::ipc::Handshake {
