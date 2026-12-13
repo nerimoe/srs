@@ -105,17 +105,14 @@ fn read_id<const N: usize>(path: &str) -> Option<[u8; N]> {
     parse_id(&std::fs::read_to_string(path).ok()?)
 }
 
+/// Starts with 0: those that start with 3 are Banapassports, and newer amdaemon turns down Aime
+/// cards that start with anything else.
 fn random_aime_id(mut seed: u64) -> String {
-    (0..20)
-        .map(|i| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            // Games mistake Aime IDs starting with 3 for Banapassports.
-            match (seed >> 33) % 10 {
-                3 if i == 0 => '0',
-                digit => (b'0' + digit as u8) as char,
-            }
-        })
-        .collect()
+    let digits = (1..20).map(|_| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (b'0' + ((seed >> 33) % 10) as u8) as char
+    });
+    std::iter::once('0').chain(digits).collect()
 }
 
 #[cfg(test)]
@@ -129,11 +126,12 @@ mod tests {
     }
 
     #[test]
-    fn generated_ids_are_bcd_and_not_banapass() {
-        for seed in 0..200 {
-            let id = random_aime_id(seed << 33);
+    fn generated_ids_are_bcd_and_start_with_0() {
+        let ids: Vec<String> = (0..200).map(|seed| random_aime_id(seed << 33)).collect();
+        for id in &ids {
             assert_eq!(id.len(), 20);
-            assert!(id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('3'));
+            assert!(id.bytes().all(|b| b.is_ascii_digit()) && id.starts_with('0'), "{id}");
         }
+        assert!(ids.iter().any(|id| id != &ids[0]));
     }
 }
