@@ -3,11 +3,13 @@
 mod transport;
 
 use std::ffi::c_void;
+use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{BOOL, HMODULE};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::ExitProcess;
+use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_TOPMOST};
 
 use bus::ipc::Client;
 use platform::{platform_hook_init, PlatformConfig};
@@ -19,9 +21,18 @@ use winhook::toml::TomlDoc;
 static SELF_MOD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STARTUP: AtomicUsize = AtomicUsize::new(0);
 
+/// The game cannot run: says why, also to those who do not look at logs, and ends it.
 fn fatal(msg: &str) -> ! {
     dprintf!("srs: {msg}\n");
-    unsafe { ExitProcess(1) };
+    let text: Vec<u16> = format!("{msg}\n\nThe log of srs (srs.exe -d) tells more.")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let title: Vec<u16> = "srs".encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR | MB_TOPMOST);
+        ExitProcess(1)
+    };
 }
 
 extern "system" fn pre_startup() -> u32 {

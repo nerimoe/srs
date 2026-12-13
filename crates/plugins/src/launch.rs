@@ -243,6 +243,10 @@ impl Processes {
             Ok(child) => Some(child),
             Err(e) => {
                 dprintf!("Launch: {e}\n");
+                // Shown even without -d: nothing starts, and srs ends.
+                if !self.debug {
+                    eprintln!("srs: cannot start {command}: {e}");
+                }
                 None
             }
         }

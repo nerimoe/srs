@@ -84,24 +84,30 @@ pub fn init(cfg: &VfsConfig, game_id: &str) -> HRESULT {
 
     let amfs = normalize_dir(&cfg.amfs, true);
     let appdata = normalize_dir(&cfg.appdata, true);
-    let option = if cfg.option.trim().is_empty() {
-        dprintf!("Vfs: WARNING: [vfs] option path not specified\n");
-        String::new()
-    } else {
-        let opt = normalize_dir(&cfg.option, true);
-        if !Path::new(&opt).is_dir() {
-            dprintf!("Vfs: FATAL: option path does not exist or is not a directory: {opt}\n");
-            return E_FAIL;
+    let option = match cfg.option.trim() {
+        "" => {
+            dprintf!("Vfs: WARNING: [vfs] option path not specified\n");
+            String::new()
         }
-        opt
+        option => normalize_dir(option, true),
     };
 
     let user_home = std::env::var("USERPROFILE")
         .map(|p| normalize_dir(&p, false))
         .unwrap_or_else(|_| normalize_dir(".", false));
 
-    let _ = std::fs::create_dir_all(&amfs);
-    let _ = std::fs::create_dir_all(&appdata);
+    // What is missing is made, empty: the game fills in appdata, and an empty option is fine.
+    // Without an ICF in amfs, amdaemon says so itself (error 4105).
+    for (what, dir) in [("amfs", &amfs), ("appdata", &appdata), ("option", &option)] {
+        if dir.is_empty() || Path::new(dir).is_dir() {
+            continue;
+        }
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            dprintf!("Vfs: FATAL: cannot make the {what} folder {dir}: {e}\n");
+            return E_FAIL;
+        }
+        dprintf!("Vfs: made the {what} folder {dir}\n");
+    }
     let _ = std::fs::create_dir_all(Path::new(&user_home).join("temp"));
 
     // Where amdaemon keeps what belongs to the game, as on a cabinet: `Y:\<game ID>\`.
