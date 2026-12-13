@@ -22,10 +22,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          # srs.exe carries the hook for x86 games, too.
+          targets: i686-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
+      - run: cargo clippy -p hook --target i686-pc-windows-msvc
       - run: cargo test --workspace
+      # What runs in x86 games is tested as x86.
+      - run: cargo test -p winhook -p platform -p bus --target i686-pc-windows-msvc
 
   c-header:
     name: C header (C and C++)
@@ -45,6 +50,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Build srs.exe and the example plugins

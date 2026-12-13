@@ -4,7 +4,7 @@ use std::ptr;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{GetLastError, E_FAIL, HMODULE, S_OK};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    FlushInstructionCache, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_NT_HEADERS64,
+    FlushInstructionCache, IMAGE_DIRECTORY_ENTRY_IMPORT,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleA, GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -19,6 +19,12 @@ use windows_sys::Win32::System::SystemServices::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::iobuf::hr_from_win32;
+
+/// The headers of modules of this process, which are as wide as its pointers.
+#[cfg(target_pointer_width = "64")]
+pub type NtHeaders = windows_sys::Win32::System::Diagnostics::Debug::IMAGE_NT_HEADERS64;
+#[cfg(target_pointer_width = "32")]
+pub type NtHeaders = windows_sys::Win32::System::Diagnostics::Debug::IMAGE_NT_HEADERS32;
 
 /// Descriptor for a single IAT hook symbol.
 pub struct HookSymbol {
@@ -73,7 +79,7 @@ pub unsafe fn pe_patch(target: *mut u8, data: &[u8]) -> HRESULT {
 }
 
 /// Returns the base address and NT headers of `target`, or of the host EXE if null.
-pub unsafe fn get_nt_headers(target: HMODULE) -> Option<(*const u8, *const IMAGE_NT_HEADERS64)> {
+pub unsafe fn get_nt_headers(target: HMODULE) -> Option<(*const u8, *const NtHeaders)> {
     let hmod = if target.is_null() { GetModuleHandleW(ptr::null()) } else { target };
     if hmod.is_null() {
         return None;
@@ -85,7 +91,7 @@ pub unsafe fn get_nt_headers(target: HMODULE) -> Option<(*const u8, *const IMAGE
         return None;
     }
 
-    let nt = base.offset(dos.e_lfanew as isize) as *const IMAGE_NT_HEADERS64;
+    let nt = base.offset(dos.e_lfanew as isize) as *const NtHeaders;
     if (*nt).Signature != IMAGE_NT_SIGNATURE {
         return None;
     }

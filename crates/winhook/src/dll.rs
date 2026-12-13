@@ -165,25 +165,25 @@ fn dll_hook_init() {
         let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
         let hmod = GetModuleHandleW(k32.as_ptr());
         if !hmod.is_null() {
-            NEXT_FREE_LIBRARY = GetProcAddress(hmod, b"FreeLibrary\0".as_ptr())
+            NEXT_FREE_LIBRARY = GetProcAddress(hmod, c"FreeLibrary".as_ptr().cast())
                 .map(|f| f as *const c_void)
                 .unwrap_or(FreeLibrary as *const c_void);
-            NEXT_GET_MODULE_HANDLE_A = GetProcAddress(hmod, b"GetModuleHandleA\0".as_ptr())
+            NEXT_GET_MODULE_HANDLE_A = GetProcAddress(hmod, c"GetModuleHandleA".as_ptr().cast())
                 .map(|f| f as *const c_void)
                 .unwrap_or(GetModuleHandleA as *const c_void);
-            NEXT_GET_MODULE_HANDLE_W = GetProcAddress(hmod, b"GetModuleHandleW\0".as_ptr())
+            NEXT_GET_MODULE_HANDLE_W = GetProcAddress(hmod, c"GetModuleHandleW".as_ptr().cast())
                 .map(|f| f as *const c_void)
                 .unwrap_or(GetModuleHandleW as *const c_void);
-            NEXT_LOAD_LIBRARY_A = GetProcAddress(hmod, b"LoadLibraryA\0".as_ptr())
+            NEXT_LOAD_LIBRARY_A = GetProcAddress(hmod, c"LoadLibraryA".as_ptr().cast())
                 .map(|f| f as *const c_void)
                 .unwrap_or(LoadLibraryA as *const c_void);
-            NEXT_LOAD_LIBRARY_W = GetProcAddress(hmod, b"LoadLibraryW\0".as_ptr())
+            NEXT_LOAD_LIBRARY_W = GetProcAddress(hmod, c"LoadLibraryW".as_ptr().cast())
                 .map(|f| f as *const c_void)
                 .unwrap_or(LoadLibraryW as *const c_void);
-            NEXT_LOAD_LIBRARY_EX_A = GetProcAddress(hmod, b"LoadLibraryExA\0".as_ptr())
+            NEXT_LOAD_LIBRARY_EX_A = GetProcAddress(hmod, c"LoadLibraryExA".as_ptr().cast())
                 .map(|f| f as *const c_void)
                 .unwrap_or(LoadLibraryExA as *const c_void);
-            NEXT_LOAD_LIBRARY_EX_W = GetProcAddress(hmod, b"LoadLibraryExW\0".as_ptr())
+            NEXT_LOAD_LIBRARY_EX_W = GetProcAddress(hmod, c"LoadLibraryExW".as_ptr().cast())
                 .map(|f| f as *const c_void)
                 .unwrap_or(LoadLibraryExW as *const c_void);
         }

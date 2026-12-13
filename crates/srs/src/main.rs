@@ -40,37 +40,46 @@ fn quote_arg(arg: &str) -> String {
     out
 }
 
-/// Processes can only load code from a file, so the hook DLL inside this exe is written to
-/// `%LOCALAPPDATA%\srs` first. Those of other builds are cleaned up.
-fn extract_hook() -> Result<String, String> {
-    static HOOK: &[u8] = include_bytes!(env!("SRS_HOOK_DLL"));
+/// Processes can only load code from a file, so the hook DLLs inside this exe, one for x64 games
+/// and one for x86 games, are written to `%LOCALAPPDATA%\srs` first. Those of other builds are
+/// cleaned up.
+fn extract_hooks() -> Result<Vec<String>, String> {
+    static HOOKS: [(&str, &[u8]); 2] = [
+        ("x64", include_bytes!(env!("SRS_HOOK_X64"))),
+        ("x86", include_bytes!(env!("SRS_HOOK_X86"))),
+    ];
 
     let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
     let dir = base.join("srs");
-    let mut hasher = DefaultHasher::new();
-    HOOK.hash(&mut hasher);
-    let path = dir.join(format!("srs_hook-{:016x}.dll", hasher.finish()));
+    let mut paths = Vec::new();
+    for (arch, hook) in HOOKS {
+        let mut hasher = DefaultHasher::new();
+        hook.hash(&mut hasher);
+        let path = dir.join(format!("srs_hook-{arch}-{:016x}.dll", hasher.finish()));
 
-    // Never trust a file that merely has the right name.
-    if std::fs::read(&path).ok().as_deref() != Some(HOOK) {
-        // Renamed into place, as another srs.exe may be doing the same right now.
-        let temp = dir.join(format!("srs_hook-{}.tmp", std::process::id()));
-        std::fs::create_dir_all(&dir)
-            .and_then(|_| std::fs::write(&temp, HOOK))
-            .and_then(|_| std::fs::rename(&temp, &path))
-            .or_else(|e| match std::fs::read(&path) {
-                Ok(bytes) if bytes == HOOK => Ok(()),
-                _ => Err(format!("cannot write {}: {e}", path.display())),
-            })?;
+        // Never trust a file that merely has the right name.
+        if std::fs::read(&path).ok().as_deref() != Some(hook) {
+            // Renamed into place, as another srs.exe may be doing the same right now.
+            let temp = dir.join(format!("srs_hook-{arch}-{}.tmp", std::process::id()));
+            std::fs::create_dir_all(&dir)
+                .and_then(|_| std::fs::write(&temp, hook))
+                .and_then(|_| std::fs::rename(&temp, &path))
+                .or_else(|e| match std::fs::read(&path) {
+                    Ok(bytes) if bytes == hook => Ok(()),
+                    _ => Err(format!("cannot write {}: {e}", path.display())),
+                })?;
+        }
+        paths.push(path);
     }
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("srs_hook-") && name.ends_with(".dll") && entry.path() != path {
+        if name.starts_with("srs_hook-") && name.ends_with(".dll") && !paths.contains(&entry.path())
+        {
             // Fails if a game is still using it.
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    Ok(path.to_string_lossy().into_owned())
+    Ok(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect())
 }
 
 fn usage() {
@@ -143,7 +152,7 @@ fn main() {
                 .map(|dir| dir.join(plugins::kernel::PLUGINS))
                 .unwrap_or_default(),
             command: args.command,
-            hook: extract_hook().unwrap_or_else(|e| fail(e)),
+            hooks: extract_hooks().unwrap_or_else(|e| fail(e)),
             dlls: args.dlls,
             debug: args.debug,
             exit: Some(Arc::new(move |code| _ = exit_tx.send(code))),

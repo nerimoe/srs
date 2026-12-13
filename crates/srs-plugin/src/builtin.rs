@@ -564,9 +564,9 @@ impl Srs {
         self.text("command")
     }
 
-    /// The DLL that connects a process to srs.
-    pub fn hook(&self) -> Result<String> {
-        self.text("hook")
+    /// The DLLs that connect a process to srs, one for each kind of process (x64 and x86).
+    pub fn hooks(&self) -> Result<Vec<String>> {
+        Ok(self.text("hooks")?.lines().map(String::from).collect())
     }
 
     /// More DLLs for every process, from the command line of srs.

@@ -1,7 +1,7 @@
 //! The service `srs`: what srs.exe itself knows, for plugins such as `launch` and `auto`. Its
 //! settings, `[srs.*]`, are for the hook in the game.
 //!
-//! - `State`: `config`, `command`, `hook`, `dlls` (one per line), `debug` (`1` or nothing)
+//! - `State`: `config`, `command`, `hooks` and `dlls` (one per line), `debug` (`1` or nothing)
 //! - `Input`: `exit`, with a `u32` exit code
 //! - `Event`: `srs.hook.ready`, when a process with the hook has read its settings
 //! - `State`: `language` of what srs writes to the config, e.g. `zh`
@@ -29,8 +29,8 @@ pub struct Kernel {
     pub plugins: PathBuf,
     /// What to start, from the command line. Empty for whatever the config says.
     pub command: String,
-    /// The DLL that connects a process to srs.
-    pub hook: String,
+    /// The DLLs that connect a process to srs, one for each kind of process (x64 and x86).
+    pub hooks: Vec<String>,
     /// More DLLs to load into every process.
     pub dlls: Vec<String>,
     pub debug: bool,
@@ -582,7 +582,7 @@ impl Plugin for Srs {
         language.set(config::language(&settings.language).as_bytes());
         svc.state("config")?.set(kernel.config.to_string_lossy().as_bytes());
         svc.state("command")?.set(kernel.command.as_bytes());
-        svc.state("hook")?.set(kernel.hook.as_bytes());
+        svc.state("hooks")?.set(kernel.hooks.join("\n").as_bytes());
         svc.state("dlls")?.set(kernel.dlls.join("\n").as_bytes());
         svc.state("debug")?.set(if kernel.debug { b"1" } else { b"" });
         svc.event("srs.hook.ready")?;

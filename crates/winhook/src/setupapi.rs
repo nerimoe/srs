@@ -187,7 +187,9 @@ unsafe extern "system" fn hook_get_detail_w(
             SetLastError(ERROR_INSUFFICIENT_BUFFER);
             return 0;
         }
-        ptr::copy_nonoverlapping(wide.as_ptr(), (*detail).DevicePath.as_mut_ptr(), wide.len());
+        // The struct is packed on x86, so the path is written through a byte pointer.
+        let dest = detail.cast::<u8>().add(header_size);
+        ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), dest, wide.len() * 2);
         SetLastError(ERROR_SUCCESS);
         return 1;
     }

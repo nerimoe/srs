@@ -20,13 +20,14 @@ srs.exe amdaemon.exe -f -c config_common.json config_server.json config_client.j
 
 Plugins and the bus run once inside `srs.exe`, shared by all game processes it starts. Put plugins into a `srs_plugins` folder next to `srs.exe`, or where `[srs] plugins` says. It is not called `plugins`, which MelonLoader has. See [examples](examples) for some, such as playing with an Xbox controller.
 
-A lightweight hook DLL (`srs_hook.dll`, embedded in `srs.exe` and extracted to `%LOCALAPPDATA%\srs`) runs inside each game process to handle Win32 platform hooks and forward raw COM/HID/IOCTL I/O to `srs.exe` over Named Pipe IPC. Protocol codecs and device emulation run inside `srs.exe`.
+A lightweight hook DLL (`srs_hook.dll`, embedded in `srs.exe` and extracted to `%LOCALAPPDATA%\srs`) runs inside each game process, x64 or x86 alike: `srs.exe` carries one of each and loads the one that fits, so the x64 amdaemon and the x86 game of CHUNITHM run with the same `srs.exe`. It is there to handle Win32 platform hooks and forward raw COM/HID/IOCTL I/O to `srs.exe` over Named Pipe IPC. Protocol codecs and device emulation run inside `srs.exe`.
 
 Set `SRS_LOG_STDERR=1` to log to the console, and `SRS_LOG_COMMANDS=1` to also log every command the game sends to a device.
 
 ## Build
 
 ```powershell
+rustup target add i686-pc-windows-msvc   # for the hook of x86 games
 cargo build --release      # target/release/srs.exe
 cargo test --workspace
 ```

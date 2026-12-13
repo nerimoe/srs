@@ -1,8 +1,13 @@
-//! Builds the hook DLL, which srs.exe carries inside.
+//! Builds the hook DLL, which srs.exe carries inside: one for x64 games and one for x86 games, as
+//! a process can only load DLLs of its own kind.
 
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
+
+/// The targets the hook is built for, and the variable that tells srs.exe where each one is.
+const HOOKS: [(&str, &str); 2] =
+    [("x86_64-pc-windows-msvc", "SRS_HOOK_X64"), ("i686-pc-windows-msvc", "SRS_HOOK_X86")];
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
@@ -13,16 +18,20 @@ fn main() {
 
     // A target directory of its own: ours is locked while this runs.
     let target_dir = PathBuf::from(env::var("OUT_DIR").unwrap()).join("hook");
-    let target = env::var("TARGET").unwrap();
-    let mut cargo = Command::new(env::var("CARGO").unwrap());
-    cargo.current_dir(&root).args(["build", "-p", "hook", "--target", &target]);
-    cargo.arg("--target-dir").arg(&target_dir);
     let profile = env::var("PROFILE").unwrap();
-    if profile == "release" {
-        cargo.arg("--release");
+    for (target, var) in HOOKS {
+        let mut cargo = Command::new(env::var("CARGO").unwrap());
+        cargo.current_dir(&root).args(["build", "-p", "hook", "--target", target]);
+        cargo.arg("--target-dir").arg(&target_dir);
+        if profile == "release" {
+            cargo.arg("--release");
+        }
+        let built = cargo.status().unwrap().success();
+        assert!(
+            built,
+            "building the hook DLL for {target} failed; is the target installed? (rustup target add {target})"
+        );
+        let dll = target_dir.join(target).join(&profile).join("srs_hook.dll");
+        println!("cargo:rustc-env={var}={}", dll.display());
     }
-    assert!(cargo.status().unwrap().success(), "building the hook DLL failed");
-
-    let dll = target_dir.join(target).join(profile).join("srs_hook.dll");
-    println!("cargo:rustc-env=SRS_HOOK_DLL={}", dll.display());
 }

@@ -32,6 +32,8 @@ struct GameProfile {
     game_args: &'static str,
     led_ports: &'static [u32],
     game_delay_ms: u32,
+    /// Whether the game talks to devices itself, too, and so needs srs as well as amdaemon.
+    game_hook: bool,
 }
 
 const PROFILES: &[GameProfile] = &[
@@ -42,6 +44,7 @@ const PROFILES: &[GameProfile] = &[
         game_args: "-screen-fullscreen 0 -popupwindow -screen-width 1080 -screen-height 960",
         led_ports: &[21, 23],
         game_delay_ms: 5000,
+        game_hook: false,
     },
     GameProfile {
         exe: "ChusanApp.exe",
@@ -50,6 +53,7 @@ const PROFILES: &[GameProfile] = &[
         game_args: "",
         led_ports: &[20, 21],
         game_delay_ms: 5000,
+        game_hook: true,
     },
     GameProfile {
         exe: "chuniApp.exe",
@@ -58,6 +62,7 @@ const PROFILES: &[GameProfile] = &[
         game_args: "",
         led_ports: &[],
         game_delay_ms: 5000,
+        game_hook: true,
     },
     GameProfile {
         exe: "mu3.exe",
@@ -66,6 +71,7 @@ const PROFILES: &[GameProfile] = &[
         game_args: "",
         led_ports: &[20, 21],
         game_delay_ms: 5000,
+        game_hook: false,
     },
 ];
 
@@ -614,7 +620,7 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
         true => vec![
             text("launch.daemon", &build_amdaemon_cmd(&found.game_dir, found.rel_prefix)),
             text("launch.game", &game),
-            flag("launch.game_hook", false),
+            flag("launch.game_hook", profile.game_hook),
             number("launch.game_delay_ms", profile.game_delay_ms),
             flag("launch.game_new_console", true),
         ],
@@ -932,6 +938,8 @@ mod tests {
             r"bin\amdaemon.exe -f -c bin\config_common.json bin\config_cvt.json bin\config_hook.json"
         );
         assert_eq!(doc.get_str("launch.game", ""), r"bin\ChusanApp.exe");
+        // The x86 game talks to the slider and lights itself.
+        assert!(doc.get_bool("launch.game_hook", false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

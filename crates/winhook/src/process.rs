@@ -8,7 +8,12 @@ use crate::pe::{get_nt_headers, pe_patch};
 
 pub type ProcessEntryFn = extern "system" fn() -> u32;
 
-const DETOUR_SIZE: usize = 14; // FF 25 00 00 00 00 <u64 abs addr>
+/// `jmp qword ptr [rip+0]` followed by the address.
+#[cfg(target_pointer_width = "64")]
+const DETOUR_SIZE: usize = 14;
+/// `push <address>; ret`.
+#[cfg(target_pointer_width = "32")]
+const DETOUR_SIZE: usize = 6;
 
 static ORIG_ENTRY_ADDR: AtomicUsize = AtomicUsize::new(0);
 static PRE_STARTUP_FN: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(ptr::null_mut());
@@ -38,8 +43,8 @@ extern "system" fn entry_trampoline() -> u32 {
 
 /// Loader-Lock-safe startup hijacking called from `DllMain(DLL_PROCESS_ATTACH)`.
 ///
-/// Patches the host EXE's original entry point (OEP) with a 14-byte absolute
-/// indirect jump (`jmp qword ptr [rip+0]`) to `entry_trampoline`. When Windows
+/// Patches the host EXE's original entry point (OEP) with an absolute jump to
+/// `entry_trampoline`. When Windows
 /// finishes DLL initialization and releases the Loader Lock, it jumps to OEP ->
 /// `entry_trampoline` -> restores the original OEP bytes -> invokes `pre_startup`.
 /// `pre_startup` can then safely call `LoadLibrary`, spawn threads, and finally
@@ -70,13 +75,19 @@ pub unsafe fn process_hijack_startup(
     PRE_STARTUP_FN.store(pre_startup as *mut std::ffi::c_void, Ordering::Release);
     *orig_entry_out = Some(std::mem::transmute::<usize, ProcessEntryFn>(entry_ptr as usize));
 
-    // x64 absolute indirect jump: FF 25 00 00 00 00 <8-byte target address>
+    let target = (entry_trampoline as *const () as usize).to_le_bytes();
     let mut patch = [0u8; DETOUR_SIZE];
-    patch[0] = 0xFF;
-    patch[1] = 0x25;
-    // bytes 2..6 are 0x00000000 (RIP-relative disp32 = 0)
-    let target = entry_trampoline as *const () as usize as u64;
-    patch[6..14].copy_from_slice(&target.to_le_bytes());
+    #[cfg(target_pointer_width = "64")]
+    {
+        patch[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        patch[6..].copy_from_slice(&target);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        patch[0] = 0x68;
+        patch[1..5].copy_from_slice(&target);
+        patch[5] = 0xC3;
+    }
 
     let hr = pe_patch(entry_ptr, &patch);
     if hr != S_OK {
