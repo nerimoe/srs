@@ -244,7 +244,8 @@ fn fake_game_live_config() {
     }
     edit("gen = 1\nenable = false", "gen = 3");
     wait_for(b"\x94");
-    edit("baud = 38400", "baud = 115200");
+    // A device that the game already knows changes the next time it starts.
+    edit("[devices.vfd]\nenable = true", "[devices.vfd]\nenable = false");
     std::thread::sleep(Duration::from_millis(700));
     wait_for(b"\x94");
 
@@ -450,14 +451,8 @@ platform_id = "ACA1"
 [srs.vfs]
 enable = false
 
-[devices.io4]
-type = "hid"
-path = "$io4\\vid_0ca3"
-
-[devices.nfc]
-type = "serial"
-port = 1
-baud = 38400
+[devices.vfd]
+enable = true
 
 [keyboard.mai2]
 enable = false
@@ -541,7 +536,7 @@ fn settings_take_effect_while_the_game_runs() {
     let log = dir.run("fake_game_live_config");
     for line in [
         "emulate.nfc starts again with new settings",
-        "'nfc' is new or has changed, which takes effect once the game restarts",
+        "Devices: vfd changes for games that start from now on",
         "emulate.nfc has stopped",
         "emulate.nfc is not used: it is disabled",
         // It uses `nfc`, so it has to go, too.
@@ -549,8 +544,9 @@ fn settings_take_effect_while_the_game_runs() {
     ] {
         assert!(log.contains(line), "{line}\n{log}");
     }
-    assert_eq!(log.matches("test_plugin: cleaned up").count(), 4, "{log}");
-    assert_eq!(log.matches("starts again").count(), 2, "{log}");
+    // `devices` takes what it is told without starting again, and so do those that use it.
+    assert_eq!(log.matches("test_plugin: cleaned up").count(), 3, "{log}");
+    assert_eq!(log.matches("starts again").count(), 1, "{log}");
 }
 
 #[test]
@@ -562,8 +558,7 @@ fn launch_game_hook_false_and_log_commands() {
         "{BASE_CONFIG}\n\
          [launch]\n\
          daemon = '{exe} --ignored --exact fake_game_daemon --nocapture'\n\
-         game = '{exe} --ignored --exact fake_game_unhooked --nocapture'\n\
-         game_hook = false\n"
+         game = '{exe} --ignored --exact fake_game_unhooked --nocapture'\n"
     ));
 
     let out = Command::new(srs_exe())
@@ -610,12 +605,13 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
     dir.install_test_plugin();
     let marker = dir.0.join("daemon_ready.txt");
     let exe = self_exe_quoted();
+    // The game of CHUNITHM talks to devices itself, too.
+    let base = BASE_CONFIG.replace("SDEZ", "SDBT").replace("keyboard.mai2", "keyboard.chuni");
     dir.write_config(&format!(
-        "{BASE_CONFIG}\n\
+        "{base}\n\
          [launch]\n\
          daemon = '{exe} --ignored --exact fake_game_daemon --nocapture'\n\
          game = '{exe} --ignored --exact fake_game_second_proc --nocapture'\n\
-         game_hook = true\n\
          typo_launch = 1\n\
          \n\
          [srs.vfs]\n\

@@ -70,13 +70,22 @@ pub enum Transport {
 pub struct Device {
     /// Logical ID, e.g. `nfc`, `io4`, `led15070.0`, `com7`.
     pub id: String,
-    pub transport: Transport,
+    /// How the game reaches it, which may change until a game is told.
+    transport: RwLock<Transport>,
     claims: RwLock<Vec<(Arc<Plugin>, Arc<dyn RawDevice>)>>,
 }
 
 impl Device {
     pub(crate) fn new(id: String, transport: Transport) -> Self {
-        Self { id, transport, claims: RwLock::default() }
+        Self { id, transport: RwLock::new(transport), claims: RwLock::default() }
+    }
+
+    pub fn transport(&self) -> Transport {
+        self.transport.read().unwrap().clone()
+    }
+
+    pub(crate) fn set_transport(&self, transport: Transport) {
+        *self.transport.write().unwrap() = transport;
     }
 
     pub(crate) fn claim(self: &Arc<Self>, plugin: &Arc<Plugin>, raw: Arc<dyn RawDevice>) {

@@ -1,20 +1,26 @@
-//! Built-in `devices` plugin: reads declarative `[devices.<id>]`
-//! entries from the config and registers their raw OS transports via `Ctx::register_transport`.
+//! Built-in `devices` plugin: the devices of the cabinet, which the game reaches through srs.
 //!
-//! Exposes the `devices` service (`Hook("resolve")`), which resolves device names, allows
-//! external plugins to alias/redirect names, and creates unused `com<N>` serial ports on demand.
+//! Plugins that know the cabinet say which devices it has and how the game reaches them, through
+//! the state `declare` (see [`srs_plugin::Devices::declare`]); `devices` itself says those of every
+//! cabinet. Of what several say about one device, that of the plugin loaded last counts. The player
+//! only says which devices srs leaves alone, as there is a real one: `[devices.<id>] enable = false`.
+//!
+//! The game learns its devices when it starts (`srs`'s hook `handshake`), so changes apply the
+//! next time it does. Plugins may claim a device before anybody has declared it.
+//!
+//! The `Hook("resolve")` of the service runs when a plugin looks up a device: plugins may alias or
+//! redirect names, and `devices` makes unused `com<N>` serial ports on demand.
 
-use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
+use srs_plugin::builtin::Srs;
 use srs_plugin::settings::{Config, Setting, Settings};
-use srs_plugin::{Ctx, Flow, Plugin, Result, Transport};
+use srs_plugin::{Ctx, Declared, Flow, Plugin, Result, State, Transport, Update};
 use winhook::dprintf;
 
-pub struct DeviceTable;
-
-/// The devices of every cabinet, and any others the config names.
-pub struct Declared(Settings);
+/// `[devices]`: the devices that srs leaves alone.
+pub struct Disabled(BTreeSet<String>);
 
 /// What a setting is called and what it does in each language: `(language, name, doc)`.
 type Texts = [(&'static str, &'static str, &'static str); 3];
@@ -27,13 +33,6 @@ fn section(key: &str, texts: Texts) -> Setting {
     about(Setting::section(key), texts)
 }
 
-const TYPE: Texts = [
-    ("en", "Connection", "serial, hid, ioctl or net."),
-    ("zh", "连接方式", "serial、hid、ioctl 或 net。"),
-    ("ja", "接続方法", "serial、hid、ioctl、net のいずれか。"),
-];
-const PATH: Texts = [("en", "Path", ""), ("zh", "路径", ""), ("ja", "パス", "")];
-const PORT: Texts = [("en", "COM port", ""), ("zh", "COM 口", ""), ("ja", "COM ポート", "")];
 /// The light boards that some games have, which `auto` writes down.
 const LIGHTS: [Texts; 2] = [
     [
@@ -48,17 +47,8 @@ const LIGHTS: [Texts; 2] = [
     ],
 ];
 
-impl Config for Declared {
+impl Config for Disabled {
     fn describe() -> Vec<Setting> {
-        let text = |key: &str, value: &str| Setting::new(key, Some(value.to_string()));
-        let number = |key: &str, value: u32| Setting::new(key, Some(value));
-        let kind = |device: &str, value: &str| {
-            about(text(&format!("{device}.type"), value), TYPE).advanced()
-        };
-        let path = |device: &str, value: &str| {
-            about(text(&format!("{device}.path"), value), PATH).advanced()
-        };
-        let port = |device: &str, value: u32| about(number(&format!("{device}.port"), value), PORT);
         let mut all = vec![
             section("", [
                 ("en", "Devices", "The devices that the game talks to, all of which srs takes care of.
@@ -79,8 +69,6 @@ impl Config for Declared {
                 ("ja", "I/O ボード", "ボタン、コイン、ライト。
                     enable = false にするのは本物の IO4 ボードか互換ボードを使うときだけです。その場合キーボードやコントローラーなどのプラグインではボタンを押せません。"),
             ]),
-            kind("io4", "hid"),
-            path("io4", r"$io4\vid_0ca3"),
             section("nfc", [
                 ("en", "Card reader port", "The COM port that the game reaches the card reader on.
                     enable = false only for a reader that talks to the game by itself (an original one, or one that works like it) on this port. The scan key, phones and card reader plugins do nothing then.
@@ -92,13 +80,6 @@ impl Config for Declared {
                     enable = false にするのは、それ自体でゲームと通信できるリーダー（純正品か互換品）をこのポートにつなぐときだけです。その場合スキャンキー、スマホ、カードリーダーのプラグインは働きません。
                     プラグインで動くリーダーはここを変える必要はありません。"),
             ]),
-            kind("nfc", "serial"),
-            port("nfc", 1),
-            about(number("nfc.baud", 115200), [
-                ("en", "Speed", "115200 for current readers, 38400 for older ones."),
-                ("zh", "速率", "现行读卡器为 115200，老款为 38400。"),
-                ("ja", "速度", "現行のリーダーは 115200、古いものは 38400。"),
-            ]).advanced(),
             section("vfd", [
                 ("en", "Small display", "The small display above the screen.
                     enable = false: plugins no longer see what it shows, and without a real one some games report an error."),
@@ -107,8 +88,6 @@ impl Config for Declared {
                 ("ja", "小型ディスプレイ", "画面の上にある小さなディスプレイ。
                     enable = false にするとプラグインは表示内容を受け取れなくなり、本物がなければエラーになるゲームもあります。"),
             ]),
-            kind("vfd", "serial"),
-            port("vfd", 2),
             section("nusec", [
                 ("en", "Keychip", "The keychip that [srs.keychip] describes.
                     enable = false: without a real keychip, the game does not start."),
@@ -117,8 +96,6 @@ impl Config for Declared {
                 ("ja", "キーチップ", "[srs.keychip] で設定するキーチップ。
                     enable = false にすると、本物のキーチップがなければゲームは起動しません。"),
             ]),
-            kind("nusec", "ioctl"),
-            path("nusec", r"\??\FddDriver"),
             section("hwmon", [
                 ("en", "Temperatures", "How hot the board is.
                     enable = false: the game needs the driver of SEGA, and reports an error without it."),
@@ -127,8 +104,6 @@ impl Config for Declared {
                 ("ja", "温度", "基板の温度。
                     enable = false にすると SEGA のドライバーが必要になり、なければエラーになります。"),
             ]),
-            kind("hwmon", "ioctl"),
-            path("hwmon", r"\\.\sghwmonitor"),
             section("net", [
                 ("en", "Network", "Lets plugins decide which servers the game reaches.
                     enable = false: only [srs.dns] does."),
@@ -137,7 +112,6 @@ impl Config for Declared {
                 ("ja", "ネットワーク", "ゲームがどのサーバーにつなぐかをプラグインが決められるようにします。
                     enable = false なら [srs.dns] の設定だけが使われます。"),
             ]),
-            kind("net", "net"),
             section("led15070.0", LIGHTS[0]),
             section("led15070.1", LIGHTS[1]),
             section("led15093.0", LIGHTS[0]),
@@ -158,103 +132,150 @@ impl Config for Declared {
     }
 
     fn read(settings: &Settings) -> Self {
-        Self(settings.clone())
+        let off = settings.keys().into_iter().filter_map(|key| {
+            let id = key.strip_suffix(".enable")?;
+            (settings.get::<bool>(&key) == Some(false)).then(|| id.to_string())
+        });
+        Self(off.collect())
     }
 }
+
+/// What every cabinet has.
+fn common() -> Vec<(&'static str, Option<Transport>)> {
+    let serial = |port| Transport::Serial { port, baud_rate: 115200, throttle_async_read: false };
+    vec![
+        ("io4", Some(Transport::Hid { path: r"$io4\vid_0ca3".into() })),
+        ("nfc", Some(serial(1))),
+        ("vfd", Some(serial(2))),
+        ("nusec", Some(Transport::Ioctl { path: r"\??\FddDriver".into() })),
+        ("hwmon", Some(Transport::Ioctl { path: r"\\.\sghwmonitor".into() })),
+        ("net", Some(Transport::Net)),
+    ]
+}
+
+/// Which devices there are, and how the game reaches them.
+struct Table {
+    ctx: Ctx,
+    declare: State,
+    disabled: BTreeSet<String>,
+    /// What has been registered, and how.
+    registered: BTreeMap<String, Transport>,
+    /// Of those, what has been declared, rather than asked for by name.
+    declared: BTreeSet<String>,
+}
+
+impl Table {
+    /// What counts of what plugins say, without those that srs leaves alone.
+    fn declared(&self) -> BTreeMap<String, Option<Transport>> {
+        let mut all = BTreeMap::new();
+        self.declare.for_each(|data| {
+            for line in String::from_utf8_lossy(data).lines() {
+                match Declared::parse(line) {
+                    Some((id, transport)) => {
+                        all.entry(id.to_string()).or_insert(transport);
+                    }
+                    None if !line.trim().is_empty() => dprintf!("Devices: what is '{line}'?\n"),
+                    None => {}
+                }
+            }
+        });
+        for id in &self.disabled {
+            all.insert(id.clone(), None);
+        }
+        all
+    }
+
+    /// Registers what is declared now. Devices no longer there are no longer reached.
+    fn sync(&mut self) {
+        let declared = self.declared();
+        let ids: BTreeSet<String> = declared.keys().chain(&self.declared).cloned().collect();
+        for id in ids {
+            let transport = match declared.get(&id) {
+                Some(Some(transport)) => transport.clone(),
+                // Plugins may still claim it, but the game does not see it.
+                _ if self.registered.contains_key(&id) => Transport::Virtual,
+                _ => continue,
+            };
+            self.register(&id, transport);
+            self.declared.insert(id);
+        }
+    }
+
+    fn register(&mut self, id: &str, transport: Transport) {
+        if self.registered.get(id) == Some(&transport) {
+            return;
+        }
+        if self.ctx.register_transport(id, &transport).is_ok() {
+            // Those the game does not see are many, and of no interest.
+            let seen = transport != Transport::Virtual || self.registered.contains_key(id);
+            if seen {
+                dprintf!("Devices: {}\n", Declared::line(id, Some(&transport)));
+            }
+            self.registered.insert(id.to_string(), transport);
+        }
+    }
+
+    /// Makes `name` a device if it may be one: one that is declared, or that a plugin may claim
+    /// before it is, or an unused `com<N>`.
+    fn resolve(&mut self, name: &str) {
+        self.sync();
+        if self.registered.contains_key(name) {
+            return;
+        }
+        let port = name.strip_prefix("com").and_then(|n| n.parse::<u32>().ok()).filter(|&n| n > 0);
+        let Some(port) = port else {
+            self.register(name, Transport::Virtual);
+            return;
+        };
+        let taken = self
+            .registered
+            .values()
+            .any(|transport| matches!(transport, Transport::Serial { port: p, .. } if *p == port));
+        match taken {
+            true => dprintf!("Devices: COM{port} belongs to a declared device, use its name\n"),
+            false => {
+                let serial =
+                    Transport::Serial { port, baud_rate: 115200, throttle_async_read: false };
+                self.register(name, serial);
+            }
+        }
+    }
+}
+
+pub struct DeviceTable(Arc<Mutex<Table>>);
 
 impl Plugin for DeviceTable {
     const NAME: &'static str = "devices";
     const PROVIDES: &'static [&'static str] = &["devices"];
-    type Config = Declared;
-    type Uses = ();
+    type Config = Disabled;
+    type Uses = Srs;
 
-    fn start(ctx: Ctx, config: Declared, (): ()) -> Result<Self> {
+    fn start(ctx: Ctx, config: Disabled, srs: Srs) -> Result<Self> {
         let svc = ctx.provide("devices")?;
-        let (registered, used_ports) = register_declared(&config.0, ctx);
-        let registered = Mutex::new(registered);
-        svc.hook("resolve")?.attach(move |h| {
-            let Ok(name) = std::str::from_utf8(h.data()) else {
-                return Flow::Stop;
-            };
-            let mut registered = registered.lock().unwrap();
-            if !registered.contains(name) {
-                if let Some(port_no) = name.strip_prefix("com").and_then(|n| n.parse::<u32>().ok())
-                {
-                    if port_no > 0 {
-                        if used_ports.contains(&port_no) {
-                            dprintf!(
-                                "Ports: COM{port_no} belongs to a declared device, use its name\n"
-                            );
-                        } else {
-                            let id = format!("com{port_no}");
-                            let _ = ctx.register_transport(
-                                &id,
-                                &Transport::Serial {
-                                    port: port_no,
-                                    baud_rate: 115200,
-                                    throttle_async_read: false,
-                                },
-                            );
-                            registered.insert(id);
-                        }
-                    }
-                }
+        let (declare, resolve) = (svc.state("declare")?, svc.hook("resolve")?);
+        let (registered, declared) = (BTreeMap::new(), BTreeSet::new());
+        let table = Table { ctx, declare, disabled: config.0, registered, declared };
+        let table = Arc::new(Mutex::new(table));
+        // As any plugin would, see `Devices::declare`.
+        let common = common().into_iter().map(|(id, t)| Declared::line(id, t.as_ref()));
+        declare.set(common.collect::<Vec<_>>().join("\n").as_bytes());
+        table.lock().unwrap().sync();
+        let by_name = table.clone();
+        resolve.attach(move |h| {
+            if let Ok(name) = std::str::from_utf8(h.data()) {
+                by_name.lock().unwrap().resolve(name);
             }
             Flow::Stop
         })?;
-        Ok(Self)
-    }
-}
-
-fn register_declared(cfg: &Settings, ctx: Ctx) -> (BTreeSet<String>, Vec<u32>) {
-    let mut registered = BTreeSet::new();
-    let mut used_ports = Vec::new();
-
-    for type_key in cfg.keys() {
-        let Some(id) = type_key.strip_suffix(".type").filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        let device = cfg.section(id);
-        if device.get::<bool>("enable") == Some(false) {
-            continue;
-        }
-        let kind_str = device.get::<String>("type").unwrap_or_default();
-        let transport = match kind_str.as_str() {
-            "serial" => {
-                let port = device.get("port").unwrap_or(0);
-                if port == 0 {
-                    continue;
-                }
-                let baud_rate = device.get("baud").unwrap_or(115200);
-                let throttle_async_read = device.get("throttle_async_read").unwrap_or(false);
-                used_ports.push(port);
-                Transport::Serial { port, baud_rate, throttle_async_read }
-            }
-            "hid" => {
-                let path = device.get::<String>("path").unwrap_or_default();
-                if path.is_empty() {
-                    continue;
-                }
-                Transport::Hid { path }
-            }
-            "ioctl" => {
-                let path = device.get::<String>("path").unwrap_or_default();
-                if path.is_empty() {
-                    continue;
-                }
-                Transport::Ioctl { path }
-            }
-            "net" => Transport::Net,
-            other => {
-                dprintf!("Devices: unknown type '{other}' for '{id}'\n");
-                continue;
-            }
-        };
-
-        if ctx.register_transport(id, &transport).is_ok() {
-            registered.insert(id.to_string());
-        }
+        let before_game = table.clone();
+        srs.on_handshake(move || before_game.lock().unwrap().sync())?;
+        Ok(Self(table))
     }
 
-    (registered, used_ports)
+    fn update(&mut self, _: Ctx, config: Disabled) -> Result<Update> {
+        let mut table = self.0.lock().unwrap();
+        table.disabled = config.0;
+        table.sync();
+        Ok(Update::Applied)
+    }
 }

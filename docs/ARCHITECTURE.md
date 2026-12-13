@@ -103,16 +103,16 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 
 | 插件 / 服务 | 依赖 | 职责 |
 | :--- | :--- | :--- |
-| **`srs`** | `provides = ["srs"]` | 内核对插件的出口：配置路径、命令行、hook DLL 路径（`hooks`，x64 与 x86 各一）、调试开关、配置语言（`State`），`exit` 输入，`srs.hook.ready`、`srs.settings.declared` 事件 |
-| **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录，只写看游戏才知道的：游戏与平台 ID、启动命令、`[amdaemon]` 的程序与配置文件以及该游戏要改的项（如中二 2.55 的旧版 ALL.Net 认证）、amdaemon 配置里的端口与开关、各游戏的灯板和滑条，以及 `segatools.ini` 里的设置；每次启动收到 `srs.settings.declared` 时都按声明把整个文件重写一遍：顺序与多语言说明来自声明，值保留用户写的，缺的补默认值；没有运行中插件声明的项及其注释、文件开头用户自己的注释都原样保留；有读不懂的内容时不动文件 |
-| **`devices`** | `provides = ["devices"]` | 按 `[devices.*]` 声明机台设备与 OS 通道映射，每台机台都有的 io4、读卡器、VFD、keychip、hwmon、网络是它自己声明的默认值，`enable = false` 去掉一台（`serial` / `hid` / `ioctl` / `net`）；通过 `Ctx::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
-| **`launch`** | `provides = ["launch"]`, `uses = ["srs"]`，`amdaemon` 可有可无 | 按 `[launch]` 或命令行启动 daemon 与游戏、注入 hook（进程注入本身在 `winhook::inject`，x64 / x86 都由它处理）、游戏结束时让 srs 退出；`[launch] daemon` 留空时用 `amdaemon` 服务给出的命令行；`game_dlls` / `daemon_dlls`（配置加上插件经同名状态添加的）按角色注入、按位数筛选；广播 `launch.process.started`、`launch.process.exited`。关掉它，srs 只托管设备 |
+| **`srs`** | `provides = ["srs"]` | 内核对插件的出口：配置路径、命令行、hook DLL 路径（`hooks`，x64 与 x86 各一）、调试开关、配置语言（`State`），`exit` 输入，`srs.hook.ready`、`srs.settings.declared` 事件；`dipsw.1`..`dipsw.8` 状态（机台的 DIP 开关，由插件设置，hook 握手时读）；`handshake` 钩子，游戏进程连上、拿到设备和设置之前运行 |
+| **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录。找到的游戏（带参数）写进 `launch` 的状态 `game`，amdaemon 的位置写进 `amdaemon` 的状态 `path`；只往文件里写游戏与平台 ID、vfs 目录和 `segatools.ini` 里玩家的设置；每次启动收到 `srs.settings.declared` 时都按声明把整个文件重写一遍：顺序与多语言说明来自声明，值保留用户写的，缺的补默认值；没有运行中插件声明的项及其注释、文件开头用户自己的注释都原样保留；有读不懂的内容时不动文件 |
+| **`devices`** | `provides = ["devices"]`, `uses = ["srs"]` | 设备由插件经状态 `declare` 声明（`Devices::declare`，每行 `<id> serial <口> <速率> [throttled]` / `hid` / `ioctl` / `net` / `off`），同一设备取最后加载的插件的；每台机台都有的 io4、读卡器、VFD、keychip、hwmon、网络是它自己声明的。玩家只能写 `[devices.<id>] enable = false`，表示接了真设备、srs 别管。游戏握手时（`srs` 的 `handshake`）按当时的声明注册裸传输，插件可以在声明之前就 `claim`；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
+| **`launch`** | `provides = ["launch"]`, `uses = ["srs"]`，`amdaemon` 可有可无 | 按命令行或 `[launch]` 启动 daemon 与游戏、注入 hook（进程注入本身在 `winhook::inject`，x64 / x86 都由它处理）、游戏结束时让 srs 退出；`game` 留空时用状态 `game`（`auto` 找到的），`daemon` 留空时运行自己的钩子 `daemon`（`amdaemon` 在上面填命令行），游戏本体是否加载 hook 看状态 `game_hook`（游戏插件给的）；`game_dlls` / `daemon_dlls`（配置加上插件经同名状态添加的）按角色注入、按位数筛选；广播 `launch.process.started`、`launch.process.exited`。关掉它，srs 只托管设备 |
 | **`duolinguo`** | 加载器 | 在插件目录里认出 duolinguo（中二的 mod，没有导出、含 `duolinguo_init`，不看文件名），把它加进 `launch` 的 `game_dlls`，注入游戏本体，不在 srs 里加载 |
-| **`amdaemon`** | `provides = ["amdaemon"]` | `[amdaemon]`：amdaemon 的程序、游戏自带的 JSON 配置文件，以及 `[amdaemon.override]` 里对它们的改动。启动时把改动写成 JSON 放到 `%LOCALAPPDATA%\srs`、排在最后，拼成完整命令行放进状态 `command`。srs 不往游戏目录写文件 |
+| **`amdaemon`** | `provides = ["amdaemon"]` | 设置只有 `delivery`（server / client → dipsw1）。状态 `path`（`auto` 给）、`change`（游戏插件给，每行 `key = <JSON>`）。amdaemon 旁边的 JSON 全部交给它，由文件里的 `condition.dipsw` 自己挑；改动写成 JSON 放到 `%LOCALAPPDATA%\srs`、排在最后，经 `launch` 的钩子 `daemon` 交出命令行；游戏握手时按当时的 DIP 开关算出生效的配置，把读卡器的口与速率声明给 `devices`。srs 不往游戏目录写文件 |
 | **`frame.*`（9 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
 | **`mux.*`（9 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |
 | **`emulate.*`（9 个）** | `provides = ["<dev>"]`, `uses = ["mux.<dev>"]` | 内置处理器，管理 `[emulate.<dev>.*]` 配置并提供简单抽象 |
-| **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]`（`game.chusan` 另加 `slider`） | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`：给机台的输入起名字（硬件地址 → 名字），包括 `test`、`service`、输入 `coin`、摇杆、滑条的列，不碰键盘 |
+| **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]`（`game.chusan` 另加 `slider`） | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`：机台知识。给机台的输入起名字（硬件地址 → 名字），包括 `test`、`service`、输入 `coin`、摇杆、滑条的列，不碰键盘；把灯板、滑条等设备声明给 `devices`，DIP 开关交给 `srs`，amdaemon 的改动交给 `amdaemon`，游戏本体要不要 hook 交给 `launch`。`[game.chusan] cabinet = "sp" / "cvt"` 决定其中的差别 |
 | **`keyboard.*`（4 个）** | `uses = ["<game>"]` | `keyboard.mai2` 等：用键盘（音击的摇杆用鼠标）玩，配置就是名字 → 键位；和手柄、手台插件地位相同 |
 | **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载 segatools 的 `aimeio` / `mai2io` / `mu3io` / `chuniio` DLL 的 `legacy` 插件（DLL 导出的每一组都会初始化，与游戏无关，因为 DLL 内部可能互相依赖）。各适配器只通过 `dllhost` 按名字调用函数：x64 DLL 在 srs.exe 里调用；x86 DLL 由 SysWOW64 的 rundll32 加载 x86 hook（入口 `DllHostW`）作宿主，经两条命名管道（调用 / 回调）转发，宿主随 srs 退出 |
 
@@ -125,9 +125,9 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 - 平台等段在插件之外。IPC 服务先于插件启动，hook 连接时拿到的是当时的配置，在 IPC 握手时下发给各游戏进程内的 `srs_hook.dll`，后者不自行读取 `srs.toml`；这些段改动后需要重启 `srs`。
 - 点号前缀按组级联 `enable`，例如 `[emulate]`。
 
-## 6. 配置与状态（目标模型，尚未实现）
+## 6. 配置与状态
 
-> 这一节是接下来要改到的样子，和上面"配置"一节描述的现状不同；实现后替换那一节。
+> 大部分已经实现，还差的见本节末尾。
 
 srs 里的每个值只属于两层之一，判断标准只有一条：**谁有资格决定它**。
 
@@ -157,16 +157,17 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 devices.led15093.0  serial COM22 throttled   ← my-cabinet（盖过 game.chusan：COM2）
 devices.slider      serial COM1  throttled   ← game.chusan
 devices.nfc         serial COM4  38400       ← amdaemon（来自 config_cvt.json）
-srs.dipsw           1=off 2=on 3=on          ← amdaemon（1）、game.chusan（2、3）
-amdaemon.configs    common, client, cvt      ← amdaemon、game.chusan
+srs.dipsw.1         off                      ← amdaemon（delivery = "client"）
+srs.dipsw.2/3       on                       ← game.chusan（cabinet = "cvt"）
+amdaemon.change     allnet_auth.type = "1.0" ← game.chusan
 launch.game_dlls    duolinguo.dll            ← duolinguo
 ```
 
 ### 各插件的分工
 
-- **`auto`**：认出游戏，以状态发布游戏 ID 与 amdaemon 的位置，从而决定启用哪个游戏插件；认出默认的游戏 exe，`[launch] game` 留空时用它。不写配置。
-- **游戏插件**（如 `game.chusan`）：机台知识。由 `cabinet` 推出 dipsw2/3、LED 板的端口、有没有 VFD、滑条、游戏本体要不要 hook；把该机台用的 amdaemon 配置文件、这个游戏需要的 amdaemon 改动（如 2.55 的旧版认证）交给 `amdaemon`；把设备登记给 `devices`。
-- **`amdaemon`**：amdaemon 的知识，不认识任何具体游戏。由 `delivery` 推出用 server 还是 client 的 JSON 和 dipsw1；合并选中的 JSON 与各插件交来的改动，得出 amdaemon 实际生效的配置，从中读出读卡器端口与速率、VFD 端口等交给 `devices`；拼出启动命令。
+- **`auto`**：认出游戏，以状态发布 amdaemon 的位置和默认的游戏 exe（`[launch] game` 留空时用它）。游戏 ID 暂时还写在 `[srs.platform]`，因为选哪些游戏插件在插件启动之前就要知道。
+- **游戏插件**（如 `game.chusan`）：机台知识。由 `cabinet` 推出 dipsw2/3、LED 板的端口、有没有 VFD、滑条、游戏本体要不要 hook；把这个游戏需要的 amdaemon 改动（如 2.55 的旧版认证）交给 `amdaemon`；把设备登记给 `devices`。
+- **`amdaemon`**：amdaemon 的知识，不认识任何具体游戏。由 `delivery` 推出 dipsw1；JSON 文件全部交给 amdaemon，每个文件按自己的 `condition.dipsw` 生效（sp / cvt 看开关 3，server / client 看开关 1），所以游戏插件不必挑文件。合并生效的 JSON 与各插件交来的改动，从中读出读卡器的口与速率交给 `devices`；拼出启动命令。
 - **`devices`**：内置每台机台都有的设备（io4、读卡器、keychip 等），加上插件登记的设备，注册为传输通道。
 - **`srs`（内核）**：dipsw 等发给 hook 的值，由插件经总线交给内核，在 IPC 握手时下发。
 
@@ -186,10 +187,12 @@ launch.game_dlls    duolinguo.dll            ← duolinguo
 
 ### 和现状相比要改的
 
-- `devices`、`launch`、内核从 `[devices.*]`、`[launch] daemon`、`[srs.system] dipsw*` 读结构类的值，改为从总线读。
-- `auto` 停止向 `srs.toml` 写结构类的值；刷新时没被玩家设置的项以注释列出。
-- `game.chusan` 增加 `cabinet`，`amdaemon` 增加 `delivery`。
-- ~~游戏插件与 `emulate.io4` 里的键盘部分移到新的 `keyboard` 插件；`emulate.slider` 增加按列的状态。~~ 已完成。
+- ~~`devices`、`launch`、内核从总线读结构类的值；`auto` 不再写；`game.chusan` 的 `cabinet`、`amdaemon` 的 `delivery`。~~ 已完成。`[launch] daemon` 和 `game` 一样留作玩家的选择，留空时用插件给的。
+- ~~键盘移到 `keyboard` 插件；`emulate.slider` 按列的状态。~~ 已完成。
+- 刷新时没被玩家设置的项以注释列出。
+- `srs.exe --describe`。
+- 不写代码的改写插件：`srs_plugins` 里的 `.toml` 数据文件。
+- 游戏 ID、vfs 目录仍由 `auto` 写进文件；`[emulate.io4.switch] active_low` 仍是配置。
 
 ## 7. 全项目事件命名规范与性能红线
 

@@ -1,14 +1,21 @@
 //! Built-in `launch` plugin: starts the game, with the hook of srs in it, and ends srs when the game
 //! ends. Without it, srs only serves whatever is started some other way.
 //!
-//! What it starts comes from `srs.exe <command>`, or else from `[launch]`, where an empty `daemon`
-//! is what the service `amdaemon` says, if there is one. Events of `launch`:
+//! What it starts comes from `srs.exe <command>`, or else from `[launch]`: the game, or without one
+//! that of the state `game`, after the daemon, or without one what the hook `daemon` says, such as
+//! amdaemon as the plugin `amdaemon` has it. Events of `launch`:
 //! - `launch.process.started`: `"<role>\t<command line>"`
 //! - `launch.process.exited`: `"<role>\t<exit code>"`
 //!
-//! where the role is `daemon`, `game` or `single`. States of `launch`, which plugins set:
+//! where the role is `daemon`, `game` or `single`. States of `launch`, which plugins set and
+//! `launch` reads when it starts the processes:
+//! - `game`: the game, with its arguments, for when `[launch]` names none, as `auto` finds it.
+//! - `game_hook`: `[0]` if only amdaemon needs srs, as the game leaves its devices to it.
 //! - `game_dlls`, `daemon_dlls`: more DLLs to load into the game or the daemon, one path per line,
 //!   as `[launch]` has them too. Only those of the kind of the process are loaded.
+//!
+//! Its hook `daemon` runs when it is about to start the processes: a plugin that knows what to
+//! start before the game sets it, as a command line.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -55,40 +62,33 @@ config! {
     pub struct Settings {
         #[name(en = "amdaemon", zh = "amdaemon", ja = "amdaemon")]
         #[doc(
-            en = "Started first, in place of what [amdaemon] says. Empty: amdaemon as [amdaemon] says, or the game alone without it.",
-            zh = "先启动的程序，填了就不用 [amdaemon] 的设置。留空则按 [amdaemon] 启动 amdaemon；没有 amdaemon 就只启动游戏。",
-            ja = "最初に起動するもので、書けば [amdaemon] の設定の代わりになります。空欄なら [amdaemon] のとおりに amdaemon を、なければゲームだけを起動します。",
+            en = "Started first, in place of amdaemon as [amdaemon] has it. Empty: that one, or the game alone for games without amdaemon.",
+            zh = "先启动的程序，填了就代替按 [amdaemon] 启动的 amdaemon。留空则启动那个；没有 amdaemon 的游戏只启动游戏本身。",
+            ja = "最初に起動するもので、書けば [amdaemon] のとおりの amdaemon の代わりになります。空欄ならそれを、amdaemon のないゲームならゲームだけを起動します。",
         )]
+        #[advanced]
         daemon: String = "",
         #[name(en = "Game", zh = "游戏", ja = "ゲーム")]
         #[doc(
-            en = "The game itself. When it is closed, so is srs.",
-            zh = "游戏本体。游戏关闭时 srs 也会退出。",
-            ja = "ゲーム本体。ゲームを閉じると srs も終了します。",
+            en = "The game itself, with its arguments. When it is closed, so is srs. Empty: the one that srs finds.",
+            zh = "游戏本体，可以带参数。游戏关闭时 srs 也会退出。留空则启动 srs 找到的那个。",
+            ja = "ゲーム本体で、引数も書けます。ゲームを閉じると srs も終了します。空欄なら srs が見つけたものを起動します。",
         )]
         game: String = "",
-        #[name(en = "srs in the game, too", zh = "游戏本体也加载 srs", ja = "ゲーム本体にも srs を")]
-        #[doc(
-            en = "Off: only amdaemon gets srs, which is how maimai DX and others talk to their devices.",
-            zh = "关闭时只有 amdaemon 加载 srs。maimai DX 等游戏就是由 amdaemon 和设备通信的。",
-            ja = "オフなら srs を読み込むのは amdaemon だけです。maimai DX などは amdaemon がデバイスとやり取りします。",
-        )]
-        #[advanced]
-        game_hook: bool = true,
         #[name(en = "Wait before the game", zh = "游戏延迟启动", ja = "ゲーム起動までの待ち時間")]
         #[doc(
             en = "Milliseconds to wait after amdaemon is ready.",
             zh = "amdaemon 准备好之后再等待的毫秒数。",
             ja = "amdaemon の準備ができてから待つミリ秒数。",
         )]
-        game_delay_ms: u32 = 0,
+        game_delay_ms: u32 = 5000,
         #[name(en = "Window for the game's output", zh = "游戏输出单独开窗口", ja = "ゲームの出力を別ウィンドウに")]
         #[doc(
             en = "Shows what the game writes in a console window of its own.",
             zh = "把游戏输出的文字显示在单独的控制台窗口里。",
             ja = "ゲームが出力する文字を専用のコンソールウィンドウに表示します。",
         )]
-        game_new_console: bool = false,
+        game_new_console: bool = true,
         #[name(en = "DLLs for the game", zh = "注入游戏的 DLL", ja = "ゲームに読み込む DLL")]
         #[doc(
             en = "Also loaded into the game, such as mods. Plugins may add theirs. Only those of the kind of the game (x64 or x86) are loaded.",
@@ -110,28 +110,37 @@ enum Plan {
     Pair { daemon: String, game: String, game_hook: bool, delay: Duration, new_console: bool },
 }
 
+/// What plugins say, see the states of `launch`.
+struct Said {
+    daemon: String,
+    game: String,
+    game_hook: bool,
+}
+
 impl Plan {
-    /// `amdaemon` is the command line of the service `amdaemon`, for when `daemon` is empty.
-    fn new(command: String, settings: &Settings, amdaemon: &str) -> Option<Self> {
+    fn new(command: String, settings: &Settings, said: Said) -> Option<Self> {
         if !command.is_empty() {
             return Some(Plan::Single { command, hook: true, role: Role::Game });
         }
         let daemon = match settings.daemon.trim() {
-            "" => amdaemon.trim().to_string(),
+            "" => said.daemon.trim().to_string(),
             daemon => daemon.to_string(),
         };
-        let game = settings.game.trim().to_string();
+        let game = match settings.game.trim() {
+            "" => said.game.trim().to_string(),
+            game => game.to_string(),
+        };
         match (daemon.is_empty(), game.is_empty()) {
             (false, false) => Some(Plan::Pair {
                 daemon,
                 game,
-                game_hook: settings.game_hook,
+                game_hook: said.game_hook,
                 delay: Duration::from_millis(settings.game_delay_ms.into()),
                 new_console: settings.game_new_console,
             }),
             (false, true) => Some(Plan::Single { command: daemon, hook: true, role: Role::Daemon }),
             (true, false) => {
-                Some(Plan::Single { command: game, hook: settings.game_hook, role: Role::Game })
+                Some(Plan::Single { command: game, hook: said.game_hook, role: Role::Game })
             }
             (true, true) => None,
         }
@@ -154,7 +163,8 @@ impl Plugin for Launch {
         let events = (svc.event("launch.process.started")?, svc.event("launch.process.exited")?);
         let command = srs.command()?;
         // Not every game has amdaemon, so `launch` does not wait for it.
-        let amdaemon = ctx.when_service("amdaemon", |_, svc| svc.state("command"))?;
+        let daemon = svc.hook("daemon")?;
+        let (game, game_hook) = (svc.state("game")?, svc.state("game_hook")?);
         let job = Job::new()?;
         let added = [svc.state("daemon_dlls")?, svc.state("game_dlls")?];
         let mut processes = Processes {
@@ -178,8 +188,12 @@ impl Plugin for Launch {
                     role.extend(String::from_utf8_lossy(data).lines().map(String::from));
                 });
             }
-            let amdaemon = amdaemon.get().map(daemon_command).unwrap_or_default();
-            let Some(plan) = Plan::new(command, &settings, &amdaemon) else {
+            let said = Said {
+                daemon: text(&daemon.run(&[]).1),
+                game: first(game).map(|g| text(&g)).unwrap_or_default(),
+                game_hook: first(game_hook).is_none_or(|on| on.first() != Some(&0)),
+            };
+            let Some(plan) = Plan::new(command, &settings, said) else {
                 dprintf!("Launch: nothing to start, set 'game' in [launch]\n");
                 return;
             };
@@ -311,15 +325,15 @@ impl Processes {
     }
 }
 
-/// What the service `amdaemon` would start, empty if it says nothing.
-fn daemon_command(state: srs_plugin::State) -> String {
-    let mut command = String::new();
-    state.for_each(|data| {
-        if command.is_empty() {
-            command = String::from_utf8_lossy(data).into_owned();
-        }
-    });
-    command
+/// The value of the plugin loaded last.
+fn first(state: srs_plugin::State) -> Option<Vec<u8>> {
+    let mut first = None;
+    state.for_each(|data| _ = first.get_or_insert_with(|| data.to_vec()));
+    first
+}
+
+fn text(data: &[u8]) -> String {
+    String::from_utf8_lossy(data).into_owned()
 }
 
 fn to_wide(s: &str) -> Vec<u16> {

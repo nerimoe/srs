@@ -78,7 +78,8 @@ impl Bus {
         device
     }
 
-    /// Same, but the device disappears when `plugin` stops.
+    /// Same, but the device disappears when `plugin` stops. A device that is there already is now
+    /// reached like this, though a game that has been told otherwise goes on as it was told.
     pub fn register_device_of(
         &self,
         plugin: &Arc<Plugin>,
@@ -86,6 +87,12 @@ impl Bus {
         transport: Transport,
     ) -> Arc<Device> {
         let known = self.find_device(id);
+        if let Some(device) = known.as_ref().filter(|d| d.transport() != transport) {
+            device.set_transport(transport.clone());
+            if self.too_late_for(device) {
+                dprintf!("Devices: {id} changes for games that start from now on\n");
+            }
+        }
         let device = self.register_device(id, transport);
         if known.is_none() {
             let (devices, ours) = (self.devices.clone(), device.clone());
@@ -108,7 +115,7 @@ impl Bus {
             .map(|(id, dev)| ipc::DeviceSummary {
                 id: id.clone(),
                 claimed: true,
-                transport: dev.transport.clone(),
+                transport: dev.transport(),
             })
             .collect()
     }
@@ -121,7 +128,7 @@ impl Bus {
     /// Whether a game that is running already does not know this device, or not like this.
     fn too_late_for(&self, device: &Device) -> bool {
         let announced = self.announced.read().unwrap();
-        announced.as_ref().is_some_and(|all| all.get(&device.id) != Some(&device.transport))
+        announced.as_ref().is_some_and(|all| all.get(&device.id) != Some(&device.transport()))
     }
 
     /// Looks up a registered raw device by ID (`nfc`, `io4`, `led15070.0`, `com7`, ...).

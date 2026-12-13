@@ -898,10 +898,7 @@ mod tests {
         std::env::set_var("SRS_PLUGINS", dir.join("plugins"));
         for game_id in ["SDEZ", "SDDT", "SDHD", "SDBT"] {
             let config = dir.join("srs.toml");
-            // Devices come from what `devices` declares, but for the lights.
-            let lights = "[devices.led15070.0]\ntype = 'serial'\nport = 21\n";
-            std::fs::write(&config, format!("[srs.platform]\ngame_id = '{game_id}'\n{lights}"))
-                .unwrap();
+            std::fs::write(&config, format!("[srs.platform]\ngame_id = '{game_id}'\n")).unwrap();
             let bus: &'static bus::Bus = Box::leak(Box::default());
             let host =
                 Host::new(bus, crate::Kernel { config: config.clone(), ..Default::default() });

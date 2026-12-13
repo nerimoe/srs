@@ -1,10 +1,13 @@
-//! Built-in `auto` plugin (`provides = ["auto"]`, config section `[auto]`), which knows
-//! the games and keeps `srs.toml` complete. When it starts:
+//! Built-in `auto` plugin (`provides = ["auto"]`, config section `[auto]`), which recognizes the
+//! game and keeps `srs.toml` complete. What it finds that is not for the player to say, it says on
+//! the bus: the game, with its arguments, to `launch` (state `game`), and where amdaemon is, to
+//! `amdaemon` (state `path`). What the cabinet is like, the plugin of the game knows. When it
+//! starts:
 //! - If `srs.toml` does not exist and the directory looks like a supported SEGA arcade title, it
 //!   generates and writes a ready-to-run `srs.toml` using native game files (`amdaemon`'s
 //!   `config_*.json` and game profile defaults).
 //! - If `srs.toml` already exists (and `[auto] enable` is not `false`), it checks whether
-//!   core sections (`[srs.platform]`, `[launch]`, `[devices.*]`) are missing and
+//!   core sections (`[srs.platform]`, `[srs.vfs]`) are missing and
 //!   non-destructively appends only the missing sections without overwriting any user-edited keys.
 //!
 //! srs reads the file again once plugins have started. Then, whenever srs starts, `auto` writes the
@@ -30,37 +33,9 @@ struct GameProfile {
     game_id: &'static str,
     platform_id: &'static str,
     game_args: &'static str,
-    /// The kind of light board, `led15070` or `led15093`, and where they are.
-    led_board: &'static str,
-    led_ports: &'static [u32],
     /// The plugin that plays it with the keyboard.
     keyboard: &'static str,
-    /// Where the slider is, 0 for none.
-    slider_port: u32,
-    game_delay_ms: u32,
-    /// Whether the game talks to devices itself, too, and so needs srs as well as amdaemon.
-    game_hook: bool,
-    /// What `[amdaemon.override]` changes for the game to run outside a shop.
-    amdaemon_changes: &'static [(&'static str, Change)],
 }
-
-/// A value of `[amdaemon.override]`.
-#[derive(Clone, Copy)]
-enum Change {
-    Text(&'static str),
-    Flag(bool),
-}
-
-/// CHUNITHM 2.55 authenticates in a way that servers outside SEGA don't know, unless told to use
-/// the old one, which also needs the AWS signature off. Its e-money needs a reader that srs has
-/// no answer for yet. Accounting and the ABaaS log go to SEGA, which such servers are not.
-const CHUSAN_CHANGES: &[(&str, Change)] = &[
-    ("allnet_auth.type", Change::Text("1.0")),
-    ("net_delivery.use_aws_signature", Change::Flag(false)),
-    ("emoney.enable", Change::Flag(false)),
-    ("allnet_accounting.enable", Change::Flag(false)),
-    ("abaas_log.enable", Change::Flag(false)),
-];
 
 const PROFILES: &[GameProfile] = &[
     GameProfile {
@@ -68,52 +43,28 @@ const PROFILES: &[GameProfile] = &[
         game_id: "SDEZ",
         platform_id: "ACA1",
         game_args: "-screen-fullscreen 0 -popupwindow -screen-width 1080 -screen-height 960",
-        led_board: "led15070",
-        led_ports: &[21, 23],
         keyboard: "keyboard.mai2",
-        slider_port: 0,
-        game_delay_ms: 5000,
-        game_hook: false,
-        amdaemon_changes: &[],
     },
     GameProfile {
         exe: "ChusanApp.exe",
         game_id: "SDHD",
         platform_id: "ACA2",
         game_args: "",
-        led_board: "led15093",
-        led_ports: &[20, 21],
         keyboard: "keyboard.chusan",
-        slider_port: 1,
-        game_delay_ms: 5000,
-        game_hook: true,
-        amdaemon_changes: CHUSAN_CHANGES,
     },
     GameProfile {
         exe: "chuniApp.exe",
         game_id: "SDBT",
         platform_id: "ACA1",
         game_args: "",
-        led_board: "led15070",
-        led_ports: &[],
         keyboard: "keyboard.chuni",
-        slider_port: 0,
-        game_delay_ms: 5000,
-        game_hook: true,
-        amdaemon_changes: &[],
     },
     GameProfile {
         exe: "mu3.exe",
         game_id: "SDDT",
         platform_id: "ACA1",
         game_args: "",
-        led_board: "led15070",
-        led_ports: &[20, 21],
         keyboard: "keyboard.mu3",
-        slider_port: 0,
-        game_delay_ms: 5000,
-        game_hook: false,
-        amdaemon_changes: &[],
     },
 ];
 
@@ -150,6 +101,9 @@ impl Plugin for Auto {
             return Ok(Self);
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if let Some(found) = find_game_dir(&cwd) {
+            say(ctx, &found)?;
+        }
         let config_path = PathBuf::from(srs.config()?);
         let import = (!config_path.exists()).then(|| import_segatools(&cwd)).flatten();
         let generated = ensure_config(&cwd, &config_path) == AutoAction::Generated;
@@ -167,6 +121,22 @@ impl Plugin for Auto {
     fn update(&mut self, _: Ctx, _: Settings) -> Result<Update> {
         Ok(Update::Applied)
     }
+}
+
+/// Tells `launch` what the game is and `amdaemon` where it is, whenever they are there.
+fn say(ctx: Ctx, found: &FoundGame) -> Result<()> {
+    let game = found.game();
+    ctx.when_service("launch", move |_, launch| {
+        launch.state("game")?.set(game.as_bytes());
+        Ok(())
+    })?;
+    if let Some(path) = found.amdaemon() {
+        ctx.when_service("amdaemon", move |_, amdaemon| {
+            amdaemon.state("path")?.set(path.as_bytes());
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// A setting: key, value, and what it means.
@@ -636,13 +606,10 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
 /// What only a look at the game tells, grouped with the keys that say whether `srs.toml` has it
 /// already. Everything else comes from what plugins declare.
 fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str], Vec<Default>)> {
-    let profile = found.profile;
     let am = read_amdaemon_config(&found.game_dir);
     let (game_id, platform_id) = resolve_platform_ids(root_dir, found, &am);
     let entry = |key: &str, value: TomlValue| (key.to_string(), value, String::new());
     let text = |key: &str, value: &str| entry(key, TomlValue::Str(value.to_string()));
-    let flag = |key: &str, value: bool| entry(key, TomlValue::Bool(value));
-    let number = |key: &str, value: u32| entry(key, TomlValue::Int(value.into()));
     let mut all: Vec<(&'static [&'static str], Vec<Default>)> = Vec::new();
 
     all.push((
@@ -652,82 +619,6 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
             text("srs.platform.platform_id", &platform_id),
         ],
     ));
-
-    let game_exe = join_rel(found.rel_prefix, profile.exe);
-    let game = match profile.game_args {
-        "" => game_exe,
-        args => format!("{game_exe} {args}"),
-    };
-    let has_amdaemon = exists_ci(&found.game_dir, "amdaemon.exe");
-    let launch = match has_amdaemon {
-        true => vec![
-            text("launch.game", &game),
-            flag("launch.game_hook", profile.game_hook),
-            number("launch.game_delay_ms", profile.game_delay_ms),
-            flag("launch.game_new_console", true),
-        ],
-        false => vec![text("launch.game", &game)],
-    };
-    all.push((&["launch.daemon", "launch.game"], launch));
-    if has_amdaemon {
-        let configs = amdaemon_configs(&found.game_dir, found.rel_prefix);
-        let configs = TomlValue::Array(configs.into_iter().map(TomlValue::Str).collect());
-        let mut amdaemon = vec![
-            text("amdaemon.path", &join_rel(found.rel_prefix, "amdaemon.exe")),
-            entry("amdaemon.configs", configs),
-        ];
-        // Together with the rest, so that a change the user takes away stays away.
-        amdaemon.extend(profile.amdaemon_changes.iter().map(|(key, change)| {
-            let key = format!("amdaemon.override.{key}");
-            match change {
-                Change::Text(value) => text(&key, value),
-                Change::Flag(value) => flag(&key, *value),
-            }
-        }));
-        all.push((&["amdaemon.path"], amdaemon));
-    }
-
-    if am.io4_enable == Some(false) {
-        all.push((&["emulate.io4.enable"], vec![flag("emulate.io4.enable", false)]));
-    }
-    if am.nfc_enable == Some(false) {
-        all.push((&["emulate.nfc.enable"], vec![flag("emulate.nfc.enable", false)]));
-    }
-    if let Some(port) = am.nfc_port {
-        all.push((&["devices.nfc.port"], vec![number("devices.nfc.port", port)]));
-    }
-    if let Some(high) = am.nfc_high_baudrate {
-        let baud = if high { 115200 } else { 38400 };
-        all.push((&["devices.nfc.baud"], vec![number("devices.nfc.baud", baud)]));
-    }
-    if let Some(port) = am.vfd_port {
-        all.push((&["devices.vfd.port"], vec![number("devices.vfd.port", port)]));
-    }
-    let board = profile.led_board;
-    let leds = profile.led_ports.iter().enumerate().flat_map(|(i, &port)| {
-        let key = |leaf: &str| format!("devices.{board}.{i}.{leaf}");
-        [
-            text(&key("type"), "serial"),
-            number(&key("port"), port),
-            flag(&key("throttle_async_read"), true),
-        ]
-    });
-    let leds: Vec<Default> = leds.collect();
-    if !leds.is_empty() {
-        let first: &'static [&'static str] = match board {
-            "led15093" => &["devices.led15093.0.type"],
-            _ => &["devices.led15070.0.type"],
-        };
-        all.push((first, leds));
-    }
-    if profile.slider_port != 0 {
-        let slider = vec![
-            text("devices.slider.type", "serial"),
-            number("devices.slider.port", profile.slider_port),
-            flag("devices.slider.throttle_async_read", true),
-        ];
-        all.push((&["devices.slider.type"], slider));
-    }
 
     // Where SEGA's games keep their drives, next to them.
     let vfs = ["amfs", "option", "appdata"].map(|dir| text(&format!("srs.vfs.{dir}"), dir));
@@ -757,8 +648,7 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
 fn import_segatools(dir: &Path) -> Option<segatools::Import> {
     let found = find_game_dir(dir)?;
     let path = segatools::find(&[&found.game_dir, dir])?;
-    let lights = (found.profile.led_board, found.profile.led_ports.len());
-    segatools::import(&path, lights, found.profile.keyboard)
+    segatools::import(&path, found.profile.keyboard)
 }
 
 fn exists_ci(dir: &Path, filename: &str) -> bool {
@@ -771,19 +661,25 @@ fn exists_ci(dir: &Path, filename: &str) -> bool {
     entries.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(filename))
 }
 
-const AMDAEMON_CONFIGS: &[&str] = &[
-    "config_common.json",
-    "config_server.json",
-    "config_client.json",
-    "config_cvt.json",
-    "config_sp.json",
-    "config_hook.json",
-];
-
 struct FoundGame {
     game_dir: PathBuf,
     rel_prefix: Option<&'static str>,
     profile: &'static GameProfile,
+}
+
+impl FoundGame {
+    /// The game, with its arguments, as srs starts it from `root`.
+    fn game(&self) -> String {
+        let exe = join_rel(self.rel_prefix, self.profile.exe);
+        match self.profile.game_args {
+            "" => exe,
+            args => format!("{exe} {args}"),
+        }
+    }
+
+    fn amdaemon(&self) -> Option<String> {
+        exists_ci(&self.game_dir, "amdaemon.exe").then(|| join_rel(self.rel_prefix, "amdaemon.exe"))
+    }
 }
 
 fn find_game_dir(root: &Path) -> Option<FoundGame> {
@@ -804,12 +700,6 @@ fn join_rel(prefix: Option<&str>, name: &str) -> String {
         Some(p) => format!("{p}\\{name}"),
         None => name.to_string(),
     }
-}
-
-/// The JSON files of amdaemon in `dir`, in the order it reads them.
-fn amdaemon_configs(dir: &Path, rel_prefix: Option<&str>) -> Vec<String> {
-    let found = AMDAEMON_CONFIGS.iter().filter(|candidate| exists_ci(dir, candidate));
-    found.map(|candidate| join_rel(rel_prefix, candidate)).collect()
 }
 
 fn is_four_char_id(s: &str) -> bool {
@@ -852,11 +742,6 @@ fn resolve_platform_ids(
 struct AmdaemonConfig {
     game_id: Option<String>,
     platform_id: Option<String>,
-    io4_enable: Option<bool>,
-    nfc_enable: Option<bool>,
-    nfc_port: Option<u32>,
-    nfc_high_baudrate: Option<bool>,
-    vfd_port: Option<u32>,
 }
 
 /// The first ID of a game or platform under one of `keys`, anywhere in `json`.
@@ -875,7 +760,7 @@ fn find_id(json: &Value, keys: &[&str]) -> Option<String> {
 
 fn read_amdaemon_config(game_dir: &Path) -> AmdaemonConfig {
     let mut cfg = AmdaemonConfig::default();
-    for candidate in AMDAEMON_CONFIGS {
+    for candidate in crate::amdaemon::FILES {
         let Ok(content) = std::fs::read_to_string(game_dir.join(candidate)) else {
             continue;
         };
@@ -886,27 +771,11 @@ fn read_amdaemon_config(game_dir: &Path) -> AmdaemonConfig {
                 continue;
             }
         };
-        let port = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok());
         if let Some(v) = find_id(&json, &["game_id", "gameId"]) {
             cfg.game_id = Some(v);
         }
         if let Some(v) = find_id(&json, &["platform_id", "platformId"]) {
             cfg.platform_id = Some(v);
-        }
-        if let Some(v) = json.pointer("/usb_io/enable").and_then(Value::as_bool) {
-            cfg.io4_enable = Some(v);
-        }
-        if let Some(v) = json.pointer("/aime/enable").and_then(Value::as_bool) {
-            cfg.nfc_enable = Some(v);
-        }
-        if let Some(v) = json.pointer("/aime/high_baudrate").and_then(Value::as_bool) {
-            cfg.nfc_high_baudrate = Some(v);
-        }
-        if let Some(v) = json.pointer("/aime/unit/0/port").and_then(port) {
-            cfg.nfc_port = Some(v);
-        }
-        if let Some(v) = json.pointer("/emoney/display_port").and_then(port) {
-            cfg.vfd_port = Some(v);
         }
     }
     cfg
@@ -961,24 +830,15 @@ mod tests {
         let doc = TomlDoc::parse(&toml);
         assert_eq!(doc.get_str("srs.platform.game_id", ""), "SDGA");
         assert_eq!(doc.get_str("srs.platform.platform_id", ""), "ACA1");
-        assert!(!doc.get_bool("emulate.io4.enable", true));
-        assert!(doc.get_bool("emulate.nfc.enable", true));
-        assert_eq!(doc.get_u32("devices.nfc.port", 0), 3);
-        assert_eq!(doc.get_u32("devices.nfc.baud", 0), 38400);
-        assert_eq!(doc.get_u32("devices.vfd.port", 0), 7);
-        assert_eq!(doc.get_str("amdaemon.path", ""), r"Package\amdaemon.exe");
-        assert_eq!(
-            doc.get_string_list("amdaemon.configs"),
-            [r"Package\config_common.json", r"Package\config_server.json"]
-        );
-        // amdaemon, as [amdaemon] says.
-        assert!(doc.get("launch.daemon").is_none());
-        assert!(doc.get("amdaemon.override.allnet_auth.type").is_none());
-        assert!(doc.get_str("launch.game", "").starts_with(r"Package\Sinmai.exe"));
-        assert!(!doc.get_bool("launch.game_hook", true));
-        assert_eq!(doc.get_u32("launch.game_delay_ms", 0), 5000);
+        // What the cabinet is like, the plugin of the game says on the bus.
+        for key in ["emulate.io4.enable", "devices.nfc.port", "amdaemon.path", "launch.game"] {
+            assert!(doc.get(key).is_none(), "{key}");
+        }
+        let found = find_game_dir(&dir).unwrap();
+        assert!(found.game().starts_with(r"Package\Sinmai.exe -screen-fullscreen 0"));
+        assert_eq!(found.amdaemon().as_deref(), Some(r"Package\amdaemon.exe"));
         // What plugins declare is theirs to write, see `srs.settings.declared`.
-        assert!(doc.get("devices.nusec.type").is_none() && doc.get("srs.keychip.id").is_none());
+        assert!(doc.get("srs.keychip.id").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1001,19 +861,8 @@ mod tests {
         let doc = TomlDoc::parse(&toml);
         assert_eq!(doc.get_str("srs.platform.game_id", ""), "SDGS");
         assert_eq!(doc.get_str("srs.platform.platform_id", ""), "ACA2");
-        assert_eq!(
-            doc.get_string_list("amdaemon.configs"),
-            [r"bin\config_common.json", r"bin\config_cvt.json", r"bin\config_hook.json"]
-        );
-        assert_eq!(doc.get_str("amdaemon.override.allnet_auth.type", ""), "1.0");
-        assert!(!doc.get_bool("amdaemon.override.net_delivery.use_aws_signature", true));
-        assert!(!doc.get_bool("amdaemon.override.abaas_log.enable", true));
-        assert_eq!(doc.get_str("launch.game", ""), r"bin\ChusanApp.exe");
-        // The x86 game talks to the slider and lights itself.
-        assert!(doc.get_bool("launch.game_hook", false));
-        assert_eq!(doc.get_u32("devices.led15093.1.port", 0), 21);
-        assert_eq!(doc.get_u32("devices.slider.port", 0), 1);
-        assert!(doc.get("devices.led15070.0.type").is_none());
+        assert_eq!(find_game_dir(&dir).unwrap().game(), r"bin\ChusanApp.exe");
+        assert!(doc.get("devices.slider.port").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1098,14 +947,13 @@ mod tests {
         // 2. Complete file -> NoOp.
         assert_eq!(ensure_config(&dir, &cfg), AutoAction::NoOp);
 
-        // 3. Partial file (only [dns], missing [platform]/[launch]/[devices.*]) -> non-destructive completion.
+        // 3. Partial file (only [dns], missing [platform]) -> non-destructive completion.
         std::fs::write(&cfg, "[srs.dns]\ndefault = \"my.custom.server\"\n").unwrap();
         assert_eq!(ensure_config(&dir, &cfg), AutoAction::Completed);
         let doc = TomlDoc::load_file(&cfg).unwrap();
         assert_eq!(doc.get_str("srs.dns.default", ""), "my.custom.server");
         assert_eq!(doc.get_str("srs.platform.game_id", ""), "SDHD");
-        assert!(doc.get_str("launch.game", "").starts_with("ChusanApp.exe"));
-        assert!(doc.get("devices.io4.type").is_none());
+        assert!(doc.get("launch.game").is_none() && doc.get("devices.io4.type").is_none());
 
         // 4. Disabled via [auto] enable = false -> never modifies partial file.
         std::fs::write(&cfg, "[auto]\nenable = false\n[srs.dns]\ndefault = \"only.dns\"\n")

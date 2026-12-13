@@ -72,10 +72,16 @@ pub struct DeviceSummary {
     pub transport: Transport,
 }
 
-/// Callback invoked when a hook reports the config keys it read.
-pub type UsedKeysFn = Arc<dyn Fn(Vec<String>) + Send + Sync>;
-/// The settings as they are when a hook asks for them.
-pub type ConfigFn = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+/// What `srs.exe` does when a hook connects.
+#[derive(Clone)]
+pub struct Handshake {
+    /// Before the hook learns its devices, so that they are complete.
+    pub hello: Arc<dyn Fn() + Send + Sync>,
+    /// The settings as they are when a hook asks for them, see [`Client::config`].
+    pub config: Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
+    /// When a hook reports the config keys it read, which it does once it is ready.
+    pub used_keys: Arc<dyn Fn(Vec<String>) + Send + Sync>,
+}
 
 /// Message buffer that avoids heap allocations for normal-sized commands.
 enum MsgBuf {
@@ -371,12 +377,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// What `config` returns is handed to the hooks as it is, see [`Client::config`].
-    pub fn start(
-        bus: &'static Bus,
-        config: ConfigFn,
-        on_used_keys: Option<UsedKeysFn>,
-    ) -> Result<Self, String> {
+    pub fn start(bus: &'static Bus, handshake: Handshake) -> Result<Self, String> {
         let pipe_name = random_pipe_name()?;
         let sec = UserSecurity::current_user()?;
         let name_w = to_wide(&pipe_name);
@@ -406,9 +407,8 @@ impl Server {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
-                let cb = on_used_keys.clone();
-                let config = config.clone();
-                std::thread::spawn(move || serve_connection(pipe, bus, &config, cb));
+                let handshake = handshake.clone();
+                std::thread::spawn(move || serve_connection(pipe, bus, &handshake));
             }
         });
 
@@ -429,12 +429,7 @@ impl Drop for Server {
     }
 }
 
-fn serve_connection(
-    pipe: PipeHandle,
-    bus: &'static Bus,
-    config: &ConfigFn,
-    on_used_keys: Option<UsedKeysFn>,
-) {
+fn serve_connection(pipe: PipeHandle, bus: &'static Bus, handshake: &Handshake) {
     let Ok(first) = read_message(pipe.0) else {
         return;
     };
@@ -444,6 +439,7 @@ fn serve_connection(
     };
     match op {
         OP_HELLO => {
+            (handshake.hello)();
             let reply = encode_hello(bus);
             if write_message(pipe.0, &reply).is_err() {
                 return;
@@ -454,15 +450,15 @@ fn serve_connection(
                 match data.first() {
                     Some(&OP_CONFIG) => {
                         // Messages must not be empty, so there is a byte in front.
-                        if write_message(pipe.0, &[&[0], &config()[..]].concat()).is_err() {
+                        if write_message(pipe.0, &[&[0], &(handshake.config)()[..]].concat())
+                            .is_err()
+                        {
                             break;
                         }
                     }
                     Some(&OP_USED_KEYS) => {
-                        if let (Some(keys), Some(cb)) =
-                            (decode_used_keys(&data[1..]), &on_used_keys)
-                        {
-                            cb(keys);
+                        if let Some(keys) = decode_used_keys(&data[1..]) {
+                            (handshake.used_keys)(keys);
                         }
                         let _ = write_message(pipe.0, &[0]);
                     }

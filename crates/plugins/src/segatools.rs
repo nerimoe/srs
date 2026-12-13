@@ -58,8 +58,6 @@ enum As {
     Key,
     /// `0` means that the real device is used: the device of srs is off.
     RealDevice,
-    /// `1` is the current reader, `0` an older one.
-    Baud,
 }
 
 /// `[section] key` of segatools, and where it goes in `srs.toml`.
@@ -97,15 +95,12 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("amvideo", "enable", "srs.amvideo.enable", As::Flag),
     ("hwmon", "enable", "devices.hwmon.enable", As::RealDevice),
     ("aime", "enable", "devices.nfc.enable", As::RealDevice),
-    ("aime", "portno", "devices.nfc.port", As::Number),
-    ("aime", "highbaud", "devices.nfc.baud", As::Baud),
     ("aime", "gen", "emulate.nfc.gen", As::Number),
     ("aime", "aimepath", "emulate.nfc.card_file.aime_path", As::Text),
     ("aime", "aimegen", "emulate.nfc.card_file.aime_gen", As::Flag),
     ("aime", "felicapath", "emulate.nfc.card_file.felica_path", As::Text),
     ("aime", "scan", "emulate.nfc.card_file.scan_key", As::Key),
     ("vfd", "enable", "devices.vfd.enable", As::RealDevice),
-    ("vfd", "portno", "devices.vfd.port", As::Number),
     ("io4", "enable", "devices.io4.enable", As::RealDevice),
     // Those of `keyboard.<game>`, for the game at hand.
     ("io4", "test", "keyboard.test", As::Key),
@@ -113,11 +108,9 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("io4", "coin", "keyboard.coin", As::Key),
 ];
 
-/// Reads `path`. `lights` are the kind and number of light boards of the game, which `[led15070]`
-/// or `[led15093] enable` is about.
-/// `keyboard` is the keyboard plugin of the game, such as `keyboard.chusan`.
-pub fn import(path: &Path, lights: (&str, usize), keyboard: &str) -> Option<Import> {
-    let (board, lights) = lights;
+/// Reads `path`. `keyboard` is the keyboard plugin of the game, such as `keyboard.chusan`. Where
+/// devices are, srs knows from the game.
+pub fn import(path: &Path, keyboard: &str) -> Option<Import> {
     let text = std::fs::read(path).ok()?;
     let mut import = Import { file: path.to_path_buf(), ..Import::default() };
     let all = parse(&String::from_utf8_lossy(&text));
@@ -139,9 +132,6 @@ pub fn import(path: &Path, lights: (&str, usize), keyboard: &str) -> Option<Impo
                     As::Flag => flag(&value).map(TomlValue::Bool),
                     As::Key => number(&value).map(|code| TomlValue::Str(format!("0x{code:02X}"))),
                     As::RealDevice => flag(&value).map(TomlValue::Bool),
-                    As::Baud => {
-                        flag(&value).map(|high| TomlValue::Int(if high { 115200 } else { 38400 }))
-                    }
                 };
                 let to = match to.strip_prefix("keyboard.") {
                     Some(key) => format!("{keyboard}.{key}"),
@@ -150,13 +140,13 @@ pub fn import(path: &Path, lights: (&str, usize), keyboard: &str) -> Option<Impo
                 value.map(|value| vec![(to, value)])
             }
             None => match (section.as_str(), key.as_str()) {
-                ("system" | "gpio", dip) if dip.starts_with("dipsw") => {
-                    let n = dip["dipsw".len()..].parse::<u8>().ok().filter(|n| (1..=8).contains(n));
-                    n.zip(flag(&value))
-                        .map(|(n, on)| vec![(format!("srs.system.dipsw{n}"), TomlValue::Bool(on))])
-                }
-                (section, "enable") if section == board => flag(&value).map(|on| {
-                    (0..lights)
+                // The first DIP switch says whether this is the server of the shop.
+                ("system" | "gpio", "dipsw1") => flag(&value).map(|server| {
+                    let delivery = if server { "server" } else { "client" };
+                    vec![("amdaemon.delivery".into(), TomlValue::Str(delivery.into()))]
+                }),
+                (board @ ("led15070" | "led15093"), "enable") => flag(&value).map(|on| {
+                    (0..2)
                         .map(|i| (format!("devices.{board}.{i}.enable"), TomlValue::Bool(on)))
                         .collect()
                 }),
@@ -232,21 +222,21 @@ mod tests {
              [led15070]\nenable=1\n[io4]\ntest=0x70\n[aimeio]\npath=hinata.dll\nserverUrl=x\n[touch]\np1Enable=1\n",
         )
         .unwrap();
-        let import = import(&ini, ("led15070", 2), "keyboard.mai2").unwrap();
+        let import = import(&ini, "keyboard.mai2").unwrap();
         let get =
             |key: &str| import.settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(get("srs.vfs.amfs"), Some(TomlValue::Str("amfs".into())));
         assert_eq!(get("srs.vfs.option"), None);
         assert_eq!(get("devices.nfc.enable"), Some(TomlValue::Bool(false)));
         assert_eq!(get("emulate.nfc.card_file.scan_key"), Some(TomlValue::Str("0x0D".into())));
-        assert_eq!(get("devices.nfc.baud"), Some(TomlValue::Int(38400)));
+        assert_eq!(get("devices.nfc.baud"), None);
         assert_eq!(get("srs.keychip.id"), Some(TomlValue::Str("A69E-01A12345678".into())));
-        assert_eq!(get("srs.system.dipsw1"), Some(TomlValue::Bool(false)));
+        assert_eq!(get("amdaemon.delivery"), Some(TomlValue::Str("client".into())));
         assert_eq!(get("devices.led15070.1.enable"), Some(TomlValue::Bool(true)));
         assert_eq!(get("keyboard.mai2.test"), Some(TomlValue::Str("0x70".into())));
         assert_eq!(import.dlls, ["hinata.dll"]);
         assert_eq!(import.theirs, ["[aimeio] serverurl"]);
-        assert_eq!(import.left, ["[touch] p1enable"]);
+        assert_eq!(import.left, ["[aime] highbaud", "[touch] p1enable"]);
         assert_eq!(find(&[&dir]), Some(ini));
         let _ = std::fs::remove_dir_all(&dir);
     }

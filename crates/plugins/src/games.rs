@@ -1,15 +1,20 @@
-//! Built-in game plugins (`game.mai2`, `game.mu3`, `game.chusan`, `game.chuni`): what the inputs
-//! of a cabinet are called. Each provides a service (`mai2`, `mu3`, `chusan`, `chuni`) whose
-//! states are the hardware they stand for, mapped onto `io4` and `slider` under the caller's own
-//! ID, so that plugins pressing buttons by name and those talking to the hardware obey the same
-//! priorities.
+//! Built-in game plugins (`game.mai2`, `game.mu3`, `game.chusan`, `game.chuni`): what they know of
+//! their cabinet.
 //!
-//! Every game has `test` and `service`, and the input `coin`. Which key presses what is up to input
-//! plugins such as `keyboard`.
+//! - What its inputs are called. Each provides a service (`mai2`, `mu3`, `chusan`, `chuni`) whose
+//!   states are the hardware they stand for, mapped onto `io4` and `slider` under the caller's own
+//!   ID, so that plugins pressing buttons by name and those talking to the hardware obey the same
+//!   priorities. Every game has `test` and `service`, and the input `coin`. Which key presses what
+//!   is up to input plugins such as `keyboard`.
+//! - Which devices it has beyond those of every cabinet, and where (to `devices`), its DIP
+//!   switches (to `srs`), what amdaemon needs changed for it to run outside a shop (to
+//!   `amdaemon`), and whether the game talks to devices itself (to `launch`).
+//!
+//! CHUNITHM comes in two kinds of cabinet, `[game.chusan] cabinet`, which tell all of that apart.
 
-use srs_plugin::builtin::{Io4, Slider, SLIDER_COLUMNS};
+use srs_plugin::builtin::{Io4, Slider, Srs, SLIDER_COLUMNS};
 use srs_plugin::plugin::register;
-use srs_plugin::{Ctx, Plugin, Registrar, Result};
+use srs_plugin::{config, Ctx, Devices, Plugin, Registrar, Result, Transport};
 
 pub const ALL: [fn(&mut Registrar<'_>); 4] =
     [register::<Mai2Game>, register::<Mu3Game>, register::<ChusanGame>, register::<ChuniGame>];
@@ -20,6 +25,25 @@ trait Game {
     const BUTTONS: &'static [ButtonSpec];
     /// Whether there is a lever, like that of O.N.G.E.K.I.
     const LEVER: bool = false;
+    type Config;
+    fn cabinet(config: &Self::Config) -> Cabinet;
+}
+
+/// What a game knows of its cabinet beyond the controls.
+#[derive(Clone)]
+struct Cabinet {
+    /// Beyond those of every cabinet.
+    devices: Vec<(&'static str, Option<Transport>)>,
+    dipsw: &'static [(u8, bool)],
+    /// For amdaemon, `key = <JSON>`.
+    changes: &'static [&'static str],
+    /// Whether the game talks to devices itself, too, and so needs srs as well as amdaemon.
+    game_hook: bool,
+}
+
+/// Where lights and the like are.
+fn serial(port: u32) -> Option<Transport> {
+    Some(Transport::Serial { port, baud_rate: 115200, throttle_async_read: true })
 }
 
 /// The devices whose controls a game has.
@@ -47,8 +71,8 @@ impl Controls for (Io4, Slider) {
 
 macro_rules! game {
     (
-        $game:ident, $name:literal, $service:literal, $ids:expr, $buttons:expr, $uses:ty
-        $(, $flag:ident)?
+        $game:ident, $name:literal, $service:literal, $ids:expr, $buttons:expr, $uses:ty,
+        $config:ty, $cabinet:expr $(, $flag:ident)?
     ) => {
         struct $game;
 
@@ -56,27 +80,117 @@ macro_rules! game {
             const SERVICE: &'static str = $service;
             const BUTTONS: &'static [ButtonSpec] = $buttons;
             $(const $flag: bool = true;)?
+            type Config = $config;
+            fn cabinet(config: &$config) -> Cabinet {
+                let cabinet: fn(&$config) -> Cabinet = $cabinet;
+                cabinet(config)
+            }
         }
 
         impl Plugin for $game {
             const NAME: &'static str = $name;
             const GAMES: &'static [&'static str] = &$ids;
             const PROVIDES: &'static [&'static str] = &[$service];
-            type Config = ();
+            type Config = $config;
             type Uses = $uses;
 
-            fn start(ctx: Ctx, (): (), devices: $uses) -> Result<Self> {
-                start::<Self>(ctx, devices)?;
+            fn start(ctx: Ctx, config: $config, devices: $uses) -> Result<Self> {
+                start::<Self>(ctx, Self::cabinet(&config), devices)?;
                 Ok(Self)
             }
         }
     };
 }
 
-game!(Mai2Game, "game.mai2", "mai2", ["SDEZ", "SDGA", "SDGB"], MAI2_BUTTONS, Io4);
-game!(Mu3Game, "game.mu3", "mu3", ["SDDT"], MU3_BUTTONS, Io4, LEVER);
-game!(ChusanGame, "game.chusan", "chusan", ["SDHD", "SDGS"], CHUNI_IR_BUTTONS, (Io4, Slider));
-game!(ChuniGame, "game.chuni", "chuni", ["SDBT"], CHUNI_IR_BUTTONS, Io4);
+game!(Mai2Game, "game.mai2", "mai2", ["SDEZ", "SDGA", "SDGB"], MAI2_BUTTONS, Io4, (), |()| {
+    Cabinet {
+        devices: vec![("led15070.0", serial(21)), ("led15070.1", serial(23))],
+        dipsw: &[],
+        changes: &[],
+        game_hook: false,
+    }
+});
+game!(
+    Mu3Game,
+    "game.mu3",
+    "mu3",
+    ["SDDT"],
+    MU3_BUTTONS,
+    Io4,
+    (),
+    |()| {
+        Cabinet {
+            devices: vec![("led15070.0", serial(20)), ("led15070.1", serial(21))],
+            dipsw: &[],
+            changes: &[],
+            game_hook: false,
+        }
+    },
+    LEVER
+);
+game!(
+    ChusanGame,
+    "game.chusan",
+    "chusan",
+    ["SDHD", "SDGS"],
+    CHUNI_IR_BUTTONS,
+    (Io4, Slider),
+    ChusanSettings,
+    ChusanSettings::cabinet
+);
+game!(ChuniGame, "game.chuni", "chuni", ["SDBT"], CHUNI_IR_BUTTONS, Io4, (), |()| {
+    Cabinet { devices: vec![], dipsw: &[], changes: &[], game_hook: true }
+});
+
+config! {
+    #[name(en = "CHUNITHM", zh = "中二节奏", ja = "CHUNITHM")]
+    #[doc(
+        en = "What the cabinet of CHUNITHM is like. The controls are called chusan.ir1 to chusan.ir6 and chusan.slider.1 to chusan.slider.16, from the left.",
+        zh = "中二节奏的机台是什么样的。操作的名字是 chusan.ir1 到 chusan.ir6，以及从左往右的 chusan.slider.1 到 chusan.slider.16。",
+        ja = "CHUNITHM の筐体がどういうものか。操作の名前は chusan.ir1 から chusan.ir6、左から chusan.slider.1 から chusan.slider.16 です。",
+    )]
+    struct ChusanSettings {
+        #[name(en = "Kind of cabinet", zh = "机台类型", ja = "筐体の種類")]
+        #[doc(
+            en = "sp: at 120 Hz, with the small display and e-money. cvt: at 60 Hz, without them.
+                  The DIP switches, where the lights are and which settings amdaemon uses follow from it. Takes effect when the game starts again.",
+            zh = "sp：120 Hz，有小显示屏和电子支付。cvt：60 Hz，没有这两样。
+                  DIP 开关、灯光板的位置以及 amdaemon 使用哪套设置都由它决定。重新启动游戏后生效。",
+            ja = "sp：120 Hz で、小型ディスプレイと電子マネーがあります。cvt：60 Hz で、それらはありません。
+                  DIP スイッチ、ライトの場所、amdaemon がどの設定を使うかはこれで決まります。ゲームの再起動後に反映されます。",
+        )]
+        cabinet: String = "sp",
+    }
+}
+
+/// CHUNITHM 2.55 authenticates in a way that servers outside SEGA don't know, unless told to use
+/// the old one, which also needs the AWS signature off. Its e-money needs a reader that srs has
+/// no answer for yet. Accounting and the ABaaS log go to SEGA, which such servers are not.
+const CHUSAN_CHANGES: &[&str] = &[
+    r#"allnet_auth.type = "1.0""#,
+    "net_delivery.use_aws_signature = false",
+    "emoney.enable = false",
+    "allnet_accounting.enable = false",
+    "abaas_log.enable = false",
+];
+
+impl ChusanSettings {
+    fn cabinet(&self) -> Cabinet {
+        let cvt = self.cabinet.trim().eq_ignore_ascii_case("cvt");
+        let lights = if cvt { [2, 3] } else { [20, 21] };
+        let mut devices = vec![
+            ("led15093.0", serial(lights[0])),
+            ("led15093.1", serial(lights[1])),
+            ("slider", serial(1)),
+        ];
+        if cvt {
+            devices.push(("vfd", None));
+        }
+        let dipsw: &[(u8, bool)] =
+            if cvt { &[(2, true), (3, true)] } else { &[(2, false), (3, false)] };
+        Cabinet { devices, dipsw, changes: CHUSAN_CHANGES, game_hook: true }
+    }
+}
 
 struct ButtonSpec {
     name: &'static str,
@@ -138,7 +252,33 @@ fn active_low_mask(specs: &[ButtonSpec]) -> [u16; 2] {
     masks
 }
 
-fn start<G: Game>(ctx: Ctx, devices: impl Controls) -> Result<()> {
+/// Tells the others what the game knows of its cabinet, whenever they are there.
+fn describe(ctx: Ctx, cabinet: Cabinet) -> Result<()> {
+    let known = cabinet.clone();
+    ctx.when(move |_, devices: Devices| devices.declare(&known.devices))?;
+    ctx.when(move |_, srs: Srs| {
+        for &(n, on) in cabinet.dipsw {
+            srs.dipsw(n)?.set(on);
+        }
+        Ok(())
+    })?;
+    let changes = cabinet.changes.join("\n");
+    if !changes.is_empty() {
+        ctx.when_service("amdaemon", move |_, amdaemon| {
+            amdaemon.state("change")?.set(changes.as_bytes());
+            Ok(())
+        })?;
+    }
+    let game_hook = [u8::from(cabinet.game_hook)];
+    ctx.when_service("launch", move |_, launch| {
+        launch.state("game_hook")?.set(&game_hook);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn start<G: Game>(ctx: Ctx, cabinet: Cabinet, devices: impl Controls) -> Result<()> {
+    describe(ctx, cabinet)?;
     let io4 = devices.io4();
     let svc = ctx.provide(G::SERVICE)?;
     io4.set_active_low(active_low_mask(G::BUTTONS))?;
@@ -193,7 +333,7 @@ mod tests {
         [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
     }
 
-    fn setup<G: Plugin<Config = ()>>(game_id: &str) -> (TestBus, crate::frame::Io4Board) {
+    fn setup<G: Plugin>(game_id: &str) -> (TestBus, crate::frame::Io4Board) {
         let t = TestBus::new(game_id, "");
         let ch = crate::emulate::test::init_io4_for_test(&t);
         let board = crate::frame::Io4Board::new(ch);
@@ -203,7 +343,8 @@ mod tests {
         }
         let (_, ctx) = t.plugin_with(G::NAME, G::PROVIDES, &uses);
         let devices = <G::Uses as srs_plugin::Uses>::get(ctx).unwrap();
-        G::start(ctx, (), devices).unwrap();
+        let config = <G::Config as srs_plugin::settings::Config>::read(&ctx.settings());
+        G::start(ctx, config, devices).unwrap();
         (t, board)
     }
 
@@ -297,7 +438,8 @@ mod tests {
         let slider = Frame::new(crate::emulate::test::init_slider_for_test(&t));
         let (_, ctx) = t.plugin_with("game.chusan", &["chusan"], &["io4", "slider"]);
         let devices = ctx.service_as::<Io4>().unwrap();
-        start::<ChusanGame>(ctx, (devices, ctx.service_as().unwrap())).unwrap();
+        let cabinet = super::ChusanSettings { cabinet: "sp".into() }.cabinet();
+        start::<ChusanGame>(ctx, cabinet, (devices, ctx.service_as().unwrap())).unwrap();
 
         let (_, user) = t.plugin_with("user", &[], &["chusan"]);
         let chusan = user.service_as::<Chusan>().unwrap();

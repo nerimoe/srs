@@ -432,6 +432,13 @@ impl Host {
         TomlDoc::from_entries(values)
     }
 
+    /// What a process with the hook gets: the settings of `srs`, and what plugins say of the
+    /// cabinet, such as its DIP switches.
+    pub fn hook_settings(&self) -> TomlDoc {
+        let values = self.context.instances.settings_of(self.context, "srs").unwrap_or_default();
+        TomlDoc::from_entries(kernel::hook_settings(self.context.bus, values))
+    }
+
     pub fn game_id(&self) -> String {
         self.context.game_id_str()
     }

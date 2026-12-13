@@ -1227,6 +1227,59 @@ impl Devices {
     pub fn interface(&self) -> &Interface {
         &self.iface
     }
+
+    /// Says which devices the cabinet has and how the game reaches them: `None` for one it does not
+    /// have. Each plugin says it in its own name, and of what several say about one device, that of
+    /// the plugin loaded last counts; when it stops, the others count again. The game learns them
+    /// when it starts.
+    pub fn declare(&self, devices: &[(&str, Option<Transport>)]) -> Result<()> {
+        let lines: Vec<String> =
+            devices.iter().map(|(id, t)| Declared::line(id, t.as_ref())).collect();
+        self.iface.state("declare")?.set(lines.join("\n").as_bytes());
+        Ok(())
+    }
+}
+
+/// What plugins say about devices, see [`Devices::declare`]: one line for each,
+/// `<id> serial <port> <baud> [throttled]`, `<id> hid <path>`, `<id> ioctl <path>`, `<id> net`, or
+/// `<id> off`.
+pub struct Declared;
+
+impl Declared {
+    pub fn line(id: &str, transport: Option<&Transport>) -> String {
+        match transport {
+            None | Some(Transport::Virtual) => format!("{id} off"),
+            Some(Transport::Serial { port, baud_rate, throttle_async_read }) => {
+                let throttled = if *throttle_async_read { " throttled" } else { "" };
+                format!("{id} serial {port} {baud_rate}{throttled}")
+            }
+            Some(Transport::Hid { path }) => format!("{id} hid {path}"),
+            Some(Transport::Ioctl { path }) => format!("{id} ioctl {path}"),
+            Some(Transport::Net) => format!("{id} net"),
+        }
+    }
+
+    /// The device and how it is reached, `None` for one that is off. Nothing for what is no such line.
+    pub fn parse(line: &str) -> Option<(&str, Option<Transport>)> {
+        let (id, rest) = line.trim().split_once(' ')?;
+        let (kind, args) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+        let args = args.trim();
+        let transport = match kind {
+            "off" => None,
+            "serial" => {
+                let mut words = args.split_whitespace();
+                let port = words.next()?.parse().ok()?;
+                let baud_rate = words.next().map_or(Some(115200), |b| b.parse().ok())?;
+                let throttle_async_read = words.next() == Some("throttled");
+                Some(Transport::Serial { port, baud_rate, throttle_async_read })
+            }
+            "hid" if !args.is_empty() => Some(Transport::Hid { path: args.to_string() }),
+            "ioctl" if !args.is_empty() => Some(Transport::Ioctl { path: args.to_string() }),
+            "net" => Some(Transport::Net),
+            _ => return None,
+        };
+        Some((id, transport))
+    }
 }
 
 /// Raw OS transport description passed to [`Ctx::register_transport`].

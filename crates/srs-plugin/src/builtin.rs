@@ -2,7 +2,7 @@
 
 use std::ops::Deref;
 
-use crate::{Import, Interface, Result, State};
+use crate::{Flow, Import, Interface, Result, State};
 
 /// Wire type byte for ISO 14443-A / MIFARE cards (matching SEGA `kDETECT_CARDTYPE_14443A`).
 pub const CARD_TYPE_MIFARE: u8 = 0x10;
@@ -643,6 +643,29 @@ impl Srs {
     /// Fired when a process with the hook has read its settings.
     pub fn on_hook_ready(&self, f: impl Fn() + Send + Sync + 'static) -> Result<()> {
         self.interface.subscribe("srs.hook.ready", move |_| f())
+    }
+
+    /// Runs when a process with the hook connects, before it learns its devices and settings.
+    pub fn on_handshake(&self, f: impl Fn() + Send + Sync + 'static) -> Result<()> {
+        self.interface.hook("handshake")?.attach(move |_| {
+            f();
+            Flow::Continue
+        })
+    }
+
+    /// DIP switch `n` (1 to 8) of the cabinet. The hook reads it when the game starts.
+    pub fn dipsw(&self, n: u8) -> Result<DipSwitch> {
+        self.interface.state(&format!("dipsw.{n}")).map(DipSwitch)
+    }
+}
+
+/// A DIP switch of the cabinet, see [`Srs::dipsw`].
+#[derive(Clone, Copy)]
+pub struct DipSwitch(pub State);
+
+impl DipSwitch {
+    pub fn set(&self, on: bool) {
+        self.0.set(&[u8::from(on)]);
     }
 }
 

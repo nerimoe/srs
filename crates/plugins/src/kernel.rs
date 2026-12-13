@@ -7,6 +7,12 @@
 //! - `State`: `language` of what srs writes to the config, e.g. `zh`
 //! - `Event`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
 //!   of `[key, default, comment]` for settings and `[table, comment]` for sections
+//! - `Hook`: `handshake`, run when a process with the hook connects, before it learns its devices
+//!   and settings, for those who tell it something then, such as `devices`
+//! - `State`: `dipsw.1` to `dipsw.8`, the DIP switches of the cabinet, `[1]` for on and `[0]` for
+//!   off. Plugins that know the cabinet set them; the hook reads them when it connects, so a change
+//!   applies the next time the game starts, as on a real cabinet. Unset ones are off, but for
+//!   switch 1, which is on.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -74,6 +80,30 @@ fn publish(bus: &Bus, event: &str, data: &[u8]) {
     if let Some(Member::Event(event)) = bus.service("srs").and_then(|srs| srs.member(event)) {
         event.publish(data);
     }
+}
+
+/// The DIP switches there are.
+pub const DIPSW: u8 = 8;
+
+/// Lets plugins tell a process with the hook what it needs to know, before it asks.
+pub fn handshake(bus: &Bus) {
+    if let Some(Member::Hook(hook)) = bus.service("srs").and_then(|srs| srs.member("handshake")) {
+        hook.run(&[]);
+    }
+}
+
+/// What a process with the hook gets: the settings of `srs`, and what plugins say of the cabinet.
+pub fn hook_settings(bus: &Bus, mut settings: config::Values) -> config::Values {
+    let srs = bus.service("srs");
+    for n in 1..=DIPSW {
+        let state = srs.as_ref().and_then(|srs| srs.member(&format!("dipsw.{n}")));
+        let Some(Member::State(state)) = state else { continue };
+        if let Some(value) = state.values().first() {
+            let on = value.first().is_some_and(|&b| b != 0);
+            settings.insert(format!("system.dipsw{n}"), TomlValue::Bool(on));
+        }
+    }
+    settings
 }
 
 /// Tells plugins that a process with the hook has read its settings.
@@ -403,9 +433,9 @@ config! {
 config! {
     #[name(en = "Cabinet", zh = "机台", ja = "筐体")]
     #[doc(
-        en = "Switches on the board of the cabinet.",
-        zh = "机台主板上的开关。",
-        ja = "筐体の基板にあるスイッチ。",
+        en = "Settings of the board of the cabinet. Its DIP switches follow from the kind of cabinet and from [amdaemon] delivery.",
+        zh = "机台主板的设置。主板上的 DIP 开关由机台类型和 [amdaemon] 的 delivery 决定。",
+        ja = "筐体の基板の設定。基板の DIP スイッチは筐体の種類と [amdaemon] の delivery で決まります。",
     )]
     struct System {
         #[name(en = "On", zh = "启用", ja = "有効")]
@@ -418,41 +448,6 @@ config! {
             ja = "コインなしで遊べます。",
         )]
         freeplay: bool = false,
-        #[name(en = "DIP switch 1", zh = "DIP 开关 1", ja = "DIP スイッチ 1")]
-        #[doc(
-            en = "In most games, whether this cabinet is the server of the shop: exactly one cabinet that plays together with others has it on.",
-            zh = "在多数游戏中，表示这台机器是否为店内的服务器：一起联机的机台里必须恰好有一台开启。",
-            ja = "多くのゲームでは、この筐体が店内のサーバーかどうか：一緒に遊ぶ筐体のうち、ちょうど 1 台だけをオンにします。",
-        )]
-        dipsw1: bool = true,
-        #[name(en = "DIP switch 2", zh = "DIP 开关 2", ja = "DIP スイッチ 2")]
-        #[doc(en = "Depends on the game.", zh = "作用取决于游戏。", ja = "ゲームによって異なります。")]
-        #[advanced]
-        dipsw2: bool = false,
-        #[name(en = "DIP switch 3", zh = "DIP 开关 3", ja = "DIP スイッチ 3")]
-        #[doc(en = "Depends on the game.", zh = "作用取决于游戏。", ja = "ゲームによって異なります。")]
-        #[advanced]
-        dipsw3: bool = false,
-        #[name(en = "DIP switch 4", zh = "DIP 开关 4", ja = "DIP スイッチ 4")]
-        #[doc(en = "Depends on the game.", zh = "作用取决于游戏。", ja = "ゲームによって異なります。")]
-        #[advanced]
-        dipsw4: bool = false,
-        #[name(en = "DIP switch 5", zh = "DIP 开关 5", ja = "DIP スイッチ 5")]
-        #[doc(en = "Depends on the game.", zh = "作用取决于游戏。", ja = "ゲームによって異なります。")]
-        #[advanced]
-        dipsw5: bool = false,
-        #[name(en = "DIP switch 6", zh = "DIP 开关 6", ja = "DIP スイッチ 6")]
-        #[doc(en = "Depends on the game.", zh = "作用取决于游戏。", ja = "ゲームによって異なります。")]
-        #[advanced]
-        dipsw6: bool = false,
-        #[name(en = "DIP switch 7", zh = "DIP 开关 7", ja = "DIP スイッチ 7")]
-        #[doc(en = "Depends on the game.", zh = "作用取决于游戏。", ja = "ゲームによって異なります。")]
-        #[advanced]
-        dipsw7: bool = false,
-        #[name(en = "DIP switch 8", zh = "DIP 开关 8", ja = "DIP スイッチ 8")]
-        #[doc(en = "Depends on the game.", zh = "作用取决于游戏。", ja = "ゲームによって異なります。")]
-        #[advanced]
-        dipsw8: bool = false,
     }
 }
 
@@ -595,6 +590,10 @@ impl Plugin for Srs {
         svc.state("debug")?.set(if kernel.debug { b"1" } else { b"" });
         svc.event("srs.hook.ready")?;
         svc.event("srs.settings.declared")?;
+        svc.hook("handshake")?;
+        for n in 1..=DIPSW {
+            svc.state(&format!("dipsw.{n}"))?;
+        }
         svc.input("exit", move |data| {
             let code = data.try_into().map_or(0, u32::from_le_bytes);
             match &kernel.exit {

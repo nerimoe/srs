@@ -166,10 +166,13 @@ fn main() {
     );
 
     // Hooks connect here, also those of processes that plugins start, so it comes first.
-    let on_used_keys = Arc::new(move |_: Vec<String>| plugins::kernel::hook_ready(bus));
-    // Hooks get the settings of `srs`, which are for them.
-    let config = Arc::new(move || host.settings_of("srs").to_bytes());
-    let server = bus::ipc::Server::start(bus, config, Some(on_used_keys)).unwrap_or_else(|e| {
+    let handshake = bus::ipc::Handshake {
+        hello: Arc::new(move || plugins::kernel::handshake(bus)),
+        // Hooks get the settings of `srs`, which are for them, and what plugins say of the cabinet.
+        config: Arc::new(move || host.hook_settings().to_bytes()),
+        used_keys: Arc::new(move |_| plugins::kernel::hook_ready(bus)),
+    };
+    let server = bus::ipc::Server::start(bus, handshake).unwrap_or_else(|e| {
         fail(format!("cannot start IPC server: {e}"));
     });
     std::env::set_var("SRS_IPC", server.pipe_name());
