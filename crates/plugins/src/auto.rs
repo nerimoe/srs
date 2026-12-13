@@ -51,11 +51,13 @@ enum Change {
 
 /// CHUNITHM 2.55 authenticates in a way that servers outside SEGA don't know, unless told to use
 /// the old one, which also needs the AWS signature off. Its e-money needs a reader that srs has
-/// no answer for yet.
+/// no answer for yet. Accounting and the ABaaS log go to SEGA, which such servers are not.
 const CHUSAN_CHANGES: &[(&str, Change)] = &[
     ("allnet_auth.type", Change::Text("1.0")),
     ("net_delivery.use_aws_signature", Change::Flag(false)),
     ("emoney.enable", Change::Flag(false)),
+    ("allnet_accounting.enable", Change::Flag(false)),
+    ("abaas_log.enable", Change::Flag(false)),
 ];
 
 const PROFILES: &[GameProfile] = &[
@@ -998,6 +1000,7 @@ mod tests {
         );
         assert_eq!(doc.get_str("amdaemon.override.allnet_auth.type", ""), "1.0");
         assert!(!doc.get_bool("amdaemon.override.net_delivery.use_aws_signature", true));
+        assert!(!doc.get_bool("amdaemon.override.abaas_log.enable", true));
         assert_eq!(doc.get_str("launch.game", ""), r"bin\ChusanApp.exe");
         // The x86 game talks to the slider and lights itself.
         assert!(doc.get_bool("launch.game_hook", false));
