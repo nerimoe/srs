@@ -107,14 +107,16 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("vfd", "enable", "devices.vfd.enable", As::RealDevice),
     ("vfd", "portno", "devices.vfd.port", As::Number),
     ("io4", "enable", "devices.io4.enable", As::RealDevice),
-    ("io4", "test", "emulate.io4.keyboard.test", As::Key),
-    ("io4", "service", "emulate.io4.keyboard.service", As::Key),
-    ("io4", "coin", "emulate.io4.keyboard.coin", As::Key),
+    // Those of `keyboard.<game>`, for the game at hand.
+    ("io4", "test", "keyboard.test", As::Key),
+    ("io4", "service", "keyboard.service", As::Key),
+    ("io4", "coin", "keyboard.coin", As::Key),
 ];
 
 /// Reads `path`. `lights` are the kind and number of light boards of the game, which `[led15070]`
 /// or `[led15093] enable` is about.
-pub fn import(path: &Path, lights: (&str, usize)) -> Option<Import> {
+/// `keyboard` is the keyboard plugin of the game, such as `keyboard.chusan`.
+pub fn import(path: &Path, lights: (&str, usize), keyboard: &str) -> Option<Import> {
     let (board, lights) = lights;
     let text = std::fs::read(path).ok()?;
     let mut import = Import { file: path.to_path_buf(), ..Import::default() };
@@ -141,7 +143,11 @@ pub fn import(path: &Path, lights: (&str, usize)) -> Option<Import> {
                         flag(&value).map(|high| TomlValue::Int(if high { 115200 } else { 38400 }))
                     }
                 };
-                value.map(|value| vec![(to.to_string(), value)])
+                let to = match to.strip_prefix("keyboard.") {
+                    Some(key) => format!("{keyboard}.{key}"),
+                    None => to.to_string(),
+                };
+                value.map(|value| vec![(to, value)])
             }
             None => match (section.as_str(), key.as_str()) {
                 ("system" | "gpio", dip) if dip.starts_with("dipsw") => {
@@ -226,7 +232,7 @@ mod tests {
              [led15070]\nenable=1\n[io4]\ntest=0x70\n[aimeio]\npath=hinata.dll\nserverUrl=x\n[touch]\np1Enable=1\n",
         )
         .unwrap();
-        let import = import(&ini, ("led15070", 2)).unwrap();
+        let import = import(&ini, ("led15070", 2), "keyboard.mai2").unwrap();
         let get =
             |key: &str| import.settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(get("srs.vfs.amfs"), Some(TomlValue::Str("amfs".into())));
@@ -237,7 +243,7 @@ mod tests {
         assert_eq!(get("srs.keychip.id"), Some(TomlValue::Str("A69E-01A12345678".into())));
         assert_eq!(get("srs.system.dipsw1"), Some(TomlValue::Bool(false)));
         assert_eq!(get("devices.led15070.1.enable"), Some(TomlValue::Bool(true)));
-        assert_eq!(get("emulate.io4.keyboard.test"), Some(TomlValue::Str("0x70".into())));
+        assert_eq!(get("keyboard.mai2.test"), Some(TomlValue::Str("0x70".into())));
         assert_eq!(import.dlls, ["hinata.dll"]);
         assert_eq!(import.theirs, ["[aimeio] serverurl"]);
         assert_eq!(import.left, ["[touch] p1enable"]);

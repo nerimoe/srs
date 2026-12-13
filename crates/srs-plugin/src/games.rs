@@ -141,6 +141,12 @@ impl Chusan {
     pub fn touch(&self) -> Result<State> {
         self.interface.state("touch")
     }
+
+    /// Column `1..=16` of the slider from the left (`slider.<n>`), as
+    /// [`crate::builtin::Slider::column`].
+    pub fn slider(&self, column: u8) -> Result<State> {
+        self.interface.state(&format!("slider.{column}"))
+    }
 }
 
 /// Legacy CHUNITHM (`SDBT`) cabinet controls (`Service("chuni")`).

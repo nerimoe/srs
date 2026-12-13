@@ -25,7 +25,8 @@ use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::kernel::{self, Kernel};
 use crate::{
-    amdaemon, auto, config, devices, duolinguo, emulate, frame, games, launch, legacy, mux,
+    amdaemon, auto, config, devices, duolinguo, emulate, frame, games, keyboard, launch, legacy,
+    mux,
 };
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
@@ -377,7 +378,7 @@ fn scan(dir: PathBuf) -> (Vec<Spec>, Vec<Unknown>) {
 /// The plugins that are part of srs, in no particular order: what starts when is only a matter of the
 /// services they use.
 fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
-    let all: [&[fn(&mut Registrar<'_>)]; 6] = [
+    let all: [&[fn(&mut Registrar<'_>)]; 7] = [
         &[
             register::<kernel::Srs>,
             register::<auto::Auto>,
@@ -389,6 +390,7 @@ fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
         mux::ALL,
         &emulate::ALL,
         &games::ALL,
+        &keyboard::ALL,
         &[legacy::register, duolinguo::register],
     ];
     all.into_iter().flatten().copied()

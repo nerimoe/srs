@@ -507,6 +507,8 @@ impl Led15093 {
 
 /// How many touch cells the slider has: 16 columns of 2, from the right, the upper one first.
 pub const SLIDER_CELLS: usize = 32;
+/// How many columns the slider has, of two cells each.
+pub const SLIDER_COLUMNS: usize = 16;
 
 impl Slider {
     /// The command that `frame.slider` asks for each report while the scan runs, answered with
@@ -517,6 +519,12 @@ impl Slider {
     /// is merged, the highest value counts.
     pub fn touch(&self) -> Result<State> {
         self.state("touch")
+    }
+
+    /// How hard column `1..=16` is pressed, counted from the left as the player sees it: `u8`, 0
+    /// for not at all. Both of its cells; merged with [`Self::touch`], the highest value counts.
+    pub fn column(&self, column: u8) -> Result<State> {
+        self.state(&format!("column.{column}"))
     }
 
     /// The slider shows new colors: B, R and G of each of its 31 LEDs, from the right, as the

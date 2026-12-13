@@ -459,10 +459,7 @@ type = "serial"
 port = 1
 baud = 38400
 
-[emulate.io4.keyboard]
-enable = false
-
-[game.mai2.keyboard]
+[keyboard.mai2]
 enable = false
 
 [emulate.nfc.card_file]

@@ -236,7 +236,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `srs` | `State`: `config`, `command`, `hooks`, `dlls`, `debug`, `language`; `Input`: `exit`. Use `builtin::Srs` | `srs.hook.ready`, `srs.settings.declared` |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `devices` | Settings: io4, nfc, vfd, nusec, hwmon and net are there by default, `enable = false` takes one away. `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
-| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`, and the `touch` of `chusan` onto `slider`)* | — |
+| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; the inputs of the cabinet by name, mapped onto `io4` and `slider`)* `State`: the buttons, `test`, `service`; `mu3` `lever`; `chusan` `touch` and `slider.1`..`slider.16`; `Input`: `coin` | — |
 | `launch` | `State`: `game_dlls`, `daemon_dlls`, more DLLs to load into the game or amdaemon, one path per line, merged with those of `[launch]`; only those of the kind of the process are loaded *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
 | `amdaemon` | `State`: `command`, the command line that starts amdaemon as `[amdaemon]` says, empty without one. `launch` starts it unless `[launch] daemon` is set | — |
 | `mux.<device>` | `Hook`: `command`, `reply`. Use `Mux` or `srs_on_command` | `commands` |
@@ -259,6 +259,8 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 | Name | Payload |
 |---|---|
 | `io4` `switch.<group>.<bit>`, `test`, `service`, and all buttons of `mai2` / `mu3` / `chusan` / `chuni` | `u8`: 1 = pressed |
+| `slider` `column.<n>`, `chusan` `slider.<n>` | `u8`: how hard column `n` (1 to 16, from the left as the player sees it) is pressed, both of its cells |
+| `coin` of `mai2` / `mu3` / `chusan` / `chuni` | Nothing for one coin, or chute `u8` and count `u16` as `io4` has it |
 | `io4` `switches`, `active_low` | `[u16; 2]`: one bit per switch of each group |
 | `io4` `adc.<n>`, `spinner.<n>` | `u16` |
 | `io4` `unique` | Up to 29 raw bytes of the report |

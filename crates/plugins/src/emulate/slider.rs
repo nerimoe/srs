@@ -1,6 +1,6 @@
 //! The ground slider of CHUNITHM: its touch cells and its lights.
 
-use srs_plugin::builtin::{self, SLIDER_CELLS};
+use srs_plugin::builtin::{self, SLIDER_CELLS, SLIDER_COLUMNS};
 use srs_plugin::command::Handlers;
 use srs_plugin::{Ctx, Export, Flow, Result};
 
@@ -19,6 +19,9 @@ impl Emulator for Slider {
 
     fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
         let touch = svc.state("touch")?;
+        let columns: Vec<_> = (1..=SLIDER_COLUMNS)
+            .map(|c| svc.state(&format!("column.{c}")))
+            .collect::<Result<_>>()?;
         let lights = svc.event("slider.lights")?;
         commands.on_command(move |cmd| {
             match cmd.opcode {
@@ -29,6 +32,16 @@ impl Emulator for Slider {
                             *cell = (*cell).max(pressure);
                         }
                     });
+                    // Columns from the left, cells from the right.
+                    for (i, column) in columns.iter().enumerate() {
+                        let at = (SLIDER_COLUMNS - 1 - i) * 2;
+                        column.for_each(|data| {
+                            let pressure = data.first().copied().unwrap_or(0);
+                            for cell in &mut cells[at..at + 2] {
+                                *cell = (*cell).max(pressure);
+                            }
+                        });
+                    }
                     cmd.reply(&cells);
                 }
                 // Brightness, then the colors.
@@ -80,6 +93,22 @@ mod tests {
         let report = &frames(&out[..n])[0];
         assert_eq!(report.0 as u32, builtin::Slider::REPORT);
         assert_eq!((report.1[0], report.1[1], report.1[31]), (40, 0, 128));
+    }
+
+    #[test]
+    fn columns_count_from_the_left_and_press_both_cells() {
+        let rig = Rig::new("slider", "", "SDHD", Frame::new);
+        let slider = rig.service_as::<Touch>();
+        slider.column(1).unwrap().set(&[128]);
+        slider.column(16).unwrap().set(&[60]);
+        rig.device.process(&request(0x03, &[]));
+        let mut out = [0u8; 256];
+        let n = srs_plugin::RawDevice::on_read(&rig.device, &mut out).unwrap();
+        let cells = &frames(&out[..n])[0].1;
+        // The cells count from the right, so the leftmost column is last.
+        assert_eq!(cells[30..32], [128, 128]);
+        assert_eq!(cells[0..2], [60, 60]);
+        assert_eq!(cells[2..30], [0; 28]);
     }
 
     #[test]

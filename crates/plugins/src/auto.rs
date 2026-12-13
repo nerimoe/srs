@@ -33,6 +33,8 @@ struct GameProfile {
     /// The kind of light board, `led15070` or `led15093`, and where they are.
     led_board: &'static str,
     led_ports: &'static [u32],
+    /// The plugin that plays it with the keyboard.
+    keyboard: &'static str,
     /// Where the slider is, 0 for none.
     slider_port: u32,
     game_delay_ms: u32,
@@ -68,6 +70,7 @@ const PROFILES: &[GameProfile] = &[
         game_args: "-screen-fullscreen 0 -popupwindow -screen-width 1080 -screen-height 960",
         led_board: "led15070",
         led_ports: &[21, 23],
+        keyboard: "keyboard.mai2",
         slider_port: 0,
         game_delay_ms: 5000,
         game_hook: false,
@@ -80,6 +83,7 @@ const PROFILES: &[GameProfile] = &[
         game_args: "",
         led_board: "led15093",
         led_ports: &[20, 21],
+        keyboard: "keyboard.chusan",
         slider_port: 1,
         game_delay_ms: 5000,
         game_hook: true,
@@ -92,6 +96,7 @@ const PROFILES: &[GameProfile] = &[
         game_args: "",
         led_board: "led15070",
         led_ports: &[],
+        keyboard: "keyboard.chuni",
         slider_port: 0,
         game_delay_ms: 5000,
         game_hook: true,
@@ -104,6 +109,7 @@ const PROFILES: &[GameProfile] = &[
         game_args: "",
         led_board: "led15070",
         led_ports: &[20, 21],
+        keyboard: "keyboard.mu3",
         slider_port: 0,
         game_delay_ms: 5000,
         game_hook: false,
@@ -387,7 +393,7 @@ fn header(lang: &str) -> String {
 可以用 enable = false 关掉，也可以换成别的插件。插件的设置改完立即生效，[srs.*] 要重启游戏。
 
 常见情况
-- 用键盘玩：保持默认即可。按键在 [emulate.io4.keyboard] 和 [game.*.keyboard]。
+- 用键盘玩：保持默认即可。按键在 [keyboard.<游戏>]，如 [keyboard.chusan]。
 - 刷卡：按住刷卡键（默认 Enter），读卡器上就是卡号文件里的卡，见 [emulate.nfc.card_file]。
 - 读卡器有 srs 插件或 aimeio DLL：把它放进 srs_plugins 文件夹，其余保持默认。
 - 读卡器能直接和游戏通信（官方读卡器或兼容的）：在 [devices.nfc] 写 enable = false。
@@ -400,7 +406,7 @@ fn header(lang: &str) -> String {
 enable = false で無効にしたり、別のプラグインに置き換えたりできます。プラグインの設定は変更するとすぐ反映され、[srs.*] はゲームの再起動が必要です。
 
 よくある使い方
-- キーボードで遊ぶ：そのままで大丈夫です。キーは [emulate.io4.keyboard] と [game.*.keyboard] にあります。
+- キーボードで遊ぶ：そのままで大丈夫です。キーは [keyboard.<ゲーム>]（[keyboard.chusan] など）にあります。
 - カードをかざす：スキャンキー（初期設定は Enter）を押している間、カードファイルのカードがリーダーに置かれます。[emulate.nfc.card_file] を参照。
 - カードリーダーに srs のプラグインか aimeio DLL がある：srs_plugins フォルダーに入れ、ほかはそのままにします。
 - カードリーダーがそれ自体でゲームと通信できる（純正品か互換品）：[devices.nfc] に enable = false と書きます。
@@ -413,7 +419,7 @@ enable = false で無効にしたり、別のプラグインに置き換えた�
 turn it off with enable = false, or replace it with another one. Settings of plugins apply at once, those of [srs.*] when the game starts again.
 
 What people usually want
-- Play with the keyboard: nothing to change. The keys are in [emulate.io4.keyboard] and [game.*.keyboard].
+- Play with the keyboard: nothing to change. The keys are in [keyboard.<game>], such as [keyboard.chusan].
 - Scan a card: while the scan key (Enter) is held, the card of the card files is on the reader, see [emulate.nfc.card_file].
 - A card reader that comes with a plugin for srs or an aimeio DLL: put it into the srs_plugins folder, and change nothing else.
 - A card reader that talks to the game by itself (an original one, or one that works like it): write enable = false in [devices.nfc].
@@ -751,7 +757,8 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
 fn import_segatools(dir: &Path) -> Option<segatools::Import> {
     let found = find_game_dir(dir)?;
     let path = segatools::find(&[&found.game_dir, dir])?;
-    segatools::import(&path, (found.profile.led_board, found.profile.led_ports.len()))
+    let lights = (found.profile.led_board, found.profile.led_ports.len());
+    segatools::import(&path, lights, found.profile.keyboard)
 }
 
 fn exists_ci(dir: &Path, filename: &str) -> bool {

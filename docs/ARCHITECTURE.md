@@ -112,7 +112,8 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | **`frame.*`（9 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
 | **`mux.*`（9 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |
 | **`emulate.*`（9 个）** | `provides = ["<dev>"]`, `uses = ["mux.<dev>"]` | 内置处理器，管理 `[emulate.<dev>.*]` 配置并提供简单抽象 |
-| **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]`（`game.chusan` 另加 `slider`） | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`，提供机种按键/摇杆/滑条语义映射与默认键位 |
+| **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]`（`game.chusan` 另加 `slider`） | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`：给机台的输入起名字（硬件地址 → 名字），包括 `test`、`service`、输入 `coin`、摇杆、滑条的列，不碰键盘 |
+| **`keyboard.*`（4 个）** | `uses = ["<game>"]` | `keyboard.mai2` 等：用键盘（音击的摇杆用鼠标）玩，配置就是名字 → 键位；和手柄、手台插件地位相同 |
 | **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载 segatools 的 `aimeio` / `mai2io` / `mu3io` / `chuniio` DLL 的 `legacy` 插件（DLL 导出的每一组都会初始化，与游戏无关，因为 DLL 内部可能互相依赖）。各适配器只通过 `dllhost` 按名字调用函数：x64 DLL 在 srs.exe 里调用；x86 DLL 由 SysWOW64 的 rundll32 加载 x86 hook（入口 `DllHostW`）作宿主，经两条命名管道（调用 / 回调）转发，宿主随 srs 退出 |
 
 ### 配置
@@ -188,7 +189,7 @@ launch.game_dlls    duolinguo.dll            ← duolinguo
 - `devices`、`launch`、内核从 `[devices.*]`、`[launch] daemon`、`[srs.system] dipsw*` 读结构类的值，改为从总线读。
 - `auto` 停止向 `srs.toml` 写结构类的值；刷新时没被玩家设置的项以注释列出。
 - `game.chusan` 增加 `cabinet`，`amdaemon` 增加 `delivery`。
-- 游戏插件与 `emulate.io4` 里的键盘部分移到新的 `keyboard` 插件；`emulate.slider` 增加按列的状态。
+- ~~游戏插件与 `emulate.io4` 里的键盘部分移到新的 `keyboard` 插件；`emulate.slider` 增加按列的状态。~~ 已完成。
 
 ## 7. 全项目事件命名规范与性能红线
 

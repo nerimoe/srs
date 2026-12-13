@@ -6,10 +6,9 @@ use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
 use srs_plugin::builtin;
 use srs_plugin::command::Handlers;
-use srs_plugin::settings::{Config, Section, Setting, Value};
-use srs_plugin::{config, Ctx, Event, Export, Hook, Request, Result, State};
+use srs_plugin::settings::{Config, Setting};
+use srs_plugin::{Ctx, Event, Export, Hook, Request, Result, State};
 
-use super::keys::Key;
 use super::Emulator;
 
 const IOCTL_HID_GET_MANUFACTURER_STRING: u32 = (0x0B << 16) | (110 << 2) | 2;
@@ -46,21 +45,14 @@ struct Panel {
     force_active_low: [u16; 2],
     /// Per-bit active-low overrides explicitly set to `false` in `[emulate.io4.switch]`.
     force_active_high: [u16; 2],
-    /// Optional per-bit keyboard bindings from `[emulate.io4.switch]`.
-    switch_keys: Vec<(usize, u8, Key)>,
     adcs: [(State, Latest); 8],
     spinners: [(State, Latest); 4],
     unique: (State, Latest),
     coins: Arc<[AtomicU16; 2]>,
     poll_hook: Hook,
     button_changed: Event,
-    coin_inserted: Event,
     last_switches: [AtomicU16; 2],
     has_last_switches: AtomicBool,
-    test_key: Key,
-    service_key: Key,
-    coin_key: Key,
-    coin_key_down: AtomicBool,
 }
 
 /// For values that cannot be merged: whatever has changed last applies, so a controller that lies
@@ -129,17 +121,6 @@ impl Panel {
     /// As bits, and whether any are pressed
     fn switches(&self) -> ([u16; 2], bool) {
         let mut groups = or_words(&self.switches);
-        if self.test_key.down() {
-            groups[0] |= 1 << 9;
-        }
-        if self.service_key.down() {
-            groups[0] |= 1 << 6;
-        }
-        for &(group, bit, key) in &self.switch_keys {
-            if key.down() {
-                groups[group] |= 1 << bit;
-            }
-        }
         for (group, bits) in self.bits.iter().enumerate() {
             for (bit, state) in bits.iter().enumerate() {
                 let mut pressed = false;
@@ -166,15 +147,6 @@ impl Panel {
     }
 
     fn chutes(&self) -> [u16; 2] {
-        let down = self.coin_key.down();
-        if !self.coin_key_down.swap(down, Ordering::Relaxed) && down {
-            let total = self.coins[0].fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            if self.coin_inserted.has_subscribers() {
-                let [a, b] = 1u16.to_le_bytes();
-                let [c, d] = total.to_le_bytes();
-                self.coin_inserted.publish(&[0, a, b, c, d]);
-            }
-        }
         [0, 1].map(|i| self.coins[i].load(Ordering::Relaxed) << 8)
     }
 
@@ -230,50 +202,14 @@ fn reply_utf16(cmd: &mut Request, text: &str) {
     cmd.reply(&bytes);
 }
 
-config! {
-    #[name(en = "Keyboard", zh = "键盘", ja = "キーボード")]
-    #[doc(
-        en = "Buttons of the cabinet on the keyboard. Keys such as F1, Enter or A, or codes such as 0x70.",
-        zh = "用键盘按机台上的按钮。按键名如 F1、Enter、A，或按键代码如 0x70。",
-        ja = "筐体のボタンをキーボードで押します。F1、Enter、A のようなキー名、または 0x70 のようなキーコード。",
-    )]
-    pub struct Keyboard {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        enable: bool = true,
-        #[name(en = "Test", zh = "测试键", ja = "テスト")]
-        #[doc(
-            en = "Opens the test menu, like the TEST button of the cabinet.",
-            zh = "打开测试菜单，相当于机台上的 TEST 按钮。",
-            ja = "筐体の TEST ボタンのように、テストメニューを開きます。",
-        )]
-        test: Key = "F1",
-        #[name(en = "Service", zh = "服务键", ja = "サービス")]
-        #[doc(
-            en = "The SERVICE button of the cabinet, e.g. to choose in the test menu.",
-            zh = "机台上的 SERVICE 按钮，例如在测试菜单里用来选择。",
-            ja = "筐体の SERVICE ボタン。テストメニューでの選択などに使います。",
-        )]
-        service: Key = "F2",
-        #[name(en = "Coin", zh = "投币键", ja = "コイン")]
-        #[doc(
-            en = "Each press is a coin.",
-            zh = "每按一次投一枚币。",
-            ja = "押すたびにコインを 1 枚入れます。",
-        )]
-        coin: Key = "F3",
-    }
-}
-
 pub struct Settings {
-    keyboard: Keyboard,
     switches: Vec<SwitchSettings>,
 }
 
-/// `[emulate.io4.switch]`, e.g. `0.2.key = "W"`: for games without a plugin of their own.
+/// `[emulate.io4.switch]`, e.g. `0.2.active_low = true`.
 struct SwitchSettings {
     group: usize,
     bit: u8,
-    key: Option<Key>,
     active_low: Option<bool>,
 }
 
@@ -288,9 +224,7 @@ impl Config for Settings {
             .text("zh", "I/O 板", "替游戏应答 I/O 板：键盘以及手柄等插件的按键都经由它送给游戏。")
             .text("ja", "I/O ボード", "I/O ボードの代わりにゲームに応答します。キーボードやコントローラーなどのプラグインのボタンは、ここを通ってゲームに届きます。");
         let mut all = vec![me];
-        all.extend(Section::<Keyboard>::describe("keyboard", &Default::default(), None));
         for (group, bit) in all_switches() {
-            all.push(Setting::new::<Key>(format!("switch.{group}.{bit}.key"), None));
             all.push(Setting::new::<bool>(format!("switch.{group}.{bit}.active_low"), None));
         }
         all
@@ -299,17 +233,9 @@ impl Config for Settings {
     fn read(settings: &srs_plugin::settings::Settings) -> Self {
         let switches = all_switches().map(|(group, bit)| {
             let switch = settings.section(&format!("switch.{group}.{bit}"));
-            SwitchSettings {
-                group,
-                bit,
-                key: switch.get("key"),
-                active_low: switch.get("active_low"),
-            }
+            SwitchSettings { group, bit, active_low: switch.get("active_low") }
         });
-        Self {
-            keyboard: Keyboard::read(&settings.section("keyboard")),
-            switches: switches.collect(),
-        }
+        Self { switches: switches.collect() }
     }
 }
 
@@ -322,21 +248,14 @@ impl Emulator for Io4Board {
     type Config = Settings;
 
     fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
-        let keyboard = config.keyboard;
-        let key = |key: Key| if keyboard.enable { key } else { Key(0) };
         let mut force_active_low = [0u16; 2];
         let mut force_active_high = [0u16; 2];
-        let mut switch_keys = Vec::new();
         for switch in config.switches {
             let bit = 1 << switch.bit;
             match switch.active_low {
                 Some(true) => force_active_low[switch.group] |= bit,
                 Some(false) => force_active_high[switch.group] |= bit,
                 None => {}
-            }
-            let key = switch.key.map_or(Key(0), key);
-            if key.0 != 0 {
-                switch_keys.push((switch.group, switch.bit, key));
             }
         }
 
@@ -391,20 +310,14 @@ impl Emulator for Io4Board {
             active_low: iface.state("active_low")?,
             force_active_low,
             force_active_high,
-            switch_keys,
             adcs: adcs.try_into().ok().unwrap(),
             spinners: spinners.try_into().ok().unwrap(),
             unique: (iface.state("unique")?, Latest::default()),
             coins,
             poll_hook,
             button_changed,
-            coin_inserted,
             last_switches: [AtomicU16::new(0), AtomicU16::new(0)],
             has_last_switches: AtomicBool::new(false),
-            test_key: key(keyboard.test),
-            service_key: key(keyboard.service),
-            coin_key: key(keyboard.coin),
-            coin_key_down: AtomicBool::new(false),
         };
 
         commands.on_command(move |cmd| {
@@ -437,7 +350,6 @@ mod tests {
     use crate::emulate::test::Rig;
 
     fn rig(game_id: &str, config: &str) -> (Rig<crate::frame::Io4Board>, Io4) {
-        let config = format!("[emulate.io4.keyboard]\nenable = false\n{config}");
         let rig = Rig::new("io4", &config, game_id, |ch| crate::frame::Io4Board::new(ch));
         let io4 = rig.service_as();
         (rig, io4)
