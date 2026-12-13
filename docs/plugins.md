@@ -238,7 +238,9 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `devices` | Settings: io4, nfc, vfd, nusec, hwmon and net are there by default, `enable = false` takes one away. `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; maps cabinet buttons/levers onto `io4`, and the `touch` of `chusan` onto `slider`)* | — |
 | `launch` | — *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
+| `amdaemon` | `State`: `command`, the command line that starts amdaemon as `[amdaemon]` says, empty without one. `launch` starts it unless `[launch] daemon` is set | — |
 | `mux.<device>` | `Hook`: `command`, `reply`. Use `Mux` or `srs_on_command` | `commands` |
+| *(commands)* | Some commands are asked by the frame parser, not by the game: `io4` `0x100` for each report (`Io4::POLL`), `slider` `0x01` for each report while the scan runs (`Slider::REPORT`) | — |
 | `frame.<device>` | `Hook`: `commands`, for one plugin alone. Use `Frame` or `srs_claim_commands` | — |
 
 ## Payloads

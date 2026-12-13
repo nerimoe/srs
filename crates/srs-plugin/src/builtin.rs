@@ -295,6 +295,10 @@ impl Adc {
 }
 
 impl Io4 {
+    /// The command that `frame.io4` asks for each report the game reads: the 64-byte report, to
+    /// be filled in. The board has no such command; it is how the report reaches handlers.
+    pub const POLL: u32 = 0x100;
+
     /// One switch bit: `group` in `0..=1`, `bit` in `0..=15`.
     pub fn switch(&self, group: usize, bit: u8) -> Result<Button> {
         self.interface.state(&format!("switch.{group}.{bit}")).map(Button)
@@ -505,6 +509,10 @@ impl Led15093 {
 pub const SLIDER_CELLS: usize = 32;
 
 impl Slider {
+    /// The command that `frame.slider` asks for each report while the scan runs, answered with
+    /// [`SLIDER_CELLS`] bytes of pressure. The slider sends these by itself; the game never asks.
+    pub const REPORT: u32 = 0x01;
+
     /// How hard each cell is pressed, 0 for not at all: `[u8; SLIDER_CELLS]`. What all plugins set
     /// is merged, the highest value counts.
     pub fn touch(&self) -> Result<State> {

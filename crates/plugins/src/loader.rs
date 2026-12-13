@@ -24,7 +24,7 @@ use crate::exports::{inspect, Dll};
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::kernel::{self, Kernel};
-use crate::{auto, config, devices, emulate, frame, games, launch, legacy, mux};
+use crate::{amdaemon, auto, config, devices, emulate, frame, games, launch, legacy, mux};
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
 pub struct Library(HMODULE);
@@ -379,6 +379,7 @@ fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
             register::<auto::Auto>,
             register::<devices::DeviceTable>,
             register::<launch::Launch>,
+            register::<amdaemon::Amdaemon>,
         ],
         frame::ALL,
         mux::ALL,

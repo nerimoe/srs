@@ -38,7 +38,25 @@ struct GameProfile {
     game_delay_ms: u32,
     /// Whether the game talks to devices itself, too, and so needs srs as well as amdaemon.
     game_hook: bool,
+    /// What `[amdaemon.override]` changes for the game to run outside a shop.
+    amdaemon_changes: &'static [(&'static str, Change)],
 }
+
+/// A value of `[amdaemon.override]`.
+#[derive(Clone, Copy)]
+enum Change {
+    Text(&'static str),
+    Flag(bool),
+}
+
+/// CHUNITHM 2.55 authenticates in a way that servers outside SEGA don't know, unless told to use
+/// the old one, which also needs the AWS signature off. Its e-money needs a reader that srs has
+/// no answer for yet.
+const CHUSAN_CHANGES: &[(&str, Change)] = &[
+    ("allnet_auth.type", Change::Text("1.0")),
+    ("net_delivery.use_aws_signature", Change::Flag(false)),
+    ("emoney.enable", Change::Flag(false)),
+];
 
 const PROFILES: &[GameProfile] = &[
     GameProfile {
@@ -51,6 +69,7 @@ const PROFILES: &[GameProfile] = &[
         slider_port: 0,
         game_delay_ms: 5000,
         game_hook: false,
+        amdaemon_changes: &[],
     },
     GameProfile {
         exe: "ChusanApp.exe",
@@ -62,6 +81,7 @@ const PROFILES: &[GameProfile] = &[
         slider_port: 1,
         game_delay_ms: 5000,
         game_hook: true,
+        amdaemon_changes: CHUSAN_CHANGES,
     },
     GameProfile {
         exe: "chuniApp.exe",
@@ -73,6 +93,7 @@ const PROFILES: &[GameProfile] = &[
         slider_port: 0,
         game_delay_ms: 5000,
         game_hook: true,
+        amdaemon_changes: &[],
     },
     GameProfile {
         exe: "mu3.exe",
@@ -84,6 +105,7 @@ const PROFILES: &[GameProfile] = &[
         slider_port: 0,
         game_delay_ms: 5000,
         game_hook: false,
+        amdaemon_changes: &[],
     },
 ];
 
@@ -628,9 +650,9 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
         "" => game_exe,
         args => format!("{game_exe} {args}"),
     };
-    let launch = match exists_ci(&found.game_dir, "amdaemon.exe") {
+    let has_amdaemon = exists_ci(&found.game_dir, "amdaemon.exe");
+    let launch = match has_amdaemon {
         true => vec![
-            text("launch.daemon", &build_amdaemon_cmd(&found.game_dir, found.rel_prefix)),
             text("launch.game", &game),
             flag("launch.game_hook", profile.game_hook),
             number("launch.game_delay_ms", profile.game_delay_ms),
@@ -639,6 +661,23 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
         false => vec![text("launch.game", &game)],
     };
     all.push((&["launch.daemon", "launch.game"], launch));
+    if has_amdaemon {
+        let configs = amdaemon_configs(&found.game_dir, found.rel_prefix);
+        let configs = TomlValue::Array(configs.into_iter().map(TomlValue::Str).collect());
+        let mut amdaemon = vec![
+            text("amdaemon.path", &join_rel(found.rel_prefix, "amdaemon.exe")),
+            entry("amdaemon.configs", configs),
+        ];
+        // Together with the rest, so that a change the user takes away stays away.
+        amdaemon.extend(profile.amdaemon_changes.iter().map(|(key, change)| {
+            let key = format!("amdaemon.override.{key}");
+            match change {
+                Change::Text(value) => text(&key, value),
+                Change::Flag(value) => flag(&key, *value),
+            }
+        }));
+        all.push((&["amdaemon.path"], amdaemon));
+    }
 
     if am.io4_enable == Some(false) {
         all.push((&["emulate.io4.enable"], vec![flag("emulate.io4.enable", false)]));
@@ -758,19 +797,10 @@ fn join_rel(prefix: Option<&str>, name: &str) -> String {
     }
 }
 
-fn build_amdaemon_cmd(dir: &Path, rel_prefix: Option<&str>) -> String {
-    let mut configs = Vec::new();
-    for candidate in AMDAEMON_CONFIGS {
-        if exists_ci(dir, candidate) {
-            configs.push(join_rel(rel_prefix, candidate));
-        }
-    }
-    let exe = join_rel(rel_prefix, "amdaemon.exe");
-    if configs.is_empty() {
-        format!("{exe} -f")
-    } else {
-        format!("{exe} -f -c {}", configs.join(" "))
-    }
+/// The JSON files of amdaemon in `dir`, in the order it reads them.
+fn amdaemon_configs(dir: &Path, rel_prefix: Option<&str>) -> Vec<String> {
+    let found = AMDAEMON_CONFIGS.iter().filter(|candidate| exists_ci(dir, candidate));
+    found.map(|candidate| join_rel(rel_prefix, candidate)).collect()
 }
 
 fn is_four_char_id(s: &str) -> bool {
@@ -927,10 +957,14 @@ mod tests {
         assert_eq!(doc.get_u32("devices.nfc.port", 0), 3);
         assert_eq!(doc.get_u32("devices.nfc.baud", 0), 38400);
         assert_eq!(doc.get_u32("devices.vfd.port", 0), 7);
+        assert_eq!(doc.get_str("amdaemon.path", ""), r"Package\amdaemon.exe");
         assert_eq!(
-            doc.get_str("launch.daemon", ""),
-            r"Package\amdaemon.exe -f -c Package\config_common.json Package\config_server.json"
+            doc.get_string_list("amdaemon.configs"),
+            [r"Package\config_common.json", r"Package\config_server.json"]
         );
+        // amdaemon, as [amdaemon] says.
+        assert!(doc.get("launch.daemon").is_none());
+        assert!(doc.get("amdaemon.override.allnet_auth.type").is_none());
         assert!(doc.get_str("launch.game", "").starts_with(r"Package\Sinmai.exe"));
         assert!(!doc.get_bool("launch.game_hook", true));
         assert_eq!(doc.get_u32("launch.game_delay_ms", 0), 5000);
@@ -959,9 +993,11 @@ mod tests {
         assert_eq!(doc.get_str("srs.platform.game_id", ""), "SDGS");
         assert_eq!(doc.get_str("srs.platform.platform_id", ""), "ACA2");
         assert_eq!(
-            doc.get_str("launch.daemon", ""),
-            r"bin\amdaemon.exe -f -c bin\config_common.json bin\config_cvt.json bin\config_hook.json"
+            doc.get_string_list("amdaemon.configs"),
+            [r"bin\config_common.json", r"bin\config_cvt.json", r"bin\config_hook.json"]
         );
+        assert_eq!(doc.get_str("amdaemon.override.allnet_auth.type", ""), "1.0");
+        assert!(!doc.get_bool("amdaemon.override.net_delivery.use_aws_signature", true));
         assert_eq!(doc.get_str("launch.game", ""), r"bin\ChusanApp.exe");
         // The x86 game talks to the slider and lights itself.
         assert!(doc.get_bool("launch.game_hook", false));

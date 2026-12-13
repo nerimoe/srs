@@ -14,7 +14,8 @@ use super::Emulator;
 
 const IOCTL_HID_GET_MANUFACTURER_STRING: u32 = (0x0B << 16) | (110 << 2) | 2;
 const IOCTL_HID_GET_PRODUCT_STRING: u32 = (0x0B << 16) | (111 << 2) | 2;
-const OP_POLL: u32 = 0x100;
+/// See [`builtin::Io4::POLL`].
+const OP_POLL: u32 = builtin::Io4::POLL;
 
 const MANUFACTURER: &str = "SEGA";
 const PRODUCT: &str = concat!(

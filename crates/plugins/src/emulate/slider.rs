@@ -5,7 +5,6 @@ use srs_plugin::command::Handlers;
 use srs_plugin::{Ctx, Export, Flow, Result};
 
 use super::Emulator;
-use crate::frame::slider::OP_REPORT;
 
 /// What the slider says about itself, as segatools has it.
 const BOARD_INFO: &[u8; 16] = b"15330   \xA006712\xFF\x90";
@@ -22,8 +21,8 @@ impl Emulator for Slider {
         let touch = svc.state("touch")?;
         let lights = svc.event("slider.lights")?;
         commands.on_command(move |cmd| {
-            match cmd.opcode as u8 {
-                OP_REPORT => {
+            match cmd.opcode {
+                builtin::Slider::REPORT => {
                     let mut cells = [0u8; SLIDER_CELLS];
                     touch.for_each(|data| {
                         for (cell, &pressure) in cells.iter_mut().zip(data) {
@@ -79,7 +78,7 @@ mod tests {
         let mut out = [0u8; 256];
         let n = srs_plugin::RawDevice::on_read(&rig.device, &mut out).unwrap();
         let report = &frames(&out[..n])[0];
-        assert_eq!(report.0, OP_REPORT);
+        assert_eq!(report.0 as u32, builtin::Slider::REPORT);
         assert_eq!((report.1[0], report.1[1], report.1[31]), (40, 0, 128));
     }
 

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
+use srs_plugin::builtin;
 use srs_plugin::command::Dispatcher;
 use srs_plugin::RawDevice;
 use winhook::dprintf;
@@ -16,8 +17,8 @@ const FRAME_SYNC: u8 = 0xFF;
 const FRAME_ESC: u8 = 0xFD;
 const MAX_REPLY: usize = 255;
 
-/// Asked of the emulator for every report while the scan runs. The slider has no such request.
-pub const OP_REPORT: u8 = 0x01;
+/// See [`builtin::Slider::REPORT`].
+const OP_REPORT: u8 = builtin::Slider::REPORT as u8;
 const OP_SET_LED: u8 = 0x02;
 const OP_SCAN_START: u8 = 0x03;
 const OP_SCAN_STOP: u8 = 0x04;

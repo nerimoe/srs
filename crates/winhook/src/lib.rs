@@ -5,6 +5,9 @@
 pub mod ansi;
 pub mod dll;
 pub mod dns;
+/// srs.exe is x64, and starts x64 and x86 processes.
+#[cfg(target_pointer_width = "64")]
+pub mod inject;
 pub mod iobuf;
 pub mod iohook;
 pub mod log;

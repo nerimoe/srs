@@ -55,7 +55,8 @@ fn can_be_quiet(opcode: u8) -> bool {
 pub struct Board {
     commands: Dispatcher,
     unit: u32,
-    /// Off after `set_disable_response`.
+    /// Whether the board answers commands about lights. It is told so with `set_disable_response`,
+    /// and says what it now does in its answer, which is what counts here.
     responds: AtomicBool,
     addr: AtomicU8,
     received: Mutex<Vec<u8>>,
@@ -101,8 +102,8 @@ impl Board {
         );
         match (*opcode, payload) {
             (OP_RESET, _) => self.responds.store(true, Ordering::Relaxed),
-            (OP_SET_DISABLE_RESPONSE, [quiet, ..]) => {
-                self.responds.store(*quiet == 0, Ordering::Relaxed)
+            (OP_SET_DISABLE_RESPONSE, _) if answer.answered && answer.len > 0 => {
+                self.responds.store(out[0] == 0, Ordering::Relaxed)
             }
             (OP_SET_ID, [id @ 1..=8, ..]) => self.addr.store(*id, Ordering::Relaxed),
             _ => {}
@@ -185,7 +186,13 @@ mod tests {
         let commands = Commands::new(ctx.service("frame").unwrap()).unwrap();
         commands
             .claim(|cmd| match cmd.opcode {
-                0x10 | 0x14 | 0x18 | 0x82 | 0xF1 => Flow::Stop,
+                // Says whether it keeps quiet now, as the board does.
+                0x14 => {
+                    let quiet = cmd.data.first().copied().unwrap_or(0);
+                    cmd.reply(&[quiet]);
+                    Flow::Stop
+                }
+                0x10 | 0x18 | 0x82 | 0xF1 => Flow::Stop,
                 _ => Flow::Continue,
             })
             .unwrap();

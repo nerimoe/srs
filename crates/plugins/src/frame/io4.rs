@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
+use srs_plugin::builtin;
 use srs_plugin::command::Dispatcher;
 use srs_plugin::RawDevice;
 use windows_sys::core::HRESULT;
@@ -15,7 +16,8 @@ const IOCTL_HID_GET_INPUT_REPORT: u32 = (0x0B << 16) | (104 << 2) | 2;
 const IOCTL_HID_GET_MANUFACTURER_STRING: u32 = (0x0B << 16) | (110 << 2) | 2;
 const IOCTL_HID_GET_PRODUCT_STRING: u32 = (0x0B << 16) | (111 << 2) | 2;
 
-const OP_POLL: u32 = 0x100;
+/// See [`builtin::Io4::POLL`].
+const OP_POLL: u32 = builtin::Io4::POLL;
 const OP_SET_COMM_TIMEOUT: u8 = 0x01;
 const OP_SET_SAMPLING_COUNT: u8 = 0x02;
 const OP_CLEAR_BOARD_STATUS: u8 = 0x03;
