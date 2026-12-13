@@ -6,7 +6,9 @@
 //! - `launch.process.started`: `"<role>\t<command line>"`
 //! - `launch.process.exited`: `"<role>\t<exit code>"`
 //!
-//! where the role is `daemon`, `game` or `single`.
+//! where the role is `daemon`, `game` or `single`. States of `launch`, which plugins set:
+//! - `game_dlls`, `daemon_dlls`: more DLLs to load into the game or the daemon, one path per line,
+//!   as `[launch]` has them too. Only those of the kind of the process are loaded.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -86,13 +88,24 @@ config! {
             ja = "ゲームが出力する文字を専用のコンソールウィンドウに表示します。",
         )]
         game_new_console: bool = false,
+        #[name(en = "DLLs for the game", zh = "注入游戏的 DLL", ja = "ゲームに読み込む DLL")]
+        #[doc(
+            en = "Also loaded into the game, such as mods. Plugins may add theirs. Only those of the kind of the game (x64 or x86) are loaded.",
+            zh = "额外注入游戏本体的 DLL，比如各种 mod。插件也可以往里加。只会注入和游戏位数（x64 或 x86）一致的。",
+            ja = "ゲーム本体に追加で読み込む DLL。mod など。プラグインも追加できます。ゲームと同じ種類（x64 か x86）のものだけが読み込まれます。",
+        )]
+        #[advanced]
+        game_dlls: Vec<String> = [] as [&str; 0],
+        #[name(en = "DLLs for amdaemon", zh = "注入 amdaemon 的 DLL", ja = "amdaemon に読み込む DLL")]
+        #[advanced]
+        daemon_dlls: Vec<String> = [] as [&str; 0],
     }
 }
 
 /// What to start.
 #[derive(Clone, PartialEq)]
 enum Plan {
-    Single { command: String, hook: bool },
+    Single { command: String, hook: bool, role: Role },
     Pair { daemon: String, game: String, game_hook: bool, delay: Duration, new_console: bool },
 }
 
@@ -100,7 +113,7 @@ impl Plan {
     /// `amdaemon` is the command line of the service `amdaemon`, for when `daemon` is empty.
     fn new(command: String, settings: &Settings, amdaemon: &str) -> Option<Self> {
         if !command.is_empty() {
-            return Some(Plan::Single { command, hook: true });
+            return Some(Plan::Single { command, hook: true, role: Role::Game });
         }
         let daemon = match settings.daemon.trim() {
             "" => amdaemon.trim().to_string(),
@@ -115,8 +128,10 @@ impl Plan {
                 delay: Duration::from_millis(settings.game_delay_ms.into()),
                 new_console: settings.game_new_console,
             }),
-            (false, true) => Some(Plan::Single { command: daemon, hook: true }),
-            (true, false) => Some(Plan::Single { command: game, hook: settings.game_hook }),
+            (false, true) => Some(Plan::Single { command: daemon, hook: true, role: Role::Daemon }),
+            (true, false) => {
+                Some(Plan::Single { command: game, hook: settings.game_hook, role: Role::Game })
+            }
             (true, true) => None,
         }
     }
@@ -140,10 +155,12 @@ impl Plugin for Launch {
         // Not every game has amdaemon, so `launch` does not wait for it.
         let amdaemon = ctx.when_service("amdaemon", |_, svc| svc.state("command"))?;
         let job = Job::new()?;
-        let processes = Processes {
+        let added = [svc.state("daemon_dlls")?, svc.state("game_dlls")?];
+        let mut processes = Processes {
             job: job.0 as usize,
             hooks: srs.hooks()?,
             dlls: srs.dlls()?,
+            roles: [settings.daemon_dlls.clone(), settings.game_dlls.clone()],
             debug: srs.debug()?,
         };
         let (ready_tx, ready) = mpsc::channel();
@@ -153,6 +170,12 @@ impl Plugin for Launch {
             ctx.wait_for_changes(Duration::from_secs(30));
             if stop.is_set() {
                 return;
+            }
+            // What plugins have added by now.
+            for (role, state) in processes.roles.iter_mut().zip(added) {
+                state.for_each(|data| {
+                    role.extend(String::from_utf8_lossy(data).lines().map(String::from));
+                });
             }
             let amdaemon = amdaemon.get().map(daemon_command).unwrap_or_default();
             let Some(plan) = Plan::new(command, &settings, &amdaemon) else {
@@ -176,24 +199,34 @@ impl Plugin for Launch {
     }
 }
 
+/// What a process is to srs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Role {
+    Daemon = 0,
+    Game = 1,
+}
+
 struct Processes {
     job: usize,
     /// One for each kind of process.
     hooks: Vec<String>,
+    /// From the command line, for every process.
     dlls: Vec<String>,
+    /// For the processes of each [`Role`].
+    roles: [Vec<String>; 2],
     debug: bool,
 }
 
 impl Processes {
-    /// The DLLs for a process of `arch`: the hook of that kind, and those from the command line
-    /// that are of that kind.
-    fn dlls(&self, arch: Arch, hook: bool) -> std::result::Result<Vec<String>, String> {
+    /// The DLLs for a process of `arch`: the hook of that kind, then those from the command line
+    /// and those for its role, of that kind.
+    fn dlls(&self, arch: Arch, hook: bool, role: Role) -> std::result::Result<Vec<String>, String> {
         let mut dlls = Vec::new();
         if hook {
             let found = self.hooks.iter().find(|dll| Arch::of_dll(dll) == Some(arch));
             dlls.push(found.cloned().ok_or_else(|| format!("srs has no hook for {arch} games"))?);
         }
-        for dll in &self.dlls {
+        for dll in self.dlls.iter().chain(&self.roles[role as usize]) {
             match Arch::of_dll(dll) {
                 Some(kind) if kind != arch => {
                     dprintf!("Launch: not loading {dll}, which is {kind}, into a {arch} game\n")
@@ -204,8 +237,8 @@ impl Processes {
         Ok(dlls)
     }
 
-    fn spawn(&self, command: &str, hook: bool, new_console: bool) -> Option<Child> {
-        let dlls = |arch| self.dlls(arch, hook);
+    fn spawn(&self, command: &str, hook: bool, role: Role, new_console: bool) -> Option<Child> {
+        let dlls = |arch| self.dlls(arch, hook, role);
         match Child::spawn(command, dlls, self.job as HANDLE, self.debug, new_console) {
             Ok(child) => Some(child),
             Err(e) => {
@@ -229,8 +262,8 @@ impl Processes {
             }
         };
         match plan {
-            Plan::Single { command, hook } => {
-                let Some(child) = self.spawn(command, *hook, false) else {
+            Plan::Single { command, hook, role } => {
+                let Some(child) = self.spawn(command, *hook, *role, false) else {
                     return Some(1);
                 };
                 tell(started, "single", command);
@@ -239,7 +272,7 @@ impl Processes {
                 Some(code)
             }
             Plan::Pair { daemon, game, game_hook, delay, new_console } => {
-                let mut daemon_process = self.spawn(daemon, true, false)?;
+                let mut daemon_process = self.spawn(daemon, true, Role::Daemon, false)?;
                 tell(started, "daemon", daemon);
                 // Let the daemon connect and finish starting the hook before the game comes.
                 let deadline = Instant::now() + Duration::from_secs(10);
@@ -257,7 +290,8 @@ impl Processes {
                         return None;
                     }
                 }
-                let Some(game_process) = self.spawn(game, *game_hook, *new_console) else {
+                let Some(game_process) = self.spawn(game, *game_hook, Role::Game, *new_console)
+                else {
                     daemon_process.terminate();
                     return Some(1);
                 };

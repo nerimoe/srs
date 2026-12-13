@@ -5,6 +5,7 @@ mod amdaemon;
 mod auto;
 mod config;
 mod devices;
+mod duolinguo;
 mod emulate;
 mod exports;
 mod frame;

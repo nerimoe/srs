@@ -106,7 +106,8 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | **`srs`** | `provides = ["srs"]` | 内核对插件的出口：配置路径、命令行、hook DLL 路径（`hooks`，x64 与 x86 各一）、调试开关、配置语言（`State`），`exit` 输入，`srs.hook.ready`、`srs.settings.declared` 事件 |
 | **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录，只写看游戏才知道的：游戏与平台 ID、启动命令、`[amdaemon]` 的程序与配置文件以及该游戏要改的项（如中二 2.55 的旧版 ALL.Net 认证）、amdaemon 配置里的端口与开关、各游戏的灯板和滑条，以及 `segatools.ini` 里的设置；每次启动收到 `srs.settings.declared` 时都按声明把整个文件重写一遍：顺序与多语言说明来自声明，值保留用户写的，缺的补默认值；没有运行中插件声明的项及其注释、文件开头用户自己的注释都原样保留；有读不懂的内容时不动文件 |
 | **`devices`** | `provides = ["devices"]` | 按 `[devices.*]` 声明机台设备与 OS 通道映射，每台机台都有的 io4、读卡器、VFD、keychip、hwmon、网络是它自己声明的默认值，`enable = false` 去掉一台（`serial` / `hid` / `ioctl` / `net`）；通过 `Ctx::register_transport` 注册裸传输；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
-| **`launch`** | `provides = ["launch"]`, `uses = ["srs"]`，`amdaemon` 可有可无 | 按 `[launch]` 或命令行启动 daemon 与游戏、注入 hook（进程注入本身在 `winhook::inject`，x64 / x86 都由它处理）、游戏结束时让 srs 退出；`[launch] daemon` 留空时用 `amdaemon` 服务给出的命令行；广播 `launch.process.started`、`launch.process.exited`。关掉它，srs 只托管设备 |
+| **`launch`** | `provides = ["launch"]`, `uses = ["srs"]`，`amdaemon` 可有可无 | 按 `[launch]` 或命令行启动 daemon 与游戏、注入 hook（进程注入本身在 `winhook::inject`，x64 / x86 都由它处理）、游戏结束时让 srs 退出；`[launch] daemon` 留空时用 `amdaemon` 服务给出的命令行；`game_dlls` / `daemon_dlls`（配置加上插件经同名状态添加的）按角色注入、按位数筛选；广播 `launch.process.started`、`launch.process.exited`。关掉它，srs 只托管设备 |
+| **`duolinguo`** | 加载器 | 在插件目录里认出 duolinguo（中二的 mod，没有导出、含 `duolinguo_init`，不看文件名），把它加进 `launch` 的 `game_dlls`，注入游戏本体，不在 srs 里加载 |
 | **`amdaemon`** | `provides = ["amdaemon"]` | `[amdaemon]`：amdaemon 的程序、游戏自带的 JSON 配置文件，以及 `[amdaemon.override]` 里对它们的改动。启动时把改动写成 JSON 放到 `%LOCALAPPDATA%\srs`、排在最后，拼成完整命令行放进状态 `command`。srs 不往游戏目录写文件 |
 | **`frame.*`（9 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
 | **`mux.*`（9 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |
