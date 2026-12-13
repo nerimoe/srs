@@ -5,3 +5,4 @@ EXPORTS
     amDllVideoClose @2
     amDllVideoSetResolution @3
     amDllVideoGetVBiosVersion @4
+    DllHostW

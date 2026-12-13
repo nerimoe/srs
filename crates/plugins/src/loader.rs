@@ -349,17 +349,19 @@ fn scan(dir: PathBuf) -> (Vec<Spec>, Vec<Unknown>) {
         let is_dll = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
         let dll = match is_dll {
             true => std::fs::read(&path).map_or(Dll::Invalid, |bytes| inspect(&bytes)),
-            false => Dll::Exports(Vec::new()),
+            false => Dll::Exports { names: Vec::new(), native: true },
         };
         let result = match dll {
-            Dll::Exports(exports) if exports.iter().any(|e| e == ABI_EXPORT) => {
-                load_native(&path, order)
-            }
-            Dll::Exports(exports) => {
-                unknown.push(Unknown { path, exports, order });
+            Dll::Exports { names, native } if names.iter().any(|e| e == ABI_EXPORT) => match native
+            {
+                true => load_native(&path, order),
+                false => Err("it is not a 64-bit DLL".to_string()),
+            },
+            // Loaders may know what to do with it, also with one of another kind.
+            Dll::Exports { names, .. } => {
+                unknown.push(Unknown { path, exports: names, order });
                 continue;
             }
-            Dll::WrongArchitecture => Err("it is not a 64-bit DLL".to_string()),
             Dll::Invalid => Err("it is not a DLL".to_string()),
         };
         match result {

@@ -106,6 +106,24 @@ pub unsafe extern "system" fn DllMain(hmod: HMODULE, reason: u32, _reserved: *mu
     }
 }
 
+/// Hosts a DLL of segatools for srs, in a process of its own: `rundll32 <this>,DllHost <args>`.
+/// rundll32 calls the one with a W for the arguments as UTF-16.
+/// See `dllhost::host`.
+///
+/// # Safety
+/// `args` is a nul-terminated string, as rundll32 passes it.
+#[no_mangle]
+pub unsafe extern "system" fn DllHostW(
+    _window: *mut c_void,
+    _instance: *mut c_void,
+    args: *const u16,
+    _show: i32,
+) {
+    let len = (0..).take_while(|&i| *args.add(i) != 0).count();
+    let args = String::from_utf16_lossy(std::slice::from_raw_parts(args, len));
+    dllhost::host::serve(&args)
+}
+
 // ============================================================================
 // Exported amVideo symbols (Ordinals @1..@4 via hook.def)
 // ============================================================================

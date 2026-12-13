@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 windows-sys.workspace = true
 winhook.workspace = true
+dllhost.workspace = true
 bus.workspace = true
 srs-plugin.workspace = true
 serde_json.workspace = true

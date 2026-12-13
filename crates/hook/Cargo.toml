@@ -13,3 +13,4 @@ windows-sys.workspace = true
 winhook.workspace = true
 platform.workspace = true
 bus.workspace = true
+dllhost.workspace = true

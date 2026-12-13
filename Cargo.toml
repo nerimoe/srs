@@ -8,6 +8,7 @@ members = [
     "crates/srs-plugin",
     "crates/plugins",
     "crates/hook",
+    "crates/dllhost",
     "examples/network-card",
     "examples/xbox-controller",
     "examples/net-router",
@@ -67,6 +68,7 @@ platform = { path = "crates/platform" }
 plugins = { path = "crates/plugins" }
 bus = { path = "crates/bus" }
 srs-plugin = { path = "crates/srs-plugin" }
+dllhost = { path = "crates/dllhost" }
 
 [profile.release]
 opt-level = "s"

@@ -30,7 +30,7 @@ jobs:
       - run: cargo clippy -p hook --target i686-pc-windows-msvc
       - run: cargo test --workspace
       # What runs in x86 games is tested as x86.
-      - run: cargo test -p winhook -p platform -p bus --target i686-pc-windows-msvc
+      - run: cargo test -p winhook -p platform -p bus -p dllhost --target i686-pc-windows-msvc
 
   c-header:
     name: C header (C and C++)

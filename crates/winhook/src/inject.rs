@@ -24,9 +24,11 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::SystemServices::IMAGE_EXPORT_DIRECTORY;
 use windows_sys::Win32::System::Threading::{
-    CreateRemoteThread, GetExitCodeThread, IsWow64Process, ResumeThread, SuspendThread,
-    WaitForSingleObject, INFINITE,
+    CreateRemoteThread, GetExitCodeThread, ResumeThread, SuspendThread, WaitForSingleObject,
+    INFINITE,
 };
+
+pub use crate::pe::Arch;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -43,60 +45,6 @@ fn full_path_wide(path: &str) -> std::result::Result<Vec<u16>, String> {
     }
     out.truncate(len as usize + 1);
     Ok(out)
-}
-
-/// What kind of code a process or DLL runs. srs runs the hook in both, e.g. in the x64 amdaemon
-/// and the x86 game of CHUNITHM.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Arch {
-    X64,
-    X86,
-}
-
-impl std::fmt::Display for Arch {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(match self {
-            Arch::X64 => "x64",
-            Arch::X86 => "x86",
-        })
-    }
-}
-
-impl Arch {
-    /// That of srs.exe, which this module is for.
-    pub const NATIVE: Arch = Arch::X64;
-
-    fn of_machine(machine: u16) -> Option<Arch> {
-        match machine {
-            0x8664 => Some(Arch::X64),
-            0x014c => Some(Arch::X86),
-            _ => None,
-        }
-    }
-
-    /// From the headers of the file, `None` if it can't be read.
-    pub fn of_dll(path: &str) -> Option<Arch> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).ok()?;
-        let mut dos = [0u8; 64];
-        file.read_exact(&mut dos).ok()?;
-        let nt = u32::from_le_bytes(dos[60..64].try_into().ok()?);
-        let mut head = [0u8; 6];
-        file.seek(SeekFrom::Start(nt.into())).ok()?;
-        file.read_exact(&mut head).ok()?;
-        if head[..4] != *b"PE\0\0" {
-            return None;
-        }
-        Self::of_machine(u16::from_le_bytes([head[4], head[5]]))
-    }
-
-    pub fn of_process(hproc: HANDLE) -> Arch {
-        let mut wow64 = 0;
-        if unsafe { IsWow64Process(hproc, &mut wow64) } != 0 && wow64 != 0 {
-            return Arch::X86;
-        }
-        Arch::NATIVE
-    }
 }
 
 /// Reads a `T` from another process.

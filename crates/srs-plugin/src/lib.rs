@@ -698,6 +698,12 @@ impl File<'_> {
         self.path().file_stem().unwrap_or_default().to_string_lossy().into_owned()
     }
 
+    /// What the DLL exports, read without loading it. It may be of another kind than srs.exe.
+    pub fn exports(&self) -> Vec<String> {
+        let name = |i| unsafe { CStr::from_ptr(*self.0.exports.add(i)) };
+        (0..self.0.export_count).map(|i| name(i).to_string_lossy().into_owned()).collect()
+    }
+
     /// Whether it is a DLL that exports this function. The DLL is not loaded for that.
     pub fn has_export(&self, name: &str) -> bool {
         (0..self.0.export_count).any(|i| unsafe {

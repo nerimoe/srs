@@ -2,7 +2,7 @@ use std::ffi::{c_void, CStr};
 use std::ptr;
 
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{GetLastError, E_FAIL, HMODULE, S_OK};
+use windows_sys::Win32::Foundation::{GetLastError, E_FAIL, HANDLE, HMODULE, S_OK};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     FlushInstructionCache, IMAGE_DIRECTORY_ENTRY_IMPORT,
 };
@@ -203,6 +203,65 @@ unsafe fn apply_to_module(target: HMODULE, dll_name: &str, syms: &[HookSymbol]) 
         }
     }
     patched_count
+}
+
+/// What kind of code a process or DLL runs. srs runs the hook in both, e.g. in the x64 amdaemon
+/// and the x86 game of CHUNITHM.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arch {
+    X64,
+    X86,
+}
+
+impl std::fmt::Display for Arch {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Arch::X64 => "x64",
+            Arch::X86 => "x86",
+        })
+    }
+}
+
+impl Arch {
+    /// That of this process.
+    #[cfg(target_pointer_width = "64")]
+    pub const NATIVE: Arch = Arch::X64;
+    #[cfg(target_pointer_width = "32")]
+    pub const NATIVE: Arch = Arch::X86;
+
+    fn of_machine(machine: u16) -> Option<Arch> {
+        match machine {
+            0x8664 => Some(Arch::X64),
+            0x014c => Some(Arch::X86),
+            _ => None,
+        }
+    }
+
+    /// From the headers of the file, `None` if it can't be read.
+    pub fn of_dll(path: impl AsRef<std::path::Path>) -> Option<Arch> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut dos = [0u8; 64];
+        file.read_exact(&mut dos).ok()?;
+        let nt = u32::from_le_bytes(dos[60..64].try_into().ok()?);
+        let mut head = [0u8; 6];
+        file.seek(SeekFrom::Start(nt.into())).ok()?;
+        file.read_exact(&mut head).ok()?;
+        if head[..4] != *b"PE\0\0" {
+            return None;
+        }
+        Self::of_machine(u16::from_le_bytes([head[4], head[5]]))
+    }
+
+    /// For a process of srs.exe, which is x64.
+    pub fn of_process(hproc: HANDLE) -> Arch {
+        use windows_sys::Win32::System::Threading::IsWow64Process;
+        let mut wow64 = 0;
+        if unsafe { IsWow64Process(hproc, &mut wow64) } != 0 && wow64 != 0 {
+            return Arch::X86;
+        }
+        Arch::NATIVE
+    }
 }
 
 #[cfg(test)]

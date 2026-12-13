@@ -6,7 +6,7 @@ Runs arcade games on a normal Windows PC (x64): emulates the cabinet's system an
 
 - **One `srs.exe` for all games.** `srs.toml` says which game it is and what the cabinet has.
 - **Everything is a plugin.** Built-in plugins (`srs`, `auto`, `devices`, `launch`, `frame.*`, `mux.*`, `emulate.*`, `game.*`) providing flat runtime services (`devices`, `io4`, `nfc`, `net`, `mai2`, ...) and external DLLs run on the same bus with the same ABI (v6). External plugins can feed input, subscribe to events, answer single commands of the game, claim whole devices, or replace any layer in between. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/plugins.md](docs/plugins.md), and [docs/HISTORY.md](docs/HISTORY.md).
-- **segatools DLLs**: `aimeio`, `mai2io` and `mu3io` DLLs work as plugins via the built-in `legacy` loader plugin. A DLL is set up for everything it exports, whatever the game, so the card reader of a `mu3io` DLL works in maimai DX, too.
+- **segatools DLLs**: `aimeio`, `mai2io`, `mu3io` and `chuniio` DLLs work as plugins via the built-in `legacy` loader plugin, x64 and x86 alike: x86 ones, such as most of those for CHUNITHM, run in a 32-bit process of their own that srs starts. A DLL is set up for everything it exports, whatever the game, so the card reader of a `mu3io` DLL works in maimai DX, too.
 - **Not ported yet**: the Unity hook and touch (so maimai DX itself is not covered, only amdaemon), e-payment (Thinca), EWF, hwreset, `dns.replaceHost` and custom ports, and saving the keychip / LED EEPROM state to disk.
 
 ## Use
@@ -39,6 +39,7 @@ crates/
 ├── winhook/      # Generic Win32 hooking, virtual COM ports, TOML parser
 ├── platform/     # The cabinet's system: registry, file system, network, clock, ...
 ├── bus/          # Connects devices and plugins across processes (IPC)
+├── dllhost/      # Calls C functions of a DLL by name, here or in a 32-bit process for x86 DLLs
 ├── plugins/      # Plugin loader and built-in plugins (`auto`, `devices`, `frame.*`, `mux.*`, `emulate.*`, `game.*`, `legacy`, ...)
 └── srs-plugin/   # Rust SDK for writing plugins (ABI 1)
 examples/              # Example plugins

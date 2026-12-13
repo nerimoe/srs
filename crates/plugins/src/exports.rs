@@ -4,12 +4,14 @@
 pub enum Dll {
     /// Not a DLL at all.
     Invalid,
-    /// For another kind of process, so it cannot be loaded.
-    WrongArchitecture,
-    Exports(Vec<String>),
+    /// A DLL and what it exports. `native` if it is of the kind of this process, so that it could
+    /// be loaded here.
+    Exports { names: Vec<String>, native: bool },
 }
 
 const MACHINE: u16 = if cfg!(target_pointer_width = "64") { 0x8664 } else { 0x014C };
+const X86: u16 = 0x014C;
+const X64: u16 = 0x8664;
 
 struct Reader<'a>(&'a [u8]);
 
@@ -33,12 +35,16 @@ impl Reader<'_> {
         if self.0.get(..2)? != b"MZ" || self.u32(pe)? != 0x4550 {
             return None;
         }
-        if self.u16(pe + 4)? != MACHINE {
-            return Some(Dll::WrongArchitecture);
-        }
+        let machine = self.u16(pe + 4)?;
+        let native = machine == MACHINE;
         let (section_count, optional) = (self.u16(pe + 6)? as usize, pe + 24);
         let sections = optional + self.u16(pe + 20)? as usize;
-        let directories = optional + if MACHINE == 0x8664 { 112 } else { 96 };
+        let directories = optional
+            + match machine {
+                X64 => 112,
+                X86 => 96,
+                _ => return Some(Dll::Invalid),
+            };
 
         // Addresses are those in memory; sections say where that is in the file.
         let offset = |address: usize| {
@@ -48,14 +54,14 @@ impl Reader<'_> {
             })
         };
         let Some(table) = offset(self.u32(directories)?) else {
-            return Some(Dll::Exports(Vec::new()));
+            return Some(Dll::Exports { names: Vec::new(), native });
         };
         let (count, names) = (self.u32(table + 24)?, offset(self.u32(table + 32)?));
         let Some(names) = names else {
-            return Some(Dll::Exports(Vec::new()));
+            return Some(Dll::Exports { names: Vec::new(), native });
         };
         let name = |i: usize| self.text(offset(self.u32(names + i * 4)?)?);
-        Some(Dll::Exports((0..count).map_while(name).collect()))
+        Some(Dll::Exports { names: (0..count).map_while(name).collect(), native })
     }
 }
 
@@ -71,7 +77,13 @@ mod tests {
     fn reads_exports_of_a_system_dll() {
         let root = std::env::var("SystemRoot").unwrap();
         let file = std::fs::read(format!(r"{root}\System32\version.dll")).unwrap();
-        let Dll::Exports(names) = inspect(&file) else {
+        let Dll::Exports { names, native: true } = inspect(&file) else {
+            panic!("not recognized");
+        };
+        assert!(names.iter().any(|n| n == "GetFileVersionInfoW"));
+        // The x86 one, which loaders such as `legacy` may still host elsewhere.
+        let file = std::fs::read(format!(r"{root}\SysWOW64\version.dll")).unwrap();
+        let Dll::Exports { names, native: false } = inspect(&file) else {
             panic!("not recognized");
         };
         assert!(names.iter().any(|n| n == "GetFileVersionInfoW"));

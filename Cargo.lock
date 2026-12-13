@@ -11,10 +11,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dllhost"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+ "winhook",
+]
+
+[[package]]
 name = "hook"
 version = "0.1.0"
 dependencies = [
  "bus",
+ "dllhost",
  "platform",
  "windows-sys",
  "winhook",
@@ -66,6 +75,7 @@ name = "plugins"
 version = "0.1.0"
 dependencies = [
  "bus",
+ "dllhost",
  "serde_json",
  "srs-plugin",
  "windows-sys",

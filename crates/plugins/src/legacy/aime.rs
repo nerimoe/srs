@@ -2,63 +2,38 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use srs_plugin::abi::{HResult, S_OK};
+use dllhost::Arg;
 use srs_plugin::builtin::{Card, Nfc, VfdState};
-use srs_plugin::{Ctx, Error, Result};
+use srs_plugin::{Ctx, Result};
 
-use crate::loader::Library;
+use super::Io;
 
 const POLL_RETRY: Duration = Duration::from_millis(50);
 
-type UnitFn = unsafe extern "C" fn(u8) -> HResult;
-type GetBytesFn = unsafe extern "C" fn(u8, *mut u8, usize) -> HResult;
-type GetFelicaFn = unsafe extern "C" fn(u8, *mut u64) -> HResult;
-type SetColorFn = unsafe extern "C" fn(u8, u8, u8, u8);
-type VfdTextFn = unsafe extern "C" fn(*const u8, usize, *const VfdState);
-type VfdStateFn = unsafe extern "C" fn(*const VfdState);
+const UNIT: u32 = 0;
+const S_OK: u32 = 0;
 
-const UNIT: u8 = 0;
-
-fn get_bytes<const N: usize>(f: Option<GetBytesFn>) -> Option<[u8; N]> {
+/// What a function that fills in `N` bytes for the reader gives, if it says it did.
+fn get_bytes<const N: usize>(io: &Io, function: &str) -> Option<[u8; N]> {
     let mut buf = [0; N];
-    (unsafe { f?(UNIT, buf.as_mut_ptr(), N) } == S_OK).then_some(buf)
+    let args = &mut [Arg::Int(UNIT), Arg::Out(&mut buf), Arg::Int(N as u32)];
+    (io.call(function, args)? == S_OK).then_some(buf)
 }
 
-pub fn attach(lib: &Library, ctx: Ctx) -> Result<()> {
-    macro_rules! sym {
-        ($name:literal, $ty:ty) => {
-            unsafe { lib.symbol::<$ty>(concat!("aime_io_", $name)) }
-        };
-    }
-    let Some(poll) = sym!("nfc_poll", UnitFn) else {
-        return Err(Error("aime_io_nfc_poll is missing".into()));
-    };
-
-    // Always asked first: some DLLs set up their logging in here.
-    if let Some(version) = sym!("get_api_version", unsafe extern "C" fn() -> u16) {
-        super::check_version("aimeio", unsafe { version() })?;
-    }
-    if let Some(init) = sym!("init", unsafe extern "C" fn() -> HResult) {
-        super::check_init("aime_io_init", unsafe { init() })?;
-    }
+pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
+    io.start("nfc_poll", "init")?;
 
     // These DLLs expect one reader function at a time.
     let reader = Arc::new(Mutex::new(()));
-
-    let get_felica = sym!("nfc_get_felica_id", GetFelicaFn);
-    let get_aime = sym!("nfc_get_aime_id", GetBytesFn);
-    let get_uid = sym!("nfc_get_mifare_uid", GetBytesFn);
-    let get_blocks = sym!("nfc_get_mifare_block", GetBytesFn);
-    let radio_on = sym!("nfc_radio_on", UnitFn);
-    let radio_off = sym!("nfc_radio_off", UnitFn);
-    let set_led = sym!("led_set_color", SetColorFn);
 
     enum PollMsg {
         Polling(bool),
         CardRead,
     }
 
+    let nfc_io = io.clone();
     ctx.when(move |ctx, nfc: Nfc| {
+        let (io, led_io) = (nfc_io.clone(), nfc_io.clone());
         let my_id = ctx.id();
         let (tx, rx) = mpsc::channel();
         let tx_poll = tx.clone();
@@ -79,17 +54,19 @@ pub fn attach(lib: &Library, ctx: Ctx) -> Result<()> {
         ctx.spawn("poll", move |stop| {
             let poll_once = || {
                 let _guard = lock.lock().unwrap();
-                if unsafe { poll(UNIT) } < 0 {
+                if io.hr("nfc_poll", &mut [Arg::Int(UNIT)]).is_none_or(|hr| hr < 0) {
                     return None;
                 }
-                let mut idm = 0u64;
-                if get_felica.is_some_and(|f| unsafe { f(UNIT, &mut idm) } == S_OK) {
-                    Some(Card::felica(idm.to_be_bytes(), None))
-                } else if let Some(luid) = get_bytes(get_aime) {
-                    let uid = get_bytes::<4>(get_uid);
+                let mut idm = [0u8; 8];
+                let felica = &mut [Arg::Int(UNIT), Arg::Out(&mut idm)];
+                if io.call("nfc_get_felica_id", felica) == Some(S_OK) {
+                    Some(Card::felica(u64::from_le_bytes(idm).to_be_bytes(), None))
+                } else if let Some(luid) = get_bytes(&io, "nfc_get_aime_id") {
+                    let uid = get_bytes::<4>(&io, "nfc_get_mifare_uid");
                     Some(Card::aime_with_uid(luid, uid.as_ref().map_or(&[], |u| u.as_slice())))
                 } else {
-                    get_bytes::<32>(get_blocks).map(|blocks| Card::mifare_blocks(&[], blocks))
+                    let blocks = get_bytes::<32>(&io, "nfc_get_mifare_block");
+                    blocks.map(|blocks| Card::mifare_blocks(&[], blocks))
                 }
             };
 
@@ -112,10 +89,9 @@ pub fn attach(lib: &Library, ctx: Ctx) -> Result<()> {
                 match msg {
                     Some(PollMsg::Polling(false)) => {
                         polling = false;
-                        if let Some(f) = radio_off {
-                            let _guard = lock.lock().unwrap();
-                            unsafe { _ = f(UNIT) };
-                        }
+                        let _guard = lock.lock().unwrap();
+                        io.call("nfc_radio_off", &mut [Arg::Int(UNIT)]);
+                        drop(_guard);
                         if active.take().is_some() {
                             nfc.release_card();
                         }
@@ -123,10 +99,8 @@ pub fn attach(lib: &Library, ctx: Ctx) -> Result<()> {
                     }
                     Some(PollMsg::Polling(true)) => {
                         polling = true;
-                        if let Some(f) = radio_on {
-                            let _guard = lock.lock().unwrap();
-                            unsafe { _ = f(UNIT) };
-                        }
+                        let _guard = lock.lock().unwrap();
+                        io.call("nfc_radio_on", &mut [Arg::Int(UNIT)]);
                     }
                     Some(PollMsg::CardRead) if !polling => continue,
                     Some(PollMsg::CardRead) | None => {}
@@ -140,27 +114,35 @@ pub fn attach(lib: &Library, ctx: Ctx) -> Result<()> {
             }
         })?;
 
-        if let Some(f) = set_led {
-            let lock = reader.clone();
+        if led_io.has("led_set_color") {
+            let (io, lock) = (led_io.clone(), reader.clone());
             nfc.on_led_changed(move |r, g, b| {
                 let _guard = lock.lock().unwrap();
-                unsafe { f(UNIT, r, g, b) }
+                let rgb = [r, g, b].map(u32::from);
+                let args =
+                    &mut [Arg::Int(UNIT), Arg::Int(rgb[0]), Arg::Int(rgb[1]), Arg::Int(rgb[2])];
+                io.call("led_set_color", args);
             })?;
         }
         Ok(())
     })?;
-    let (set_text, set_state) =
-        (sym!("vfd_set_text", VfdTextFn), sym!("vfd_set_state", VfdStateFn));
-    if set_text.is_some() || set_state.is_some() {
+    if io.has("vfd_set_text") || io.has("vfd_set_state") {
         ctx.when_service("vfd", move |_, vfd| {
+            let text_io = io.clone();
             vfd.subscribe("vfd.text.written", move |data| {
-                if let (Some((state, text)), Some(f)) = (VfdState::split_from(data), set_text) {
-                    unsafe { f(text.as_ptr(), text.len(), &state) }
+                if let Some((state, text)) = VfdState::split_from(data) {
+                    let args = &mut [
+                        Arg::In(text),
+                        Arg::Int(text.len() as u32),
+                        Arg::In(state.as_bytes()),
+                    ];
+                    text_io.call("vfd_set_text", args);
                 }
             })?;
+            let io = io.clone();
             vfd.subscribe("vfd.state.changed", move |data| {
-                if let (Some((state, _)), Some(f)) = (VfdState::split_from(data), set_state) {
-                    unsafe { f(&state) }
+                if let Some((state, _)) = VfdState::split_from(data) {
+                    io.call("vfd_set_state", &mut [Arg::In(state.as_bytes())]);
                 }
             })
         })?;

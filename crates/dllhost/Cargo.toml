@@ -1,0 +1,11 @@
+[package]
+name = "dllhost"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+windows-sys.workspace = true
+
+# Only srs.exe, which is x64, opens DLLs; the hook only serves.
+[target.'cfg(target_pointer_width = "64")'.dependencies]
+winhook.workspace = true

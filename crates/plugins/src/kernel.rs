@@ -57,6 +57,14 @@ pub(crate) fn plugins(setting: &str) -> PathBuf {
     }
 }
 
+/// The x86 hook, which also hosts x86 DLLs of segatools.
+pub(crate) fn x86_hook() -> Option<PathBuf> {
+    let hooks = KERNEL.get()?.hooks.iter();
+    let mut x86 =
+        hooks.filter(|hook| winhook::pe::Arch::of_dll(hook) == Some(winhook::pe::Arch::X86));
+    x86.next().map(PathBuf::from)
+}
+
 /// Called once, before plugins start.
 pub(crate) fn set(kernel: Kernel) {
     let _ = KERNEL.set(kernel);
