@@ -68,7 +68,7 @@ unsafe extern "C" fn hook_option_mount_root_path() -> *const u16 {
     VFS.get().map(|v| v.option_wide.as_ptr()).unwrap_or(ptr::null())
 }
 
-pub fn init(cfg: &VfsConfig, _game_id: &str) -> HRESULT {
+pub fn init(cfg: &VfsConfig, game_id: &str) -> HRESULT {
     if !cfg.enable {
         return S_FALSE;
     }
@@ -104,9 +104,8 @@ pub fn init(cfg: &VfsConfig, _game_id: &str) -> HRESULT {
     let _ = std::fs::create_dir_all(&appdata);
     let _ = std::fs::create_dir_all(Path::new(&user_home).join("temp"));
 
-    let app_root = std::env::current_dir()
-        .map(|p| normalize_dir(&p.to_string_lossy(), false))
-        .unwrap_or_else(|_| ".\\".to_string());
+    // Where amdaemon keeps what belongs to the game, as on a cabinet: `Y:\<game ID>\`.
+    let app_root = format!("{appdata}{game_id}\\");
 
     let paths = VfsPaths {
         amfs: amfs.clone(),
@@ -157,7 +156,8 @@ pub fn init(cfg: &VfsConfig, _game_id: &str) -> HRESULT {
     reg_hook_push_key(
         HKEY_LOCAL_MACHINE,
         r"SYSTEM\SEGA\SystemProperty\mount",
-        vec![RegValueEntry::sz("AMFS", amfs), RegValueEntry::sz("APPDATA", appdata)],
+        // The drives of a cabinet, which the paths above lead to the folders.
+        vec![RegValueEntry::sz("AMFS", "E:\\"), RegValueEntry::sz("APPDATA", "Y:\\")],
     );
 
     let amdaemon_syms = [
