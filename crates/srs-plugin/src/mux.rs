@@ -5,13 +5,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::abi::{CCommand, NOBODY};
-use crate::command::{raw_command, run, CommandRecord, Commands, OP_CLOSE, OP_OPEN};
+use crate::command::{raw_command, run, CommandRecord, Commands, Wait, OP_CLOSE, OP_OPEN};
 use crate::{slice, Ctx, Event, Flow, Hook, Result};
 
 /// How long a command may take. Games give up on a device that does not answer for 2 seconds, often for
 /// good, no matter whether it works again later. The same as `HANDOVER_TIMEOUT` in `bus::ipc`, which is
 /// about the device itself.
 pub(crate) const TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How often a [`Wait`] is asked again.
+const AGAIN_EVERY: Duration = Duration::from_millis(10);
 
 /// Offers `service`, which sends every command of `commands` to any number of plugins, see
 /// [`Handlers`](crate::command::Handlers).
@@ -20,9 +23,22 @@ pub(crate) const TIMEOUT: Duration = Duration::from_millis(1500);
 /// there is nobody, or if they are stuck, they get the last answer that was meant for that, see
 /// [`Request::keep`](crate::Request::keep).
 pub fn serve_mux(ctx: Ctx, service: &str, commands: Commands) -> Result<()> {
+    serve_mux_waiting(ctx, service, commands, None)
+}
+
+/// [`serve_mux`], and while the answer to `wait` says that nothing has happened yet, everybody is
+/// asked again every 10 ms until [`Wait::within`] after the game asked: whoever has something by
+/// then answers at once. As handlers only say what they have, nobody keeps the others waiting.
+pub fn serve_mux_waiting(
+    ctx: Ctx,
+    service: &str,
+    commands: Commands,
+    wait: Option<Wait>,
+) -> Result<()> {
     let svc = ctx.provide(service)?;
     let mux = Arc::new(Multiplexer {
         ctx,
+        wait,
         command: svc.hook("command")?,
         reply: svc.hook("reply")?,
         log: svc.event("commands")?,
@@ -47,6 +63,7 @@ pub fn serve_mux(ctx: Ctx, service: &str, commands: Commands) -> Result<()> {
 
 struct Multiplexer {
     ctx: Ctx,
+    wait: Option<Wait>,
     command: Hook,
     reply: Hook,
     log: Event,
@@ -79,6 +96,8 @@ struct Job {
     reply: u32,
     handled: bool,
     keep: bool,
+    /// When the game asked.
+    asked: Option<Instant>,
     data: Vec<u8>,
     out: Vec<u8>,
     out_len: usize,
@@ -142,6 +161,7 @@ impl Multiplexer {
             job = self.changed.wait_timeout(job, left).unwrap().0;
         }
         job.phase = Phase::Waiting;
+        job.asked = Some(Instant::now());
         (job.opcode, job.unit, job.addr) = (raw.opcode, raw.unit, raw.addr);
         (job.status, job.reply) = (raw.default_status, raw.default_reply);
         job.data.clear();
@@ -179,22 +199,28 @@ impl Multiplexer {
             }
             job.phase = Phase::Running;
             let (data, mut out) = (std::mem::take(&mut job.data), std::mem::take(&mut job.out));
-            let mut raw = raw_command(
-                job.unit,
-                job.addr,
-                job.opcode,
-                &data,
-                &mut out,
-                job.status,
-                job.reply != 0,
-            );
+            let (unit, addr, opcode) = (job.unit, job.addr, job.opcode);
+            let (status, reply) = (job.status, job.reply != 0);
+            let asked = job.asked.unwrap_or_else(Instant::now);
             drop(job);
+            let mut raw = raw_command(unit, addr, opcode, &data, &mut out, status, reply);
             self.run(&mut raw);
             // Whoever is going to answer it may just be starting.
             let special = matches!(raw.opcode, OP_OPEN | OP_CLOSE);
             if raw.handled == 0 && !special && self.ctx.wait_for_changes(TIMEOUT) {
                 self.run(&mut raw);
             }
+            if let Some(wait) = self.wait {
+                while wait.nothing_in(&raw) && asked.elapsed() + AGAIN_EVERY <= wait.within {
+                    if self.job.lock().unwrap().phase == Phase::Abandoned {
+                        break;
+                    }
+                    std::thread::sleep(AGAIN_EVERY);
+                    raw = raw_command(unit, addr, opcode, &data, &mut out, status, reply);
+                    self.run(&mut raw);
+                }
+            }
+            self.answered(&mut raw);
             job = self.job.lock().unwrap();
             (job.status, job.reply, job.handled) = (raw.status, raw.reply, raw.handled != 0);
             (job.keep, job.out_len) = (raw.keep != 0, raw.out_len);
@@ -223,7 +249,10 @@ impl Multiplexer {
         } else if raw.holder != holder {
             holders.insert(key, raw.holder);
         }
-        drop(holders);
+    }
+
+    /// Runs on the thread of the worker, once a command has its answer.
+    fn answered(&self, raw: &mut CCommand) {
         if raw.handled != 0 && !self.reply.is_empty() {
             run(&self.reply, NOBODY, raw);
         }

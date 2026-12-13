@@ -879,6 +879,7 @@ unsafe extern "C" fn when(
         provides: Vec::new(),
         uses: services.iter().map(|s| text(*s).to_string()).collect(),
         resident: false,
+        source: None,
         init,
         init_data: UserData(user_data),
     };
@@ -1371,6 +1372,68 @@ mod tests {
         ask(0, BEGIN, &[1]);
         t.bus.remove_plugin(&low);
         assert_eq!(ask(0, GO_ON, &[]), [2, 0]);
+    }
+
+    #[test]
+    fn nothing_yet_is_asked_again_so_whoever_has_something_answers_at_once() {
+        use srs_plugin::command::{serve_mux_waiting, Wait};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::{Duration, Instant};
+        const LOOK: u32 = 1;
+        const OTHER: u32 = 2;
+        let t = TestBus::new("", "");
+        let x = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[])
+            .unwrap();
+        let (_, mux) = t.plugin_with("mux", &["mux.x"], &["frame.x"]);
+        let within = Duration::from_millis(500);
+        let wait = Wait { addr: 0, opcode: LOOK, nothing: &[0], within };
+        let commands = Commands::new(mux.service("frame.x").unwrap()).unwrap();
+        serve_mux_waiting(mux, "mux.x", commands, Some(wait)).unwrap();
+        // Asked last: there is nothing.
+        let (_, ctx) = t.plugin_with("nothing", &[], &["mux.x"]);
+        let handler = |cmd: &mut Request| {
+            cmd.reply(&[0]);
+            SdkFlow::Stop
+        };
+        Handlers::new(ctx.service("mux.x").unwrap()).unwrap().on_command(handler).unwrap();
+        // Asked first: has something from the fifth time on.
+        let asked = std::sync::Arc::new(AtomicU32::new(0));
+        let (_, ctx) = t.plugin_with("something", &[], &["mux.x"]);
+        let times = asked.clone();
+        let handler = move |cmd: &mut Request| {
+            if times.fetch_add(1, Ordering::SeqCst) + 1 < 5 {
+                return SdkFlow::Continue;
+            }
+            cmd.reply(&[1]);
+            SdkFlow::Stop
+        };
+        Handlers::new(ctx.service("mux.x").unwrap()).unwrap().on_command(handler).unwrap();
+        let ask = |opcode| {
+            asked.store(0, Ordering::SeqCst);
+            let mut out = [0; 1];
+            let start = Instant::now();
+            let answer = x.dispatch(0, opcode, &[], &mut out, 0, true);
+            (out[..answer.len].to_vec(), start.elapsed())
+        };
+        let (answer, took) = ask(LOOK);
+        assert_eq!(answer, [1], "something once it is there");
+        assert!(took < Duration::from_millis(300), "at once: {took:?}");
+        assert_eq!(ask(OTHER).0, [0], "the others are not asked again");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        asked.store(u32::MIN, Ordering::SeqCst);
+        // Nothing for good: the game hears so in time.
+        let (_, ctx) = t.plugin_with("late", &[], &["mux.x"]);
+        let handler = |cmd: &mut Request| match cmd.opcode {
+            LOOK => {
+                cmd.reply(&[0]);
+                SdkFlow::Stop
+            }
+            _ => SdkFlow::Continue,
+        };
+        Handlers::new(ctx.service("mux.x").unwrap()).unwrap().on_command(handler).unwrap();
+        let (answer, took) = ask(LOOK);
+        assert_eq!(answer, [0]);
+        assert!(took >= within - Duration::from_millis(20) && took < within * 2, "{took:?}");
     }
 
     #[test]

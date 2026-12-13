@@ -49,6 +49,8 @@ If commands belong together, call `cmd.hold()` with the first one. From then on 
 
 **Games give up on a device that does not answer for 2 seconds**, often for good. So commands wait while plugins start and stop, and a handler that takes more than 1.5 seconds is given up on. While there is nobody to answer, the game gets the last answer that was marked with `cmd.keep()`. Mark what the device says when it has nothing to do, such as "no card", but nothing that depends on a card being there.
 
+Answer at once with what you have, and do not wait in the handler for what you don't have yet, such as a card: that keeps everybody else waiting, too. The game waits for a card by asking again; with `fast_read` of `mux.nfc`, the mux does that for it, every 10 ms for up to a second, so your card is found as soon as you have it.
+
 `mux.on_reply` changes replies once they are complete, and `mux.on_done` shows every command with its reply.
 
 ## Writing a Plugin in Rust
@@ -194,6 +196,8 @@ srs follows `srs.toml`. Plugins get their new settings, `enable` starts and stop
 - `[srs.*]`, the settings of srs itself, apply to game processes that start afterwards. Resident plugins that cannot apply new settings need a restart of srs.
 - The game only gets to know its devices when it starts. New or changed ones in `[devices.*]` need a restart of the game; the log says so.
 - The game does not notice when plugins that answer commands come and go, see [above](#from-the-device-to-your-plugin).
+
+Plugin DLLs can be replaced while srs runs, e.g. by building them straight into `srs_plugins`: srs loads copies of them, so the files are not in use, and once one has changed, the plugins from it stop and start again from a new copy, with as many instances. The old copy stays loaded, as threads of it may still run: start yours with `ctx.spawn`, see [Stopping](#stopping), and close what you have opened, such as devices, so that the new one can open it again. Resident plugins need a restart of srs for it. As the DLL runs from a copy, find your files by the folder of the game, not by the path of the DLL.
 
 ## Stopping
 

@@ -10,7 +10,7 @@
 //! case again.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +41,8 @@ pub struct Spec {
     pub uses: Vec<String>,
     /// Cannot be stopped before srs ends.
     pub resident: bool,
+    /// The DLL, for a plugin from one, which may be replaced.
+    pub source: Option<loader::Source>,
     pub init: InitFn,
     pub init_data: UserData,
 }
@@ -757,6 +759,87 @@ impl Instances {
         }
     }
 
+    /// The DLLs of plugins, each once, with the place of its plugins.
+    pub fn sources(&self) -> Vec<(loader::Source, PluginOrder)> {
+        let units = self.units.lock().unwrap();
+        let mut all: Vec<(loader::Source, PluginOrder)> = Vec::new();
+        for unit in units.iter().filter(|u| u.parent.is_none()) {
+            if let Some(source) = &unit.spec.source {
+                if !all.iter().any(|(s, _)| s.path == source.path) {
+                    all.push((source.clone(), unit.spec.order));
+                }
+            }
+        }
+        all
+    }
+
+    /// The DLL at `path` has changed to `stamp`, but cannot be used: it is not tried again until
+    /// it changes once more.
+    pub fn seen(&self, path: &Path, stamp: loader::Stamp) {
+        for unit in self.units.lock().unwrap().iter_mut() {
+            if let Some(source) = unit.spec.source.as_ref().filter(|s| s.path == path) {
+                let source = Some(loader::Source { path: source.path.clone(), stamp });
+                unit.spec = Arc::new(Spec { source, ..(*unit.spec).clone() });
+            }
+        }
+    }
+
+    /// The DLL at `path` has changed, and `new` has been loaded from it: what runs of the old one
+    /// stops, and the new one takes its place, with as many instances.
+    pub fn replace(&self, context: &'static Context, path: &Path, new: Spec) {
+        let _busy = self.busy.lock().unwrap();
+        let _changing = context.bus.changing();
+        let ids: Vec<usize> = {
+            let units = self.units.lock().unwrap();
+            let from = |u: &&Unit| {
+                u.parent.is_none() && u.spec.source.as_ref().is_some_and(|s| s.path == path)
+            };
+            units.iter().filter(from).map(|u| u.id).collect()
+        };
+        dprintf!("Plugins: {} has changed\n", new.file);
+        for id in ids {
+            let (old, state) = self.with(id, |u| (u.spec.clone(), u.state.clone()));
+            if old.resident && state == State::Running {
+                dprintf!("Plugins: {}: the new one needs a restart of srs\n", old.name);
+                let source = new.source.clone();
+                self.with(id, |u| u.spec = Arc::new(Spec { source, ..(*old).clone() }));
+                continue;
+            }
+            if state == State::Running {
+                self.stop_tree(context, id);
+            }
+            if self.with(id, |u| u.state == State::Stuck) {
+                dprintf!(
+                    "Plugins: {}: the old one did not stop, so the new one does not start\n",
+                    old.name
+                );
+                continue;
+            }
+            let spec = match &old.copy_of {
+                None => new.clone(),
+                // As `use` has made it, see `configure_copies`.
+                Some(plugin) => Spec {
+                    name: old.name.clone(),
+                    file: old.file.clone(),
+                    provides: new
+                        .provides
+                        .iter()
+                        .map(|s| if s == plugin { old.name.clone() } else { s.clone() })
+                        .collect(),
+                    copy_of: old.copy_of.clone(),
+                    ..new.clone()
+                },
+            };
+            self.with(id, |u| {
+                u.spec = Arc::new(spec);
+                if u.state == State::Failed {
+                    u.state = State::Waiting;
+                }
+            });
+        }
+        self.settle_locked(context);
+    }
+
     /// Names of those that don't run.
     pub fn idle(&self) -> Vec<String> {
         let units = self.units.lock().unwrap();
@@ -793,6 +876,29 @@ pub fn watch(context: &'static Context, path: PathBuf) {
         last = now;
         if config::reload(context, &path) {
             context.instances.configure(context);
+        }
+    });
+    // Plugin DLLs, which may be replaced.
+    std::thread::spawn(move || loop {
+        std::thread::sleep(WATCH_INTERVAL);
+        for (source, order) in context.instances.sources() {
+            let now = loader::stamp(&source.path);
+            if now.is_none() || now == source.stamp {
+                continue;
+            }
+            // Linkers may write in several steps, too.
+            std::thread::sleep(Duration::from_millis(300));
+            if loader::stamp(&source.path) != now {
+                continue;
+            }
+            match loader::load_native(&source.path, order) {
+                Ok(new) => context.instances.replace(context, &source.path, new),
+                Err(why) => {
+                    let file = source.path.display();
+                    dprintf!("Plugins: {file} has changed, but is not used: {why}\n");
+                    context.instances.seen(&source.path, now);
+                }
+            }
         }
     });
 }
@@ -924,6 +1030,56 @@ mod tests {
             assert_eq!(registrations(context), []);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_dll_takes_the_place_of_the_old_one_with_as_many_instances() {
+        let c = context();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let path = std::path::PathBuf::from(r"C:\plugins\p.dll");
+        let spec = |version: &'static str| {
+            let log = log.clone();
+            let mut spec = builtin_spec(move |reg| {
+                reg.name("p").provides("p");
+                reg.on_init(move |ctx| {
+                    ctx.provide("p")?;
+                    let (log, name) = (log.clone(), ctx.name().to_string());
+                    log.lock().unwrap().push(format!("{name} {version} starts"));
+                    ctx.on_stop(move || {
+                        log.lock().unwrap().push(format!("{name} {version} stops"))
+                    });
+                    Ok(())
+                });
+            });
+            spec.order = PluginOrder::external(0, 0);
+            spec.file = "p.dll".into();
+            spec.source = Some(loader::Source { path: path.clone(), stamp: None });
+            spec
+        };
+        let add_one = |c: &'static Context| {
+            // Uses `p`, so it has to stop and start again, too.
+            add(c, None, |reg| {
+                reg.name("user").uses("p");
+                reg.on_init(|ctx| ctx.service("p").map(|_| ()));
+            });
+        };
+        c.instances.add([spec("1")]);
+        add_one(c);
+        c.set_doc(Arc::new(winhook::toml::TomlDoc::parse("[second]\nuse = 'p'\n")));
+        c.instances.configure(c);
+        assert_eq!(c.instances.running(), ["p", "second", "user"]);
+        log.lock().unwrap().sort();
+        assert_eq!(*log.lock().unwrap(), ["p 1 starts", "second 1 starts"]);
+        log.lock().unwrap().clear();
+
+        c.instances.replace(c, &path, spec("2"));
+        assert_eq!(c.instances.running(), ["p", "second", "user"]);
+        let mut happened = std::mem::take(&mut *log.lock().unwrap());
+        happened.sort();
+        assert_eq!(happened, ["p 1 stops", "p 2 starts", "second 1 stops", "second 2 starts"]);
+        assert_eq!(c.bus.service_provider("second").as_deref(), Some("second"));
+        assert_eq!(c.instances.sources().len(), 1, "one DLL");
+        c.instances.stop_all(c);
     }
 
     #[test]

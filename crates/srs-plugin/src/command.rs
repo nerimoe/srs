@@ -24,8 +24,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::abi::{self, CCommand, NOBODY};
-pub use crate::mux::serve_mux;
 use crate::mux::TIMEOUT;
+pub use crate::mux::{serve_mux, serve_mux_waiting};
 use crate::{
     err, guard, leak, slice, Callback, Ctx, Event, Flow, Hook, Import, Interface, Result, H,
 };
@@ -381,13 +381,40 @@ pub struct Dispatcher {
     ctx: Ctx,
     commands: Hook,
     names: &'static [(u32, &'static str)],
+    wait: Option<Wait>,
+}
+
+/// A command with which the game waits for something to happen, such as for a card. While the
+/// answer says that nothing has, the mux may ask everybody again, see [`serve_mux_waiting`].
+#[derive(Clone, Copy, Debug)]
+pub struct Wait {
+    pub addr: u32,
+    pub opcode: u32,
+    /// The reply that says that nothing has happened yet, with status 0.
+    pub nothing: &'static [u8],
+    /// Until how long after the game asked. Well before it gives up.
+    pub within: Duration,
+}
+
+impl Wait {
+    /// Whether `raw` is this command, answered with nothing yet.
+    pub(crate) fn nothing_in(&self, raw: &CCommand) -> bool {
+        raw.handled != 0
+            && (raw.addr, raw.opcode, raw.status) == (self.addr, self.opcode, 0)
+            && unsafe { slice(raw.out, raw.out_len) } == self.nothing
+    }
 }
 
 impl Dispatcher {
     /// Offers the commands of a device as `service`. `names` are for the log.
     pub fn provide(ctx: Ctx, service: &str, names: &'static [(u32, &'static str)]) -> Result<Self> {
         let commands = ctx.provide(service)?.exclusive_hook("commands")?;
-        Ok(Self { ctx, commands, names })
+        Ok(Self { ctx, commands, names, wait: None })
+    }
+
+    /// The game waits for something with this command, so it may take that long, see [`Wait`].
+    pub fn waits(self, wait: Wait) -> Self {
+        Self { wait: Some(wait), ..self }
     }
 
     /// Gets a command answered. `status` and `reply` are what applies unless somebody says otherwise.
@@ -433,7 +460,8 @@ impl Dispatcher {
         };
         // Games give up on devices that keep them waiting.
         let took = start.elapsed();
-        if took > SLOW {
+        let waits = self.wait.filter(|w| (w.addr, w.opcode) == (addr, opcode));
+        if took > SLOW + waits.map_or(Duration::ZERO, |w| w.within) {
             self.ctx.log(format!("{}[{unit}] took {} ms", name(), took.as_millis()));
         }
         if log_commands() {

@@ -1,12 +1,15 @@
 use std::ffi::{c_void, CStr, CString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{GetLastError, HMODULE, S_OK};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
+    AddDllDirectory, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
 };
 
 use bus::{Bus, PluginOrder};
@@ -33,10 +36,26 @@ use crate::{
 pub struct Library(HMODULE);
 
 impl Library {
-    /// `path` must be absolute. DLLs next to it are found, too.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let flags = LOAD_WITH_ALTERED_SEARCH_PATH;
+    /// Loads a copy of `path`, so that it can be replaced while it runs. DLLs next to `path` are
+    /// found, too. The copy stays, as the DLL is never unloaded.
+    pub fn load_copy(path: &Path) -> Result<Self, String> {
+        static COPIES: AtomicUsize = AtomicUsize::new(0);
+        static FOLDERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let dir = copies();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot copy it: {e}"))?;
+        let n = COPIES.fetch_add(1, Ordering::SeqCst);
+        let copy = dir.join(format!("{n}-{}", file_name(path)));
+        std::fs::copy(path, &copy).map_err(|e| format!("cannot copy it: {e}"))?;
+        if let Some(folder) = path.parent() {
+            let mut folders = FOLDERS.lock().unwrap();
+            if !folders.iter().any(|f| f == folder) {
+                let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+                unsafe { AddDllDirectory(wide.as_ptr()) };
+                folders.push(folder.to_path_buf());
+            }
+        }
+        let wide: Vec<u16> = copy.as_os_str().encode_wide().chain([0]).collect();
+        let flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
         if module.is_null() {
             let code = unsafe { GetLastError() };
@@ -56,6 +75,36 @@ impl Library {
         let address = GetProcAddress(self.0, c_name.as_ptr().cast())?;
         Some(std::mem::transmute_copy(&address))
     }
+}
+
+/// Where the copies of [`Library::load_copy`] are, for this srs. Those of earlier ones are removed,
+/// as far as they are not in use.
+fn copies() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let all = std::env::temp_dir().join("srs-plugins");
+        for old in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+            let _ = std::fs::remove_dir_all(old.path());
+        }
+        all.join(std::process::id().to_string())
+    })
+    .clone()
+}
+
+/// When a file was last written, and how long it is.
+pub type Stamp = Option<(SystemTime, u64)>;
+
+pub fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// The DLL that a plugin has been loaded from, as it was then. Once it changes, the plugin starts
+/// again from it, see [`Library::load_copy`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub path: PathBuf,
+    pub stamp: Stamp,
 }
 
 /// A file that is not a plugin itself, but maybe some loader knows it.
@@ -231,6 +280,7 @@ fn collect_registration(
         provides: state.provides,
         uses: state.uses,
         resident: state.resident,
+        source: None,
         init,
         init_data,
     })
@@ -253,9 +303,14 @@ fn collect_builtin(order: PluginOrder, register: impl FnOnce(&mut Registrar<'_>)
 /// A `u32` that tells the plugin's ABI version before anything in it is called.
 const ABI_EXPORT: &str = "srs_plugin_abi";
 
-/// Loads a DLL that exports `srs_plugin_register`. `Err` says why it is not used.
-fn load_native(path: &Path, order: PluginOrder) -> Result<Spec, String> {
-    let lib = Library::load(path)?;
+/// Loads a DLL that exports `srs_plugin_register`, from a copy. `Err` says why it is not used.
+pub fn load_native(path: &Path, order: PluginOrder) -> Result<Spec, String> {
+    let stamp = stamp(path);
+    let spec = register_native(&Library::load_copy(path)?, path, order)?;
+    Ok(Spec { source: Some(Source { path: path.to_path_buf(), stamp }), ..spec })
+}
+
+fn register_native(lib: &Library, path: &Path, order: PluginOrder) -> Result<Spec, String> {
     let version = unsafe { lib.symbol::<*const u32>(ABI_EXPORT) }.ok_or("it has no ABI version")?;
     match unsafe { version.read_unaligned() } {
         ABI_VERSION => {}

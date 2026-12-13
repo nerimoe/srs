@@ -81,7 +81,7 @@ parsers! {
     Led15070: "led15070", led15070::COMMANDS, led15070::Board, led15070::Board::new, units: true;
     Led15093: "led15093", led15093::COMMANDS, led15093::Board, led15093::Board::new, units: true;
     Net: "net", ioctl::NET, ioctl::Ioctls, |c, _| ioctl::Ioctls(c);
-    Nfc: "nfc", nfc::COMMANDS, nfc::Reader, |c, _| nfc::Reader::new(c);
+    Nfc: "nfc", nfc::COMMANDS, nfc::Reader, |c, _| nfc::Reader::new(c.waits(srs_plugin::builtin::Nfc::WAIT_FOR_CARD));
     Nusec: "nusec", ioctl::NUSEC, ioctl::Ioctls, |c, _| ioctl::Ioctls(c);
     Slider: "slider", slider::COMMANDS, slider::Slider, |c, _| slider::Slider::new(c);
     Vfd: "vfd", vfd::COMMANDS, vfd::Display, |c, _| vfd::Display::new(c);

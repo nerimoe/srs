@@ -193,6 +193,16 @@ impl Nfc {
     /// [`Request::addr`]: crate::Request::addr
     pub const LED_BOARD: u32 = 0x08;
 
+    /// CARD_DETECT, with which the game waits for a card: there is none yet as long as it says
+    /// so. A second at most, as `SEGA_FASTREAD_TIMEOUT_MS` of the HINATA firmware is 1.8 seconds,
+    /// but the game gives up after 2.
+    pub const WAIT_FOR_CARD: crate::command::Wait = crate::command::Wait {
+        addr: 0,
+        opcode: 0x42,
+        nothing: &[0],
+        within: std::time::Duration::from_millis(1000),
+    };
+
     /// Puts a card on the reader until changed or released. Returns the monotonic state revision
     /// (> 0) for `Some`, or `0` after releasing for `None`.
     pub fn set_card(&self, card: Option<Card>) -> u64 {
