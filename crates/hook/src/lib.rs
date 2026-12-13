@@ -36,6 +36,7 @@ fn fatal(msg: &str) -> ! {
 }
 
 extern "system" fn pre_startup() -> u32 {
+    winhook::log::use_own_console();
     winhook::log::init_logging();
     dprintf!("--- Begin srs hook startup ---\n");
 

@@ -48,6 +48,55 @@ pub fn start_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Set by srs for a process that is to have a console of its own.
+pub const OWN_CONSOLE: &str = "SRS_OWN_CONSOLE";
+
+/// For a process that is to have a console of its own: Windows gives one only to programs of the
+/// console, and does not connect the output of others to it, so this does both, before the program
+/// sets up its own output. What it and srs write is seen there then.
+pub fn use_own_console() {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, GetConsoleWindow, GetStdHandle, SetStdHandle, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
+    let wanted = std::env::var_os(OWN_CONSOLE).is_some_and(|v| v == "1");
+    unsafe {
+        if wanted && GetConsoleWindow().is_null() {
+            AllocConsole();
+        }
+        let connected = |which| {
+            let handle = GetStdHandle(which);
+            !handle.is_null() && handle != INVALID_HANDLE_VALUE
+        };
+        if GetConsoleWindow().is_null() || connected(STD_ERROR_HANDLE) {
+            return;
+        }
+        let name: Vec<u16> = "CONOUT$".encode_utf16().chain([0]).collect();
+        let access = GENERIC_READ | GENERIC_WRITE;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let console = CreateFileW(
+            name.as_ptr(),
+            access,
+            share,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if console == INVALID_HANDLE_VALUE {
+            return;
+        }
+        SetStdHandle(STD_ERROR_HANDLE, console);
+        if !connected(STD_OUTPUT_HANDLE) {
+            SetStdHandle(STD_OUTPUT_HANDLE, console);
+        }
+    }
+}
+
 pub fn enable_stderr() {
     LOG_STDERR.store(true, Ordering::Relaxed);
 }

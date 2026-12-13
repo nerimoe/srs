@@ -32,14 +32,15 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcess, GetExitCodeProcess, ResumeThread, TerminateProcess,
-    WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_SUSPENDED, INFINITE, PROCESS_INFORMATION,
-    STARTUPINFOW,
+    WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 use srs_plugin::builtin::Srs;
 use srs_plugin::{config, Ctx, Event, Plugin, Result, Stop, Update};
 use winhook::dprintf;
 use winhook::inject::{inject_dll, run_to_entry, Arch};
+use winhook::log::OWN_CONSOLE;
 
 config! {
     #[name(en = "Start the game", zh = "启动游戏", ja = "ゲームの起動")]
@@ -454,14 +455,28 @@ impl Child {
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
 
             // Always create suspended so job assignment and DLL injection finish before OEP runs.
+            // Windows only gives programs of the console a console of their own, so the hook makes
+            // one for others, which most games are.
+            let environment = new_console.then(|| {
+                let mut block: Vec<u16> = Vec::new();
+                let vars = std::env::vars_os().chain([(OWN_CONSOLE.into(), "1".into())]);
+                for (key, value) in vars {
+                    let entry = format!("{}={}", key.to_string_lossy(), value.to_string_lossy());
+                    block.extend(entry.encode_utf16().chain([0]));
+                }
+                block.push(0);
+                block
+            });
+            let flags = CREATE_SUSPENDED
+                | if new_console { CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT } else { 0 };
             let ok = CreateProcessW(
                 ptr::null(),
                 cmdline_w.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
                 if new_console { 0 } else { 1 },
-                CREATE_SUSPENDED | if new_console { CREATE_NEW_CONSOLE } else { 0 },
-                ptr::null(),
+                flags,
+                environment.as_ref().map_or(ptr::null(), |block| block.as_ptr().cast()),
                 ptr::null(),
                 &si,
                 &mut pi,
