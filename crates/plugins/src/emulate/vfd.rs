@@ -1,6 +1,6 @@
 use srs_plugin::builtin::{self, VfdState};
-use srs_plugin::command::{Handlers, OP_OPEN};
-use srs_plugin::{Ctx, Event, Export, Flow, Request, Result};
+use srs_plugin::command::{Handlers, Request, OP_OPEN};
+use srs_plugin::{Ctx, Event, Export, Flow, Result};
 
 use super::{handle_state, Emulator};
 

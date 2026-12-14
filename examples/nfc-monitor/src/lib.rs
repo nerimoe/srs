@@ -4,7 +4,8 @@
 //! - Subscribes to `nfc.card.detected`, `nfc.led.changed`, and the raw command stream.
 
 use srs_plugin::builtin::Nfc;
-use srs_plugin::{config, export, Ctx, Flow, Mux, Plugin, Result};
+use srs_plugin::command::Mux;
+use srs_plugin::{config, export, Ctx, Flow, Plugin, Result};
 
 const CMD_GET_FW_VERSION: u32 = 0x30;
 

@@ -7,10 +7,32 @@
 //!   exclusive one, only the first handler is ever called
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use winhook::dprintf;
 
 use crate::plugin::Plugin;
+
+const SLOW_HANDLER: Duration = Duration::from_millis(50);
+const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+fn now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(Instant::now);
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+fn should_warn(last_ms: &AtomicU64) -> bool {
+    let now = now_ms();
+    let interval = SLOW_LOG_INTERVAL.as_millis() as u64;
+    let prev = last_ms.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < interval {
+        return false;
+    }
+    last_ms.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
 
 /// Removes everything of `plugin` from a copy-on-write list.
 pub(crate) fn without<T: Clone>(
@@ -324,21 +346,85 @@ pub struct HookOutcome {
     pub modified: bool,
 }
 
-type HookEntry = (Arc<Plugin>, HookFn);
+#[derive(Clone)]
+struct HookEntry {
+    plugin: Arc<Plugin>,
+    handler: HookFn,
+    slow_warned_ms: Arc<AtomicU64>,
+}
+
+struct InFlight {
+    token: u64,
+    plugin: Arc<Plugin>,
+    started: Instant,
+}
+
+struct InFlightGuard<'a> {
+    hook: &'a Hook,
+    token: u64,
+    plugin: &'a Arc<Plugin>,
+    warned_ms: &'a AtomicU64,
+    started: Instant,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn new(hook: &'a Hook, entry: &'a HookEntry) -> Self {
+        let token = hook.next_token.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        hook.in_flight.lock().unwrap().push(InFlight {
+            token,
+            plugin: entry.plugin.clone(),
+            started,
+        });
+        Self {
+            hook,
+            token,
+            plugin: &entry.plugin,
+            warned_ms: &entry.slow_warned_ms,
+            started,
+        }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut in_flight = self.hook.in_flight.lock().unwrap();
+            if let Some(pos) = in_flight.iter().position(|f| f.token == self.token) {
+                in_flight.swap_remove(pos);
+            }
+        }
+        let took = self.started.elapsed();
+        if !self.hook.exclusive && took >= SLOW_HANDLER && should_warn(self.warned_ms) {
+            dprintf!(
+                "Plugins: '{}' took {} ms in hook {} (keep hook handlers fast; use State/Event for slow work)\n",
+                self.plugin.name,
+                took.as_millis(),
+                self.hook.label()
+            );
+        }
+    }
+}
 
 /// Single ordered hook chain: last-loaded / highest priority runs first.
 pub struct Hook {
+    label: OnceLock<String>,
     entries: Mutex<Arc<[HookEntry]>>,
     count: AtomicUsize,
     exclusive: bool,
+    next_token: AtomicU64,
+    in_flight: Mutex<Vec<InFlight>>,
 }
 
 impl Default for Hook {
     fn default() -> Self {
         Self {
+            label: OnceLock::new(),
             entries: Mutex::new(Arc::from(Vec::new())),
             count: AtomicUsize::new(0),
             exclusive: false,
+            next_token: AtomicU64::new(0),
+            in_flight: Mutex::default(),
         }
     }
 }
@@ -354,11 +440,23 @@ impl Hook {
         self.exclusive
     }
 
+    pub(crate) fn set_label(&self, label: String) {
+        let _ = self.label.set(label);
+    }
+
+    pub fn label(&self) -> &str {
+        self.label.get().map(String::as_str).unwrap_or("hook")
+    }
+
     pub fn attach(self: &Arc<Self>, plugin: &Arc<Plugin>, handler: HookFn) {
         let mut guard = self.entries.lock().unwrap();
         let mut entries: Vec<HookEntry> = guard.iter().cloned().collect();
-        entries.push((plugin.clone(), handler));
-        entries.sort_by_key(|(p, _)| std::cmp::Reverse(p.priority_key()));
+        entries.push(HookEntry {
+            plugin: plugin.clone(),
+            handler,
+            slow_warned_ms: Arc::default(),
+        });
+        entries.sort_by_key(|e| std::cmp::Reverse(e.plugin.priority_key()));
         self.count.store(entries.len(), Ordering::Relaxed);
         *guard = entries.into();
         drop(guard);
@@ -368,13 +466,38 @@ impl Hook {
 
     fn detach(&self, plugin: &Arc<Plugin>) {
         let mut entries = self.entries.lock().unwrap();
-        *entries = without(&entries, plugin, |(p, _)| p);
+        *entries = without(&entries, plugin, |e| &e.plugin);
         self.count.store(entries.len(), Ordering::Relaxed);
+    }
+
+    /// If a handler on this hook has been running for at least `min_age`, detaches its plugin
+    /// from this hook and returns `(plugin, elapsed)`.
+    pub fn detach_stuck(&self, min_age: Duration) -> Option<(Arc<Plugin>, Duration)> {
+        let mut candidates: Vec<(Arc<Plugin>, Duration)> = {
+            let in_flight = self.in_flight.lock().unwrap();
+            in_flight
+                .iter()
+                .filter_map(|f| {
+                    let elapsed = f.started.elapsed();
+                    (f.plugin.alive() && elapsed >= min_age).then(|| (f.plugin.clone(), elapsed))
+                })
+                .collect()
+        };
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (plugin, elapsed) in candidates {
+            let mut entries = self.entries.lock().unwrap();
+            if entries.iter().any(|e| Arc::ptr_eq(&e.plugin, &plugin)) {
+                *entries = without(&entries, &plugin, |e| &e.plugin);
+                self.count.store(entries.len(), Ordering::Relaxed);
+                return Some((plugin, elapsed));
+            }
+        }
+        None
     }
 
     /// In the order in which they are called
     pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
-        self.entries.lock().unwrap().iter().map(|(p, _)| p.clone()).collect()
+        self.entries.lock().unwrap().iter().map(|e| e.plugin.clone()).collect()
     }
 
     /// Lock-free check to skip encoding input when no handlers are attached.
@@ -394,16 +517,20 @@ impl Hook {
             return HookOutcome { stopped_by: None, modified: false };
         }
         let entries = self.entries.lock().unwrap().clone();
-        let is_first = |entry: &&HookEntry| first == Some(entry.0.id as u32);
+        let is_first = |entry: &&HookEntry| first == Some(entry.plugin.id as u32);
         let ordered =
             entries.iter().filter(is_first).chain(entries.iter().filter(|e| !is_first(e)));
         let mut stopped_by = None;
-        for (plugin, handler) in ordered {
-            let Some(_entered) = plugin.enter() else {
+        for entry in ordered {
+            let Some(_entered) = entry.plugin.enter() else {
                 continue;
             };
-            if handler(buf) == HookFlow::Stop {
-                stopped_by = Some(plugin.id as u32);
+            let flow = {
+                let _guard = InFlightGuard::new(self, entry);
+                (entry.handler)(buf)
+            };
+            if flow == HookFlow::Stop {
+                stopped_by = Some(entry.plugin.id as u32);
                 break;
             }
             if self.exclusive {
@@ -423,7 +550,7 @@ impl Hook {
 
     pub fn handlers_info(&self) -> Vec<String> {
         let entries = self.entries.lock().unwrap().clone();
-        entries.iter().filter(|(p, _)| p.alive()).map(|(p, _)| p.file.clone()).collect()
+        entries.iter().filter(|e| e.plugin.alive()).map(|e| e.plugin.file.clone()).collect()
     }
 }
 
@@ -451,6 +578,9 @@ impl Interface {
         let mut members = self.members.lock().unwrap();
         if members.contains_key(name) {
             return false;
+        }
+        if let Member::Hook(ref hook) = member {
+            hook.set_label(format!("{}.{name}", self.name));
         }
         members.insert(name.to_string(), member);
         true

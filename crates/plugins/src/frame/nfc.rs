@@ -6,7 +6,7 @@ use windows_sys::Win32::Foundation::S_OK;
 
 use srs_plugin::builtin;
 use srs_plugin::command::Dispatcher;
-use srs_plugin::RawDevice;
+use srs_plugin::device::RawDevice;
 use winhook::dprintf;
 
 use super::sg;

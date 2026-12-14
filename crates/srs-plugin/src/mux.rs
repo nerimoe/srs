@@ -1,12 +1,14 @@
 //! The multiplexer, see [`crate::command`].
 
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::abi::{CCommand, NOBODY};
 use crate::command::{raw_command, run, CommandRecord, Commands, Wait, OP_CLOSE, OP_OPEN};
-use crate::{slice, Ctx, Event, Flow, Hook, Result};
+use crate::{panic_message, slice, Ctx, Event, Flow, Hook, Result, THREAD_TIMEOUT};
 
 /// How long a command may take. Games give up on a device that does not answer for 2 seconds, often for
 /// good, no matter whether it works again later. The same as `HANDOVER_TIMEOUT` in `bus::ipc`, which is
@@ -21,7 +23,7 @@ const AGAIN_EVERY: Duration = Duration::from_millis(10);
 ///
 /// The game does not get to know when they come and go: while somebody is starting, commands wait. If
 /// there is nobody, or if they are stuck, they get the last answer that was meant for that, see
-/// [`Request::keep`](crate::Request::keep).
+/// [`Request::keep`](crate::command::Request::keep).
 pub fn serve_mux(ctx: Ctx, service: &str, commands: Commands) -> Result<()> {
     serve_mux_waiting(ctx, service, commands, None)
 }
@@ -36,6 +38,7 @@ pub fn serve_mux_waiting(
     wait: Option<Wait>,
 ) -> Result<()> {
     let svc = ctx.provide(service)?;
+    let worker = Arc::new(Worker::default());
     let mux = Arc::new(Multiplexer {
         ctx,
         wait,
@@ -44,16 +47,38 @@ pub fn serve_mux_waiting(
         log: svc.event("commands")?,
         holders: Mutex::default(),
         kept: Mutex::default(),
-        job: Mutex::default(),
-        changed: Condvar::new(),
+        active: Mutex::new(ActiveWorker {
+            closed: false,
+            worker: worker.clone(),
+            handle: None,
+        }),
     });
-    // Plugins run on a thread of its own, so that the game does not have to wait for them forever.
-    let worker = mux.clone();
-    ctx.spawn("commands", move |_| worker.work())?;
+    // Plugins run on a thread of their own, so that the game does not have to wait for them forever.
+    let handle = mux.spawn_worker(worker)?;
+    {
+        let mut active = mux.active.lock().unwrap();
+        if !active.closed {
+            active.handle = Some(handle);
+        }
+    }
     let stopped = mux.clone();
-    ctx.on_stop(move || {
-        stopped.job.lock().unwrap().closed = true;
-        stopped.changed.notify_all();
+    ctx.on_stop_checked(move || {
+        let (worker, handle) = {
+            let mut active = stopped.active.lock().unwrap();
+            active.closed = true;
+            (active.worker.clone(), active.handle.take())
+        };
+        worker.close();
+        let Some(handle) = handle else { return true };
+        let deadline = Instant::now() + THREAD_TIMEOUT;
+        while !handle.is_finished() {
+            if Instant::now() > deadline {
+                stopped.ctx.log("thread 'commands' does not stop");
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        handle.join().is_ok()
     });
     commands.claim(move |cmd| {
         mux.answer(cmd.raw);
@@ -71,8 +96,26 @@ struct Multiplexer {
     holders: Mutex<BTreeMap<(u32, u32), u32>>,
     /// By unit, address and opcode
     kept: Mutex<BTreeMap<(u32, u32, u32), Kept>>,
+    active: Mutex<ActiveWorker>,
+}
+
+struct ActiveWorker {
+    closed: bool,
+    worker: Arc<Worker>,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Worker {
     job: Mutex<Job>,
     changed: Condvar,
+}
+
+impl Worker {
+    fn close(&self) {
+        self.job.lock().unwrap().closed = true;
+        self.changed.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -115,8 +158,20 @@ enum Phase {
 }
 
 impl Multiplexer {
+    fn spawn_worker(self: &Arc<Self>, worker: Arc<Worker>) -> Result<JoinHandle<()>> {
+        let mux = self.clone();
+        let label = format!("{}-commands", self.ctx.name());
+        let handle = std::thread::Builder::new().name(label).spawn(move || {
+            let ctx = mux.ctx;
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| mux.work(worker))) {
+                ctx.log(format!("a thread panicked: {}", panic_message(&*panic)));
+            }
+        })?;
+        Ok(handle)
+    }
+
     /// Runs on the thread of the game.
-    fn answer(&self, raw: &mut CCommand) {
+    fn answer(self: &Arc<Self>, raw: &mut CCommand) {
         let deadline = Instant::now() + TIMEOUT;
         if self.ask(raw, deadline) {
             self.remember(raw);
@@ -150,15 +205,49 @@ impl Multiplexer {
     }
 
     /// Hands the command to the worker. False if there is no answer in time.
-    fn ask(&self, raw: &mut CCommand, deadline: Instant) -> bool {
-        let mut job = self.job.lock().unwrap();
+    fn ask(self: &Arc<Self>, raw: &mut CCommand, deadline: Instant) -> bool {
+        loop {
+            let worker = {
+                let active = self.active.lock().unwrap();
+                if active.closed {
+                    return false;
+                }
+                active.worker.clone()
+            };
+            if let Some(handled) = self.ask_worker(&worker, raw, deadline) {
+                return handled;
+            }
+        }
+    }
+
+    fn ask_worker(
+        self: &Arc<Self>,
+        worker: &Arc<Worker>,
+        raw: &mut CCommand,
+        deadline: Instant,
+    ) -> Option<bool> {
+        let mut job = worker.job.lock().unwrap();
         // Another process may use the device, too.
         while job.phase != Phase::Idle {
             let left = deadline.saturating_duration_since(Instant::now());
-            if job.phase == Phase::Abandoned || left.is_zero() || job.closed {
-                return false;
+            if job.closed || job.phase == Phase::Abandoned || left.is_zero() {
+                break;
             }
-            job = self.changed.wait_timeout(job, left).unwrap().0;
+            job = worker.changed.wait_timeout(job, left).unwrap().0;
+        }
+        if job.closed {
+            let left = deadline.saturating_duration_since(Instant::now());
+            drop(job);
+            if !left.is_zero() {
+                let active = self.active.lock().unwrap();
+                if !active.closed && !Arc::ptr_eq(&active.worker, worker) {
+                    return None;
+                }
+            }
+            return Some(false);
+        }
+        if job.phase != Phase::Idle {
+            return Some(false);
         }
         job.phase = Phase::Waiting;
         job.asked = Some(Instant::now());
@@ -167,34 +256,72 @@ impl Multiplexer {
         job.data.clear();
         job.data.extend_from_slice(unsafe { slice(raw.data, raw.len) });
         job.out.resize(raw.out_cap, 0);
-        self.changed.notify_all();
+        worker.changed.notify_all();
         while job.phase != Phase::Done {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || job.closed {
-                self.ctx.log(format!("no answer to 0x{:02x} in time", raw.opcode));
-                // It has not begun yet, or it goes on without us.
-                job.phase = match job.phase {
-                    Phase::Waiting => Phase::Idle,
-                    _ => Phase::Abandoned,
-                };
-                return false;
+            if job.closed {
+                return Some(false);
             }
-            job = self.changed.wait_timeout(job, left).unwrap().0;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if job.phase == Phase::Waiting {
+                    self.ctx.log(format!("no answer to 0x{:02x} in time", raw.opcode));
+                    job.phase = Phase::Idle;
+                    worker.changed.notify_all();
+                    return Some(false);
+                }
+                // It goes on without us.
+                job.phase = Phase::Abandoned;
+                worker.changed.notify_all();
+                drop(job);
+                self.recover(worker, raw.opcode);
+                return Some(false);
+            }
+            job = worker.changed.wait_timeout(job, left).unwrap().0;
         }
         (raw.status, raw.reply, raw.handled) = (job.status, job.reply, job.handled as u32);
         raw.keep = job.keep as u32;
         raw.out_len = job.out_len;
         unsafe { std::ptr::copy_nonoverlapping(job.out.as_ptr(), raw.out, job.out_len) };
         job.phase = Phase::Idle;
-        self.changed.notify_all();
-        job.handled
+        worker.changed.notify_all();
+        Some(job.handled)
     }
 
-    fn work(&self) {
-        let mut job = self.job.lock().unwrap();
+    fn recover(self: &Arc<Self>, abandoned: &Arc<Worker>, opcode: u32) {
+        let min_age = self
+            .wait
+            .map(|w| TIMEOUT.saturating_sub(w.within) / 2)
+            .unwrap_or(TIMEOUT / 3)
+            .clamp(Duration::from_millis(100), Duration::from_millis(500));
+        let culprit = self.command.detach_stuck(min_age).or_else(|| self.reply.detach_stuck(min_age));
+        if let Some(culprit) = culprit {
+            self.holders.lock().unwrap().retain(|_, holder| *holder != culprit);
+            {
+                let mut active = self.active.lock().unwrap();
+                if !active.closed && Arc::ptr_eq(&active.worker, abandoned) {
+                    let fresh = Arc::new(Worker::default());
+                    let handle = match self.spawn_worker(fresh.clone()) {
+                        Ok(handle) => Some(handle),
+                        Err(err) => {
+                            self.ctx.log(format!("cannot start replacement worker: {err}"));
+                            None
+                        }
+                    };
+                    active.worker = fresh;
+                    active.handle = handle;
+                }
+            }
+            abandoned.close();
+        } else {
+            self.ctx.log(format!("no answer to 0x{:02x} in time", opcode));
+        }
+    }
+
+    fn work(&self, worker: Arc<Worker>) {
+        let mut job = worker.job.lock().unwrap();
         while !job.closed {
             if job.phase != Phase::Waiting {
-                job = self.changed.wait(job).unwrap();
+                job = worker.changed.wait(job).unwrap();
                 continue;
             }
             job.phase = Phase::Running;
@@ -204,37 +331,49 @@ impl Multiplexer {
             let asked = job.asked.unwrap_or_else(Instant::now);
             drop(job);
             let mut raw = raw_command(unit, addr, opcode, &data, &mut out, status, reply);
-            self.run(&mut raw);
+            self.run(&worker, &mut raw);
             // Whoever is going to answer it may just be starting.
             let special = matches!(raw.opcode, OP_OPEN | OP_CLOSE);
-            if raw.handled == 0 && !special && self.ctx.wait_for_changes(TIMEOUT) {
-                self.run(&mut raw);
+            let still_wanted = || {
+                let job = worker.job.lock().unwrap();
+                job.phase != Phase::Abandoned && !job.closed
+            };
+            if raw.handled == 0 && !special && still_wanted() && self.ctx.wait_for_changes(TIMEOUT)
+            {
+                self.run(&worker, &mut raw);
             }
             if let Some(wait) = self.wait {
                 while wait.nothing_in(&raw) && asked.elapsed() + AGAIN_EVERY <= wait.within {
-                    if self.job.lock().unwrap().phase == Phase::Abandoned {
+                    if !still_wanted() {
                         break;
                     }
                     std::thread::sleep(AGAIN_EVERY);
                     raw = raw_command(unit, addr, opcode, &data, &mut out, status, reply);
-                    self.run(&mut raw);
+                    self.run(&worker, &mut raw);
                 }
             }
-            self.answered(&mut raw);
-            job = self.job.lock().unwrap();
-            (job.status, job.reply, job.handled) = (raw.status, raw.reply, raw.handled != 0);
-            (job.keep, job.out_len) = (raw.keep != 0, raw.out_len);
-            (job.data, job.out) = (data, out);
-            job.phase = match job.phase {
-                Phase::Abandoned => Phase::Idle,
-                _ => Phase::Done,
-            };
-            self.changed.notify_all();
+            if still_wanted() {
+                self.answered(&mut raw);
+            }
+            job = worker.job.lock().unwrap();
+            if job.closed {
+                return;
+            }
+            if job.phase != Phase::Abandoned {
+                (job.status, job.reply, job.handled) = (raw.status, raw.reply, raw.handled != 0);
+                (job.keep, job.out_len) = (raw.keep != 0, raw.out_len);
+                (job.data, job.out) = (data, out);
+                job.phase = Phase::Done;
+            } else {
+                (job.data, job.out) = (data, out);
+                job.phase = Phase::Idle;
+            }
+            worker.changed.notify_all();
         }
     }
 
     /// Runs on the thread of the worker.
-    fn run(&self, raw: &mut CCommand) {
+    fn run(&self, worker: &Worker, raw: &mut CCommand) {
         let key = (raw.unit, raw.addr);
         let holder = match raw.opcode {
             OP_OPEN | OP_CLOSE => NOBODY,
@@ -242,6 +381,12 @@ impl Multiplexer {
         };
         raw.holder = holder;
         run(&self.command, holder, raw);
+        {
+            let job = worker.job.lock().unwrap();
+            if job.phase == Phase::Abandoned || job.closed {
+                return;
+            }
+        }
         let mut holders = self.holders.lock().unwrap();
         if matches!(raw.opcode, OP_OPEN | OP_CLOSE) {
             // The whole device, whatever is on its line.

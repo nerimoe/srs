@@ -89,7 +89,7 @@ mod tests {
         assert_eq!(frames(&info)[0].1[..16], *BOARD_INFO);
         rig.device.process(&request(0x03, &[]));
         let mut out = [0u8; 256];
-        let n = srs_plugin::RawDevice::on_read(&rig.device, &mut out).unwrap();
+        let n = srs_plugin::device::RawDevice::on_read(&rig.device, &mut out).unwrap();
         let report = &frames(&out[..n])[0];
         assert_eq!(report.0 as u32, builtin::Slider::REPORT);
         assert_eq!((report.1[0], report.1[1], report.1[31]), (40, 0, 128));
@@ -103,7 +103,7 @@ mod tests {
         slider.column(16).unwrap().set(&[60]);
         rig.device.process(&request(0x03, &[]));
         let mut out = [0u8; 256];
-        let n = srs_plugin::RawDevice::on_read(&rig.device, &mut out).unwrap();
+        let n = srs_plugin::device::RawDevice::on_read(&rig.device, &mut out).unwrap();
         let cells = &frames(&out[..n])[0].1;
         // The cells count from the right, so the leftmost column is last.
         assert_eq!(cells[30..32], [128, 128]);

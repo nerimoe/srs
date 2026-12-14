@@ -29,7 +29,7 @@ use crate::instances::Declared;
 
 /// What srs.exe was started with.
 #[derive(Clone, Default)]
-pub struct Kernel {
+pub struct Core {
     pub config: PathBuf,
     /// Where plugins are unless the config or `SRS_PLUGINS` say otherwise: `srs_plugins` next to
     /// srs.exe.
@@ -47,7 +47,7 @@ pub struct Kernel {
     pub exit: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
 
-static KERNEL: OnceLock<Kernel> = OnceLock::new();
+static CORE: OnceLock<Core> = OnceLock::new();
 
 /// The name of the folder of plugins. Not `plugins`, which MelonLoader and others have, too.
 pub const PLUGINS: &str = "srs_plugins";
@@ -60,7 +60,7 @@ pub(crate) fn plugins(setting: &str) -> PathBuf {
     if !setting.trim().is_empty() {
         return setting.trim().into();
     }
-    match KERNEL.get().map(|k| k.plugins.clone()).filter(|p| !p.as_os_str().is_empty()) {
+    match CORE.get().map(|c| c.plugins.clone()).filter(|p| !p.as_os_str().is_empty()) {
         Some(dir) => dir,
         None => PLUGINS.into(),
     }
@@ -68,15 +68,15 @@ pub(crate) fn plugins(setting: &str) -> PathBuf {
 
 /// The x86 hook, which also hosts x86 DLLs of segatools.
 pub(crate) fn x86_hook() -> Option<PathBuf> {
-    let hooks = KERNEL.get()?.hooks.iter();
+    let hooks = CORE.get()?.hooks.iter();
     let mut x86 =
         hooks.filter(|hook| winhook::pe::Arch::of_dll(hook) == Some(winhook::pe::Arch::X86));
     x86.next().map(PathBuf::from)
 }
 
 /// Called once, before plugins start.
-pub(crate) fn set(kernel: Kernel) {
-    let _ = KERNEL.set(kernel);
+pub(crate) fn set(core: Core) {
+    let _ = CORE.set(core);
 }
 
 fn publish(bus: &Bus, event: &str, data: &[u8]) {
@@ -164,6 +164,7 @@ config! {
         system: Section<System>,
         clock: Section<Clock>,
         amvideo: Section<Amvideo>,
+        gfx: Section<Gfx>,
         misc: Section<Misc>,
         openssl: Section<Openssl>,
         dvd: Section<Dvd>,
@@ -503,6 +504,54 @@ config! {
 }
 
 config! {
+    #[name(en = "Graphics", zh = "画面显示", ja = "グラフィック")]
+    #[doc(
+        en = "Windowed mode and display settings for D3D9 games such as CHUNITHM. No effect on games whose executable is not hooked.",
+        zh = "用于 CHUNITHM 等 D3D9 游戏的窗口化与显示设置；对不挂载游戏本体的游戏无效。",
+        ja = "CHUNITHM などの D3D9 ゲーム向けのウィンドウ化・表示設定。ゲーム本体をフックしないタイトルには影響しません。",
+    )]
+    struct Gfx {
+        #[name(en = "On", zh = "启用", ja = "有効")]
+        #[doc(
+            en = "Off: leaves window creation and Direct3D9 untouched, e.g. when using an external graphics mod.",
+            zh = "关闭后完全不接管游戏窗口和 Direct3D9（例如改用第三方画面插件时）。",
+            ja = "オフにするとウィンドウ作成と Direct3D9 に介入しません（外部の画面 mod を使う場合など）。",
+        )]
+        #[advanced]
+        enable: bool = true,
+        #[name(en = "Windowed", zh = "窗口化", ja = "ウィンドウモード")]
+        #[doc(
+            en = "Forces the game into windowed mode instead of exclusive fullscreen.",
+            zh = "强制游戏以窗口模式运行，而不是独占全屏。",
+            ja = "排他フルスクリーンではなくウィンドウモードで起動します。",
+        )]
+        windowed: bool = false,
+        #[name(en = "Window border", zh = "窗口边框", ja = "ウィンドウ枠")]
+        #[doc(
+            en = "Adds a title bar and border when windowed is enabled. Off: borderless window.",
+            zh = "窗口化时保留标题栏和边框；关闭则为无边框窗口。",
+            ja = "ウィンドウモード時にタイトルバーと枠を付けます。オフなら枠なしになります。",
+        )]
+        framed: bool = true,
+        #[name(en = "Monitor", zh = "显示器编号", ja = "モニター番号")]
+        #[doc(
+            en = "Adapter index to run on (0 = primary display).",
+            zh = "使用的显示器适配器编号（0 为主显示器）。",
+            ja = "使用するモニター（アダプター）番号（0 = メインディスプレイ）。",
+        )]
+        monitor: u32 = 0,
+        #[name(en = "DPI aware", zh = "DPI 感知", ja = "DPI スケーリング無効化")]
+        #[doc(
+            en = "Marks the game DPI-aware so Windows desktop scaling does not stretch or blur it.",
+            zh = "开启后按 1:1 物理像素显示，避免 Windows 桌面缩放把画面拉大或变糊。",
+            ja = "Windows のデスクトップ倍率で引き伸ばされたりぼやけたりしないようにします。",
+        )]
+        #[advanced]
+        dpi_aware: bool = true,
+    }
+}
+
+config! {
     #[name(en = "System of the cabinet", zh = "机台系统", ja = "筐体のシステム")]
     #[doc(
         en = "Settings that the game expects from the system of a cabinet.",
@@ -582,16 +631,16 @@ impl Plugin for Srs {
     }
 
     fn start(ctx: Ctx, settings: Settings, (): ()) -> Result<Self> {
-        let kernel = KERNEL.get().cloned().unwrap_or_default();
+        let core = CORE.get().cloned().unwrap_or_default();
         let svc = ctx.provide("srs")?;
         let language = svc.state("language")?;
         language.set(config::language(&settings.language).as_bytes());
-        svc.state("config")?.set(kernel.config.to_string_lossy().as_bytes());
-        svc.state("command")?.set(kernel.command.as_bytes());
-        svc.state("hooks")?.set(kernel.hooks.join("\n").as_bytes());
-        svc.state("dlls")?.set(kernel.dlls.join("\n").as_bytes());
-        svc.state("debug")?.set(if kernel.debug { b"1" } else { b"" });
-        svc.state("describe")?.set(if kernel.describe { b"1" } else { b"" });
+        svc.state("config")?.set(core.config.to_string_lossy().as_bytes());
+        svc.state("command")?.set(core.command.as_bytes());
+        svc.state("hooks")?.set(core.hooks.join("\n").as_bytes());
+        svc.state("dlls")?.set(core.dlls.join("\n").as_bytes());
+        svc.state("debug")?.set(if core.debug { b"1" } else { b"" });
+        svc.state("describe")?.set(if core.describe { b"1" } else { b"" });
         svc.event("srs.hook.ready")?;
         svc.event("srs.settings.declared")?;
         svc.hook("handshake")?;
@@ -600,7 +649,7 @@ impl Plugin for Srs {
         }
         svc.input("exit", move |data| {
             let code = data.try_into().map_or(0, u32::from_le_bytes);
-            match &kernel.exit {
+            match &core.exit {
                 Some(exit) => exit(code),
                 None => dprintf!("srs: asked to exit with {code}, but nobody listens\n"),
             }

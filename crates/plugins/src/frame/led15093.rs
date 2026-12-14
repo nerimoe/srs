@@ -9,7 +9,7 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
 use srs_plugin::command::Dispatcher;
-use srs_plugin::RawDevice;
+use srs_plugin::device::RawDevice;
 use winhook::dprintf;
 
 use super::led15070::{decode_frame, encode_frame, FRAME_SYNC};

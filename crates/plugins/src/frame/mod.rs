@@ -13,8 +13,9 @@ mod vfd;
 use std::marker::PhantomData;
 
 use srs_plugin::command::Dispatcher;
+use srs_plugin::device::{Devices, RawDevice};
 use srs_plugin::plugin::register;
-use srs_plugin::{Ctx, Devices, Plugin, RawDevice, Registrar, Result};
+use srs_plugin::{Ctx, Plugin, Registrar, Result};
 
 #[cfg(test)]
 pub use {io4::Board as Io4Board, nfc::Reader, vfd::Display};

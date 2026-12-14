@@ -5,8 +5,8 @@ use windows_sys::Win32::Foundation::{
 };
 
 use srs_plugin::builtin;
-use srs_plugin::command::Handlers;
-use srs_plugin::{config, Ctx, Event, Export, Flow, Request, Result};
+use srs_plugin::command::{Handlers, Request};
+use srs_plugin::{config, Ctx, Event, Export, Flow, Result};
 
 use super::{handle_state, Emulator};
 

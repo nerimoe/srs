@@ -26,7 +26,7 @@ use crate::config::{Level, Setting, Text, SECTION};
 use crate::exports::{inspect, Dll};
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
-use crate::kernel::{self, Kernel};
+use crate::core::{self, Core};
 use crate::{
     amdaemon, auto, config, data, devices, duolinguo, emulate, frame, games, keyboard, launch,
     legacy, mux,
@@ -435,7 +435,7 @@ fn scan(dir: PathBuf) -> (Vec<Spec>, Vec<Unknown>) {
 fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
     let all: [&[fn(&mut Registrar<'_>)]; 7] = [
         &[
-            register::<kernel::Srs>,
+            register::<core::Srs>,
             register::<auto::Auto>,
             register::<devices::DeviceTable>,
             register::<launch::Launch>,
@@ -460,9 +460,9 @@ pub struct Host {
 
 impl Host {
     /// Reads the settings. Plugins wait for [`Self::start`].
-    pub fn new(bus: &'static Bus, kernel: Kernel) -> Self {
-        let config: &'static Path = Box::leak(kernel.config.clone().into_boxed_path());
-        kernel::set(kernel);
+    pub fn new(bus: &'static Bus, core: Core) -> Self {
+        let config: &'static Path = Box::leak(core.config.clone().into_boxed_path());
+        core::set(core);
         let context: &'static Context =
             Box::leak(Box::new(Context::new(bus, Arc::new(TomlDoc::default()), "")));
         let host = Self { context, config };
@@ -491,7 +491,7 @@ impl Host {
     /// cabinet, such as its DIP switches.
     pub fn hook_settings(&self) -> TomlDoc {
         let values = self.context.instances.settings_of(self.context, "srs").unwrap_or_default();
-        TomlDoc::from_entries(kernel::hook_settings(self.context.bus, values))
+        TomlDoc::from_entries(core::hook_settings(self.context.bus, values))
     }
 
     pub fn game_id(&self) -> String {
@@ -504,7 +504,7 @@ impl Host {
         let context = self.context;
         // Whoever waits for plugins, such as the game, waits for all of them.
         let _changing = context.bus.changing();
-        let (mut plugins, unknown) = scan(kernel::plugins(&self.doc().get_str("srs.plugins", "")));
+        let (mut plugins, unknown) = scan(core::plugins(&self.doc().get_str("srs.plugins", "")));
         for (position, register) in builtin().enumerate() {
             plugins.push(collect_builtin(PluginOrder::builtin(0, position), register));
         }
@@ -529,7 +529,7 @@ impl Host {
         }
 
         let language = config::language(&self.doc().get_str("srs.language", ""));
-        kernel::settings_declared(context.bus, &context.instances.declared(language));
+        core::settings_declared(context.bus, &context.instances.declared(language));
         context.bus.log_handlers();
         instances::watch(context, self.config.to_path_buf());
     }

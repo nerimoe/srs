@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
 use srs_plugin::builtin;
-use srs_plugin::command::Handlers;
-use srs_plugin::{config, Ctx, Event, Export, Hook, Request, Result, State};
+use srs_plugin::command::{Handlers, Request};
+use srs_plugin::{config, Ctx, Event, Export, Hook, Result, State};
 
 use super::Emulator;
 
@@ -472,7 +472,7 @@ mod tests {
     #[test]
     fn a_plugin_can_replace_poll() {
         let (rig, _) = rig("SDEZ", "");
-        rig.service_as::<srs_plugin::Mux<Io4>>()
+        rig.service_as::<srs_plugin::command::Mux<Io4>>()
             .on_command(|cmd| match cmd.opcode {
                 OP_POLL => {
                     cmd.reply(&[1, 0xAB]);

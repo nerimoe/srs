@@ -7,6 +7,7 @@ pub mod clock;
 pub mod config;
 pub mod dns;
 pub mod dvd;
+pub mod gfx;
 pub mod keychip;
 pub mod misc;
 pub mod netenv;
@@ -38,6 +39,7 @@ pub fn platform_hook_init(
     }
 
     check!(amvideo::init(&cfg.amvideo, redir_mod));
+    check!(gfx::init(&cfg.gfx));
     check!(clock::init(&cfg.clock));
     check!(dns::init(&cfg.dns));
     check!(dvd::init(&cfg.dvd));

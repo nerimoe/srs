@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value as Json};
 
 use srs_plugin::builtin::Srs;
-use srs_plugin::{config, Ctx, Devices, Flow, Plugin, Result, State, Transport, Update, When};
+use srs_plugin::device::{Devices, Transport};
+use srs_plugin::{config, Ctx, Flow, Plugin, Result, State, Update, When};
 use winhook::dprintf;
 
 /// The files amdaemon may have, in the order it reads them.
@@ -215,7 +216,7 @@ fn reader(settings: &Json) -> Option<Transport> {
 
 /// The DIP switches of the cabinet as the hook gets them, switch 1 in bit 0.
 fn dipsw(srs: &Srs) -> u8 {
-    (1..=crate::kernel::DIPSW).fold(0, |bits, n| {
+    (1..=crate::core::DIPSW).fold(0, |bits, n| {
         let on =
             srs.dipsw(n).ok().and_then(|sw| first(sw.0)).map(|v| v.as_bytes().first() != Some(&0));
         match on.unwrap_or(n == 1) {

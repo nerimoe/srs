@@ -1,4 +1,9 @@
-//! Commands of a device, on their way from the game to whoever answers them.
+//! Advanced synchronous protocol command layer (`frame.<device>`, `mux.<device>`).
+//!
+//! Prefer the asynchronous [`crate::builtin`] and [`crate::games`] services (`State` and `Event`)
+//! unless your plugin genuinely has to participate in synchronous command transactions (such as
+//! forwarding MIFARE/FeliCa commands to real card-reader hardware). Passive observers should use
+//! [`Handlers::on_done`] (async `Event`), which cannot stall anyone.
 //!
 //! ```text
 //! device ── frame.nfc ── mux.nfc ─┬─ emulate.nfc
@@ -9,6 +14,11 @@
 //!   service `frame.<device>`. Its commands belong to one plugin alone, see [`Commands::claim`].
 //! - Usually that is the *multiplexer*, which offers `mux.<device>`, where any number of plugins can
 //!   answer commands, see [`Handlers`].
+//!
+//! Handlers attached to `mux.<device>` run synchronously on the multiplexer's worker thread: keep
+//! them fast. Handlers slower than 50 ms are logged by plugin name, and any handler that stalls
+//! past 1.5 s is detached and quarantined until the plugin restarts while the multiplexer spawns a
+//! replacement worker so other plugins keep running.
 //!
 //! Whoever claims the device or its commands takes the place of everything behind it. It can offer the
 //! service of what it replaces, with [`Dispatcher`] and [`serve_mux`], and then plugins that use this
@@ -27,7 +37,8 @@ use crate::abi::{self, CCommand, NOBODY};
 use crate::mux::TIMEOUT;
 pub use crate::mux::{serve_mux, serve_mux_waiting};
 use crate::{
-    err, guard, leak, slice, Callback, Ctx, Event, Flow, Hook, Import, Interface, Result, H,
+    err, guard, leak, slice, Callback, Ctx, Event, Flow, Hook, HookRef, Import, Interface,
+    Result, H,
 };
 
 /// The game has opened the device. Like [`OP_CLOSE`], the same for all devices, and there is nothing to
@@ -85,7 +96,7 @@ typed!(Mux, Handlers, MUX);
 
 /// See [`Frame`].
 #[derive(Clone, Copy)]
-pub struct Commands(Hook);
+pub struct Commands(HookRef);
 
 impl Commands {
     pub fn new(frame: Interface) -> Result<Self> {
@@ -114,8 +125,8 @@ impl Commands {
 /// sure that you are asked first from then on.
 #[derive(Clone, Copy)]
 pub struct Handlers {
-    command: Hook,
-    reply: Hook,
+    command: HookRef,
+    reply: HookRef,
     log: Event,
 }
 
@@ -163,7 +174,7 @@ fn command_in<'a>(payload: &[u8]) -> Option<&'a mut CCommand> {
 }
 
 /// Lets `f` answer the commands that arrive at `hook`.
-fn attach<F>(hook: &Hook, f: F) -> Result<()>
+fn attach<F>(hook: &HookRef, f: F) -> Result<()>
 where
     F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
 {
@@ -204,10 +215,9 @@ pub(crate) fn run(hook: &Hook, first: u32, raw: &mut CCommand) {
     unsafe extern "C" fn ignore(_: *mut std::ffi::c_void, _: *const u8, _: usize) {}
     let address = (raw as *mut CCommand as usize).to_ne_bytes();
     let nothing: *mut std::ffi::c_void = std::ptr::null_mut();
-    let run = hook.0.api().hook_run;
-    unsafe {
-        run(hook.0 .0, first, address.as_ptr(), address.len(), nothing.cast(), ignore, nothing)
-    };
+    let h = hook.as_hook_ref().0;
+    let run = h.api().hook_run;
+    unsafe { run(h.0, first, address.as_ptr(), address.len(), nothing.cast(), ignore, nothing) };
 }
 
 /// A command from the game. Framing, escaping and checksums are already handled.

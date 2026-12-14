@@ -11,8 +11,8 @@
 static srs_ctx *srs;
 static int show_light;
 
-/* Listeners run on a thread of this plugin, so they may take their time. A real plugin would
-   talk to an LED strip here. */
+/* Event listeners (`srs_subscribe`) run asynchronously on a thread of this plugin, so they may take
+   their time without blocking anyone else. A real plugin would talk to an LED strip here. */
 static void on_led(void *user_data, const uint8_t *rgb, size_t len)
 {
     char text[64];
@@ -32,7 +32,9 @@ static void on_card(void *user_data, const uint8_t *card, size_t len)
     srs_log(srs, (const char *) user_data);
 }
 
-/* The game waits for this, so it has to be quick. */
+/* Advanced: `srs_on_command` runs synchronously on the mux worker thread, so it must return
+   quickly (slow handlers >= 50 ms are logged by plugin name, and handlers stalling > 1.5 s are
+   disabled until the plugin restarts). Most plugins only need `srs_state_set` / `srs_subscribe`. */
 static int32_t on_command(void *user_data, srs_command *cmd)
 {
     const char *version = (const char *) user_data;

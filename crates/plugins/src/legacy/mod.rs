@@ -40,7 +40,7 @@ pub fn register(reg: &mut Registrar<'_>) {
             reg.name(file.stem()).resident();
             let (path, exports) = (file.path().to_path_buf(), file.exports());
             reg.on_init(move |ctx| {
-                let hook = crate::kernel::x86_hook();
+                let hook = crate::core::x86_hook();
                 let dll = dllhost::open(&path, exports.clone(), hook.as_deref()).map_err(Error)?;
                 // A DLL may implement several, and only some of them may work here.
                 let results: Vec<_> = kinds

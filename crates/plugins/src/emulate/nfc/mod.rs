@@ -2,9 +2,9 @@ mod card;
 mod card_file;
 
 use srs_plugin::builtin::{Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFARE};
-use srs_plugin::command::Handlers;
+use srs_plugin::command::{Handlers, Request};
 use srs_plugin::settings::Section;
-use srs_plugin::{config, Ctx, Event, Export, Flow, Hook, Request, Result, State};
+use srs_plugin::{config, Ctx, Event, Export, Flow, Hook, Result, State};
 use winhook::iobuf::{failed, ConstIoBuf, IoBuf};
 
 use super::{handle_state, Emulator};

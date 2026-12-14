@@ -21,10 +21,10 @@ mod vfd;
 use std::marker::PhantomData;
 use std::sync::Mutex;
 
-use srs_plugin::command::{Handlers, HasCommands};
+use srs_plugin::command::{Handlers, HasCommands, Mux, Request};
 use srs_plugin::plugin::register;
 use srs_plugin::settings::Config;
-use srs_plugin::{Ctx, Export, Flow, Mux, Plugin, Registrar, Request, Result};
+use srs_plugin::{Ctx, Export, Flow, Plugin, Registrar, Result};
 
 /// A device of the cabinet. Becomes a plugin as [`Emulate`].
 pub trait Emulator: 'static {
@@ -79,9 +79,9 @@ pub mod test {
     use std::sync::{Arc, Mutex};
 
     use bus::Plugin;
-    use srs_plugin::command::{serve_mux, Commands, Dispatcher, HasCommands};
+    use srs_plugin::command::{serve_mux, Commands, Dispatcher, HasCommands, Mux};
     use srs_plugin::settings::Config;
-    use srs_plugin::{Ctx, Import, Interface, Mux, Result};
+    use srs_plugin::{Ctx, Import, Interface, Result};
 
     use super::Emulator;
     use crate::host::test::TestBus;

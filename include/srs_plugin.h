@@ -94,6 +94,7 @@ typedef struct srs_state { const srs_api *api; } srs_state;
 typedef struct srs_event { const srs_api *api; } srs_event;
 typedef struct srs_device { const srs_api *api; } srs_device;
 typedef struct srs_hook { const srs_api *api; } srs_hook;
+typedef struct srs_hook_ref { const srs_api *api; } srs_hook_ref;
 
 /* One command. Framing, escaping and checksums are already handled. */
 typedef struct srs_command srs_command;
@@ -236,9 +237,9 @@ struct srs_api {
 
     srs_hook *(*add_hook)(srs_exported *, const char *name);
     srs_hook *(*add_exclusive_hook)(srs_exported *, const char *name);
-    srs_hook *(*get_hook)(srs_interface *, const char *name);
-    HRESULT (*hook_attach)(srs_hook *, srs_hook_fn, void *user_data);
-    int32_t (*hook_is_empty)(srs_hook *);
+    srs_hook_ref *(*get_hook)(srs_interface *, const char *name);
+    HRESULT (*hook_attach)(srs_hook_ref *, srs_hook_fn, void *user_data);
+    int32_t (*hook_is_empty)(srs_hook_ref *);
     int32_t (*hook_run)(
             srs_hook *, uint32_t first, const uint8_t *input, size_t input_len,
             uint32_t *out_provider, srs_write_bytes_fn write_out, void *write_data);
@@ -263,6 +264,7 @@ struct srs_api {
     void (*setting_keys)(srs_ctx *, srs_write_bytes_fn write_out, void *write_data);
     HRESULT (*on_update)(srs_ctx *, srs_update_fn, void *user_data);
     int32_t (*wait_for_changes)(srs_ctx *, uint32_t timeout_ms);
+    uint32_t (*hook_detach_stuck)(srs_hook *, uint32_t min_age_ms);
 };
 
 /* ---- Basics ---- */
@@ -527,7 +529,7 @@ static inline HRESULT srs_attach_command_handler(
         srs_interface *from, const char *name, srs_hook_fn call, srs_command_fn callback,
         void *user_data)
 {
-    srs_hook *hook = from->api->get_hook(from, name);
+    srs_hook_ref *hook = from->api->get_hook(from, name);
     srs_command_handler *handler;
 
     if (hook == NULL) {
@@ -547,14 +549,17 @@ static inline HRESULT srs_attach_command_handler(
     return hook->api->hook_attach(hook, call, handler);
 }
 
-/* Takes part in answering commands. `mux` is a service such as mux.nfc. */
+/* Takes part in answering commands. `mux` is a service such as mux.nfc.
+   Handlers run synchronously on the multiplexer's thread: keep them fast (slow ones are logged by
+   name, and anything still running after 1.5 s is disabled until the plugin restarts). */
 static inline HRESULT srs_on_command(srs_interface *mux, srs_command_fn callback, void *user_data)
 {
     return srs_attach_command_handler(
             mux, "command", srs_call_command_handler, callback, user_data);
 }
 
-/* Changes replies once they are complete. The changes stay, whatever is returned. */
+/* Changes replies once they are complete. The changes stay, whatever is returned.
+   Runs synchronously like srs_on_command; keep it fast. */
 static inline HRESULT srs_on_reply(srs_interface *mux, srs_command_fn callback, void *user_data)
 {
     return srs_attach_command_handler(mux, "reply", srs_call_reply_handler, callback, user_data);
@@ -699,25 +704,30 @@ static inline srs_hook *srs_add_exclusive_hook(srs_exported *exported, const cha
     return exported->api->add_exclusive_hook(exported, name);
 }
 
-static inline srs_hook *srs_get_hook(srs_interface *from, const char *name)
+/* Consumer view of an owned hook, for attaching handlers or checking whether any are attached. */
+static inline srs_hook_ref *srs_hook_ref_of(srs_hook *hook)
+{
+    return (srs_hook_ref *) hook;
+}
+
+static inline srs_hook_ref *srs_get_hook(srs_interface *from, const char *name)
 {
     return from->api->get_hook(from, name);
 }
 
-static inline HRESULT srs_hook_attach(srs_hook *hook, srs_hook_fn callback, void *user_data)
+static inline HRESULT srs_hook_attach(srs_hook_ref *hook, srs_hook_fn callback, void *user_data)
 {
     return hook->api->hook_attach(hook, callback, user_data);
 }
 
-static inline int srs_hook_is_empty(srs_hook *hook)
+static inline int srs_hook_is_empty(srs_hook_ref *hook)
 {
     return hook->api->hook_is_empty(hook) != 0;
 }
 
 /* Runs all handlers on `input`. Returns SRS_HOOK_OUT_* flags. If there are any, `write_out` is
    called with the result before this returns. `provider` gets the ID of the plugin that returned
-   SRS_HOOK_STOP, and may be NULL. Only the provider of the service runs its hooks; for anybody else
-   nothing happens and this returns 0. */
+   SRS_HOOK_STOP, and may be NULL. */
 static inline int32_t srs_hook_run(
         srs_hook *hook, const void *input, size_t len, uint32_t *provider,
         srs_write_bytes_fn write_out, void *write_data)
@@ -733,6 +743,13 @@ static inline int32_t srs_hook_run_from(
 {
     return hook->api->hook_run(
             hook, first, (const uint8_t *) input, len, provider, write_out, write_data);
+}
+
+/* If a handler on `hook` has been running for at least `min_age_ms`, detaches and quarantines its
+   plugin and returns its ID (`SRS_NOBODY` if none). */
+static inline uint32_t srs_hook_detach_stuck(srs_hook *hook, uint32_t min_age_ms)
+{
+    return hook->api->hook_detach_stuck(hook, min_age_ms);
 }
 
 /* If plugins are starting or stopping right now, waits until that is done and returns nonzero. For those

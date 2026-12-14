@@ -13,8 +13,9 @@
 //! CHUNITHM comes in two kinds of cabinet, `[game.chusan] cabinet`, which tell all of that apart.
 
 use srs_plugin::builtin::{Io4, Slider, Srs, SLIDER_COLUMNS};
+use srs_plugin::device::{Devices, Transport};
 use srs_plugin::plugin::register;
-use srs_plugin::{config, Ctx, Devices, Plugin, Registrar, Result, Transport};
+use srs_plugin::{config, Ctx, Plugin, Registrar, Result};
 
 pub const ALL: [fn(&mut Registrar<'_>); 4] =
     [register::<Mai2Game>, register::<Mu3Game>, register::<ChusanGame>, register::<ChuniGame>];
@@ -431,7 +432,7 @@ mod tests {
     #[test]
     fn chusan_touch_is_that_of_the_slider() {
         use crate::frame::slider::{frames, request, Slider as Frame};
-        use srs_plugin::RawDevice;
+        use srs_plugin::device::RawDevice;
 
         let t = TestBus::new("SDHD", "");
         crate::emulate::test::init_io4_for_test(&t);

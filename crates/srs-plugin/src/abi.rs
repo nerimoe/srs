@@ -50,7 +50,7 @@ pub const SETTING_ADVANCED: u32 = 1 << 1;
 /// Flags for `register_transport`.
 pub const TRANSPORT_FLAG_THROTTLE_ASYNC_READ: u32 = 1 << 0;
 
-/// Everything srs hands out (ctx, interface, export, state, event, pipeline, device) starts
+/// Everything srs hands out (ctx, interface, export, state, event, hook, device) starts
 /// like this. They stay valid for the life of the process and may be used from any thread.
 #[repr(C)]
 pub struct Handle {
@@ -283,6 +283,9 @@ pub struct Api {
         unsafe extern "C" fn(ctx: H, cb: Option<UpdateFn>, user_data: *mut c_void) -> HResult,
     /// If plugins are starting or stopping, waits until that is done and returns 1.
     pub wait_for_changes: unsafe extern "C" fn(ctx: H, timeout_ms: u32) -> i32,
+    /// If a handler on `hook` has been running for at least `min_age_ms`, detaches and quarantines
+    /// its plugin and returns its ID (`NOBODY` if none).
+    pub hook_detach_stuck: unsafe extern "C" fn(hook: H, min_age_ms: u32) -> u32,
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -413,6 +416,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [352, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [360, 88, 56, 96, 32, 56]));
     }
 }

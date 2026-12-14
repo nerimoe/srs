@@ -6,7 +6,7 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{ERROR_CRC, S_OK};
 
 use srs_plugin::command::Dispatcher;
-use srs_plugin::RawDevice;
+use srs_plugin::device::RawDevice;
 use winhook::{dprintf, hr_from_win32};
 
 pub(super) const FRAME_SYNC: u8 = 0xE0;

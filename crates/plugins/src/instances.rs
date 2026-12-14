@@ -517,11 +517,47 @@ impl Instances {
             let Some(dependent) = dependent else { break };
             self.stop_tree(context, dependent);
         }
-        if !context.bus.remove_plugin(&plugin) {
+        let scope_stuck = self
+            .units
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.parent == Some(Parent::Scope(id)) && u.state == State::Stuck);
+        if !context.bus.remove_plugin(&plugin) || scope_stuck {
             dprintf!("Plugins: WARNING: {} did not stop cleanly\n", plugin.file);
             self.with(id, |u| u.state = State::Stuck);
         }
         self.units.lock().unwrap().retain(|u| u.parent != Some(Parent::Scope(id)));
+    }
+
+    /// Stops and disables a running plugin whose handler hung past the timeout so it cannot keep
+    /// blocking callers; a later config change or DLL replacement may start it again unless it
+    /// failed to stop (`State::Stuck`).
+    pub fn quarantine(&self, context: &'static Context, plugin: &Arc<Plugin>) {
+        let _busy = self.busy.lock().unwrap();
+        let _changing = context.bus.changing();
+        let Some(mut id) = self.running_as(plugin) else {
+            return;
+        };
+        let scope_parent = self.with(id, |u| match u.parent {
+            Some(Parent::Scope(parent)) => Some(parent),
+            _ => None,
+        });
+        if let Some(parent) = scope_parent {
+            if !self.with(parent, |u| u.spec.resident) {
+                id = parent;
+            }
+        }
+        if self.with(id, |u| u.spec.resident) {
+            return;
+        }
+        self.stop_tree(context, id);
+        self.with(id, |u| {
+            if u.state == State::Waiting {
+                u.state = State::Failed;
+            }
+        });
+        self.settle_locked(context);
     }
 
     fn report(&self, context: &Context) {
@@ -908,8 +944,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use srs_plugin::command::{serve_mux, Commands, Dispatcher, Handlers};
-    use srs_plugin::{config, Ctx, Flow, Interface, Registrar, Request, Result, Transport, Update};
+    use srs_plugin::command::{serve_mux, Commands, Dispatcher, Handlers, Request};
+    use srs_plugin::device::{RawDevice, Transport};
+    use srs_plugin::{config, Ctx, Flow, Interface, Registrar, Result, Update};
 
     use super::*;
     use crate::host::test::TestBus;
@@ -1007,7 +1044,7 @@ mod tests {
             std::fs::write(&config, format!("[srs.platform]\ngame_id = '{game_id}'\n")).unwrap();
             let bus: &'static bus::Bus = Box::leak(Box::default());
             let host =
-                Host::new(bus, crate::Kernel { config: config.clone(), ..Default::default() });
+                Host::new(bus, crate::Core { config: config.clone(), ..Default::default() });
             host.start();
             let context = host.context();
             let before = registrations(context);
@@ -1322,7 +1359,7 @@ mod tests {
         t.bus.register_device("dev", bus::Transport::Net);
 
         struct Echo(Arc<()>);
-        impl srs_plugin::RawDevice for Echo {
+        impl RawDevice for Echo {
             fn on_write(&self, _: &[u8]) -> i32 {
                 0
             }
@@ -1441,7 +1478,7 @@ mod tests {
         use super::*;
 
         pub struct Ioctls(Dispatcher);
-        impl srs_plugin::RawDevice for Ioctls {
+        impl RawDevice for Ioctls {
             fn on_write(&self, _: &[u8]) -> i32 {
                 0
             }
@@ -1566,7 +1603,7 @@ mod tests {
 
         // The device for itself
         struct Raw;
-        impl srs_plugin::RawDevice for Raw {
+        impl RawDevice for Raw {
             fn on_write(&self, _: &[u8]) -> i32 {
                 0
             }
@@ -1624,7 +1661,10 @@ mod tests {
         let (_, base) = t.plugin_with("base", &["svc"], &[]);
         let svc = base.provide("svc").unwrap();
         let own = (svc.state("state").unwrap(), svc.hook("hook").unwrap());
-        let (plugin, ctx) = t.plugin_with("gone", &["own"], &["svc"]);
+        let (plugin, ctx) = t.plugin_with("gone", &["own", "later"], &["svc"]);
+        let own_hook = ctx.provide("own").unwrap().hook("h").unwrap();
+        own_hook.attach(|_| Flow::Stop).unwrap();
+        assert_eq!(own_hook.run(&[1]).0.stopped_by, Some(ctx.id()));
         let svc = ctx.service("svc").unwrap();
         let (state, hook) = (svc.state("state").unwrap(), svc.hook("hook").unwrap());
         assert!(state.set(&[1]) > 0);
@@ -1635,10 +1675,12 @@ mod tests {
         state.release();
         state.for_each(|_| panic!("nothing to see"));
         assert!(hook.attach(|_| Flow::Stop).is_err() && own.1.is_empty());
-        assert_eq!(hook.run(&[1]).0.stopped_by, None);
+        assert!(own_hook.attach(|_| Flow::Stop).is_err());
+        assert_eq!(own_hook.run(&[1]).0.stopped_by, None);
+        assert_eq!(own_hook.detach_stuck(Duration::ZERO), None);
         assert!(svc.state("state").is_err() && svc.send("x", &[]).is_err() && !svc.has("state"));
         assert!(ctx.service("svc").is_err());
-        assert!(ctx.provide("own").is_err());
+        assert!(ctx.provide("later").is_err());
         assert_eq!((ctx.name(), ctx.game_id()), ("gone", ""));
         let (tx, rx) = std::sync::mpsc::channel();
         ctx.on_stop(move || tx.send(()).unwrap());
@@ -1771,5 +1813,162 @@ mod tests {
         );
         assert!(told().contains(&"'third.use': there is no plugin called 'nobody'".into()));
         assert_eq!(c.instances.running(), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn hung_handler_that_returns_becomes_failed_and_can_restart() {
+        use std::sync::mpsc;
+        let c = context();
+        c.bus.register_device("x", bus::Transport::Net);
+        add(c, None, |reg| {
+            reg.name("frame.x").provides("frame.x").on_init(layers::parse);
+        });
+        add(c, None, |reg| {
+            reg.name("mux.x").provides("mux.x").uses("frame.x").on_init(layers::multiplex);
+        });
+        add(c, None, |reg| {
+            reg.name("emulate.x").provides("x").uses("mux.x").on_init(|ctx| {
+                ctx.provide("x")?.state("state")?;
+                Handlers::new(ctx.service("mux.x")?)?.on_command(layers::answer(ctx))
+            });
+        });
+
+        let (entered, in_hook) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Arc::new(Mutex::new(Some(wait)));
+        add(c, Some(0), |reg| {
+            reg.name("bad").uses("mux.x").on_init(move |ctx| {
+                let entered = entered.clone();
+                let wait = wait.clone();
+                Handlers::new(ctx.service("mux.x")?)?.on_command(move |cmd| {
+                    if cmd.data == b"hang" {
+                        let _ = entered.send(());
+                        if let Some(rx) = wait.lock().unwrap().take() {
+                            let _ = rx.recv();
+                        }
+                        return Flow::Stop;
+                    }
+                    cmd.reply(ctx.name().as_bytes());
+                    Flow::Stop
+                })
+            });
+        });
+        c.instances.settle(c);
+        assert_eq!(layers::ask(c, &[]), "bad");
+
+        assert_eq!(layers::ask(c, b"hang"), "");
+        in_hook.recv().unwrap();
+        assert_eq!(layers::ask(c, &[]), "emulate.x");
+
+        // Unblock within test STOP_TIMEOUT (100 ms) so `bad` stops cleanly into `Failed`.
+        drop(release);
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while c.instances.running().contains(&"bad".to_string()) {
+            assert!(std::time::Instant::now() < until, "bad was not quarantined in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let state = {
+            let _busy = c.instances.busy.lock().unwrap();
+            c.instances
+                .units
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|u| u.spec.name == "bad")
+                .unwrap()
+                .state
+                .clone()
+        };
+        assert_eq!(state, State::Failed);
+
+        // Next config pass gives `Failed` plugins another try.
+        c.instances.configure(c);
+        assert!(c.instances.running().contains(&"bad".to_string()));
+        assert_eq!(layers::ask(c, &[]), "bad");
+        c.instances.stop_all(c);
+    }
+
+    #[test]
+    fn hung_handler_that_never_returns_becomes_stuck() {
+        use std::sync::mpsc;
+        let c = context();
+        c.bus.register_device("x", bus::Transport::Net);
+        add(c, None, |reg| {
+            reg.name("frame.x").provides("frame.x").on_init(layers::parse);
+        });
+        add(c, None, |reg| {
+            reg.name("mux.x").provides("mux.x").uses("frame.x").on_init(layers::multiplex);
+        });
+        add(c, None, |reg| {
+            reg.name("emulate.x").provides("x").uses("mux.x").on_init(|ctx| {
+                ctx.provide("x")?.state("state")?;
+                Handlers::new(ctx.service("mux.x")?)?.on_command(layers::answer(ctx))
+            });
+        });
+
+        let path = std::path::PathBuf::from(r"C:\plugins\bad.dll");
+        let (entered, in_hook) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let (finished, done) = mpsc::channel();
+        let wait = Arc::new(Mutex::new(Some(wait)));
+        let mut spec1 = builtin_spec(move |reg| {
+            reg.name("bad").uses("mux.x").on_init(move |ctx| {
+                let (entered, wait, finished) = (entered.clone(), wait.clone(), finished.clone());
+                Handlers::new(ctx.service("mux.x")?)?.on_command(move |cmd| {
+                    if cmd.data == b"hang" {
+                        let _ = entered.send(());
+                        if let Some(rx) = wait.lock().unwrap().take() {
+                            let _ = rx.recv();
+                        }
+                        let _ = finished.send(());
+                        return Flow::Stop;
+                    }
+                    cmd.reply(ctx.name().as_bytes());
+                    Flow::Stop
+                })
+            });
+        });
+        spec1.order = PluginOrder::external(0, 0);
+        spec1.file = "bad.dll".into();
+        spec1.source = Some(loader::Source { path: path.clone(), stamp: None });
+        c.instances.add([spec1]);
+        c.instances.settle(c);
+        assert_eq!(layers::ask(c, &[]), "bad");
+
+        assert_eq!(layers::ask(c, b"hang"), "");
+        in_hook.recv().unwrap();
+        assert_eq!(layers::ask(c, &[]), "emulate.x");
+
+        // Keep `bad` blocked past STOP_TIMEOUT (5 s when `bus` is built as a dependency) so
+        // quarantine marks it `Stuck`.
+        let until = std::time::Instant::now() + Duration::from_secs(7);
+        loop {
+            let state = {
+                let units = c.instances.units.lock().unwrap();
+                units.iter().find(|u| u.spec.name == "bad").unwrap().state.clone()
+            };
+            if state == State::Stuck {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "bad did not reach State::Stuck: {state:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Replacing the DLL refuses to double-start while the old one is still stuck.
+        let mut spec2 = builtin_spec(|reg| {
+            reg.name("bad").uses("mux.x").on_init(|ctx| {
+                Handlers::new(ctx.service("mux.x")?)?.on_command(layers::answer(ctx))
+            });
+        });
+        spec2.order = PluginOrder::external(0, 0);
+        spec2.file = "bad.dll".into();
+        spec2.source = Some(loader::Source { path: path.clone(), stamp: None });
+        c.instances.replace(c, &path, spec2);
+        assert!(!c.instances.running().contains(&"bad".to_string()));
+        assert_eq!(layers::ask(c, &[]), "emulate.x");
+
+        drop(release);
+        done.recv().unwrap();
+        c.instances.stop_all(c);
     }
 }

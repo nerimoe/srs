@@ -2,7 +2,7 @@
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::command::Dispatcher;
-use srs_plugin::RawDevice;
+use srs_plugin::device::RawDevice;
 
 pub struct Ioctls(pub Dispatcher);
 

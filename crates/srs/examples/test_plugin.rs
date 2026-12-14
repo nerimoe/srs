@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{config, export, Ctx, Devices, Mux, Plugin, RawDevice, Result};
+use srs_plugin::command::Mux;
+use srs_plugin::device::{Devices, RawDevice};
+use srs_plugin::{config, export, Ctx, Plugin, Result};
 
 const TEST_IOCTL: u32 = 0x8000_2000;
 

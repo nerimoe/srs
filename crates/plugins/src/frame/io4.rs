@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use srs_plugin::builtin;
 use srs_plugin::command::Dispatcher;
-use srs_plugin::RawDevice;
+use srs_plugin::device::RawDevice;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, E_FAIL, S_OK,

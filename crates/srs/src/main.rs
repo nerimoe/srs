@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
 use bus::Bus;
-use plugins::{Host, Kernel};
+use plugins::{Core, Host};
 use winhook::dprintf;
 
 fn quote_arg(arg: &str) -> String {
@@ -162,13 +162,13 @@ fn main() {
     let (exit_tx, exit) = mpsc::channel::<u32>();
     let host = Host::new(
         bus,
-        Kernel {
+        Core {
             config,
             plugins: std::env::current_exe()
                 .ok()
                 .as_deref()
                 .and_then(Path::parent)
-                .map(|dir| dir.join(plugins::kernel::PLUGINS))
+                .map(|dir| dir.join(plugins::core::PLUGINS))
                 .unwrap_or_default(),
             command: args.command,
             hooks: extract_hooks().unwrap_or_else(|e| fail(e)),
@@ -182,7 +182,7 @@ fn main() {
     if args.describe {
         host.start();
         // What plugins say when the game connects belongs to it, too.
-        plugins::kernel::handshake(bus);
+        plugins::core::handshake(bus);
         print!("{}", bus.describe());
         host.stop();
         winhook::log::flush();
@@ -191,10 +191,10 @@ fn main() {
 
     // Hooks connect here, also those of processes that plugins start, so it comes first.
     let handshake = bus::ipc::Handshake {
-        hello: Arc::new(move || plugins::kernel::handshake(bus)),
+        hello: Arc::new(move || plugins::core::handshake(bus)),
         // Hooks get the settings of `srs`, which are for them, and what plugins say of the cabinet.
         config: Arc::new(move || host.hook_settings().to_bytes()),
-        used_keys: Arc::new(move |_| plugins::kernel::hook_ready(bus)),
+        used_keys: Arc::new(move |_| plugins::core::hook_ready(bus)),
     };
     let server = bus::ipc::Server::start(bus, handshake).unwrap_or_else(|e| {
         fail(format!("cannot start IPC server: {e}"));

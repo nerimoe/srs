@@ -167,6 +167,7 @@ static API: Api = Api {
     setting_keys,
     on_update,
     wait_for_changes,
+    hook_detach_stuck,
 };
 
 /// A handle together with what it stands for and whose it is.
@@ -294,7 +295,7 @@ type CtxObject = CtxState;
 #[derive(Clone)]
 struct InterfaceState {
     interface: Arc<Interface>,
-    bus: &'static Bus,
+    context: &'static Context,
 }
 
 impl std::ops::Deref for InterfaceState {
@@ -307,12 +308,15 @@ impl std::ops::Deref for InterfaceState {
 type InterfaceObject = InterfaceState;
 type StateObject = Arc<State>;
 type EventObject = Arc<Event>;
-/// A hook, and whether the handle may run it. Only the provider of a service runs its hooks: what they
-/// carry may be trusted by the handlers, like the address of a command.
+/// A hook, and whether this handle is its owner. Only the `Hook` (`srs_hook *`) returned by
+/// `add_hook` / `add_exclusive_hook` has `owner: true`; consumer handles from `get_hook`
+/// (`HookRef` / `srs_hook_ref *`) always have `owner: false` (runtime checks still defend the raw
+/// C ABI against casts).
 #[derive(Clone)]
 struct HookObject {
     hook: Arc<Hook>,
-    runs: bool,
+    owner: bool,
+    context: &'static Context,
 }
 type DeviceObject = DeviceRef;
 
@@ -415,7 +419,7 @@ unsafe extern "C" fn open_service(ctx: *mut Handle, name: *const c_char) -> *mut
     }
     match ctx.inner.context.bus.provide_service(ctx.plugin, name) {
         Some(interface) => make_once(ctx.plugin, Arc::as_ptr(&interface).cast(), || {
-            InterfaceState { interface, bus: ctx.inner.context.bus }
+            InterfaceState { interface, context: ctx.inner.context }
         }),
         None => std::ptr::null_mut(),
     }
@@ -430,7 +434,7 @@ unsafe extern "C" fn resolve_service(ctx: *mut Handle, name: *const c_char) -> *
     }
     match ctx.inner.context.bus.service(name) {
         Some(interface) => make_once(ctx.plugin, Arc::as_ptr(&interface).cast(), || {
-            InterfaceState { interface, bus: ctx.inner.context.bus }
+            InterfaceState { interface, context: ctx.inner.context }
         }),
         None => std::ptr::null_mut(),
     }
@@ -492,10 +496,11 @@ unsafe extern "C" fn get_event(interface: *mut Handle, name: *const c_char) -> *
 unsafe extern "C" fn get_hook(interface: *mut Handle, name: *const c_char) -> *mut Handle {
     let (interface, name) = (live!(InterfaceObject, interface), text(name));
     if let Some(Member::Hook(hook)) = interface.inner.member(name) {
-        let runs = Arc::ptr_eq(&interface.inner.owner, interface.plugin);
+        let context = interface.inner.context;
         return make_once(interface.plugin, Arc::as_ptr(&hook).cast(), || HookObject {
             hook,
-            runs,
+            owner: false,
+            context,
         });
     }
     missing(&interface, "hook", name);
@@ -571,7 +576,10 @@ unsafe fn add_hook_object(
 ) -> *mut Handle {
     let export = live!(InterfaceObject, export);
     match export.inner.add(text(name), Member::Hook(hook.clone())) {
-        true => make(export.plugin, HookObject { hook, runs: true }),
+        true => make(
+            export.plugin,
+            HookObject { hook, owner: true, context: export.inner.context },
+        ),
         false => std::ptr::null_mut(),
     }
 }
@@ -636,11 +644,8 @@ unsafe extern "C" fn hook_run(
     write_data: *mut c_void,
 ) -> i32 {
     let hook = live!(HookObject, hook);
-    if !hook.inner.runs {
-        dprintf!(
-            "Plugins: {}: only the provider of a service may run its hooks\n",
-            hook.plugin.name
-        );
+    if !hook.inner.owner {
+        dprintf!("Plugins: {}: only the owner of a hook may run it\n", hook.plugin.name);
         return 0;
     }
     let mut buf = HookBuf::small(bytes(input, input_len));
@@ -762,7 +767,7 @@ unsafe extern "C" fn get_device(iface: *mut Handle, name: *const c_char) -> *mut
             name = resolved;
         }
     }
-    match iface.inner.bus.device(iface.plugin, &name) {
+    match iface.inner.context.bus.device(iface.plugin, &name) {
         Some(device) => make(iface.plugin, device),
         None => std::ptr::null_mut(),
     }
@@ -931,6 +936,36 @@ unsafe extern "C" fn wait_for_changes(ctx: *mut Handle, timeout_ms: u32) -> i32 
     let ctx = live!(CtxObject, ctx);
     let timeout = Duration::from_millis(timeout_ms as u64);
     ctx.inner.context.bus.wait_for_changes(ctx.plugin, timeout) as i32
+}
+
+unsafe extern "C" fn hook_detach_stuck(hook: *mut Handle, min_age_ms: u32) -> u32 {
+    let Some(hook) = get::<HookObject>(hook) else {
+        return NOBODY;
+    };
+    if !hook.inner.owner {
+        dprintf!(
+            "Plugins: {}: only the owner of a hook may detach stuck handlers\n",
+            hook.plugin.name
+        );
+        return NOBODY;
+    }
+    let Some((plugin, elapsed)) =
+        hook.inner.hook.detach_stuck(Duration::from_millis(min_age_ms as u64))
+    else {
+        return NOBODY;
+    };
+    dprintf!(
+        "Plugins: '{}' timed out in hook {} ({} ms) and is disabled until restarted\n",
+        plugin.name,
+        hook.inner.hook.label(),
+        elapsed.as_millis()
+    );
+    let id = plugin.id as u32;
+    let context = hook.inner.context;
+    let _ = std::thread::Builder::new()
+        .name(format!("quarantine-{}", plugin.name))
+        .spawn(move || context.instances.quarantine(context, &plugin));
+    id
 }
 
 struct Raw(CRawDevice);
@@ -1154,14 +1189,40 @@ mod tests {
             work.run_from(owner_ctx.id(), &[9, 9]),
             (SdkOutcome { stopped_by: Some(owner_ctx.id()), modified: true }, vec![19, 19])
         );
-        // Only the provider runs its hooks: handlers may trust what they are given.
+        // `HookRef` cannot call `.run` or `.detach_stuck` at compile time, and the C ABI rejects
+        // consumer handles even if cast to `srs_hook *`.
+        let p1_hook = p1_svc.hook("work").unwrap();
+        let raw_hook = unsafe { std::mem::transmute::<srs_plugin::HookRef, *mut Handle>(p1_hook) };
+        unsafe extern "C" fn record_write(called: *mut c_void, _data: *const u8, _len: usize) {
+            *(called as *mut bool) = true;
+        }
+        let mut wrote = false;
+        let mut provider = NOBODY;
+        let flags = unsafe {
+            ((*raw_hook).api.as_ref().unwrap().hook_run)(
+                raw_hook,
+                NOBODY,
+                [1u8].as_ptr(),
+                1,
+                &mut provider,
+                record_write,
+                (&mut wrote as *mut bool).cast(),
+            )
+        };
+        assert_eq!((flags, wrote, provider), (0, false, NOBODY));
+        let detached =
+            unsafe { ((*raw_hook).api.as_ref().unwrap().hook_detach_stuck)(raw_hook, 0) };
+        assert_eq!(detached, NOBODY);
+        assert_eq!(work.detach_stuck(Duration::ZERO), None);
+        // Asking again costs nothing, and `Hook::as_hook_ref` yields the same underlying handle.
+        let addr = |h: srs_plugin::HookRef| unsafe {
+            std::mem::transmute::<srs_plugin::HookRef, usize>(h)
+        };
+        assert_eq!(addr(p1_hook), addr(p1_svc.hook("work").unwrap()));
         assert_eq!(
-            p1_svc.hook("work").unwrap().run(&[1]),
-            (SdkOutcome { stopped_by: None, modified: false }, vec![])
+            addr(work.as_hook_ref()),
+            unsafe { std::mem::transmute::<srs_plugin::Hook, usize>(work) }
         );
-        // Asking again costs nothing.
-        let handle = |h: srs_plugin::Hook| unsafe { std::mem::transmute_copy::<_, usize>(&h) };
-        assert_eq!(handle(p1_svc.hook("work").unwrap()), handle(p1_svc.hook("work").unwrap()));
         let _ = (p1, p2);
     }
 
@@ -1298,11 +1359,135 @@ mod tests {
         assert_eq!(ask(HANG, &[]), Some(vec![7]));
         let begin = std::time::Instant::now();
         assert_eq!(ask(HANG, &[1]), Some(vec![7]));
-        assert_eq!(ask(LOOK, &[1]), Some(vec![0]), "there is no point in waiting again");
         assert!(begin.elapsed() < Duration::from_millis(1900), "{:?}", begin.elapsed());
-        std::thread::sleep(Duration::from_millis(700));
-        assert_eq!(ask(LOOK, &[1]), Some(vec![1, 2, 3]), "it is back");
+        assert_eq!(ask(LOOK, &[1]), Some(vec![0]), "timed-out plugin was detached");
         assert!(t.bus.remove_plugin(&mux_plugin));
+    }
+
+    #[test]
+    fn stuck_handler_is_isolated_so_other_plugins_go_on() {
+        use std::sync::mpsc;
+        let t = TestBus::new("", "");
+        let x = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[])
+            .unwrap();
+        let (mux_plugin, mux) = t.plugin_with("mux", &["mux.x"], &["frame.x"]);
+        serve_mux(mux, "mux.x", Commands::new(mux.service("frame.x").unwrap()).unwrap()).unwrap();
+        const LOOK: u32 = 1;
+        const HANG: u32 = 2;
+
+        let (_, fallback) = t.plugin_with("fallback", &[], &["mux.x"]);
+        Handlers::new(fallback.service("mux.x").unwrap())
+            .unwrap()
+            .on_command(|cmd| match cmd.opcode {
+                LOOK => {
+                    cmd.reply(&[9]);
+                    SdkFlow::Stop
+                }
+                _ => SdkFlow::Continue,
+            })
+            .unwrap();
+
+        let (entered, in_hook) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let (finished, done) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let (_, stuck) = t.plugin_with("stuck", &[], &["mux.x"]);
+        Handlers::new(stuck.service("mux.x").unwrap())
+            .unwrap()
+            .on_command(move |cmd| match cmd.opcode {
+                HANG if cmd.data.is_empty() => {
+                    cmd.reply(&[7]);
+                    cmd.keep();
+                    SdkFlow::Stop
+                }
+                HANG => {
+                    cmd.hold();
+                    let _ = entered.send(());
+                    let _ = wait.lock().unwrap().recv();
+                    let _ = finished.send(());
+                    SdkFlow::Stop
+                }
+                _ => SdkFlow::Continue,
+            })
+            .unwrap();
+
+        let ask = |opcode, data: &[u8]| {
+            let mut out = [0; 4];
+            let answer = x.dispatch(0, opcode, data, &mut out, 0, true);
+            answer.answered.then(|| out[..answer.len].to_vec())
+        };
+        assert_eq!(ask(HANG, &[]), Some(vec![7]));
+        let begin = std::time::Instant::now();
+        assert_eq!(ask(HANG, &[1]), Some(vec![7]));
+        in_hook.recv().unwrap();
+        assert!(begin.elapsed() < Duration::from_millis(1900), "{:?}", begin.elapsed());
+
+        // Replacement worker answers right away via `fallback`, and `stuck`'s hold was cleared.
+        let fast = std::time::Instant::now();
+        assert_eq!(ask(LOOK, &[]), Some(vec![9]));
+        assert!(fast.elapsed() < Duration::from_millis(100), "{:?}", fast.elapsed());
+
+        // Mux stops cleanly even while `stuck` is still blocked in its abandoned worker thread.
+        assert!(t.bus.remove_plugin(&mux_plugin));
+        drop(release);
+        done.recv().unwrap();
+    }
+
+    #[test]
+    fn stuck_reply_handler_is_isolated_too() {
+        use std::sync::mpsc;
+        let t = TestBus::new("", "");
+        let x = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[])
+            .unwrap();
+        let (mux_plugin, mux) = t.plugin_with("mux", &["mux.x"], &["frame.x"]);
+        serve_mux(mux, "mux.x", Commands::new(mux.service("frame.x").unwrap()).unwrap()).unwrap();
+        const LOOK: u32 = 1;
+
+        let (_, responder) = t.plugin_with("responder", &[], &["mux.x"]);
+        Handlers::new(responder.service("mux.x").unwrap())
+            .unwrap()
+            .on_command(|cmd| match cmd.opcode {
+                LOOK => {
+                    cmd.reply(&[1]);
+                    SdkFlow::Stop
+                }
+                _ => SdkFlow::Continue,
+            })
+            .unwrap();
+
+        let (entered, in_hook) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let (finished, done) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let (_, stuck) = t.plugin_with("stuck_reply", &[], &["mux.x"]);
+        Handlers::new(stuck.service("mux.x").unwrap())
+            .unwrap()
+            .on_reply(move |cmd| {
+                if cmd.data == [1] {
+                    let _ = entered.send(());
+                    let _ = wait.lock().unwrap().recv();
+                    let _ = finished.send(());
+                }
+                SdkFlow::Continue
+            })
+            .unwrap();
+
+        let ask = |data: &[u8]| {
+            let mut out = [0; 4];
+            let answer = x.dispatch(0, LOOK, data, &mut out, 0, true);
+            answer.answered.then(|| out[..answer.len].to_vec())
+        };
+        assert_eq!(ask(&[]), Some(vec![1]));
+        assert_eq!(ask(&[1]), None);
+        in_hook.recv().unwrap();
+
+        let fast = std::time::Instant::now();
+        assert_eq!(ask(&[]), Some(vec![1]));
+        assert!(fast.elapsed() < Duration::from_millis(100), "{:?}", fast.elapsed());
+
+        assert!(t.bus.remove_plugin(&mux_plugin));
+        drop(release);
+        done.recv().unwrap();
     }
 
     #[test]

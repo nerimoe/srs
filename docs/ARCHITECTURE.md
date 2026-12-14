@@ -24,7 +24,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
   └─ 其余插件         只使用简单抽象，例如按下按钮、放一张卡
 ```
 
-内置模块与第三方插件在总线上完全平权：全部通过统一 ABI（`Ctx::register_transport`、`Devices::get`、`State`、`Hook`、`Event`）协作，并受同样的启动检查约束。配置由内核解析，不属于任何插件。
+内建模块与第三方插件在总线上完全平权：全部通过统一 ABI（`Ctx::register_transport`、`device::Devices::get`、`State`、`Hook`、`Event`）协作，并受同样的启动检查约束。配置由内核解析，不属于任何插件。
 
 ## 2. 总线核心原语
 
@@ -33,7 +33,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | 原语 | 语义 | 典型用途 |
 | :--- | :--- | :--- |
 | **`State`** | 多源状态槽：每个插件写入独立槽位并支持 `release` 让位；读取方按字段语义做按位 OR 合并或取最高优先级活跃值 | `io4` 按钮/摇杆、`nfc` 虚拟卡片 `card`、`net` `dns_rules` |
-| **`Hook`** | 单条有序链：回调返回 `Flow::Continue`（传递/改写）或 `Flow::Stop`（接管截断）；服务默认实现排在链尾 | `mux.<设备>` 的 `command`、`nfc` 的 `emulate`、`io4` 的 `poll`、`net` 的 `dns_resolve` |
+| **`Hook`** | 单条有序链：回调返回 `Flow::Continue`（传递/改写）或 `Flow::Stop`（接管截断）；服务默认实现排在链尾。`Export::hook` / `exclusive_hook` 返回拥有调用与摘除权的 `Hook`（可 `Deref` 为 `HookRef`），`Interface::hook` 仅返回用于挂载与判空的消费端 `HookRef` | `mux.<设备>` 的 `command`、`nfc` 的 `emulate`、`io4` 的 `poll`、`net` 的 `dns_resolve` |
 | **`Event`** | 只读异步广播：统一三段式命名；仅在状态边沿或离散节点触发；发送前无锁检查 `has_subscribers()`，无订阅者零分配跳过 | `nfc.card.detected`、`io4.button.changed`、`net.dns.resolved` |
 
 ### 排序规则（`PluginOrder`）
@@ -59,7 +59,8 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 - **回复与传递是两回事**：`Flow::Stop` 表示到此为止；先回复再 `Flow::Continue` 表示“后面的也看看，有更好的答案就用它的”；什么都没做就 `Continue` 表示与自己无关。
 - **接管**（`Request::hold`）：之后的命令先问接管者，直到它放手、别人接管、设备重新打开或插件停止。连续的流程因此不会中途被别人插进来，无论优先级多高。
 - **没人回答就是错误**：由帧解析按自己的协议告诉游戏，不会假装成功。
-- **游戏不应察觉插件来去**：游戏在设备 2 秒没有回应后就可能放弃它，而且之后恢复了也没用。所以有插件正在启停时命令会等待；没人回答或处理器卡死（1.5 秒）时，重复处理器用 `Request::keep` 标记过的上一个回复，即设备空闲时的样子（没有卡、没有按钮按下）。处理器在复用器自己的线程上运行，卡死的不会拖住游戏。
+- **游戏不应察觉插件来去，也不应被单个慢插件拖垮**：游戏在设备 2 秒没有回应后就可能放弃它，而且之后恢复了也没用。所以有插件正在启停时命令会等待；没人回答或处理器卡死（1.5 秒）时，重复处理器用 `Request::keep` 标记过的上一个回复，即设备空闲时的样子（没有卡、没有按钮按下）。
+- **慢调用点名与卡死隔离**：`Hook` 层会为每次非独占回调计时，超过 50 ms 时按插件名和钩子名告警（限频）。若 `mux` 内的处理器卡住超过 1.5 秒，复用器会立刻将该插件从 `Hook` 摘除、清理它持有的 `hold`，并启用新的工作线程继续服务，同设备的内置模拟和其他正常插件不受阻塞；宿主同时在后台隔离该插件（若随后返回则标记为 `Failed`、一直不返则标记为 `Stuck`），直到改配置或热重载 DLL 时才重启。处理器在复用器自己的线程上运行，卡死的不会拖住游戏。
 
 ### 简单抽象
 属于 `emulate.*` 自己，其他层都不知道它的存在：
@@ -74,7 +75,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 1. **登记（`srs_plugin_register`）**：内置插件、外部 DLL 与加载器插件产出的插件都经 `CRegistrar` 说明自己：名称、版本、支持的游戏、提供与使用的服务、设置项（键、类型、默认值、注释）、是否常驻。Rust 插件只需实现 `Plugin` trait，SDK 据此登记。
 2. **启动**：插件在它 `Uses` 的服务全部就绪时启动，缺少任何一个就等待，日志说明缺哪个。宿主把检查过的设置和服务直接传入 `start`。可有可无的服务写在 `Ctx::when` 里。
    - 只能打开或取得登记过的服务，否则报错。声明提供却没有打开的，视为启动失败。
-   - **只有服务提供方可以创建 `state` / `hook` / `event` 槽位**；消费方查找不存在的槽位立即返回错误。
+   - **只有服务提供方可以创建 `state` / `hook` / `event` 槽位**；消费方查找不存在的槽位立即返回错误。创建 `hook` 返回的 `Hook`（C ABI 为 `srs_hook *`）与消费端 `HookRef`（`srs_hook_ref *`）类型分离，在编译期即约束只有创建者能运行或摘除 `Hook`（底层 C ABI 仍保留运行时校验以防强转）。
 
 ### ABI 版本与故障隔离
 - 插件通过导出的 `srs_plugin_abi` 声明自己的 ABI 版本（Rust SDK 与 C 头文件自动导出），加载器在调用任何插件函数之前校验，**只接受与自身完全一致的版本**；不一致时在日志中说明插件过旧还是 `srs` 过旧。任何 `#[repr(C)]` 布局或回调签名变化都必须提升版本，由 `abi.rs` 中的测试守护（同时校验与 C 头文件的字段顺序一致）。
@@ -105,7 +106,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | :--- | :--- | :--- |
 | **`srs`** | `provides = ["srs"]` | 内核对插件的出口：配置路径、命令行、hook DLL 路径（`hooks`，x64 与 x86 各一）、调试开关、配置语言（`State`），`exit` 输入，`srs.hook.ready`、`srs.settings.declared` 事件；`dipsw.1`..`dipsw.8` 状态（机台的 DIP 开关，由插件设置，hook 握手时读）；`handshake` 钩子，游戏进程连上、拿到设备和设置之前运行 |
 | **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录。找到的游戏（带参数）写进 `launch` 的状态 `game`，amdaemon 的位置写进 `amdaemon` 的状态 `path`；只往文件里写游戏与平台 ID、vfs 目录和 `segatools.ini` 里玩家的设置；每次启动收到 `srs.settings.declared` 时都按声明把整个文件重写一遍：顺序与多语言说明来自声明，值保留用户写的，缺的补默认值；没有运行中插件声明的项及其注释、文件开头用户自己的注释都原样保留；有读不懂的内容时不动文件 |
-| **`devices`** | `provides = ["devices"]`, `uses = ["srs"]` | 设备由插件经状态 `declare` 声明（`Devices::declare`，每行 `<id> serial <口> <速率> [throttled]` / `hid` / `ioctl` / `net` / `off`），同一设备取最后加载的插件的；每台机台都有的 io4、读卡器、VFD、keychip、hwmon、网络是它自己声明的。玩家只能写 `[devices.<id>] enable = false`，表示接了真设备、srs 别管。游戏握手时（`srs` 的 `handshake`）按当时的声明注册裸传输，插件可以在声明之前就 `claim`；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
+| **`devices`** | `provides = ["devices"]`, `uses = ["srs"]` | 设备由插件经状态 `declare` 声明（`device::Devices::declare`，每行 `<id> serial <口> <速率> [throttled]` / `hid` / `ioctl` / `net` / `off`），同一设备取最后加载的插件的；每台机台都有的 io4、读卡器、VFD、keychip、hwmon、网络是它自己声明的。玩家只能写 `[devices.<id>] enable = false`，表示接了真设备、srs 别管。游戏握手时（`srs` 的 `handshake`）按当时的声明注册裸传输，插件可以在声明之前就 `claim`；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`launch`** | `provides = ["launch"]`, `uses = ["srs"]`，`amdaemon` 可有可无 | 按命令行或 `[launch]` 启动 daemon 与游戏、注入 hook（进程注入本身在 `winhook::inject`，x64 / x86 都由它处理）、游戏结束时让 srs 退出；`game` 留空时用状态 `game`（`auto` 找到的），`daemon` 留空时运行自己的钩子 `daemon`（`amdaemon` 在上面填命令行），游戏本体是否加载 hook 看状态 `game_hook`（游戏插件给的）；`game_dlls` / `daemon_dlls`（配置加上插件经同名状态添加的）按角色注入、按位数筛选；广播 `launch.process.started`、`launch.process.exited`。关掉它，srs 只托管设备 |
 | **`data`** | 加载器 | 插件目录里的每个 `.toml` 是一个不写代码的插件 `data.<文件名>`：表是服务，键是状态，原样写到总线上（字符串、字符串列表按行、`true`/`false`、字节或字节列表）；`games = [...]` 限定游戏。它在内置插件之后加载，所以它的值优先；放进去就生效，删掉就恢复 |
 | **`duolinguo`** | 加载器 | 在插件目录里认出 duolinguo（中二的 mod，没有导出、含 `duolinguo_init`，不看文件名），把它加进 `launch` 的 `game_dlls`，注入游戏本体，不在 srs 里加载 |
@@ -222,7 +223,7 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 | `net` | `net.dns.resolved` / `net.netenv.queried` | DNS 解析结果与虚拟局域网参数查询 |
 | `srs` | `srs.hook.ready` / `srs.settings.declared` | 带 hook 的进程已读到配置；运行中插件声明的设置与段，带按配置语言写好的说明 |
 | `launch` | `launch.process.started` / `launch.process.exited` | 子进程启动/退出 |
-| `device` | `device.<kind>.command` | 原始命令与回复快照（仅在有订阅者时构造与广播） |
+| `mux.<device>` | `commands` | 原始命令与回复快照（仅在有订阅者时构造与广播） |
 
 **性能红线**：
 1. 禁止对高频无变化轮询帧（如 1000Hz 空 `io4` poll）无条件广播，仅广播状态边沿变化。

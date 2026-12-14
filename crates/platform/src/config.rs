@@ -56,6 +56,15 @@ pub struct AmvideoConfig {
     pub enable: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct GfxConfig {
+    pub enable: bool,
+    pub windowed: bool,
+    pub framed: bool,
+    pub monitor: u32,
+    pub dpi_aware: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MiscConfig {
     pub enable: bool,
@@ -83,6 +92,7 @@ pub struct PlatformConfig {
     pub system: SystemConfig,
     pub clock: ClockConfig,
     pub amvideo: AmvideoConfig,
+    pub gfx: GfxConfig,
     pub misc: MiscConfig,
     pub openssl: OpensslConfig,
     pub dvd: DvdConfig,
@@ -150,6 +160,13 @@ impl PlatformConfig {
                 writeable: doc.get_bool("clock.writeable", false),
             },
             amvideo: AmvideoConfig { enable: doc.get_bool("amvideo.enable", true) },
+            gfx: GfxConfig {
+                enable: doc.get_bool("gfx.enable", true),
+                windowed: doc.get_bool("gfx.windowed", false),
+                framed: doc.get_bool("gfx.framed", true),
+                monitor: doc.get_u32("gfx.monitor", 0),
+                dpi_aware: doc.get_bool("gfx.dpi_aware", true),
+            },
             misc: MiscConfig {
                 enable: doc.get_bool("misc.enable", true),
                 allow_reboot: doc.get_bool("misc.allow_reboot", false),

@@ -831,4 +831,58 @@ mod tests {
             vec![ext_high.id, ext_low.id, builtin_late.id]
         );
     }
+
+    #[test]
+    fn hook_tracks_label_and_detaches_stuck_handler() {
+        let bus = Bus::default();
+        let base = bus.add_plugin("base", "base").unwrap();
+        let good =
+            bus.add_plugin_ordered("good", "good.dll", PluginOrder::external(0, 0)).unwrap();
+        let bad = bus.add_plugin_ordered("bad", "bad.dll", PluginOrder::external(0, 1)).unwrap();
+
+        let svc = bus.provide_service(&base, "svc").unwrap();
+        let hook = Arc::new(Hook::default());
+        assert!(svc.add("command", Member::Hook(hook.clone())));
+        assert_eq!(hook.label(), "svc.command");
+
+        hook.attach(
+            &good,
+            Arc::new(|buf| {
+                buf.set(b"good");
+                HookFlow::Stop
+            }),
+        );
+        let (entered, in_hook) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        hook.attach(
+            &bad,
+            Arc::new(move |_| {
+                entered.send(()).unwrap();
+                let _ = wait.lock().unwrap().recv();
+                HookFlow::Continue
+            }),
+        );
+
+        let running = hook.clone();
+        let call = std::thread::spawn(move || running.run(&[]));
+        in_hook.recv().unwrap();
+
+        // Too fresh to blame while still within min_age.
+        assert!(hook.detach_stuck(Duration::from_secs(10)).is_none());
+
+        std::thread::sleep(Duration::from_millis(60));
+        let (detached, elapsed) =
+            hook.detach_stuck(Duration::from_millis(40)).expect("bad handler is stuck");
+        assert!(Arc::ptr_eq(&detached, &bad));
+        assert!(elapsed >= Duration::from_millis(40));
+        assert!(hook.detach_stuck(Duration::from_millis(40)).is_none());
+
+        let (outcome, data) = hook.run(&[]);
+        assert_eq!(outcome.stopped_by, Some(good.id as u32));
+        assert_eq!(data, b"good");
+
+        drop(release);
+        call.join().unwrap();
+    }
 }

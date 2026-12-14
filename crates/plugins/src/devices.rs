@@ -15,8 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use srs_plugin::builtin::Srs;
+use srs_plugin::device::{Declared, Transport};
 use srs_plugin::settings::{Config, Setting, Settings};
-use srs_plugin::{Ctx, Declared, Flow, Plugin, Result, State, Transport, Update};
+use srs_plugin::{Ctx, Flow, Plugin, Result, State, Update};
 use winhook::dprintf;
 
 /// `[devices]`: the devices that srs leaves alone.

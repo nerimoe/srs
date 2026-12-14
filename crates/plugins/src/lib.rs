@@ -14,7 +14,7 @@ mod games;
 mod host;
 mod icf;
 mod instances;
-pub mod kernel;
+pub mod core;
 mod keyboard;
 mod launch;
 mod legacy;
@@ -22,6 +22,6 @@ mod loader;
 mod mux;
 mod segatools;
 
+pub use core::Core;
 pub use host::test::TestBus;
-pub use kernel::Kernel;
 pub use loader::Host;

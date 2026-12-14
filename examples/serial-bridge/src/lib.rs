@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
-use srs_plugin::{config, export, Ctx, Device, Devices, Error, Plugin, RawDevice, Result};
+use srs_plugin::device::{Device, Devices, RawDevice};
+use srs_plugin::{config, export, Ctx, Error, Plugin, Result};
 use windows_sys::Win32::Devices::Communication::{
     GetCommState, SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB, NOPARITY, ONESTOPBIT,
 };

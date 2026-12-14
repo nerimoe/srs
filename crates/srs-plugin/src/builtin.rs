@@ -190,7 +190,7 @@ impl Nfc {
     /// The address of the LED board of the card reader on its line, see [`Request::addr`]: its
     /// commands are those from 0x80 on. Those of the reader itself are at 0.
     ///
-    /// [`Request::addr`]: crate::Request::addr
+    /// [`Request::addr`]: crate::command::Request::addr
     pub const LED_BOARD: u32 = 0x08;
 
     /// CARD_DETECT, with which the game waits for a card: there is none yet as long as it says

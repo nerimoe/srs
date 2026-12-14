@@ -14,56 +14,27 @@ Everything in `srs` is built from **3 orthogonal primitives** shared across both
 | Primitive | Semantics |
 |---|---|
 | **`State`** | Multi-source slot (each plugin sets/releases its own value; what that means is up to the plugin that reads it: buttons are merged by OR, of analog axes the one that has changed last applies, of cards that of the plugin loaded last). |
-| **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending `PluginOrder` (built-in plugins naturally sit at the tail). Anybody can attach a handler; only the provider runs it. |
+| **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending `PluginOrder` (built-in plugins naturally sit at the tail). Defining a hook returns a `Hook` (runs the chain, detaches stuck handlers, derefs to `HookRef`); consumers get `HookRef` (attach / `is_empty` only). |
 | **`Event`** | Read-only broadcast with lock-free `has_subscribers()` fast path and three-segment names (`<domain>.<object>.<past_verb>`). |
 
 A panic in a callback of a Rust plugin is logged once and then treated as `Flow::Continue` (an error for raw devices); a panic in `start` means the plugin is not used. This needs unwinding, so don't build plugins with `panic = "abort"`.
 
-### From the Device to Your Plugin
-
-All of these are plugins on an equal footing that only know each other's services, and any of them can be replaced:
-
-```text
-devices ──── frame.nfc ──── mux.nfc ─┬─ emulate.nfc ──── nfc ──── other plugins
- bytes        commands                └─ yours, if it answers commands
-```
-
-| What you want | Use | What it means |
-|---|---|---|
-| Put a card on the reader, press a button, listen to events | `Nfc`, `Io4`, ... | Works along with everybody else |
-| Answer some of the commands, or change a reply | `Mux<Nfc>` | Side by side with the built-in emulation, which gets what you don't want |
-| Answer all commands alone | `Frame<Nfc>`, `claim` | `mux.nfc` and all that depends on it stop until you do |
-| Speak to the game in bytes | `Devices`, `claim` | `frame.nfc` and all that depends on it stop |
-
-If you also provide the service of what you replace, e.g. `mux.nfc` with `serve_mux` or `frame.nfc` with `Dispatcher` (see `srs_plugin::command`), the plugins that need it go on with yours.
-
-**Answering commands.** `mux.on_command` handlers are asked one after the other, external plugins first:
-
-- `Flow::Stop`: that is the answer, even if you have not written anything.
-- `Flow::Continue` after `cmd.reply`, `cmd.answer` and the like: that is the answer unless somebody behind you has another one. For what others should know about, too.
-- `Flow::Continue` otherwise: not yours.
-
-Each command has its `opcode` as the protocol says, the `unit` for devices of more than one board, such as the LED boards of `led15093`, and the `addr` of the board on the line, also as the protocol says: the LED board of the card reader is at `Nfc::LED_BOARD` (0x08), so its 0x81 is not the reader's. Most devices have one board, at 0.
-
-If commands belong together, call `cmd.hold()` with the first one. From then on you are asked before everybody else, until `cmd.release()`, or until somebody else does the same; for that board only, so holding the card reader does not hold its LED board. Unanswered commands are errors for the game, so never answer what you did not do.
-
-**Games give up on a device that does not answer for 2 seconds**, often for good. So commands wait while plugins start and stop, and a handler that takes more than 1.5 seconds is given up on. While there is nobody to answer, the game gets the last answer that was marked with `cmd.keep()`. Mark what the device says when it has nothing to do, such as "no card", but nothing that depends on a card being there.
-
-Answer at once with what you have, and do not wait in the handler for what you don't have yet, such as a card: that keeps everybody else waiting, too. The game waits for a card by asking again; with `fast_read` of `mux.nfc`, the mux does that for it, every 10 ms for up to a second, so your card is found as soon as you have it.
-
-`mux.on_reply` changes replies once they are complete, and `mux.on_done` shows every command with its reply.
+Prefer the asynchronous high-level services in `srs_plugin::builtin` and `srs_plugin::games`: writing a `State` (e.g. `nfc.set_card`, `io4.switch`, `mai2.p1_button`) and listening to `Event`s (e.g. `nfc.on_led_changed`, `io4.on_button_changed`) run asynchronously on your plugin's own thread, so slow hardware or network calls in one plugin can never stall the game or other plugins.
 
 ## Writing a Plugin in Rust
 
 ```rust
-use srs_plugin::{builtin::Nfc, config, export, Ctx, Flow, Mux, Plugin, Result};
+use std::time::Duration;
+
+use srs_plugin::builtin::{Card, Nfc};
+use srs_plugin::{config, export, Ctx, Plugin, Result};
 
 config! {
     #[name(en = "My plugin", zh = "我的插件")]
     struct Settings {
-        #[name(en = "Reader version", zh = "读卡器版本")]
-        #[doc(en = "The version of the reader that the game gets to see.", zh = "游戏看到的读卡器版本。")]
-        version: String = "CUSTOM-FW",
+        #[name(en = "Port", zh = "端口")]
+        #[doc(en = "Where the reader is connected.", zh = "读卡器连接的端口。")]
+        port: String = "COM5",
     }
 }
 
@@ -73,19 +44,18 @@ export!(MyPlugin);
 impl Plugin for MyPlugin {
     const NAME: &'static str = "my_plugin";
     type Config = Settings;
-    type Uses = (Nfc, Mux<Nfc>);
+    type Uses = Nfc;
 
-    fn start(ctx: Ctx, config: Settings, (nfc, mux): (Nfc, Mux<Nfc>)) -> Result<Self> {
-        // Listen to an event
+    fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
+        // Events run asynchronously on a thread of this plugin's own.
         nfc.on_led_changed(move |r, g, b| ctx.log(format!("light: {r},{g},{b}")))?;
 
-        // Patch the reply to one command without breaking anything else
-        mux.on_reply(move |cmd| {
-            if cmd.opcode == 0x30 {
-                cmd.clear_reply();
-                cmd.reply(config.version.as_bytes());
+        // States can be updated from your own polling thread without stalling anyone else.
+        ctx.spawn("reader", move |stop| {
+            ctx.log(format!("waiting for cards on {}", config.port));
+            while stop.sleep(Duration::from_millis(50)) {
+                nfc.set_card(Some(Card::aime([0; 10])));
             }
-            Flow::Continue
         })?;
         Ok(Self)
     }
@@ -195,7 +165,7 @@ srs follows `srs.toml`. Plugins get their new settings, `enable` starts and stop
 
 - `[srs.*]`, the settings of srs itself, apply to game processes that start afterwards. Resident plugins that cannot apply new settings need a restart of srs.
 - The game only gets to know its devices when it starts. New or changed ones in `[devices.*]` need a restart of the game; the log says so.
-- The game does not notice when plugins that answer commands come and go, see [above](#from-the-device-to-your-plugin).
+- The game does not notice when plugins that answer commands come and go, see [Advanced: Synchronous Command & Raw Device Layers](#advanced-synchronous-command--raw-device-layers).
 
 Plugin DLLs can be replaced while srs runs, e.g. by building them straight into `srs_plugins`: srs loads copies of them, so the files are not in use, and once one has changed, the plugins from it stop and start again from a new copy, with as many instances. The old copy stays loaded, as threads of it may still run: start yours with `ctx.spawn`, see [Stopping](#stopping), and close what you have opened, such as devices, so that the new one can open it again. Resident plugins need a restart of srs for it. As the DLL runs from a copy, find your files by the folder of the game, not by the path of the DLL.
 
@@ -213,14 +183,53 @@ Plugins can be stopped at any time, and `start` may run again afterwards.
 
 In C, use `srs_on_stop` to end threads (they can ask `srs_is_stopping`) and to free what your callbacks use.
 
+## Advanced: Synchronous Command & Raw Device Layers
+
+Only use `srs_plugin::command` (`Mux`, `Frame`, `Request`) or `srs_plugin::device` (`Devices`, `Device`, `RawDevice`) when your plugin needs to answer protocol transactions in real time (e.g., forwarding MIFARE auth or FeliCa commands to real reader hardware) or claim raw OS transports. If you only want to observe commands passively, use `mux.on_done` (an asynchronous `Event`) instead.
+
+All of these are plugins on an equal footing that only know each other's services, and any of them can be replaced:
+
+```text
+devices ──── frame.nfc ──── mux.nfc ─┬─ emulate.nfc ──── nfc ──── other plugins
+ bytes        commands                └─ yours, if it answers commands
+```
+
+| What you want | Use | What it means |
+|---|---|---|
+| Put a card on the reader, press a button, listen to events | `builtin::Nfc`, `builtin::Io4`, ... | Asynchronous; works along with everybody else |
+| Answer some of the commands, or change a reply | `command::Mux<Nfc>` | Synchronous; side by side with the built-in emulation, which gets what you don't want |
+| Answer all commands alone | `command::Frame<Nfc>`, `claim` | Synchronous; `mux.nfc` and all that depends on it stop until you do |
+| Speak to the game in bytes | `device::Devices`, `claim` | `frame.nfc` and all that depends on it stop |
+
+If you also provide the service of what you replace, e.g. `mux.nfc` with `serve_mux` or `frame.nfc` with `Dispatcher` (see `srs_plugin::command`), the plugins that need it go on with yours.
+
+**Answering commands.** `mux.on_command` handlers are asked one after the other on the multiplexer's worker thread, external plugins first:
+
+- `Flow::Stop`: that is the answer, even if you have not written anything.
+- `Flow::Continue` after `cmd.reply`, `cmd.answer` and the like: that is the answer unless somebody behind you has another one. For what others should know about, too.
+- `Flow::Continue` otherwise: not yours.
+
+Each command has its `opcode` as the protocol says, the `unit` for devices of more than one board, such as the LED boards of `led15093`, and the `addr` of the board on the line, also as the protocol says: the LED board of the card reader is at `Nfc::LED_BOARD` (0x08), so its 0x81 is not the reader's. Most devices have one board, at 0.
+
+If commands belong together, call `cmd.hold()` with the first one. From then on you are asked before everybody else, until `cmd.release()`, or until somebody else does the same; for that board only, so holding the card reader does not hold its LED board. Unanswered commands are errors for the game, so never answer what you did not do.
+
+**Synchronous handlers share one worker thread per device, and games give up after 2 seconds without an answer**, often for good:
+- Keep `on_command` and `on_reply` fast (do slow I/O in background threads spawned with `ctx.spawn` and answer from memory). Any handler taking 50 ms or more is logged by plugin name.
+- Commands wait while plugins start and stop. If a handler stalls past 1.5 seconds, the game gets the last answer marked with `cmd.keep()` (mark idle replies like "no card", never card-dependent answers), and the multiplexer detaches and quarantines the hung plugin (`Failed` once it returns, or `Stuck` if it never does) while spawning a fresh worker thread so other plugins keep running.
+- Do not sleep or wait in a handler for something that has not happened yet, such as a card arriving: that blocks everybody else. With `fast_read` of `mux.nfc`, the mux polls the chain every 10 ms for up to a second so any plugin's card is picked up immediately.
+
+`mux.on_reply` changes replies once they are complete (also synchronously), and `mux.on_done` delivers `CommandRecord`s asynchronously after each command finishes.
+
 ## C / C++ Plugins
 
 Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)`:
 
+- `srs_state_*` and `srs_subscribe` are asynchronous (callbacks run on your plugin's own thread, so slow work is safe); `srs_on_command` and `srs_on_reply` are synchronous on the mux worker thread and are disabled if they stall past 1.5 seconds.
+
 - Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_resident`, `srs_reg_on_init`
 - Services in `init`: `srs_open_service(ctx, "name")`, `srs_resolve_service(ctx, "name")`
 - Settings: described with `srs_reg_setting_bool`, `srs_reg_setting_int`, `srs_reg_setting_string` (with `SRS_SETTING_ADVANCED` or `SRS_SETTING_HIDDEN` if need be) and `srs_reg_text` for each language, read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`. Texts other than ASCII need `cl /utf-8`.
-- Primitives: `srs_state_*`, `srs_add_hook` / `srs_get_hook` / `srs_hook_attach` / `srs_hook_run`, `srs_subscribe` / `srs_get_event` / `srs_event_has_subscribers`, `srs_has_member`
+- Primitives: `srs_state_*`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_subscribe` / `srs_get_event` / `srs_event_has_subscribers`, `srs_has_member`
 - Services that come and go: `srs_when`
 - Cleanup: `srs_on_stop`, `srs_is_stopping`
 - Commands: `srs_on_command`, `srs_on_reply`, `srs_claim_commands`, `srs_reply`, `srs_answer`, `srs_set_status`, `srs_hold`, `srs_release`, `srs_keep`
@@ -241,13 +250,13 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `hwmon` | `State`: `cpu_temp` | — |
 | `srs` | `State`: `config`, `command`, `hooks`, `dlls`, `debug`, `language`; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the hook reads when the game starts; `Input`: `exit`; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings. Use `builtin::Srs` (`dipsw(n)`, `on_handshake`) | `srs.hook.ready`, `srs.settings.declared` |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
-| `devices` | `State`: `declare`, which devices the cabinet has and how the game reaches them, one per line (`Devices::declare`); of several plugins, the one loaded last counts. io4, nfc, vfd, nusec, hwmon and net are declared by `devices` itself. The game learns them when it starts. Settings: `[devices.<id>] enable = false` only, for a real device. `Hook`: `resolve` (`Devices::get(name)` resolves aliases & on-demand `com<N>` ports; a device may be claimed before it is declared; replaceable via `provide("devices")`) | — |
+| `devices` | `State`: `declare`, which devices the cabinet has and how the game reaches them, one per line (`device::Devices::declare`); of several plugins, the one loaded last counts. io4, nfc, vfd, nusec, hwmon and net are declared by `devices` itself. The game learns them when it starts. Settings: `[devices.<id>] enable = false` only, for a real device. `Hook`: `resolve` (`device::Devices::get(name)` resolves aliases & on-demand `com<N>` ports; a device may be claimed before it is declared; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; the inputs of the cabinet by name, mapped onto `io4` and `slider`)* `State`: the buttons, `test`, `service`; `mu3` `lever`; `chusan` `touch` and `slider.1`..`slider.16`; `Input`: `coin` | — |
 | `launch` | `State`: `game`, the game with its arguments when `[launch]` names none; `game_hook`, `[0]` when the game leaves its devices to amdaemon; `Hook`: `daemon`, run before the processes start, for a plugin that sets what to start first. `State`: `game_dlls`, `daemon_dlls`, more DLLs to load into the game or amdaemon, one path per line, merged with those of `[launch]`; only those of the kind of the process are loaded *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
 | `amdaemon` | `State`: `path`, where amdaemon is (set by `auto`); `change`, changes to its JSON, one per line, `key = <JSON>`, the plugin loaded last counting for a key. Setting: `delivery`, `server` or `client`, which is DIP switch 1. It gives `launch` the command line and `devices` the card reader | — |
-| `mux.<device>` | `Hook`: `command`, `reply`. Use `Mux` or `srs_on_command` | `commands` |
+| `mux.<device>` | `Hook`: `command`, `reply`. Use `command::Mux` or `srs_on_command` | `commands` |
 | *(commands)* | Some commands are asked by the frame parser, not by the game: `io4` `0x100` for each report (`Io4::POLL`), `slider` `0x01` for each report while the scan runs (`Slider::REPORT`) | — |
-| `frame.<device>` | `Hook`: `commands`, for one plugin alone. Use `Frame` or `srs_claim_commands` | — |
+| `frame.<device>` | `Hook`: `commands`, for one plugin alone. Use `command::Frame` or `srs_claim_commands` | — |
 
 ## Payloads
 
@@ -286,7 +295,7 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 | `net` `get_netenv` | Nothing | With `Stop`: same as the state `netenv` |
 | `devices` `resolve` | Device name | Device name |
 
-Others attach handlers to a hook, but only the provider of the service runs it. Handlers can trust what they are given, such as the address of a command.
+Defining a hook (`Export::hook` / `Export::exclusive_hook`, or `srs_add_hook`) returns an owning `Hook` / `srs_hook *` that runs the chain and derefs (or converts via `srs_hook_ref_of`) to `HookRef` / `srs_hook_ref *`. Consumers only get `HookRef` / `srs_hook_ref *` (attach and inspect only), so handlers can trust what they are given, such as the address of a command.
 
 **Events**
 
@@ -314,6 +323,6 @@ Others attach handlers to a hook, but only the provider of the service runs it. 
 | `srs.hook.ready` | Nothing |
 | `srs.settings.declared` | A list of `[key, default, comment]` for settings and `[table, comment]` for sections, with comments in the language of the config |
 | `launch.process.started` / `launch.process.exited` | `daemon`, `game` or `single`, a tab, command line / exit code in decimal |
-| `commands` of `mux.<device>` | Opcode, unit, address, status (`u32` each), answered `u8`, request length `u16`, request, reply. See `CommandRecord` |
+| `commands` of `mux.<device>` | Opcode, unit, address, status (`u32` each), answered `u8`, request length `u16`, request, reply. See `command::CommandRecord` |
 
 **Values of settings**, as `srs.settings.declared` has them in a list of `[key, value, comment]`: `0x01` + `u8` for booleans, `0x02` + `i64` for numbers, `0x03` + UTF-8 for texts, and `0x04` + (`u32` length, value) per item for lists.

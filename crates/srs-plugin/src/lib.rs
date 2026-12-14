@@ -1,7 +1,10 @@
 //! Write srs plugins in Rust. A plugin is a `cdylib`:
 //!
 //! ```no_run
-//! use srs_plugin::{builtin::Nfc, config, export, Ctx, Flow, Mux, Plugin, Result};
+//! use std::time::Duration;
+//!
+//! use srs_plugin::builtin::{Card, Nfc};
+//! use srs_plugin::{config, export, Ctx, Plugin, Result};
 //!
 //! config! {
 //!     /// What is in [example] of srs.toml
@@ -17,23 +20,17 @@
 //! impl Plugin for Example {
 //!     const NAME: &'static str = "example";
 //!     type Config = Settings;
-//!     type Uses = (Nfc, Mux<Nfc>);
+//!     type Uses = Nfc;
 //!
-//!     fn start(ctx: Ctx, config: Settings, (nfc, mux): (Nfc, Mux<Nfc>)) -> Result<Self> {
+//!     fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
+//!         // Subscribers and inputs run asynchronously on a thread of this plugin's own.
 //!         nfc.on_led_changed(|r, g, b| println!("{r} {g} {b}"))?;
 //!         ctx.spawn("reader", move |stop| {
 //!             println!("waiting for cards on {}", config.port);
-//!             while stop.sleep(std::time::Duration::from_millis(50)) {
-//!                 nfc.set_card(None);
+//!             while stop.sleep(Duration::from_millis(50)) {
+//!                 // Put a card on the reader asynchronously; built-in emulation answers the game.
+//!                 nfc.set_card(Some(Card::aime([0; 10])));
 //!             }
-//!         })?;
-//!         // Patch the reply to a command
-//!         mux.on_reply(|cmd| {
-//!             if cmd.opcode == 0x032 {
-//!                 cmd.clear_reply();
-//!                 cmd.reply(b"837-15396");
-//!             }
-//!             Flow::Continue
 //!         })?;
 //!         Ok(Self)
 //!     }
@@ -41,22 +38,24 @@
 //! # fn main() {}
 //! ```
 //!
+//! Prefer the asynchronous [`builtin`] and [`games`] services (`State` and `Event`): they run on
+//! your plugin's own thread and cannot block the game or other plugins. Use [`command`]
+//! (`Mux`, `Frame`) or [`device`] (`Devices`, `RawDevice`) only when you need to answer protocol
+//! commands synchronously or replace a device at the byte level.
+//!
 //! What a plugin registers is undone when it stops, so it can be stopped and started at any time.
 //! Threads have to be started with [`Ctx::spawn`] for that; everything else goes into the `Drop`
 //! of the plugin, or into [`Ctx::on_stop`].
-//!
-//! The game waits for `start` and for command handlers, so keep them short. Subscribers and
-//! inputs run on a thread of the plugin's own.
 
 pub mod abi;
 pub mod builtin;
 pub mod command;
+pub mod device;
 pub mod games;
 mod mux;
 pub mod plugin;
 pub mod settings;
 
-pub use command::{Frame, Mux, Request};
 pub use plugin::{Plugin, Update};
 
 use std::any::Any;
@@ -68,9 +67,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use device::{Device, Transport};
 use settings::{Setting, Settings};
 
-use abi::{Api, CFile, CRawDevice, CRegistrar, HResult, Handle};
+use abi::{Api, CFile, CRegistrar, HResult, Handle};
 
 /// Why a plugin cannot start. Anything that is an error converts into it.
 #[derive(Debug)]
@@ -90,31 +90,32 @@ impl<E: std::error::Error> From<E> for Error {
     }
 }
 
-fn err<T>(what: impl Display) -> Result<T> {
+pub(crate) fn err<T>(what: impl Display) -> Result<T> {
     Err(Error(what.to_string()))
 }
 
-fn c_str(text: &str) -> CString {
+pub(crate) fn c_str(text: &str) -> CString {
     CString::new(text.replace('\0', "")).unwrap_or_default()
 }
 
 /// Something srs gave us.
 #[derive(Clone, Copy)]
-struct H(*mut Handle);
+#[repr(transparent)]
+pub(crate) struct H(pub(crate) *mut Handle);
 unsafe impl Send for H {}
 unsafe impl Sync for H {}
 
 impl H {
-    fn api(&self) -> &'static Api {
+    pub(crate) fn api(&self) -> &'static Api {
         unsafe { &*(*self.0).api }
     }
 
-    fn log(&self, message: impl Display) {
+    pub(crate) fn log(&self, message: impl Display) {
         let message = c_str(&message.to_string());
         unsafe { (self.api().log)(self.0, message.as_ptr()) }
     }
 
-    fn check(handle: *mut Handle, what: impl Display) -> Result<Self> {
+    pub(crate) fn check(handle: *mut Handle, what: impl Display) -> Result<Self> {
         match handle.is_null() {
             true => err(format!("{what} is not available")),
             false => Ok(Self(handle)),
@@ -122,7 +123,7 @@ impl H {
     }
 }
 
-unsafe fn slice<'a>(data: *const u8, len: usize) -> &'a [u8] {
+pub(crate) unsafe fn slice<'a>(data: *const u8, len: usize) -> &'a [u8] {
     match len {
         0 => &[],
         _ => std::slice::from_raw_parts(data, len),
@@ -137,7 +138,7 @@ struct Callback<F> {
 }
 
 /// Registered callbacks live until the plugin has stopped.
-fn leak<F>(owner: H, f: F) -> *mut c_void {
+pub(crate) fn leak<F>(owner: H, f: F) -> *mut c_void {
     let callback = Callback { f, owner, panicked: AtomicBool::new(false) };
     let user_data = Box::into_raw(Box::new(callback));
     unsafe extern "C" fn free<F>(user_data: *mut c_void) -> HResult {
@@ -154,7 +155,11 @@ fn leak<F>(owner: H, f: F) -> *mut c_void {
 
 /// Runs a callback made by [`leak`]. A panic must not get into srs, as it would end srs and the
 /// game. It is logged (once per callback) and `fallback` returned instead.
-unsafe fn guard<F, R>(user_data: *mut c_void, fallback: R, run: impl FnOnce(&F) -> R) -> R {
+pub(crate) unsafe fn guard<F, R>(
+    user_data: *mut c_void,
+    fallback: R,
+    run: impl FnOnce(&F) -> R,
+) -> R {
     let callback = &*(user_data as *const Callback<F>);
     match catch_unwind(AssertUnwindSafe(|| run(&callback.f))) {
         Ok(result) => result,
@@ -167,7 +172,7 @@ unsafe fn guard<F, R>(user_data: *mut c_void, fallback: R, run: impl FnOnce(&F) 
     }
 }
 
-fn panic_message(panic: &(dyn Any + Send)) -> &str {
+pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
     let text = panic.downcast_ref::<String>().map(String::as_str);
     text.or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or("unknown reason")
 }
@@ -239,7 +244,7 @@ impl Ctx {
         });
     }
 
-    fn on_stop_checked<F: FnOnce() -> bool + Send + 'static>(&self, f: F) {
+    pub(crate) fn on_stop_checked<F: FnOnce() -> bool + Send + 'static>(&self, f: F) {
         struct Cleanup<F>(F, H);
         unsafe extern "C" fn run<F: FnOnce() -> bool>(user_data: *mut c_void) -> HResult {
             let Cleanup(f, owner) = *Box::from_raw(user_data as *mut Cleanup<F>);
@@ -549,7 +554,7 @@ impl<T: Clone> When<T> {
 }
 
 /// How long a thread may take to notice that it has to stop.
-const THREAD_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const THREAD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tells a thread of [`Ctx::spawn`] when to return.
 #[derive(Clone)]
@@ -809,11 +814,12 @@ impl Interface {
         H::check(handle, format!("state '{name}'")).map(State)
     }
 
-    /// Gets a handle to a named hook defined by this service.
-    pub fn hook(&self, name: &str) -> Result<Hook> {
+    /// Gets a consumer reference to a named hook defined by this service for attaching handlers or
+    /// checking whether any are attached.
+    pub fn hook(&self, name: &str) -> Result<HookRef> {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().get_hook)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("hook '{name}'")).map(Hook)
+        H::check(handle, format!("hook '{name}'")).map(HookRef)
     }
 
     /// Attaches a handler to hook `name` on this service.
@@ -940,7 +946,7 @@ impl Export {
     pub fn hook(&self, name: &str) -> Result<Hook> {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().add_hook)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("hook '{name}'")).map(Hook)
+        H::check(handle, format!("hook '{name}'")).map(HookRef).map(Hook)
     }
 
     /// Same as [`Self::hook`], but it belongs to the first handler alone. A plugin that only has others in
@@ -948,7 +954,7 @@ impl Export {
     pub fn exclusive_hook(&self, name: &str) -> Result<Hook> {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().add_exclusive_hook)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("hook '{name}'")).map(Hook)
+        H::check(handle, format!("hook '{name}'")).map(HookRef).map(Hook)
     }
 }
 
@@ -1084,10 +1090,27 @@ unsafe extern "C" fn write_to_fixed(user_data: *mut c_void, data: *const u8, len
     *sink.len = n;
 }
 
+/// Consumer handle to a single ordered hook chain, obtained from [`Interface::hook`].
+///
+/// Allows attaching handlers and checking whether any are attached. Running the chain or detaching
+/// a stalled handler requires the owning [`Hook`] returned when defining the hook.
+///
+/// ```compile_fail
+/// fn f(h: srs_plugin::HookRef) {
+///     let _ = h.run(&[]);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn f(h: srs_plugin::HookRef) {
+///     let _ = h.detach_stuck(std::time::Duration::ZERO);
+/// }
+/// ```
 #[derive(Clone, Copy)]
-pub struct Hook(H);
+#[repr(transparent)]
+pub struct HookRef(pub(crate) H);
 
-impl Hook {
+impl HookRef {
     /// Attaches a handler to this hook chain (external plugins before built-in ones, among
     /// them by file name with the last one first).
     pub fn attach<F>(&self, f: F) -> Result<()>
@@ -1115,16 +1138,39 @@ impl Hook {
     pub fn is_empty(&self) -> bool {
         unsafe { (self.0.api().hook_is_empty)(self.0 .0) != 0 }
     }
+}
+
+/// Provider handle to a single ordered hook chain, returned by [`Export::hook`] or
+/// [`Export::exclusive_hook`].
+///
+/// Derefs to [`HookRef`] so the owner can attach its own fallback handler or inspect
+/// [`HookRef::is_empty`].
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Hook(HookRef);
+
+impl std::ops::Deref for Hook {
+    type Target = HookRef;
+
+    fn deref(&self) -> &HookRef {
+        &self.0
+    }
+}
+
+impl Hook {
+    /// Returns the non-owning consumer reference for attaching handlers or checking emptiness.
+    pub fn as_hook_ref(&self) -> HookRef {
+        self.0
+    }
 
     /// Runs the hook chain in-place on a fixed stack buffer (zero heap allocations for `len <= 128`).
-    /// Only the provider of the service runs its hooks; for anybody else nothing happens.
     pub fn run_in_place(&self, buf: &mut [u8], len: &mut usize) -> HookOutcome {
         let mut provider = 0u32;
         let in_len = (*len).min(buf.len());
         let mut sink = FixedSink { buf, len };
         let flags = unsafe {
-            (self.0.api().hook_run)(
-                self.0 .0,
+            (self.0 .0.api().hook_run)(
+                self.0 .0 .0,
                 abi::NOBODY,
                 sink.buf.as_ptr(),
                 in_len,
@@ -1139,8 +1185,7 @@ impl Hook {
         }
     }
 
-    /// Runs the hook chain and returns `(outcome, output_bytes)`. Only the provider of the service runs
-    /// its hooks; for anybody else nothing happens.
+    /// Runs the hook chain and returns `(outcome, output_bytes)`.
     pub fn run(&self, input: &[u8]) -> (HookOutcome, Vec<u8>) {
         self.run_from(abi::NOBODY, input)
     }
@@ -1150,8 +1195,8 @@ impl Hook {
         let mut provider = 0u32;
         let mut out = Vec::new();
         let flags = unsafe {
-            (self.0.api().hook_run)(
-                self.0 .0,
+            (self.0 .0.api().hook_run)(
+                self.0 .0 .0,
                 first,
                 input.as_ptr(),
                 input.len(),
@@ -1166,218 +1211,13 @@ impl Hook {
         };
         (outcome, out)
     }
-}
 
-/// Replaces a device, including its command parser.
-pub trait RawDevice: Send + Sync + 'static {
-    fn on_open(&self) -> HResult {
-        abi::S_OK
-    }
-    fn on_close(&self) {}
-    /// Bytes the game wrote (io4: one OUT report).
-    fn on_write(&self, data: &[u8]) -> HResult;
-    /// Bytes for the game (io4: one IN report). Must not block: return 0 if there are none yet.
-    fn on_read(&self, out: &mut [u8]) -> std::result::Result<usize, HResult>;
-    /// `None` for the usual behavior.
-    fn on_ioctl(
-        &self,
-        _code: u32,
-        _data: &[u8],
-        _out: &mut [u8],
-    ) -> Option<std::result::Result<usize, HResult>> {
-        None
-    }
-}
-
-/// Handle to the `devices` service (cabinet device registry & alias resolver).
-///
-/// Plugins that need raw OS devices (for `claim` or direct-command IOCTLs) declare
-/// `reg.uses_as::<Devices>()` and look up devices through [`Devices::get`].
-#[derive(Clone, Copy)]
-pub struct Devices {
-    iface: Interface,
-}
-
-impl Import for Devices {
-    const INTERFACE: &'static str = "devices";
-
-    fn new(iface: Interface) -> Result<Self> {
-        Ok(Self { iface })
-    }
-}
-
-impl Devices {
-    /// Looks up a cabinet device (e.g. `"nfc"`, `"io4"`, `"nusec"`, or an unused `"com7"`).
-    /// This runs `devices`'s `Hook("resolve")` first, so plugins can alias names or create ports on demand.
-    pub fn get(&self, name: &str) -> Result<Device> {
-        let c_name = c_str(name);
-        let handle = unsafe { (self.iface.0.api().get_device)(self.iface.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("device '{name}'")).map(Device)
-    }
-
-    /// Attaches a custom device-name resolver ahead of built-in `devices`.
-    pub fn on_resolve<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
-    {
-        self.iface.hook("resolve")?.attach(f)
-    }
-
-    /// Raw [`Interface`] handle for the `devices` service.
-    pub fn interface(&self) -> &Interface {
-        &self.iface
-    }
-
-    /// Says which devices the cabinet has and how the game reaches them: `None` for one it does not
-    /// have. Each plugin says it in its own name, and of what several say about one device, that of
-    /// the plugin loaded last counts; when it stops, the others count again. The game learns them
-    /// when it starts.
-    pub fn declare(&self, devices: &[(&str, Option<Transport>)]) -> Result<()> {
-        let lines: Vec<String> =
-            devices.iter().map(|(id, t)| Declared::line(id, t.as_ref())).collect();
-        self.iface.state("declare")?.set(lines.join("\n").as_bytes());
-        Ok(())
-    }
-}
-
-/// What plugins say about devices, see [`Devices::declare`]: one line for each,
-/// `<id> serial <port> <baud> [throttled]`, `<id> hid <path>`, `<id> ioctl <path>`, `<id> net`, or
-/// `<id> off`.
-pub struct Declared;
-
-impl Declared {
-    pub fn line(id: &str, transport: Option<&Transport>) -> String {
-        match transport {
-            None | Some(Transport::Virtual) => format!("{id} off"),
-            Some(Transport::Serial { port, baud_rate, throttle_async_read }) => {
-                let throttled = if *throttle_async_read { " throttled" } else { "" };
-                format!("{id} serial {port} {baud_rate}{throttled}")
-            }
-            Some(Transport::Hid { path }) => format!("{id} hid {path}"),
-            Some(Transport::Ioctl { path }) => format!("{id} ioctl {path}"),
-            Some(Transport::Net) => format!("{id} net"),
-        }
-    }
-
-    /// The device and how it is reached, `None` for one that is off. Nothing for what is no such line.
-    pub fn parse(line: &str) -> Option<(&str, Option<Transport>)> {
-        let (id, rest) = line.trim().split_once(' ')?;
-        let (kind, args) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
-        let args = args.trim();
-        let transport = match kind {
-            "off" => None,
-            "serial" => {
-                let mut words = args.split_whitespace();
-                let port = words.next()?.parse().ok()?;
-                let baud_rate = words.next().map_or(Some(115200), |b| b.parse().ok())?;
-                let throttle_async_read = words.next() == Some("throttled");
-                Some(Transport::Serial { port, baud_rate, throttle_async_read })
-            }
-            "hid" if !args.is_empty() => Some(Transport::Hid { path: args.to_string() }),
-            "ioctl" if !args.is_empty() => Some(Transport::Ioctl { path: args.to_string() }),
-            "net" => Some(Transport::Net),
-            _ => return None,
-        };
-        Some((id, transport))
-    }
-}
-
-/// Raw OS transport description passed to [`Ctx::register_transport`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Transport {
-    Virtual,
-    Serial { port: u32, baud_rate: u32, throttle_async_read: bool },
-    Hid { path: String },
-    Ioctl { path: String },
-    Net,
-}
-
-/// Handle to a raw OS transport device (`Serial`, `Hid`, `Ioctl`, `Net`).
-#[derive(Clone, Copy)]
-pub struct Device(H);
-
-impl Device {
-    /// Takes over the whole device. Of several plugins, the one loaded last gets it, and the others stop.
-    /// Games don't forgive a device that does not answer within 2 seconds, so do this once you can.
-    pub fn claim<R: RawDevice>(&self, raw: R) -> Result<()> {
-        unsafe extern "C" fn open<R: RawDevice>(user_data: *mut c_void) -> HResult {
-            guard(user_data, abi::E_FAIL, |raw: &R| raw.on_open())
-        }
-        unsafe extern "C" fn close<R: RawDevice>(user_data: *mut c_void) {
-            guard(user_data, (), |raw: &R| raw.on_close())
-        }
-        unsafe extern "C" fn write<R: RawDevice>(
-            user_data: *mut c_void,
-            data: *const u8,
-            len: usize,
-        ) -> HResult {
-            guard(user_data, abi::E_FAIL, |raw: &R| raw.on_write(slice(data, len)))
-        }
-        unsafe fn finish(
-            result: std::result::Result<usize, HResult>,
-            out_len: *mut usize,
-        ) -> HResult {
-            match result {
-                Ok(n) => {
-                    *out_len = n;
-                    abi::S_OK
-                }
-                Err(hr) if hr < 0 => hr,
-                Err(_) => abi::E_FAIL,
-            }
-        }
-        unsafe fn out_slice<'a>(out: *mut u8, cap: usize) -> &'a mut [u8] {
-            match cap {
-                0 => &mut [],
-                _ => std::slice::from_raw_parts_mut(out, cap),
-            }
-        }
-        unsafe extern "C" fn read<R: RawDevice>(
-            user_data: *mut c_void,
-            out: *mut u8,
-            cap: usize,
-            out_len: *mut usize,
-        ) -> HResult {
-            finish(
-                guard(user_data, Err(abi::E_FAIL), |raw: &R| raw.on_read(out_slice(out, cap))),
-                out_len,
-            )
-        }
-        unsafe extern "C" fn ioctl<R: RawDevice>(
-            user_data: *mut c_void,
-            code: u32,
-            data: *const u8,
-            len: usize,
-            out: *mut u8,
-            cap: usize,
-            out_len: *mut usize,
-        ) -> HResult {
-            match guard(user_data, Some(Err(abi::E_FAIL)), |raw: &R| {
-                raw.on_ioctl(code, slice(data, len), out_slice(out, cap))
-            }) {
-                Some(result) => finish(result, out_len),
-                None => abi::S_FALSE,
-            }
-        }
-        let raw = CRawDevice {
-            struct_size: std::mem::size_of::<CRawDevice>() as u32,
-            user_data: leak(self.0, raw),
-            on_open: Some(open::<R>),
-            on_close: Some(close::<R>),
-            on_write: Some(write::<R>),
-            on_read: Some(read::<R>),
-            on_ioctl: Some(ioctl::<R>),
-        };
-        match unsafe { (self.0.api().claim_device)(self.0 .0, &raw) } {
-            hr if hr < 0 => err("this device cannot be claimed"),
-            _ => Ok(()),
-        }
-    }
-
-    /// Ends [`Self::claim`], so that whoever else wants it can go on, such as the built-in emulation. For
-    /// hardware that has been unplugged.
-    pub fn release(&self) {
-        unsafe { (self.0.api().release_device)(self.0 .0) }
+    /// If a handler on this hook has been running for at least `min_age`, detaches and quarantines
+    /// that plugin, returning its plugin ID.
+    pub fn detach_stuck(&self, min_age: Duration) -> Option<u32> {
+        let ms = min_age.as_millis().try_into().unwrap_or(u32::MAX);
+        let id = unsafe { (self.0 .0.api().hook_detach_stuck)(self.0 .0 .0, ms) };
+        (id != abi::NOBODY).then_some(id)
     }
 }
 
@@ -1385,6 +1225,7 @@ impl Device {
 ///
 /// # Safety
 /// `ctx` must be what the `init` callback was called with.
+#[doc(hidden)]
 pub unsafe fn run_init(ctx: *mut Handle, init: impl FnOnce(Ctx) -> Result<()>) -> HResult {
     let ctx = Ctx::from_raw(ctx);
     let result = catch_unwind(AssertUnwindSafe(|| init(ctx)))
@@ -1402,6 +1243,7 @@ pub unsafe fn run_init(ctx: *mut Handle, init: impl FnOnce(Ctx) -> Result<()>) -
 ///
 /// # Safety
 /// `reg` must be the valid pointer passed to `srs_plugin_register`.
+#[doc(hidden)]
 pub unsafe fn run_register(
     reg: *mut CRegistrar,
     default_version: &str,

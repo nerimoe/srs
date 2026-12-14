@@ -42,7 +42,7 @@ const PROFILES: &[GameProfile] = &[
         exe: "Sinmai.exe",
         game_id: "SDEZ",
         platform_id: "ACA1",
-        game_args: "-screen-fullscreen 0 -popupwindow -screen-width 1080 -screen-height 960",
+        game_args: "-screen-fullscreen 0 -popupwindow -screen-width 2160 -screen-height 1920",
         keyboard: "keyboard.mai2",
     },
     GameProfile {

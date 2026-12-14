@@ -93,6 +93,11 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("clock", "timewarp", "srs.clock.timewarp", As::Flag),
     ("clock", "writeable", "srs.clock.writeable", As::Flag),
     ("amvideo", "enable", "srs.amvideo.enable", As::Flag),
+    ("gfx", "enable", "srs.gfx.enable", As::Flag),
+    ("gfx", "windowed", "srs.gfx.windowed", As::Flag),
+    ("gfx", "framed", "srs.gfx.framed", As::Flag),
+    ("gfx", "monitor", "srs.gfx.monitor", As::Number),
+    ("gfx", "dpiaware", "srs.gfx.dpi_aware", As::Flag),
     ("hwmon", "enable", "devices.hwmon.enable", As::RealDevice),
     ("aime", "enable", "devices.nfc.enable", As::RealDevice),
     ("aime", "gen", "emulate.nfc.gen", As::Number),
@@ -218,6 +223,7 @@ mod tests {
         std::fs::write(
             &ini,
             "; comment\n[vfs]\namfs=amfs\noption=\n[aime]\nenable=0\nscan=0x0D\nhighBaud=0\n\
+             [gfx]\nwindowed=1\nframed=0\nmonitor=1\ndpiAware=0\n\
              [keychip]\nid=A69E-01A12345678 ; mine\nsubnet=192.168.123.0\n[gpio]\ndipsw1=0\n\
              [led15070]\nenable=1\n[io4]\ntest=0x70\n[aimeio]\npath=hinata.dll\nserverUrl=x\n[touch]\np1Enable=1\n",
         )
@@ -231,6 +237,10 @@ mod tests {
         assert_eq!(get("emulate.nfc.card_file.scan_key"), Some(TomlValue::Str("0x0D".into())));
         assert_eq!(get("devices.nfc.baud"), None);
         assert_eq!(get("srs.keychip.id"), Some(TomlValue::Str("A69E-01A12345678".into())));
+        assert_eq!(get("srs.gfx.windowed"), Some(TomlValue::Bool(true)));
+        assert_eq!(get("srs.gfx.framed"), Some(TomlValue::Bool(false)));
+        assert_eq!(get("srs.gfx.monitor"), Some(TomlValue::Int(1)));
+        assert_eq!(get("srs.gfx.dpi_aware"), Some(TomlValue::Bool(false)));
         assert_eq!(get("amdaemon.delivery"), Some(TomlValue::Str("client".into())));
         assert_eq!(get("devices.led15070.1.enable"), Some(TomlValue::Bool(true)));
         assert_eq!(get("keyboard.mai2.test"), Some(TomlValue::Str("0x70".into())));
