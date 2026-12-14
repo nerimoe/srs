@@ -1,0 +1,8 @@
+[package]
+name = "bench_game"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+shared = { path = "../shared" }
+windows-sys.workspace = true

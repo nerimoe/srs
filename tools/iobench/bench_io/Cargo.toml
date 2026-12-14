@@ -1,0 +1,11 @@
+[package]
+name = "bench_io"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+shared = { path = "../shared" }
+windows-sys.workspace = true
