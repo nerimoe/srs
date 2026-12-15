@@ -4,7 +4,10 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
-use shared::{measure_sleep_1ms_us, qpc_now, NamedEvent, ShmHandle, LED_MAGIC_BYTE, LED_SLOTS};
+use shared::{
+    measure_sleep_1ms_us, precise_sleep_us, qpc_now, NamedEvent, ShmHandle, LED_MAGIC_BYTE,
+    LED_SLOTS,
+};
 #[cfg(target_arch = "x86_64")]
 use shared::{FIXED_AIME_ID, FIXED_MIFARE_UID};
 
@@ -58,6 +61,7 @@ fn spawn_io4_thread() {
             .name("bench_io4_trigger".into())
             .spawn(move || {
                 let shm = st.shm.get();
+                let freq = shm.qpc_freq.load(Ordering::Acquire);
                 shm.io4_active.store(1, Ordering::Release);
                 while shm.shutdown.load(Ordering::Acquire) == 0 {
                     if !st.ev_io4.wait(50) {
@@ -66,11 +70,22 @@ fn spawn_io4_thread() {
                     if shm.shutdown.load(Ordering::Acquire) != 0 {
                         break;
                     }
-                    let cur = shm.io4_target_bit.load(Ordering::Acquire);
-                    let next = u32::from(cur == 0);
-                    shm.io4_emit_qpc.store(qpc_now(), Ordering::Release);
-                    shm.io4_seq.fetch_add(1, Ordering::Release);
-                    shm.io4_target_bit.store(next, Ordering::Release);
+                    let pulse_us = shm.io4_pulse_us.load(Ordering::Acquire);
+                    let cmd_mask = shm.io4_cmd_mask.load(Ordering::Acquire).max(1);
+                    if pulse_us > 0 {
+                        shm.io4_emit_qpc.store(qpc_now(), Ordering::Release);
+                        shm.io4_seq.fetch_add(1, Ordering::Release);
+                        shm.io4_target_bit.store(cmd_mask, Ordering::Release);
+                        precise_sleep_us(pulse_us as u64, freq);
+                        shm.io4_target_bit.store(0, Ordering::Release);
+                        shm.io4_pulse_done.fetch_add(1, Ordering::Release);
+                    } else {
+                        let cur = shm.io4_target_bit.load(Ordering::Acquire);
+                        let next = if cur == 0 { cmd_mask } else { 0 };
+                        shm.io4_emit_qpc.store(qpc_now(), Ordering::Release);
+                        shm.io4_seq.fetch_add(1, Ordering::Release);
+                        shm.io4_target_bit.store(next, Ordering::Release);
+                    }
                 }
             })
             .expect("spawn bench_io4_trigger");

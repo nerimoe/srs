@@ -779,6 +779,422 @@ fn bench_slider(
     })
 }
 
+struct PulseChordResult {
+    pulse_detected: u32,
+    pulse_sent: u32,
+    pulse_e2e: Stats,
+    chord_torn: u32,
+    chord_trials: u32,
+    chord_skew: Stats,
+}
+
+fn bench_io4_pulse_and_chord(
+    shm: &Arc<ShmHandle>,
+    ev_io4: &Arc<NamedEvent>,
+    bit_a: u16,
+    bit_b: u16,
+    cmd_chord_mask: u32,
+) -> Result<PulseChordResult, String> {
+    let h = WinHandle::open(r"$io4\vid_0ca3", true, 8000)?;
+    let ovl_ev = OvlEvent::new()?;
+    let shm_ref = shm.get();
+    wait_flag(5000, || shm_ref.io4_active.load(Ordering::Acquire) != 0, "io4_active")?;
+
+    shm_ref.io4_pulse_us.store(0, Ordering::Release);
+    shm_ref.io4_cmd_mask.store(1, Ordering::Release);
+    let freq = shm_ref.qpc_freq.load(Ordering::Acquire);
+
+    let mut report = [0u8; 64];
+    for _ in 0..20 {
+        read_hid_report(h.0, ovl_ev.0, &mut report)?;
+    }
+    let baseline = u16::from_le_bytes([report[29], report[30]]);
+
+    // 1. Short pulse capture test (40 pulses, 4 ms width)
+    const PULSE_TRIALS: u32 = 40;
+    const PULSE_US: u32 = 4_000;
+    shm_ref.io4_cmd_mask.store(1, Ordering::Release);
+    shm_ref.io4_pulse_us.store(PULSE_US, Ordering::Release);
+
+    let mut pulse_detected = 0u32;
+    let mut pulse_e2e_samples = Vec::with_capacity(PULSE_TRIALS as usize);
+    for trial in 0..PULSE_TRIALS {
+        let done_before = shm_ref.io4_pulse_done.load(Ordering::Acquire);
+        let seq_before = shm_ref.io4_seq.load(Ordering::Acquire);
+        ev_io4.signal();
+
+        let mut saw_press = false;
+        let mut first_press_qpc = 0i64;
+        let mut release_deadline: Option<Instant> = None;
+        let trial_deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            if Instant::now() >= trial_deadline {
+                shm_ref.io4_pulse_us.store(0, Ordering::Release);
+                return Err(format!("IO4 pulse trial {trial} timed out"));
+            }
+            let t0 = qpc_now();
+            read_hid_report(h.0, ovl_ev.0, &mut report)?;
+            let t1 = qpc_now();
+            let sw0 = u16::from_le_bytes([report[29], report[30]]);
+            if !saw_press
+                && (sw0 & bit_a) != (baseline & bit_a)
+                && shm_ref.io4_seq.load(Ordering::Acquire) > seq_before
+            {
+                saw_press = true;
+                first_press_qpc = t1;
+            }
+            if shm_ref.io4_pulse_done.load(Ordering::Acquire) > done_before {
+                let rel = *release_deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(4));
+                if Instant::now() >= rel
+                    && ((sw0 & bit_a) == (baseline & bit_a)
+                        || Instant::now() >= rel + Duration::from_millis(20))
+                {
+                    break;
+                }
+            }
+            let loop_us = qpc_delta_us(t0, qpc_now(), freq);
+            if loop_us < 1000.0 {
+                precise_sleep_us((1000.0 - loop_us) as u64, freq);
+            }
+        }
+        if saw_press {
+            pulse_detected += 1;
+            let emit = shm_ref.io4_emit_qpc.load(Ordering::Acquire);
+            if first_press_qpc >= emit {
+                pulse_e2e_samples.push(qpc_delta_us(emit, first_press_qpc, freq));
+            }
+        }
+        precise_sleep_us(6_000, freq);
+    }
+
+    // 2. Simultaneous 2-button chord tearing / skew test (50 transitions)
+    shm_ref.io4_pulse_us.store(0, Ordering::Release);
+    shm_ref.io4_cmd_mask.store(cmd_chord_mask, Ordering::Release);
+    for _ in 0..10 {
+        read_hid_report(h.0, ovl_ev.0, &mut report)?;
+        precise_sleep_us(1_000, freq);
+    }
+
+    const CHORD_TRIALS: u32 = 50;
+    let start_seq = shm_ref.io4_seq.load(Ordering::Acquire);
+    shm_ref.io4_ack_seq.store(start_seq, Ordering::Release);
+    let stop_pacing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = stop_pacing.clone();
+    let shm_p = shm.clone();
+    let ev_p = ev_io4.clone();
+    let pacer = std::thread::spawn(move || {
+        let mut rng = 0xDEAD_BEEF_CAFE_1234u64;
+        let s = shm_p.get();
+        for step in 0..CHORD_TRIALS {
+            let expected_ack = start_seq + step;
+            while s.io4_ack_seq.load(Ordering::Acquire) < expected_ack {
+                if stop_clone.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let delay_us = 4_000 + (next_u32(&mut rng) % 8_000) as u64;
+            precise_sleep_us(delay_us, freq);
+            if stop_clone.load(Ordering::Acquire) {
+                return;
+            }
+            ev_p.signal();
+        }
+    });
+
+    let mut torn_count = 0u32;
+    let mut skew_samples = Vec::with_capacity(CHORD_TRIALS as usize);
+    let mut observed = 0u32;
+    let mut expected_flipped = true;
+    let mut first_qpc: Option<i64> = None;
+    let mut torn_this = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while observed < CHORD_TRIALS {
+        if Instant::now() >= deadline {
+            stop_pacing.store(true, Ordering::Release);
+            let _ = pacer.join();
+            shm_ref.io4_cmd_mask.store(1, Ordering::Release);
+            return Err(format!("IO4 chord benchmark stalled at {observed}/{CHORD_TRIALS}"));
+        }
+        let t0 = qpc_now();
+        read_hid_report(h.0, ovl_ev.0, &mut report)?;
+        let t1 = qpc_now();
+        let sw0 = u16::from_le_bytes([report[29], report[30]]);
+        let a_ok = ((sw0 & bit_a) != (baseline & bit_a)) == expected_flipped;
+        let b_ok = ((sw0 & bit_b) != (baseline & bit_b)) == expected_flipped;
+        let seq_now = shm_ref.io4_seq.load(Ordering::Acquire);
+        if seq_now >= start_seq + observed + 1 && (a_ok || b_ok) {
+            if first_qpc.is_none() {
+                first_qpc = Some(t1);
+                if !(a_ok && b_ok) {
+                    torn_this = true;
+                }
+            }
+            if a_ok && b_ok {
+                skew_samples.push(qpc_delta_us(first_qpc.unwrap_or(t1), t1, freq));
+                if torn_this {
+                    torn_count += 1;
+                }
+                first_qpc = None;
+                torn_this = false;
+                observed += 1;
+                expected_flipped = !expected_flipped;
+                shm_ref.io4_ack_seq.store(seq_now, Ordering::Release);
+            }
+        }
+        let loop_us = qpc_delta_us(t0, qpc_now(), freq);
+        if loop_us < 1000.0 {
+            precise_sleep_us((1000.0 - loop_us) as u64, freq);
+        }
+    }
+    stop_pacing.store(true, Ordering::Release);
+    let _ = pacer.join();
+    shm_ref.io4_pulse_us.store(0, Ordering::Release);
+    shm_ref.io4_cmd_mask.store(1, Ordering::Release);
+
+    Ok(PulseChordResult {
+        pulse_detected,
+        pulse_sent: PULSE_TRIALS,
+        pulse_e2e: Stats::from_samples(&pulse_e2e_samples),
+        chord_torn: torn_count,
+        chord_trials: CHORD_TRIALS,
+        chord_skew: Stats::from_samples(&skew_samples),
+    })
+}
+
+struct AmdaemonResult {
+    ready: u32,
+    total: u32,
+    unthrottled_rtt: Stats,
+    unthrottled_hz: f64,
+}
+
+fn bench_io4_amdaemon(shm: &BenchShm) -> Result<AmdaemonResult, String> {
+    let h = WinHandle::open(r"$io4\vid_0ca3", true, 8000)?;
+    let ovl_ev = OvlEvent::new()?;
+    let freq = shm.qpc_freq.load(Ordering::Acquire);
+    let mut buf = [0u8; 64];
+    for _ in 0..10 {
+        read_hid_report(h.0, ovl_ev.0, &mut buf)?;
+    }
+
+    // 1. amdaemon non-blocking readiness check (issue ReadFile, wait 1.05ms, probe GetOverlappedResult bWait=0)
+    const FRAMES: u32 = 150;
+    let mut ready = 0u32;
+    for _ in 0..FRAMES {
+        unsafe { ResetEvent(ovl_ev.0) };
+        let mut ovl: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ovl.hEvent = ovl_ev.0;
+        let mut n = 0u32;
+        let ok = unsafe { ReadFile(h.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n, &mut ovl) };
+        if ok != 0 {
+            if n == 0 && unsafe { GetOverlappedResult(h.0, &mut ovl, &mut n, 1) } == 0 {
+                return Err(format!("amdaemon sync GetOverlappedResult failed: {}", unsafe {
+                    GetLastError()
+                }));
+            }
+            ready += 1;
+            precise_sleep_us(1_050, freq);
+        } else {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(format!("amdaemon ReadFile failed: err={err}"));
+            }
+            precise_sleep_us(1_050, freq);
+            if unsafe { GetOverlappedResult(h.0, &mut ovl, &mut n, 0) } != 0 {
+                ready += 1;
+            } else if unsafe { GetOverlappedResult(h.0, &mut ovl, &mut n, 1) } == 0 {
+                return Err(format!("amdaemon drain GetOverlappedResult failed: {}", unsafe {
+                    GetLastError()
+                }));
+            }
+        }
+        if n < 33 {
+            return Err(format!("amdaemon short HID report: {n} bytes"));
+        }
+    }
+
+    // 2. Unthrottled back-to-back read burst (50 reads, zero consumer sleep)
+    const BURST: usize = 50;
+    // Warm up one read to establish cadence
+    read_hid_report(h.0, ovl_ev.0, &mut buf)?;
+    let mut burst_samples = Vec::with_capacity(BURST);
+    let burst_t0 = Instant::now();
+    for _ in 0..BURST {
+        let t0 = qpc_now();
+        read_hid_report(h.0, ovl_ev.0, &mut buf)?;
+        let t1 = qpc_now();
+        burst_samples.push(qpc_delta_us(t0, t1, freq));
+    }
+    let burst_secs = burst_t0.elapsed().as_secs_f64().max(1e-6);
+
+    Ok(AmdaemonResult {
+        ready,
+        total: FRAMES,
+        unthrottled_rtt: Stats::from_samples(&burst_samples),
+        unthrottled_hz: BURST as f64 / burst_secs,
+    })
+}
+
+struct ConcurrentResult {
+    io4_e2e: Stats,
+    io4_rtt: Stats,
+    led_frames: u32,
+    nfc_cmds: u32,
+}
+
+fn bench_mai2_concurrent(
+    shm: &Arc<ShmHandle>,
+    ev_io4: &Arc<NamedEvent>,
+) -> Result<ConcurrentResult, String> {
+    let h_io4 = WinHandle::open(r"$io4\vid_0ca3", true, 8000)?;
+    let ovl_ev = OvlEvent::new()?;
+    let h_led = WinHandle::open(r"\\.\COM21", false, 8000)?;
+    let h_nfc = WinHandle::open(r"\\.\COM1", false, 8000)?;
+
+    let mut led_rx = Vec::new();
+    write_all_sync(h_led.0, &led15070_encode(0x11, 0x01, 0x10, &[]))?;
+    let rep = read_frame_sync(h_led.0, &mut led_rx, led15070_decode, 3000)?;
+    if rep.get(5).copied() != Some(0x10) {
+        return Err(format!("concurrent LED reset reply: {rep:02x?}"));
+    }
+
+    let mut nfc_rx = Vec::new();
+    let mut seq = 1u8;
+    if sg_call(h_nfc.0, &mut nfc_rx, &mut seq, 0x40, &[], 3000)?.status != 0 {
+        return Err("concurrent NFC 0x40 START_POLLING failed".into());
+    }
+
+    let freq = shm.get().qpc_freq.load(Ordering::Acquire);
+    let stop_bg = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let led_frames = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let nfc_cmds = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+    let stop_led = stop_bg.clone();
+    let led_count = led_frames.clone();
+    let led_thread = std::thread::spawn(move || -> Result<(), String> {
+        let mut idx = 0u8;
+        while !stop_led.load(Ordering::Acquire) {
+            let wire = led15070_encode(0x11, 0x01, 0x39, &[idx, 0x00, 0x55]);
+            idx = idx.wrapping_add(1);
+            write_all_sync(h_led.0, &wire)?;
+            let f = read_frame_sync(h_led.0, &mut led_rx, led15070_decode, 3000)?;
+            if f.get(5).copied() != Some(0x39) {
+                return Err(format!("concurrent LED bad 0x39 reply: {f:02x?}"));
+            }
+            led_count.fetch_add(1, Ordering::Relaxed);
+            precise_sleep_us(8_000, freq);
+        }
+        drop(h_led);
+        Ok(())
+    });
+
+    let stop_nfc = stop_bg.clone();
+    let nfc_count = nfc_cmds.clone();
+    let nfc_thread = std::thread::spawn(move || -> Result<(), String> {
+        let mut iter = 0u32;
+        while !stop_nfc.load(Ordering::Acquire) {
+            let cmd = if iter.is_multiple_of(2) { 0x30 } else { 0x42 };
+            iter += 1;
+            let resp = sg_call(h_nfc.0, &mut nfc_rx, &mut seq, cmd, &[], 3000)?;
+            if resp.status != 0 {
+                return Err(format!("concurrent NFC 0x{cmd:02x} failed status {}", resp.status));
+            }
+            nfc_count.fetch_add(1, Ordering::Relaxed);
+            precise_sleep_us(4_000, freq);
+        }
+        let _ = sg_call(h_nfc.0, &mut nfc_rx, &mut seq, 0x41, &[], 3000);
+        drop(h_nfc);
+        Ok(())
+    });
+
+    let mut report = [0u8; 64];
+    let shm_ref = shm.get();
+    shm_ref.io4_pulse_us.store(0, Ordering::Release);
+    shm_ref.io4_cmd_mask.store(1, Ordering::Release);
+    for _ in 0..20 {
+        read_hid_report(h_io4.0, ovl_ev.0, &mut report)?;
+    }
+    let baseline = u16::from_le_bytes([report[29], report[30]]);
+
+    const TRIALS: u32 = 80;
+    const MASK: u16 = 0x0004;
+    let start_seq = shm_ref.io4_seq.load(Ordering::Acquire);
+    shm_ref.io4_ack_seq.store(start_seq, Ordering::Release);
+    let stop_pacing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = stop_pacing.clone();
+    let shm_p = shm.clone();
+    let ev_p = ev_io4.clone();
+    let pacer = std::thread::spawn(move || {
+        let mut rng = 0x1122_3344_5566_7788u64;
+        let s = shm_p.get();
+        for step in 0..TRIALS {
+            let expected_ack = start_seq + step;
+            while s.io4_ack_seq.load(Ordering::Acquire) < expected_ack {
+                if stop_clone.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let delay_us = 4_000 + (next_u32(&mut rng) % 12_000) as u64;
+            precise_sleep_us(delay_us, freq);
+            if stop_clone.load(Ordering::Acquire) {
+                return;
+            }
+            ev_p.signal();
+        }
+    });
+
+    let mut e2e_samples = Vec::with_capacity(TRIALS as usize);
+    let mut rtt_samples = Vec::with_capacity(TRIALS as usize * 8);
+    let mut observed = 0u32;
+    let mut expected_flipped = true;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while observed < TRIALS {
+        if Instant::now() >= deadline {
+            stop_pacing.store(true, Ordering::Release);
+            stop_bg.store(true, Ordering::Release);
+            let _ = pacer.join();
+            let _ = led_thread.join();
+            let _ = nfc_thread.join();
+            return Err(format!("concurrent IO4 stalled at {observed}/{TRIALS}"));
+        }
+        let t0 = qpc_now();
+        read_hid_report(h_io4.0, ovl_ev.0, &mut report)?;
+        let t1 = qpc_now();
+        rtt_samples.push(qpc_delta_us(t0, t1, freq));
+        let sw0 = u16::from_le_bytes([report[29], report[30]]);
+        if ((sw0 & MASK) != (baseline & MASK)) == expected_flipped {
+            let seq_now = shm_ref.io4_seq.load(Ordering::Acquire);
+            if seq_now >= start_seq + observed + 1 {
+                let emit = shm_ref.io4_emit_qpc.load(Ordering::Acquire);
+                e2e_samples.push(qpc_delta_us(emit, t1, freq));
+                observed += 1;
+                expected_flipped = !expected_flipped;
+                shm_ref.io4_ack_seq.store(seq_now, Ordering::Release);
+            }
+        }
+        let loop_us = qpc_delta_us(t0, qpc_now(), freq);
+        if loop_us < 1000.0 {
+            precise_sleep_us((1000.0 - loop_us) as u64, freq);
+        }
+    }
+
+    stop_pacing.store(true, Ordering::Release);
+    stop_bg.store(true, Ordering::Release);
+    let _ = pacer.join();
+    led_thread.join().map_err(|_| "led_thread panicked".to_string())??;
+    nfc_thread.join().map_err(|_| "nfc_thread panicked".to_string())??;
+
+    Ok(ConcurrentResult {
+        io4_e2e: Stats::from_samples(&e2e_samples),
+        io4_rtt: Stats::from_samples(&rtt_samples),
+        led_frames: led_frames.load(Ordering::Relaxed),
+        nfc_cmds: nfc_cmds.load(Ordering::Relaxed),
+    })
+}
+
 fn run() -> Result<(), String> {
     let _timer = TimerGuard::new();
     let args = parse_args()?;
@@ -801,6 +1217,20 @@ fn run() -> Result<(), String> {
             lines.push(format!("io4_report_hz={:.2}", io4.report_hz));
             lines.push(format!("io4_backend_poll_hz={:.2}", io4.backend_poll_hz));
 
+            let pc = bench_io4_pulse_and_chord(&shm, &ev_io4, 0x0004, 0x0800, 0x0081)?;
+            lines.push(format!("io4_pulse_detected={}", pc.pulse_detected));
+            lines.push(format!("io4_pulse_sent={}", pc.pulse_sent));
+            lines.push(format!("io4_pulse_e2e_us={}", pc.pulse_e2e.serialize()));
+            lines.push(format!("io4_chord_torn={}", pc.chord_torn));
+            lines.push(format!("io4_chord_trials={}", pc.chord_trials));
+            lines.push(format!("io4_chord_skew_us={}", pc.chord_skew.serialize()));
+
+            let amd = bench_io4_amdaemon(shm.get())?;
+            lines.push(format!("amdaemon_ready={}", amd.ready));
+            lines.push(format!("amdaemon_total={}", amd.total));
+            lines.push(format!("unthrottled_hid_rtt_us={}", amd.unthrottled_rtt.serialize()));
+            lines.push(format!("unthrottled_hid_hz={:.2}", amd.unthrottled_hz));
+
             let led = bench_led15070(shm.get())?;
             lines.push(format!("led_cmd_rtt_us={}", led.cmd_rtt.serialize()));
             lines.push(format!("led_write_us={}", led.write_us.serialize()));
@@ -814,6 +1244,12 @@ fn run() -> Result<(), String> {
                 lines.push(format!("nfc_cmd_rtt_us={}", nfc.cmd_rtt.serialize()));
                 lines.push(format!("nfc_tx_us={}", nfc.tx_rtt.serialize()));
                 lines.push(format!("nfc_tap_ms={}", nfc.tap_ms.serialize()));
+
+                let conc = bench_mai2_concurrent(&shm, &ev_io4)?;
+                lines.push(format!("conc_io4_e2e_us={}", conc.io4_e2e.serialize()));
+                lines.push(format!("conc_io4_read_rtt_us={}", conc.io4_rtt.serialize()));
+                lines.push(format!("conc_led_frames={}", conc.led_frames));
+                lines.push(format!("conc_nfc_cmds={}", conc.nfc_cmds));
             }
         }
         Profile::Chusan => {
@@ -822,6 +1258,20 @@ fn run() -> Result<(), String> {
             lines.push(format!("io4_read_rtt_us={}", io4.rtt.serialize()));
             lines.push(format!("io4_report_hz={:.2}", io4.report_hz));
             lines.push(format!("io4_backend_poll_hz={:.2}", io4.backend_poll_hz));
+
+            let pc = bench_io4_pulse_and_chord(&shm, &ev_io4, 0x2000, 0x0800, 0x0011)?;
+            lines.push(format!("io4_pulse_detected={}", pc.pulse_detected));
+            lines.push(format!("io4_pulse_sent={}", pc.pulse_sent));
+            lines.push(format!("io4_pulse_e2e_us={}", pc.pulse_e2e.serialize()));
+            lines.push(format!("io4_chord_torn={}", pc.chord_torn));
+            lines.push(format!("io4_chord_trials={}", pc.chord_trials));
+            lines.push(format!("io4_chord_skew_us={}", pc.chord_skew.serialize()));
+
+            let amd = bench_io4_amdaemon(shm.get())?;
+            lines.push(format!("amdaemon_ready={}", amd.ready));
+            lines.push(format!("amdaemon_total={}", amd.total));
+            lines.push(format!("unthrottled_hid_rtt_us={}", amd.unthrottled_rtt.serialize()));
+            lines.push(format!("unthrottled_hid_hz={:.2}", amd.unthrottled_hz));
 
             let slider = bench_slider(&shm, &ev_slider)?;
             lines.push(format!("slider_e2e_us={}", slider.e2e.serialize()));

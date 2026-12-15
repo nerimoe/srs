@@ -2,8 +2,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use shared::{
-    measure_sleep_1ms_us, qpc_now, NamedEvent, ShmHandle, FIXED_AIME_ID, FIXED_MIFARE_UID,
-    LED_MAGIC_BYTE, LED_SLOTS,
+    measure_sleep_1ms_us, precise_sleep_us, qpc_now, NamedEvent, ShmHandle, FIXED_AIME_ID,
+    FIXED_MIFARE_UID, LED_MAGIC_BYTE, LED_SLOTS,
 };
 use srs_plugin::builtin::{Card, Nfc, Slider, SLIDER_CELLS};
 use srs_plugin::games::{Chusan, Mai2};
@@ -41,10 +41,11 @@ impl Plugin for BenchPlugin {
         // Mai2 buttons (SDEZ)
         let st = state.clone();
         ctx.when(move |ctx, mai2: Mai2| {
-            let btn = mai2.p1_button(1)?;
+            let buttons = mai2.buttons()?;
             let st = st.clone();
             ctx.spawn("io4_mai2", move |stop| {
                 let shm = st.shm.get();
+                let freq = shm.qpc_freq.load(Ordering::Acquire);
                 shm.io4_active.store(1, Ordering::Release);
                 while !stop.is_set() && shm.shutdown.load(Ordering::Acquire) == 0 {
                     if !st.ev_io4.wait(50) {
@@ -53,12 +54,25 @@ impl Plugin for BenchPlugin {
                     if stop.is_set() || shm.shutdown.load(Ordering::Acquire) != 0 {
                         break;
                     }
-                    let cur = shm.io4_target_bit.load(Ordering::Acquire);
-                    let next = u32::from(cur == 0);
-                    shm.io4_emit_qpc.store(qpc_now(), Ordering::Release);
-                    shm.io4_seq.fetch_add(1, Ordering::Release);
-                    shm.io4_target_bit.store(next, Ordering::Release);
-                    btn.set(next != 0);
+                    let pulse_us = shm.io4_pulse_us.load(Ordering::Acquire);
+                    let cmd_mask = shm.io4_cmd_mask.load(Ordering::Acquire).max(1);
+                    if pulse_us > 0 {
+                        shm.io4_emit_qpc.store(qpc_now(), Ordering::Release);
+                        shm.io4_seq.fetch_add(1, Ordering::Release);
+                        shm.io4_target_bit.store(cmd_mask, Ordering::Release);
+                        buttons.set(cmd_mask);
+                        precise_sleep_us(pulse_us as u64, freq);
+                        shm.io4_target_bit.store(0, Ordering::Release);
+                        buttons.set(0);
+                        shm.io4_pulse_done.fetch_add(1, Ordering::Release);
+                    } else {
+                        let cur = shm.io4_target_bit.load(Ordering::Acquire);
+                        let next = if cur == 0 { cmd_mask } else { 0 };
+                        shm.io4_emit_qpc.store(qpc_now(), Ordering::Release);
+                        shm.io4_seq.fetch_add(1, Ordering::Release);
+                        shm.io4_target_bit.store(next, Ordering::Release);
+                        buttons.set(next);
+                    }
                 }
             })
         })?;
@@ -104,13 +118,14 @@ impl Plugin for BenchPlugin {
             })
         })?;
 
-        // CHUNITHM IR1 (SDHD)
+        // CHUNITHM IR1 / IR5 (SDHD)
         let st = state.clone();
         ctx.when(move |ctx, chusan: Chusan| {
-            let ir1 = chusan.ir(1)?;
+            let irs = chusan.irs()?;
             let st = st.clone();
             ctx.spawn("io4_chusan", move |stop| {
                 let shm = st.shm.get();
+                let freq = shm.qpc_freq.load(Ordering::Acquire);
                 shm.io4_active.store(1, Ordering::Release);
                 while !stop.is_set() && shm.shutdown.load(Ordering::Acquire) == 0 {
                     if !st.ev_io4.wait(50) {
@@ -119,12 +134,25 @@ impl Plugin for BenchPlugin {
                     if stop.is_set() || shm.shutdown.load(Ordering::Acquire) != 0 {
                         break;
                     }
-                    let cur = shm.io4_target_bit.load(Ordering::Acquire);
-                    let next = u32::from(cur == 0);
-                    shm.io4_emit_qpc.store(qpc_now(), Ordering::Release);
-                    shm.io4_seq.fetch_add(1, Ordering::Release);
-                    shm.io4_target_bit.store(next, Ordering::Release);
-                    ir1.set(next != 0);
+                    let pulse_us = shm.io4_pulse_us.load(Ordering::Acquire);
+                    let cmd_mask = shm.io4_cmd_mask.load(Ordering::Acquire).max(1);
+                    if pulse_us > 0 {
+                        shm.io4_emit_qpc.store(qpc_now(), Ordering::Release);
+                        shm.io4_seq.fetch_add(1, Ordering::Release);
+                        shm.io4_target_bit.store(cmd_mask, Ordering::Release);
+                        irs.set(cmd_mask);
+                        precise_sleep_us(pulse_us as u64, freq);
+                        shm.io4_target_bit.store(0, Ordering::Release);
+                        irs.set(0);
+                        shm.io4_pulse_done.fetch_add(1, Ordering::Release);
+                    } else {
+                        let cur = shm.io4_target_bit.load(Ordering::Acquire);
+                        let next = if cur == 0 { cmd_mask } else { 0 };
+                        shm.io4_emit_qpc.store(qpc_now(), Ordering::Release);
+                        shm.io4_seq.fetch_add(1, Ordering::Release);
+                        shm.io4_target_bit.store(next, Ordering::Release);
+                        irs.set(next);
+                    }
                 }
             })
         })?;

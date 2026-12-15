@@ -560,6 +560,48 @@ fn format_report(results: &[RunResult]) -> String {
         }
     }
 
+    out.push_str("\n[IO4 Accuracy & Async Readiness: 4ms Pulse, Chord Tearing, amdaemon Non-Blocking, Unthrottled RTT]\n");
+    out.push_str(&format!(
+        "{:<24} {:<10} {:<10} {:<18} {:<11} {:<24} {:<12}\n",
+        "Scenario", "Pulse4ms", "ChordTorn", "ChordSkew(us)", "AmdReady", "Unthrottled_RTT(us)", "UnthrottledHz"
+    ));
+    for r in results {
+        let pulse = format!("{}/{}", r.num("io4_pulse_detected"), r.num("io4_pulse_sent"));
+        let torn = format!("{}/{}", r.num("io4_chord_torn"), r.num("io4_chord_trials"));
+        let skew = r
+            .stat("io4_chord_skew_us")
+            .map_or("-".into(), |s| format!("{:.0} / {:.0} / {:.0}", s.p50, s.p95, s.max));
+        let amd = format!("{}/{}", r.num("amdaemon_ready"), r.num("amdaemon_total"));
+        out.push_str(&format!(
+            "{:<24} {:<10} {:<10} {:<18} {:<11} {:<24} {:<12}\n",
+            r.name,
+            pulse,
+            torn,
+            skew,
+            amd,
+            fmt_exact_us(r.stat("unthrottled_hid_rtt_us")),
+            r.num("unthrottled_hid_hz"),
+        ));
+    }
+
+    if !mai2.is_empty() {
+        out.push_str("\n[maimai DX Concurrent Cabinet Load (IO4 + 125Hz LED + 250Hz NFC)]\n");
+        out.push_str(&format!(
+            "{:<20} {:<26} {:<24} {:<10} {:<10}\n",
+            "Scenario", "Conc_IO4_E2E(ms)", "Conc_HID_RTT(us)", "LED_Sent", "NFC_Cmds"
+        ));
+        for r in &mai2 {
+            out.push_str(&format!(
+                "{:<20} {:<26} {:<24} {:<10} {:<10}\n",
+                r.name,
+                fmt_us_stat(r.stat("conc_io4_e2e_us")),
+                fmt_exact_us(r.stat("conc_io4_read_rtt_us")),
+                r.num("conc_led_frames"),
+                r.num("conc_nfc_cmds"),
+            ));
+        }
+    }
+
     out.push_str("\n[Raw Metrics]\n");
     for r in results {
         out.push_str(&format!("--- {} (wall={:.1}ms, cpu={:.1}ms) ---\n", r.name, r.wall_ms, r.cpu_ms));

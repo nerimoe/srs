@@ -122,6 +122,9 @@ pub struct BenchShm {
     pub led_recv_qpc: [AtomicI64; LED_SLOTS],
 
     pub io4_target_bit: AtomicU32,
+    pub io4_cmd_mask: AtomicU32,
+    pub io4_pulse_us: AtomicU32,
+    pub io4_pulse_done: AtomicU32,
     pub io4_seq: AtomicU32,
     pub io4_ack_seq: AtomicU32,
     pub io4_poll_calls: AtomicU32,
@@ -137,9 +140,10 @@ pub struct BenchShm {
     pub slider_callbacks: AtomicU32,
     pub led_active: AtomicU32,
     pub shutdown: AtomicU32,
+    pub _pad0: AtomicU32,
 }
 
-const _: () = assert!(std::mem::size_of::<BenchShm>() == 4208);
+const _: () = assert!(std::mem::size_of::<BenchShm>() == 4224);
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
