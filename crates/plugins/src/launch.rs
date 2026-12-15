@@ -81,7 +81,7 @@ config! {
             zh = "amdaemon 准备好之后再等待的毫秒数。",
             ja = "amdaemon の準備ができてから待つミリ秒数。",
         )]
-        game_delay_ms: u32 = 5000,
+        game_delay_ms: u32 = 2000,
         #[name(en = "Window for the game's output", zh = "游戏输出单独开窗口", ja = "ゲームの出力を別ウィンドウに")]
         #[doc(
             en = "Shows what the game writes in a console window of its own.",
