@@ -49,7 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SRS_ABI_VERSION 2
+#define SRS_ABI_VERSION 1
 
 /* Single-chain hook flow & outcome flags */
 #define SRS_HOOK_CONTINUE 0

@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 
 pub type HResult = i32;
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 1;
 
 pub const S_OK: HResult = 0;
 pub const S_FALSE: HResult = 1;
@@ -423,6 +423,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (2, [384, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [384, 88, 56, 96, 32, 56]));
     }
 }
