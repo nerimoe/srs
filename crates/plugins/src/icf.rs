@@ -34,6 +34,37 @@ pub fn read_icf_from_dirs(game_dir: &Path, root_dir: &Path) -> Option<IcfHeader>
     None
 }
 
+/// Result of checking an `amfs` folder for a readable `ICF1` / `ICF2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IcfStatus {
+    /// At least one of `ICF1` or `ICF2` exists and parses cleanly.
+    Ok,
+    /// Neither `ICF1` nor `ICF2` exists in the folder (or the folder does not exist).
+    Missing,
+    /// `ICF1` and/or `ICF2` exists, but none could be read and decrypted as a valid ICF.
+    Invalid,
+}
+
+/// Checks `amfs_dir` for a valid `ICF1` or `ICF2`.
+pub fn check_dir(amfs_dir: &Path) -> IcfStatus {
+    let mut saw_any = false;
+    for name in ["ICF1", "ICF2"] {
+        let path = amfs_dir.join(name);
+        if !path.exists() {
+            continue;
+        }
+        saw_any = true;
+        if std::fs::read(&path).is_ok_and(|bytes| parse_icf(&bytes).is_some()) {
+            return IcfStatus::Ok;
+        }
+    }
+    if saw_any {
+        IcfStatus::Invalid
+    } else {
+        IcfStatus::Missing
+    }
+}
+
 /// Decrypts an encrypted ICF file and extracts its header metadata if valid.
 pub fn parse_icf(ciphertext: &[u8]) -> Option<IcfHeader> {
     if ciphertext.len() < 0x40 || ciphertext.len() % 16 != 0 {
@@ -305,5 +336,30 @@ pub(crate) mod tests {
         let mut bad = enc.clone();
         bad[0] ^= 0xff;
         assert!(parse_icf(&bad).is_none());
+    }
+
+    #[test]
+    fn check_dir_distinguishes_missing_invalid_and_valid_icf() {
+        let dir = std::env::temp_dir().join(format!("srs-icf-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(check_dir(&dir), IcfStatus::Missing);
+
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(check_dir(&dir), IcfStatus::Missing);
+
+        let icf1 = dir.join("ICF1");
+        let icf2 = dir.join("ICF2");
+        std::fs::write(&icf1, b"not an icf").unwrap();
+        assert_eq!(check_dir(&dir), IcfStatus::Invalid);
+
+        std::fs::write(&icf2, make_test_icf(b"SDEZ", b"ACA", 1)).unwrap();
+        assert_eq!(check_dir(&dir), IcfStatus::Ok);
+
+        std::fs::remove_file(&icf2).unwrap();
+        std::fs::write(&icf1, make_test_icf(b"SDEZ", b"ACA", 1)).unwrap();
+        assert_eq!(check_dir(&dir), IcfStatus::Ok);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

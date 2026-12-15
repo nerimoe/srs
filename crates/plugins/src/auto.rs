@@ -3,6 +3,9 @@
 //! the bus: the game, with its arguments, to `launch` (state `game`), and where amdaemon is, to
 //! `amdaemon` (state `path`). What the cabinet is like, the plugin of the game knows. When it
 //! starts:
+//! - Creates the plugins folder if it does not exist yet.
+//! - Checks the configured `amfs` folder (if VFS is enabled) and logs a localized startup hint
+//!   when `ICF1` / `ICF2` is missing or unreadable.
 //! - If `srs.toml` does not exist and the directory looks like a supported SEGA arcade title, it
 //!   generates and writes a ready-to-run `srs.toml` using native game files (`amdaemon`'s
 //!   `config_*.json` and game profile defaults).
@@ -95,19 +98,31 @@ impl Plugin for Auto {
     type Config = Settings;
     type Uses = Srs;
 
-    fn start(ctx: Ctx, _: Settings, srs: Srs) -> Result<Self> {
+    fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
         ctx.provide("auto")?;
         if !allowed("AUTO") {
             return Ok(Self);
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        if let Some(found) = find_game_dir(&cwd) {
-            say(ctx, &found)?;
+        let found = find_game_dir(&cwd);
+        if let Some(found) = &found {
+            say(ctx, found)?;
+        }
+        let describing = srs.describing()?;
+        if settings.write_file && !describing {
+            let plugins = srs.plugins()?;
+            if !plugins.is_empty() {
+                ensure_plugins_dir(&cwd.join(plugins));
+            }
         }
         let config_path = PathBuf::from(srs.config()?);
         let import = (!config_path.exists()).then(|| import_segatools(&cwd)).flatten();
         let generated = ensure_config(&cwd, &config_path) == AutoAction::Generated;
         let import = import.filter(|_| generated);
+        if !describing {
+            let lang = crate::config::language(&srs.language().unwrap_or_default());
+            warn_if_icf_missing(&cwd, &config_path, found.is_some(), lang);
+        }
         srs.subscribe("srs.settings.declared", move |data| {
             let declared = Declared::decode(data);
             let lang = srs.language().unwrap_or_default();
@@ -198,6 +213,92 @@ fn write(path: &Path, text: &str, what: &str) -> bool {
             dprintf!("Auto: failed to write {}: {e}\n", path.display());
             false
         }
+    }
+}
+
+/// Creates the plugins folder if it does not exist yet.
+fn ensure_plugins_dir(dir: &Path) -> bool {
+    if !allowed("AUTO_WRITE") || dir.as_os_str().is_empty() || dir.exists() {
+        return false;
+    }
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => {
+            dprintf!("Auto: created {}\n", dir.display());
+            true
+        }
+        Err(e) => {
+            dprintf!("Auto: failed to create {}: {e}\n", dir.display());
+            false
+        }
+    }
+}
+
+/// Where `[srs.vfs] amfs` points, if enabled or implied by a detected game directory.
+fn resolve_amfs_dir(cwd: &Path, config_path: &Path, found_game: bool) -> Option<PathBuf> {
+    if let Ok(text) = std::fs::read_to_string(config_path) {
+        let doc = TomlDoc::parse(&text);
+        if !doc.get_bool("srs.vfs.enable", true) {
+            return None;
+        }
+        let amfs = doc.get_str("srs.vfs.amfs", "");
+        let trimmed = amfs.trim();
+        if !trimmed.is_empty() {
+            let mut pb = PathBuf::from(trimmed);
+            if pb.is_relative() {
+                if let Ok(base) = std::env::var("SEGATOOLS_VFS_RELATIVE_PATH") {
+                    if !base.is_empty() {
+                        pb = PathBuf::from(base).join(pb);
+                    }
+                }
+                if pb.is_relative() {
+                    pb = cwd.join(pb);
+                }
+            }
+            return Some(pb);
+        }
+    }
+    found_game.then(|| cwd.join("amfs"))
+}
+
+/// Startup hint in `lang` when `amfs_dir` lacks a readable `ICF1` / `ICF2`.
+fn icf_hint(amfs_dir: &Path, status: crate::icf::IcfStatus, lang: &str) -> Option<String> {
+    let dir = amfs_dir.display();
+    match (status, lang) {
+        (crate::icf::IcfStatus::Ok, _) => None,
+        (crate::icf::IcfStatus::Missing, "zh") => Some(format!(
+            "⚠ 在 {dir} 中未找到 ICF1 / ICF2，游戏启动时可能会报 4105 错误。\
+             请将游戏原本的 ICF1 放入该目录，或在 [srs.vfs] 的 amfs 中指向包含 ICF1 的文件夹。"
+        )),
+        (crate::icf::IcfStatus::Missing, "ja") => Some(format!(
+            "⚠ {dir} に ICF1 / ICF2 が見つかりません。ゲームの起動時にエラー 4105 が出ることがあります。\
+             ゲーム本来の ICF1 をこのフォルダーに入れるか、[srs.vfs] の amfs で ICF1 のあるフォルダーを指定してください。"
+        )),
+        (crate::icf::IcfStatus::Missing, _) => Some(format!(
+            "⚠ No ICF1 / ICF2 found in {dir}; the game may fail to start with error 4105. \
+             Put the game's ICF1 into this folder, or point amfs in [srs.vfs] to the folder that has it."
+        )),
+        (crate::icf::IcfStatus::Invalid, "zh") => Some(format!(
+            "⚠ {dir} 中的 ICF1 / ICF2 无法读取或已损坏，游戏启动时可能会报 4105 错误。\
+             请检查该文件是否完整（需为加密的原生 ICF 文件）。"
+        )),
+        (crate::icf::IcfStatus::Invalid, "ja") => Some(format!(
+            "⚠ {dir} の ICF1 / ICF2 を読み込めないか破損しています。ゲームの起動時にエラー 4105 が出ることがあります。\
+             ファイルが壊れていないか（暗号化された本来の ICF か）確認してください。"
+        )),
+        (crate::icf::IcfStatus::Invalid, _) => Some(format!(
+            "⚠ ICF1 / ICF2 in {dir} could not be read or is corrupted; the game may fail to start with error 4105. \
+             Check that the file is intact and in the original encrypted ICF format."
+        )),
+    }
+}
+
+fn warn_if_icf_missing(cwd: &Path, config_path: &Path, found_game: bool, lang: &str) {
+    let Some(amfs_dir) = resolve_amfs_dir(cwd, config_path, found_game) else {
+        return;
+    };
+    let status = crate::icf::check_dir(&amfs_dir);
+    if let Some(msg) = icf_hint(&amfs_dir, status, lang) {
+        dprintf!("Auto: {msg}\n");
     }
 }
 
@@ -1020,5 +1121,127 @@ mod tests {
         assert!(!doc.get_bool("net_router.log", true));
         assert_eq!(doc.get_u32("net_router.sub.port", 0), 8080);
         assert_eq!(doc.get_str("srs.dns.default", ""), "127.0.0.1");
+    }
+
+    #[test]
+    fn ensure_plugins_dir_creates_missing_folder_and_is_idempotent() {
+        let dir = temp_dir("plugins-dir");
+        let nested = dir.join("nested").join("srs_plugins");
+        assert!(!nested.exists());
+        assert!(ensure_plugins_dir(&nested));
+        assert!(nested.is_dir());
+        assert!(!ensure_plugins_dir(&nested));
+        assert!(!ensure_plugins_dir(Path::new("")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_creates_plugins_dir_from_srs_and_respects_flags() {
+        let run = |tag: &str, cfg_text: &str, describe: &'static str| {
+            let dir = temp_dir(tag);
+            let cfg_path = dir.join("srs.toml");
+            std::fs::write(&cfg_path, cfg_text).unwrap();
+            let plugins_dir = dir.join("srs_plugins");
+            let plugins_str = plugins_dir.to_string_lossy().into_owned();
+            let cfg_str = cfg_path.to_string_lossy().into_owned();
+            let bus: &'static bus::Bus = Box::leak(Box::default());
+            let context: &'static crate::host::Context = Box::leak(Box::new(
+                crate::host::Context::new(bus, std::sync::Arc::new(TomlDoc::parse(cfg_text)), ""),
+            ));
+            let mock_srs = crate::loader::builtin_spec(move |reg| {
+                reg.name("srs");
+                let _ = reg.provides("srs");
+                reg.on_init(move |ctx| {
+                    let svc = ctx.provide("srs")?;
+                    svc.state("config")?.set(cfg_str.as_bytes());
+                    svc.state("plugins")?.set(plugins_str.as_bytes());
+                    svc.state("describe")?.set(describe.as_bytes());
+                    svc.state("language")?.set(b"en");
+                    svc.event("srs.settings.declared")?;
+                    Ok(())
+                });
+            });
+            let auto = crate::loader::builtin_spec(srs_plugin::plugin::register::<Auto>);
+            context.instances.add([mock_srs, auto]);
+            context.instances.configure_quietly(context);
+            let created = plugins_dir.is_dir();
+            context.instances.stop_all(context);
+            let _ = std::fs::remove_dir_all(&dir);
+            created
+        };
+
+        assert!(run("auto-plugins-default", "", ""));
+        assert!(!run("auto-plugins-no-write", "[auto]\nwrite_file = false\n", ""));
+        assert!(!run("auto-plugins-describe", "", "1"));
+        assert!(!run("auto-plugins-disabled", "[auto]\nenable = false\n", ""));
+    }
+
+    #[test]
+    fn icf_hint_follows_config_language_and_vfs_settings() {
+        let dir = temp_dir("icf-hint");
+        let cfg = dir.join("srs.toml");
+
+        assert_eq!(resolve_amfs_dir(&dir, &cfg, false), None);
+        assert_eq!(resolve_amfs_dir(&dir, &cfg, true), Some(dir.join("amfs")));
+
+        std::fs::write(&cfg, "[srs.vfs]\nenable = false\namfs = \"amfs\"\n").unwrap();
+        assert_eq!(resolve_amfs_dir(&dir, &cfg, true), None);
+
+        std::fs::write(&cfg, "[srs.vfs]\namfs = \"custom_amfs\"\n").unwrap();
+        assert_eq!(resolve_amfs_dir(&dir, &cfg, false), Some(dir.join("custom_amfs")));
+
+        let abs_amfs = dir.join("abs_amfs");
+        std::fs::write(
+            &cfg,
+            format!("[srs.vfs]\namfs = {}\n", toml_str(&abs_amfs.to_string_lossy())),
+        )
+        .unwrap();
+        assert_eq!(resolve_amfs_dir(&dir, &cfg, false), Some(abs_amfs.clone()));
+
+        for lang in ["zh", "ja", "en"] {
+            assert_eq!(icf_hint(&abs_amfs, crate::icf::IcfStatus::Ok, lang), None);
+        }
+
+        let dir_str = abs_amfs.display().to_string();
+        let zh_missing = icf_hint(&abs_amfs, crate::icf::IcfStatus::Missing, "zh").unwrap();
+        assert!(
+            zh_missing.contains(&dir_str)
+                && zh_missing.contains("4105")
+                && zh_missing.contains("未找到")
+        );
+        let zh_invalid = icf_hint(&abs_amfs, crate::icf::IcfStatus::Invalid, "zh").unwrap();
+        assert!(
+            zh_invalid.contains(&dir_str)
+                && zh_invalid.contains("4105")
+                && zh_invalid.contains("无法读取")
+        );
+
+        let ja_missing = icf_hint(&abs_amfs, crate::icf::IcfStatus::Missing, "ja").unwrap();
+        assert!(
+            ja_missing.contains(&dir_str)
+                && ja_missing.contains("4105")
+                && ja_missing.contains("見つかりません")
+        );
+        let ja_invalid = icf_hint(&abs_amfs, crate::icf::IcfStatus::Invalid, "ja").unwrap();
+        assert!(
+            ja_invalid.contains(&dir_str)
+                && ja_invalid.contains("4105")
+                && ja_invalid.contains("破損")
+        );
+
+        let en_missing = icf_hint(&abs_amfs, crate::icf::IcfStatus::Missing, "en").unwrap();
+        assert!(
+            en_missing.contains(&dir_str)
+                && en_missing.contains("4105")
+                && en_missing.contains("No ICF1 / ICF2 found")
+        );
+        let en_invalid = icf_hint(&abs_amfs, crate::icf::IcfStatus::Invalid, "en").unwrap();
+        assert!(
+            en_invalid.contains(&dir_str)
+                && en_invalid.contains("4105")
+                && en_invalid.contains("corrupted")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

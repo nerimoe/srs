@@ -635,6 +635,11 @@ impl Srs {
         self.text("config")
     }
 
+    /// The path of the plugins folder.
+    pub fn plugins(&self) -> Result<String> {
+        self.text("plugins")
+    }
+
     /// What to start, if it was given on the command line of srs. Empty otherwise.
     pub fn command(&self) -> Result<String> {
         self.text("command")

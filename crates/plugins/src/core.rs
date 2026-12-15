@@ -1,7 +1,7 @@
 //! The service `srs`: what srs.exe itself knows, for plugins such as `launch` and `auto`. Its
 //! settings, `[srs.*]`, are for the hook in the game.
 //!
-//! - `State`: `config`, `command`, `hooks` and `dlls` (one per line), `debug` (`1` or nothing),
+//! - `State`: `config`, `plugins`, `command`, `hooks` and `dlls` (one per line), `debug` (`1` or nothing),
 //!   `describe` (`1` when srs only says what plugins say, and starts nothing)
 //! - `Input`: `exit`, with a `u32` exit code
 //! - `Event`: `srs.hook.ready`, when a process with the hook has read its settings
@@ -636,6 +636,7 @@ impl Plugin for Srs {
         let language = svc.state("language")?;
         language.set(config::language(&settings.language).as_bytes());
         svc.state("config")?.set(core.config.to_string_lossy().as_bytes());
+        svc.state("plugins")?.set(plugins(&settings.plugins).to_string_lossy().as_bytes());
         svc.state("command")?.set(core.command.as_bytes());
         svc.state("hooks")?.set(core.hooks.join("\n").as_bytes());
         svc.state("dlls")?.set(core.dlls.join("\n").as_bytes());
