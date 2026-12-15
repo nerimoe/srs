@@ -294,7 +294,9 @@ impl Processes {
                 Some(code)
             }
             Plan::Pair { daemon, game, game_hook, delay, new_console } => {
-                let mut daemon_process = self.spawn(daemon, true, Role::Daemon, false)?;
+                let Some(mut daemon_process) = self.spawn(daemon, true, Role::Daemon, false) else {
+                    return Some(1);
+                };
                 tell(started, "daemon", daemon);
                 // Let the daemon connect and finish starting the hook before the game comes.
                 let deadline = Instant::now() + Duration::from_secs(10);

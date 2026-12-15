@@ -13,10 +13,14 @@ mod chuni;
 mod mai2;
 mod mu3;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dllhost::{Arg, Dll, Handler};
 use srs_plugin::{Ctx, Error, Registrar, Result};
+use winhook::pe::Arch;
+
+use crate::exports::{self, Dll as ExportedDll};
 
 /// The kinds of DLL: what to look for, and who handles them. Cards come last, as they may depend
 /// on the others.
@@ -27,15 +31,94 @@ const KINDS: [(&str, fn(Io, Ctx) -> Result<()>, &str); 4] = [
     ("aime_io_", aime::attach, "aime_io_nfc_poll"),
 ];
 
+/// Strips trailing architecture tags (e.g. `_x86`, `_x64`, `-32`, `-64`) from a lowercased file
+/// stem, returning `(base, Some(is_x64))` or `(stem_lower, None)`.
+fn strip_arch_suffix(stem_lower: &str) -> (&str, Option<bool>) {
+    const X86_SUFFIXES: &[&str] =
+        &["_win32", "-win32", ".win32", "_x86", "-x86", ".x86", "_32", "-32", ".32", "x86", "32"];
+    const X64_SUFFIXES: &[&str] =
+        &["_win64", "-win64", ".win64", "_x64", "-x64", ".x64", "_64", "-64", ".64", "x64", "64"];
+    for suffix in X86_SUFFIXES {
+        if let Some(base) = stem_lower.strip_suffix(suffix) {
+            return (base, Some(false));
+        }
+    }
+    for suffix in X64_SUFFIXES {
+        if let Some(base) = stem_lower.strip_suffix(suffix) {
+            return (base, Some(true));
+        }
+    }
+    (stem_lower, None)
+}
+
+fn find_native_twin_with(
+    path: &Path,
+    markers: &[&str],
+    siblings: impl IntoIterator<Item = PathBuf>,
+    mut inspect_dll: impl FnMut(&Path) -> ExportedDll,
+) -> Option<String> {
+    let my_stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    let (my_base, my_hint) = strip_arch_suffix(&my_stem);
+    if my_base.is_empty() {
+        return None;
+    }
+    for sib in siblings {
+        if sib == path || !sib.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+            continue;
+        }
+        let sib_stem = sib.file_stem()?.to_string_lossy().to_ascii_lowercase();
+        let (sib_base, sib_hint) = strip_arch_suffix(&sib_stem);
+        if sib_base != my_base || sib_hint == Some(false) {
+            continue;
+        }
+        if !(my_hint == Some(false) || sib_hint == Some(true)) {
+            continue;
+        }
+        let ExportedDll::Exports { names, native: true } = inspect_dll(&sib) else {
+            continue;
+        };
+        if markers.iter().all(|m| names.iter().any(|n| n == m)) {
+            return sib.file_name().map(|n| n.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn find_native_twin(path: &Path, markers: &[&str]) -> Option<String> {
+    if Arch::of_dll(path) != Some(Arch::X86) {
+        return None;
+    }
+    let parent = path.parent()?;
+    let mut siblings: Vec<PathBuf> = std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| p.is_file())
+        .collect();
+    siblings.sort_by_key(|p| p.to_string_lossy().to_ascii_lowercase());
+    find_native_twin_with(path, markers, siblings, |p| {
+        std::fs::read(p).map_or(ExportedDll::Invalid, |bytes| exports::inspect(&bytes))
+    })
+}
+
 pub fn register(reg: &mut Registrar<'_>) {
     // The DLLs cannot be started again, so whoever loads them has to stay.
     reg.name("legacy").resident();
     reg.on_init(|ctx| {
-        ctx.add_loader(|file, reg| {
+        let loader_ctx = ctx;
+        ctx.add_loader(move |file, reg| {
             let kinds: Vec<_> =
                 KINDS.iter().filter(|(.., marker)| file.has_export(marker)).collect();
             if kinds.is_empty() {
                 return false;
+            }
+            let markers: Vec<&str> = kinds.iter().map(|(.., marker)| *marker).collect();
+            if let Some(twin) = find_native_twin(file.path(), &markers) {
+                let name = file.path().file_name().unwrap_or_default().to_string_lossy();
+                loader_ctx.log(format!(
+                    "skipping {name}: native x64 sibling {twin} provides the same IO"
+                ));
+                return true;
             }
             reg.name(file.stem()).resident();
             let (path, exports) = (file.path().to_path_buf(), file.exports());
@@ -93,21 +176,24 @@ impl Io {
     }
 
     /// Checks for `<marker>`, asks for the API version and calls `init`, as segatools does before
-    /// anything else: some DLLs set up their logging in there.
-    pub fn start(&self, marker: &str, init: &str) -> Result<()> {
+    /// anything else: some DLLs set up their logging in there. Returns the API version (`0x0100`
+    /// if `get_api_version` is absent, matching segatools).
+    pub fn start(&self, marker: &str, init: &str) -> Result<u16> {
         let api = self.prefix.trim_end_matches('_').replace('_', "");
         if !self.has(marker) {
             return Err(Error(format!("{} is missing", self.name(marker))));
         }
-        if let Some(version) = self.call("get_api_version", &mut []) {
-            match version as u16 {
-                0..0x0200 => {}
+        let version = match self.call("get_api_version", &mut []) {
+            Some(v) => match v as u16 {
+                version @ 0..0x0200 => version,
                 version => {
                     return Err(Error(format!("unsupported {api} API version 0x{version:04x}")))
                 }
-            }
-        }
-        self.init(init)
+            },
+            None => 0x0100,
+        };
+        self.init(init)?;
+        Ok(version)
     }
 
     /// Calls a function that sets something up, if there is one.
@@ -118,5 +204,151 @@ impl Io {
             }
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn test_twin(
+        target: &str,
+        markers: &[&str],
+        entries: &[(&str, ExportedDll)],
+    ) -> Option<String> {
+        let dir = Path::new(r"C:\srs_plugins");
+        let target_path = dir.join(target);
+        let map: BTreeMap<PathBuf, ExportedDll> = entries
+            .iter()
+            .map(|(name, dll)| {
+                let cloned = match dll {
+                    ExportedDll::Invalid => ExportedDll::Invalid,
+                    ExportedDll::Exports { names, native } => {
+                        ExportedDll::Exports { names: names.clone(), native: *native }
+                    }
+                };
+                (dir.join(name), cloned)
+            })
+            .collect();
+        let siblings: Vec<PathBuf> = map.keys().cloned().collect();
+        find_native_twin_with(&target_path, markers, siblings, |p| match map.get(p) {
+            Some(ExportedDll::Exports { names, native }) => {
+                ExportedDll::Exports { names: names.clone(), native: *native }
+            }
+            _ => ExportedDll::Invalid,
+        })
+    }
+
+    fn x64(exports: &[&str]) -> ExportedDll {
+        ExportedDll::Exports {
+            names: exports.iter().map(|s| (*s).to_string()).collect(),
+            native: true,
+        }
+    }
+
+    fn x86(exports: &[&str]) -> ExportedDll {
+        ExportedDll::Exports {
+            names: exports.iter().map(|s| (*s).to_string()).collect(),
+            native: false,
+        }
+    }
+
+    #[test]
+    fn skips_x86_twin_only_when_native_x64_sibling_covers_all_markers() {
+        assert_eq!(
+            test_twin(
+                "brokenithm_x86.dll",
+                &["chuni_io_jvs_poll"],
+                &[
+                    ("brokenithm_x86.dll", x86(&["chuni_io_jvs_poll"])),
+                    ("brokenithm_x64.dll", x64(&["chuni_io_jvs_poll"])),
+                ],
+            ),
+            Some("brokenithm_x64.dll".into())
+        );
+
+        assert_eq!(
+            test_twin(
+                "brokenithm_x86.dll",
+                &["chuni_io_jvs_poll"],
+                &[("brokenithm_x86.dll", x86(&["chuni_io_jvs_poll"]))],
+            ),
+            None
+        );
+
+        assert_eq!(
+            test_twin(
+                "brokenithm_x86.dll",
+                &["chuni_io_jvs_poll"],
+                &[
+                    ("brokenithm_x86.dll", x86(&["chuni_io_jvs_poll"])),
+                    ("tasoller_plus.dll", x64(&["chuni_io_jvs_poll"])),
+                ],
+            ),
+            None
+        );
+
+        assert_eq!(
+            test_twin(
+                "foo_x86.dll",
+                &["chuni_io_jvs_poll", "aime_io_nfc_poll"],
+                &[
+                    ("foo_x86.dll", x86(&["chuni_io_jvs_poll", "aime_io_nfc_poll"])),
+                    ("foo_x64.dll", x64(&["chuni_io_jvs_poll"])),
+                ],
+            ),
+            None
+        );
+
+        assert_eq!(
+            test_twin(
+                "chuniio_32.dll",
+                &["chuni_io_jvs_poll"],
+                &[
+                    ("chuniio_32.dll", x86(&["chuni_io_jvs_poll"])),
+                    ("chuniio_64.dll", x64(&["chuni_io_jvs_poll"])),
+                ],
+            ),
+            Some("chuniio_64.dll".into())
+        );
+
+        assert_eq!(
+            test_twin(
+                "foo.dll",
+                &["chuni_io_jvs_poll"],
+                &[
+                    ("foo.dll", x86(&["chuni_io_jvs_poll"])),
+                    ("foo_x64.dll", x64(&["chuni_io_jvs_poll"])),
+                ],
+            ),
+            Some("foo_x64.dll".into())
+        );
+
+        assert_eq!(
+            test_twin(
+                "foo_x86.dll",
+                &["chuni_io_jvs_poll"],
+                &[
+                    ("foo_x86.dll", x86(&["chuni_io_jvs_poll"])),
+                    ("foo.dll", x64(&["chuni_io_jvs_poll"])),
+                ],
+            ),
+            Some("foo.dll".into())
+        );
+
+        // Mislabeled x86 sibling claiming `_x64` must not cause skipping.
+        assert_eq!(
+            test_twin(
+                "foo_x86.dll",
+                &["chuni_io_jvs_poll"],
+                &[
+                    ("foo_x86.dll", x86(&["chuni_io_jvs_poll"])),
+                    ("foo_x64.dll", x86(&["chuni_io_jvs_poll"])),
+                ],
+            ),
+            None
+        );
     }
 }

@@ -23,16 +23,32 @@ fn padded(data: &[u8], len: usize) -> Vec<u8> {
     out
 }
 
+/// Legacy `chuniio` v1.0 (`api_version < 0x0101`, or missing `chuni_io_get_api_version`)
+/// swaps each adjacent IR beam pair relative to v1.1+ and CHUSAN IO4 order.
+fn normalize_ir_beams(beams: u8, api_version: u16) -> u8 {
+    let b = beams & 0x3F;
+    if api_version < 0x0101 {
+        ((b & 0x15) << 1) | ((b & 0x2A) >> 1)
+    } else {
+        b
+    }
+}
+
 pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
-    io.start("jvs_poll", "jvs_init")?;
+    let api_version = io.start("jvs_poll", "jvs_init")?;
+    if api_version < 0x0101 {
+        ctx.log(format!("using v1.0 IR beam order (api 0x{api_version:04x})"));
+    }
 
     // Both CHUNITHMs have the same cabinet, but each game its own service.
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chusan): (Io4, Chusan)| {
-        watch(ctx, poll.clone(), io4, chusan.irs()?)
+        watch(ctx, poll.clone(), io4, chusan.irs()?, api_version)
     })?;
     let poll = io.clone();
-    ctx.when(move |ctx, (io4, chuni): (Io4, Chuni)| watch(ctx, poll.clone(), io4, chuni.irs()?))?;
+    ctx.when(move |ctx, (io4, chuni): (Io4, Chuni)| {
+        watch(ctx, poll.clone(), io4, chuni.irs()?, api_version)
+    })?;
 
     if io.has("slider_start") && io.init("slider_init").is_ok() {
         let io = io.clone();
@@ -72,7 +88,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
 }
 
 /// Polls TEST, SERVICE, the air sensors and coins, and hands them to the game.
-fn watch(ctx: Ctx, io: Io, io4: Io4, irs: ButtonMask) -> Result<()> {
+fn watch(ctx: Ctx, io: Io, io4: Io4, irs: ButtonMask, api_version: u16) -> Result<()> {
     let op = [io4.test()?, io4.service()?];
     ctx.spawn("poll", move |stop| {
         let (mut last, mut coins) = (None, None);
@@ -93,7 +109,7 @@ fn watch(ctx: Ctx, io: Io, io4: Io4, irs: ButtonMask) -> Result<()> {
                 coins = Some(total);
             }
             let op_bits = now_op[0] & (OPBTN_TEST | OPBTN_SERVICE);
-            let now = (op_bits, now_beams[0] & 0x3F);
+            let now = (op_bits, normalize_ir_beams(now_beams[0], api_version));
             if last == Some(now) {
                 continue;
             }
@@ -107,4 +123,24 @@ fn watch(ctx: Ctx, io: Io, io4: Io4, irs: ButtonMask) -> Result<()> {
             last = Some(now);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_ir_beams;
+
+    #[test]
+    fn v1_ir_beams_swap_adjacent_pairs_and_v1_1_plus_keep_order() {
+        for bit in 0..6u8 {
+            let swapped = bit ^ 1;
+            assert_eq!(normalize_ir_beams(1 << bit, 0x0100), 1 << swapped);
+            assert_eq!(normalize_ir_beams(1 << bit, 0x0001), 1 << swapped);
+            assert_eq!(normalize_ir_beams(1 << bit, 0x0101), 1 << bit);
+            assert_eq!(normalize_ir_beams(1 << bit, 0x0102), 1 << bit);
+        }
+        assert_eq!(normalize_ir_beams(0b00_01_01, 0x0100), 0b00_10_10);
+        assert_eq!(normalize_ir_beams(0b10_01_11, 0x0100), 0b01_10_11);
+        assert_eq!(normalize_ir_beams(0xFF, 0x0100), 0x3F);
+        assert_eq!(normalize_ir_beams(0xFF, 0x0101), 0x3F);
+    }
 }

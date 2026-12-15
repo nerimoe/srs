@@ -9,9 +9,12 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    FreeLibrary, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{PIPE_ACCESS_DUPLEX, PIPE_ACCESS_OUTBOUND};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
@@ -43,7 +46,51 @@ pub fn serve(args: &str) -> ! {
     unsafe { ExitProcess(0) }
 }
 
+type PeriodFn = unsafe extern "system" fn(u32) -> u32;
+
+/// Requests 1 ms timer resolution while this `dllhost` process runs so x86 legacy DLL polling
+/// threads using `Sleep(1)` do not drop to 15.625 ms ticks under Windows 10/11 per-process timer
+/// resolution scoping. Loaded dynamically so `hook.dll` does not statically import `winmm`.
+struct TimerPeriod {
+    module: HMODULE,
+    end: Option<PeriodFn>,
+}
+
+impl TimerPeriod {
+    fn new() -> Self {
+        let name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
+        let module =
+            unsafe { LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return Self { module: ptr::null_mut(), end: None };
+        }
+        let sym = |sym_name: &std::ffi::CStr| -> Option<PeriodFn> {
+            let addr = unsafe { GetProcAddress(module, sym_name.as_ptr().cast()) }?;
+            Some(unsafe { std::mem::transmute::<usize, PeriodFn>(addr as usize) })
+        };
+        if let (Some(begin), Some(end)) = (sym(c"timeBeginPeriod"), sym(c"timeEndPeriod")) {
+            if unsafe { begin(1) } == 0 {
+                return Self { module, end: Some(end) };
+            }
+        }
+        unsafe { FreeLibrary(module) };
+        Self { module: ptr::null_mut(), end: None }
+    }
+}
+
+impl Drop for TimerPeriod {
+    fn drop(&mut self) {
+        if let Some(end) = self.end {
+            unsafe { end(1) };
+        }
+        if !self.module.is_null() {
+            unsafe { FreeLibrary(self.module) };
+        }
+    }
+}
+
 fn run(args: &str) -> Option<()> {
+    let _timer = TimerPeriod::new();
     let (base, path) = args.trim().split_once(' ')?;
     let calls = listen(base, "calls", PIPE_ACCESS_DUPLEX)?;
     let events = listen(base, "events", PIPE_ACCESS_OUTBOUND)?;
@@ -78,4 +125,15 @@ fn run(args: &str) -> Option<()> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TimerPeriod;
+
+    #[test]
+    fn timer_period_acquires_1ms_resolution() {
+        let timer = TimerPeriod::new();
+        assert!(timer.end.is_some());
+    }
 }

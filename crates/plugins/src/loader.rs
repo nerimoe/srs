@@ -115,6 +115,11 @@ pub struct Unknown {
 }
 
 impl Unknown {
+    #[cfg(test)]
+    pub fn for_test(path: impl Into<PathBuf>, exports: Vec<String>) -> Self {
+        Self { path: path.into(), exports, order: PluginOrder::external(0, 0) }
+    }
+
     /// Others may be anything, so there is no need to mention them.
     pub fn is_dll(&self) -> bool {
         !self.exports.is_empty()
@@ -123,6 +128,15 @@ impl Unknown {
     pub fn file_name(&self) -> String {
         file_name(&self.path)
     }
+}
+
+/// Result of asking a loader to handle a non-native file in the plugins folder.
+pub enum HostedLoad {
+    Spec(Box<Spec>),
+    /// The loader recognized the file and intentionally skipped it (returned `true` without `on_init`).
+    Ignored,
+    /// The loader did not recognize the file; leave it for other loaders or unknown reporting.
+    Unknown,
 }
 
 unsafe fn text(s: Str) -> String {
@@ -252,20 +266,11 @@ fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
     }
 }
 
-fn collect_registration(
+fn spec_from_state(
     order: PluginOrder,
     file: String,
-    run: impl FnOnce(&mut CRegistrar) -> HRESULT,
+    state: RegistrarState,
 ) -> Result<Spec, String> {
-    let mut state = RegistrarState::default();
-    let mut c_reg = make_c_registrar(&mut state);
-    let hr = run(&mut c_reg);
-    if hr == E_NOTIMPL {
-        return Err("it was made for another version of srs".into());
-    }
-    if hr != S_OK {
-        return Err(format!("register returned 0x{:08x}", hr as u32));
-    }
     let (init, init_data) = state.init.ok_or("it has no init")?;
     let file = if file.is_empty() { state.name.clone() } else { file };
     Ok(Spec {
@@ -284,6 +289,23 @@ fn collect_registration(
         init,
         init_data,
     })
+}
+
+fn collect_registration(
+    order: PluginOrder,
+    file: String,
+    run: impl FnOnce(&mut CRegistrar) -> HRESULT,
+) -> Result<Spec, String> {
+    let mut state = RegistrarState::default();
+    let mut c_reg = make_c_registrar(&mut state);
+    let hr = run(&mut c_reg);
+    if hr == E_NOTIMPL {
+        return Err("it was made for another version of srs".into());
+    }
+    if hr != S_OK {
+        return Err(format!("register returned 0x{:08x}", hr as u32));
+    }
+    spec_from_state(order, file, state)
 }
 
 /// How to start a plugin that is part of this program.
@@ -324,8 +346,10 @@ fn register_native(lib: &Library, path: &Path, order: PluginOrder) -> Result<Spe
 }
 
 /// Asks a loader whether it can make a plugin out of a file.
-pub fn load_hosted(loader: &Loader, file: &Unknown) -> Option<Spec> {
-    let path = CString::new(file.path.to_str()?).ok()?;
+pub fn load_hosted(loader: &Loader, file: &Unknown) -> HostedLoad {
+    let Some(path) = file.path.to_str().and_then(|s| CString::new(s).ok()) else {
+        return HostedLoad::Unknown;
+    };
     let exports: Vec<CString> =
         file.exports.iter().filter_map(|e| CString::new(e.as_str()).ok()).collect();
     let exports: Vec<Str> = exports.iter().map(|e| e.as_ptr()).collect();
@@ -335,10 +359,16 @@ pub fn load_hosted(loader: &Loader, file: &Unknown) -> Option<Spec> {
         exports: exports.as_ptr(),
         export_count: exports.len(),
     };
-    collect_registration(file.order, file_name(&file.path), |c_reg| unsafe {
-        (loader.callback)(loader.user_data.get(), &c_file, c_reg)
-    })
-    .ok()
+    let mut state = RegistrarState::default();
+    let mut c_reg = make_c_registrar(&mut state);
+    let hr = unsafe { (loader.callback)(loader.user_data.get(), &c_file, &mut c_reg) };
+    if hr != S_OK {
+        return HostedLoad::Unknown;
+    }
+    match spec_from_state(file.order, file_name(&file.path), state) {
+        Ok(spec) => HostedLoad::Spec(Box::new(spec)),
+        Err(_) => HostedLoad::Ignored,
+    }
 }
 
 fn file_name(path: &Path) -> String {

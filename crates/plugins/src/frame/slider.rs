@@ -149,10 +149,10 @@ impl Slider {
 
     /// A report, if one is due.
     fn report(&self, link: &mut Link) {
-        let Some(last) = link.scanning.filter(|last| last.elapsed() >= REPORT_EVERY) else {
+        if !link.scanning.is_some_and(|last| last.elapsed() >= REPORT_EVERY) {
             return;
-        };
-        link.scanning = Some(last.max(Instant::now() - REPORT_EVERY));
+        }
+        link.scanning = Some(Instant::now());
         self.run(OP_REPORT, &[], link);
     }
 }
@@ -238,6 +238,10 @@ mod tests {
         let mut out = [0u8; 256];
         assert_eq!(slider.on_read(&mut out), Ok(0));
         assert!(slider.process(&request(OP_SCAN_START, &[])).is_empty());
+        let n = slider.on_read(&mut out).unwrap();
+        assert_eq!(frames(&out[..n]), [(OP_REPORT, vec![7; 32])]);
+        assert_eq!(slider.on_read(&mut out), Ok(0));
+        std::thread::sleep(REPORT_EVERY);
         let n = slider.on_read(&mut out).unwrap();
         assert_eq!(frames(&out[..n]), [(OP_REPORT, vec![7; 32])]);
         let stopped = slider.process(&request(OP_SCAN_STOP, &[]));

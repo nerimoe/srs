@@ -22,7 +22,7 @@ use winhook::toml::TomlValue;
 
 use crate::config::{self, Setting};
 use crate::host::{make_ctx, Context, Live, UserData};
-use crate::loader::{self, Unknown};
+use crate::loader::{self, HostedLoad, Unknown};
 
 /// What a plugin has said about itself, and how to start it, as often as needed.
 #[derive(Clone)]
@@ -483,8 +483,11 @@ impl Instances {
             let files = std::mem::take(&mut *self.unknown.lock().unwrap());
             for file in files {
                 match loader::load_hosted(&loader, &file) {
-                    Some(spec) => _ = self.add_unit(spec, Some(Parent::Loader(parent))),
-                    None => self.unknown.lock().unwrap().push(file),
+                    HostedLoad::Spec(spec) => {
+                        _ = self.add_unit(*spec, Some(Parent::Loader(parent)))
+                    }
+                    HostedLoad::Ignored => {}
+                    HostedLoad::Unknown => self.unknown.lock().unwrap().push(file),
                 }
             }
         }
@@ -1968,6 +1971,32 @@ mod tests {
 
         drop(release);
         done.recv().unwrap();
+        c.instances.stop_all(c);
+    }
+
+    #[test]
+    fn loader_can_consume_and_ignore_files_without_reporting_them_unknown() {
+        let c = context();
+        add(c, None, |reg| {
+            reg.name("loader").on_init(|ctx| {
+                ctx.add_loader(|file, reg| {
+                    if file.has_export("handle") {
+                        reg.name("handled").on_init(|_| Ok(()));
+                        true
+                    } else {
+                        file.has_export("skip")
+                    }
+                })
+            });
+        });
+        c.instances.add_unknown(vec![
+            Unknown::for_test("a.dll", vec!["handle".into()]),
+            Unknown::for_test("b.dll", vec!["skip".into()]),
+            Unknown::for_test("c.dll", vec!["other".into()]),
+        ]);
+        c.instances.settle(c);
+        assert_eq!(c.instances.running(), ["handled", "loader"]);
+        assert_eq!(c.instances.unknown_files(), ["c.dll"]);
         c.instances.stop_all(c);
     }
 }
