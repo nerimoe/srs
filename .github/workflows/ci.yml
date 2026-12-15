@@ -2,13 +2,17 @@ name: CI
 
 on:
   push:
+    branches: ["main"]
   pull_request:
   workflow_dispatch:
 
-# A newer push makes older runs of the same branch pointless.
+permissions:
+  contents: read
+
+# Cancel older runs on feature branches; keep every build/release run on main.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -47,6 +51,10 @@ jobs:
   build:
     name: Release build
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -54,24 +62,152 @@ jobs:
           targets: i686-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - uses: ilammy/msvc-dev-cmd@v1
+      - name: Read version metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = ($meta.packages | Where-Object name -eq 'srs').version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Releases require a stable SemVer, got '$version'"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "short_sha=$($env:GITHUB_SHA.Substring(0, 7))" >> $env:GITHUB_OUTPUT
       - name: Build srs.exe and the example plugins
         run: >-
-          cargo build --release -p srs -p xbox-controller -p network-card -p net-router
+          cargo build --release --locked -p srs -p xbox-controller -p network-card -p net-router
           -p nfc-monitor -p web-panel -p wled-lights -p serial-bridge
       - name: Build the C example
         shell: cmd
         run: cl /nologo /utf-8 /W4 /WX /O2 /LD /I include examples\lights-c\lights.c /Fe:target\release\lights.dll
-      - name: Put the files together
+      - name: Self-check and stage artifacts
+        id: package
         shell: pwsh
         run: |
+          $psi = [System.Diagnostics.ProcessStartInfo]::new((Resolve-Path target/release/srs.exe).Path)
+          $psi.ArgumentList.Add('--self-check')
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $selfCheckRaw = $proc.StandardOutput.ReadToEnd()
+            $proc.WaitForExit()
+            $selfCheckErr = $errTask.GetAwaiter().GetResult()
+            if ($proc.ExitCode -ne 0) {
+              throw "--self-check failed with exit code $($proc.ExitCode): $selfCheckErr"
+            }
+          } finally {
+            $proc.Dispose()
+          }
+          $selfCheck = $selfCheckRaw | ConvertFrom-Json
+          if (
+            $selfCheck.app -ne 'srs' -or
+            $selfCheck.version -ne '${{ steps.meta.outputs.version }}' -or
+            $selfCheck.target -ne 'x86_64-pc-windows-msvc' -or
+            $selfCheck.commit -ne $env:GITHUB_SHA
+          ) {
+            throw "Unexpected --self-check output: $selfCheckRaw"
+          }
+
           # Examples are not in srs_plugins, so that none of them runs unless it is copied there.
           New-Item -ItemType Directory -Force dist/examples | Out-Null
           Copy-Item target/release/srs.exe dist/
           $examples = 'xbox_controller', 'network_card', 'net_router', 'nfc_monitor', 'web_panel',
                      'wled_lights', 'serial_bridge', 'lights'
           foreach ($name in $examples) { Copy-Item "target/release/$name.dll" dist/examples/ }
+
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item target/release/srs.exe release/srs.exe
+          $hash = (Get-FileHash release/srs.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  srs.exe" | Set-Content release/srs.exe.sha256 -Encoding utf8NoBOM
+          Compress-Archive -Path dist/examples/* -DestinationPath release/srs-examples.zip -Force
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         with:
           name: srs-${{ github.sha }}
           path: dist/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: srs-release
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [check, c-header, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: srs-release
+          path: staging
+      - name: Publish release and update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHORT_SHA: ${{ needs.build.outputs.short_sha }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+          COMMIT: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            is_release=false
+            release_tag="pre-release"
+            manifest_version="$VERSION-dev.$SHORT_SHA"
+            asset_url="https://github.com/$GH_REPO/releases/download/pre-release/srs.exe"
+          else
+            is_release=true
+            release_tag="$tag"
+            manifest_version="$VERSION"
+            asset_url="https://github.com/$GH_REPO/releases/download/$tag/srs.exe"
+          fi
+
+          jq -n \
+            --arg version "$manifest_version" \
+            --arg url "$asset_url" \
+            --arg commit "$COMMIT" \
+            --arg sha256 "$SHA256" \
+            --arg target "x86_64-pc-windows-msvc" \
+            '{version: $version, url: $url, commit: $commit, sha256: $sha256, target: $target}' \
+            > staging/update.json
+
+          if [ "$is_release" = "true" ]; then
+            gh release create "$release_tag" staging/srs.exe staging/srs.exe.sha256 staging/srs-examples.zip staging/update.json \
+              --repo "$GH_REPO" \
+              --target "$COMMIT" \
+              --title "srs $release_tag" \
+              --notes "Windows x64 release \`$release_tag\` (commit \`$SHORT_SHA\`)." \
+              --latest
+          else
+            if gh release view "$release_tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+              # Move rolling pre-release tag before updating assets so update.json URLs stay available.
+              gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$release_tag" -f "sha=$COMMIT" -F force=true >/dev/null
+              gh release upload "$release_tag" staging/srs.exe staging/srs.exe.sha256 staging/srs-examples.zip staging/update.json \
+                --repo "$GH_REPO" \
+                --clobber
+              gh release edit "$release_tag" \
+                --repo "$GH_REPO" \
+                --title "srs pre-release" \
+                --notes "Rolling development build from \`main\`: \`$manifest_version\` (commit \`$COMMIT\`)." \
+                --prerelease \
+                --latest=false
+            else
+              gh release create "$release_tag" staging/srs.exe staging/srs.exe.sha256 staging/srs-examples.zip staging/update.json \
+                --repo "$GH_REPO" \
+                --target "$COMMIT" \
+                --title "srs pre-release" \
+                --notes "Rolling development build from \`main\`: \`$manifest_version\` (commit \`$COMMIT\`)." \
+                --prerelease \
+                --latest=false
+            fi
+          fi

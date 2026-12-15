@@ -371,6 +371,7 @@ fn run_scenario(paths: &Paths, sc: &Scenario, run_idx: usize) -> Result<RunResul
 
         let mut c = Command::new(&paths.srs_exe);
         c.env("SRS_AUTO", "0")
+            .env("SRS_UPDATE", "0")
             .env("SRS_CONFIG", &toml_path)
             .env("SRS_PLUGINS", &plugins_dir)
             .arg(&paths.bench_game)

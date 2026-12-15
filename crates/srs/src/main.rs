@@ -82,17 +82,51 @@ fn extract_hooks() -> Result<Vec<String>, String> {
     Ok(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect())
 }
 
+#[cfg(target_arch = "x86_64")]
+const TARGET: &str = "x86_64-pc-windows-msvc";
+#[cfg(target_arch = "x86")]
+const TARGET: &str = "i686-pc-windows-msvc";
+
+/// Removes stale `.old` / `.tmp` leftovers from an earlier self-update.
+fn cleanup_old_exe() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let old = format!("{name}.old");
+    let old_prefix = format!("{name}.old.");
+    let tmp = format!("{name}.tmp");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        if file.eq_ignore_ascii_case(&old)
+            || file.eq_ignore_ascii_case(&tmp)
+            || file.get(..old_prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&old_prefix))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn usage() {
     eprintln!("Usage: srs [-d] [-k <dll>]... [<target.exe> [args...]]");
-    eprintln!("       srs --describe");
+    eprintln!("       srs --describe | --version | --self-check");
     eprintln!("Starts a game with srs. Settings come from srs.toml in the current directory,");
     eprintln!("plugins from the srs_plugins folder next to srs.exe.");
     eprintln!("Without a target, [launch] in srs.toml specifies daemon and/or game.");
-    eprintln!("  -d         Print debug output");
-    eprintln!("  -k <dll>   Also load this DLL before the game starts");
-    eprintln!("  --describe Start nothing, and print what plugins say: each value on the bus,");
-    eprintln!("             and which plugin said it. The first value of a state is the one");
-    eprintln!("             that counts, unless it is a list.");
+    eprintln!("  -d           Print debug output");
+    eprintln!("  -k <dll>     Also load this DLL before the game starts");
+    eprintln!("  -V, --version");
+    eprintln!("               Print version and exit");
+    eprintln!("  --describe   Start nothing, and print what plugins say: each value on the bus,");
+    eprintln!("               and which plugin said it. The first value of a state is the one");
+    eprintln!("               that counts, unless it is a list.");
+    eprintln!("  --self-check Print build metadata JSON and exit");
 }
 
 /// What the command line asks for.
@@ -122,6 +156,23 @@ fn parse_args() -> Args {
             }
             "-h" | "--help" => {
                 usage();
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                let sha = env!("SRS_GIT_SHA");
+                match sha.get(..7) {
+                    Some(short) => println!("srs {} ({short})", env!("CARGO_PKG_VERSION")),
+                    None => println!("srs {}", env!("CARGO_PKG_VERSION")),
+                }
+                std::process::exit(0);
+            }
+            "--self-check" => {
+                println!(
+                    "{{\"app\":\"srs\",\"version\":\"{}\",\"commit\":\"{}\",\"target\":\"{}\"}}",
+                    env!("CARGO_PKG_VERSION").escape_default(),
+                    env!("SRS_GIT_SHA").escape_default(),
+                    TARGET.escape_default(),
+                );
                 std::process::exit(0);
             }
             _ => break,
@@ -182,6 +233,9 @@ fn main() {
     }
     // Devices are not to wait for the console or the file.
     winhook::log::write_in_background();
+    if !args.describe {
+        cleanup_old_exe();
+    }
 
     dprintf!("--- Begin srs startup ---\n");
     let bus: &'static Bus = Box::leak(Box::default());
@@ -196,6 +250,8 @@ fn main() {
                 .and_then(Path::parent)
                 .map(|dir| dir.join(plugins::core::PLUGINS))
                 .unwrap_or_default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            commit: env!("SRS_GIT_SHA").into(),
             command: args.command,
             hooks: extract_hooks().unwrap_or_else(|e| fail(e)),
             dlls: args.dlls,

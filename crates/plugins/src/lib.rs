@@ -21,6 +21,7 @@ mod legacy;
 mod loader;
 mod mux;
 mod segatools;
+mod update;
 
 pub use core::Core;
 pub use host::test::TestBus;

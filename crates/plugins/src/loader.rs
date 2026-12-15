@@ -29,7 +29,7 @@ use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::{
     amdaemon, auto, config, data, devices, duolinguo, emulate, frame, games, keyboard, launch,
-    legacy, mux,
+    legacy, mux, update,
 };
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
@@ -437,6 +437,7 @@ fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
         &[
             register::<core::Srs>,
             register::<auto::Auto>,
+            register::<update::Updater>,
             register::<devices::DeviceTable>,
             register::<launch::Launch>,
             register::<amdaemon::Amdaemon>,

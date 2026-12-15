@@ -395,6 +395,7 @@ impl TestDir {
             .current_dir(&self.0)
             .env("SRS_PLUGINS", self.0.join("plugins"))
             .env("SRS_LOG_STDERR", "1")
+            .env("SRS_UPDATE", "0")
             .arg(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", fake_game, "--nocapture"])
             .output()
@@ -475,6 +476,7 @@ fn io4_nfc_and_claimed_com_port_work_over_ipc() {
         .current_dir(&dir.0)
         .env("SRS_PLUGINS", dir.0.join("plugins"))
         .env("SRS_LOG_STDERR", "1")
+        .env("SRS_UPDATE", "0")
         .arg(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "fake_game_devices", "--nocapture"])
         .output()
@@ -566,6 +568,7 @@ fn launch_game_hook_false_and_log_commands() {
         .env("SRS_PLUGINS", dir.0.join("plugins"))
         .env("SRS_LOG_STDERR", "1")
         .env("SRS_LOG_COMMANDS", "1")
+        .env("SRS_UPDATE", "0")
         .env("SRS_TEST_DAEMON_READY", &marker)
         .output()
         .expect("run srs.exe");
@@ -586,6 +589,7 @@ fn stuck_nfc_handler_does_not_delay_io4() {
         .current_dir(&dir.0)
         .env("SRS_PLUGINS", dir.0.join("plugins"))
         .env("SRS_LOG_STDERR", "1")
+        .env("SRS_UPDATE", "0")
         .arg(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "fake_game_stuck_nfc", "--nocapture"])
         .output()
@@ -623,6 +627,7 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
         .current_dir(&dir.0)
         .env("SRS_PLUGINS", dir.0.join("plugins"))
         .env("SRS_LOG_STDERR", "1")
+        .env("SRS_UPDATE", "0")
         .env("SRS_TEST_DAEMON_READY", &marker)
         .output()
         .expect("run srs.exe in [launch] mode");
@@ -672,6 +677,7 @@ fn killing_srs_kills_the_game_process() {
     let mut srs = Command::new(srs_exe())
         .current_dir(&dir.0)
         .env("SRS_PLUGINS", dir.0.join("plugins"))
+        .env("SRS_UPDATE", "0")
         .env("SRS_TEST_PID_FILE", &pid_file)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -701,4 +707,26 @@ fn killing_srs_kills_the_game_process() {
     let wait = unsafe { WaitForSingleObject(game_handle, 5000) };
     unsafe { CloseHandle(game_handle) };
     assert_eq!(wait, WAIT_OBJECT_0, "game process survived after srs.exe was killed");
+}
+
+#[test]
+fn self_check_outputs_valid_json() {
+    let out =
+        Command::new(srs_exe()).arg("--self-check").output().expect("run srs.exe --self-check");
+    assert!(out.status.success(), "status: {:?}", out.status);
+    let text = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    let trimmed = text.trim();
+    assert!(trimmed.starts_with('{') && trimmed.ends_with('}'), "{trimmed}");
+    assert!(trimmed.contains(r#""app":"srs""#), "{trimmed}");
+    assert!(
+        trimmed.contains(&format!(r#""version":"{}""#, env!("CARGO_PKG_VERSION"))),
+        "{trimmed}"
+    );
+    assert!(trimmed.contains(r#""target":"x86_64-pc-windows-msvc""#), "{trimmed}");
+    assert!(trimmed.contains(r#""commit":"#), "{trimmed}");
+
+    let ver = Command::new(srs_exe()).arg("--version").output().expect("run srs.exe --version");
+    assert!(ver.status.success());
+    let ver_text = String::from_utf8(ver.stdout).expect("utf-8 stdout");
+    assert!(ver_text.starts_with(&format!("srs {}", env!("CARGO_PKG_VERSION"))), "{ver_text}");
 }

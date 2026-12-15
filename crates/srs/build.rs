@@ -15,6 +15,24 @@ fn main() {
         println!("cargo:rerun-if-changed={}", root.join("crates").join(name).display());
     }
     println!("cargo:rerun-if-changed={}", root.join("Cargo.toml").display());
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+
+    let sha = env::var("GITHUB_SHA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&root)
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    println!("cargo:rustc-env=SRS_GIT_SHA={sha}");
 
     // A target directory of its own: ours is locked while this runs.
     let target_dir = PathBuf::from(env::var("OUT_DIR").unwrap()).join("hook");

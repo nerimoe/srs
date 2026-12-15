@@ -640,6 +640,16 @@ impl Srs {
         self.text("plugins")
     }
 
+    /// The version of srs, e.g. `0.1.0`.
+    pub fn version(&self) -> Result<String> {
+        self.text("version")
+    }
+
+    /// The git commit srs was built from, if known.
+    pub fn commit(&self) -> Result<String> {
+        self.text("commit")
+    }
+
     /// What to start, if it was given on the command line of srs. Empty otherwise.
     pub fn command(&self) -> Result<String> {
         self.text("command")
