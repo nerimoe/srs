@@ -328,6 +328,15 @@ struct Latest {
     report_write_gen: u64,
 }
 
+impl Latest {
+    fn record(&mut self, data: &[u8], report_write_gen: u64) {
+        self.report.clear();
+        self.report.extend_from_slice(data);
+        self.at = Some(Instant::now());
+        self.report_write_gen = report_write_gen;
+    }
+}
+
 /// A real HID device has an input report ready all the time, and games such as the amdaemon of
 /// CHUNITHM give up on one that has none for a few dozen of their updates (error 6401). So reads
 /// fetch on demand from `srs.exe` on a 1 ms cadence, and fall back to the latest report while it
@@ -422,10 +431,7 @@ impl HidProxy {
                 latest.in_flight_since = None;
                 if let Ok(n @ 1..) = got {
                     if self.session.load(Ordering::Acquire) == fetch_session {
-                        latest.report.clear();
-                        latest.report.extend_from_slice(&report[..n]);
-                        latest.at = Some(Instant::now());
-                        latest.report_write_gen = gen;
+                        latest.record(&report[..n], gen);
                     }
                 }
                 latest.done_seq = latest.done_seq.max(target_seq);
@@ -484,7 +490,22 @@ impl HidProxy {
     }
 
     fn try_read_snapshot(&self, out: &mut [u8]) -> Option<usize> {
-        self.raw.read_snapshot(out, self.shm_write_gen.load(Ordering::Acquire), STALE)
+        let session = self.session.load(Ordering::Acquire);
+        let min_gen = self.shm_write_gen.load(Ordering::Acquire);
+        let n = self.raw.read_snapshot(out, min_gen, STALE)?;
+        // Seed `latest` on SHM hits so a transient device/plugin reload still has the 4 ms fallback
+        // cache instead of blocking until the reload completes.
+        if let Ok(mut latest) = self.latest.try_lock() {
+            if self.session.load(Ordering::Acquire) == session {
+                let rwg = if self.shm_write_gen.load(Ordering::Acquire) == min_gen {
+                    latest.write_gen
+                } else {
+                    latest.report_write_gen
+                };
+                latest.record(&out[..n], rwg);
+            }
+        }
+        Some(n)
     }
 
     fn try_sync_shm_read(&self, out: &mut [u8]) -> Option<usize> {
@@ -507,14 +528,19 @@ impl HidProxy {
     }
 
     fn write(&self, data: &[u8]) -> HRESULT {
+        let session = self.session.load(Ordering::Acquire);
         let gen = self.shm_write_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let hr = self.raw.on_write(data);
         let mut probe = [0u8; REPORT_MAX];
-        let shm_caught_up = self.raw.read_snapshot(&mut probe, gen, STALE).is_some();
+        let shm_caught_up = self.raw.read_snapshot(&mut probe, gen, STALE);
         let mut latest = self.latest.lock().unwrap();
         latest.write_gen += 1;
-        if !shm_caught_up {
-            latest.want_seq += 1;
+        match shm_caught_up {
+            Some(n) if self.session.load(Ordering::Acquire) == session => {
+                let rwg = latest.write_gen;
+                latest.record(&probe[..n], rwg);
+            }
+            _ => latest.want_seq += 1,
         }
         self.fresh.notify_all();
         hr
@@ -894,5 +920,60 @@ mod tests {
             elapsed >= Duration::from_millis(9) && elapsed < Duration::from_millis(25),
             "10 x 1ms sleep_until took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn hid_shm_seeds_fallback_cache_when_shm_deactivates() {
+        struct ReloadingRaw {
+            shm_active: std::sync::atomic::AtomicBool,
+        }
+        impl RawDevice for ReloadingRaw {
+            fn read_snapshot(
+                &self,
+                out: &mut [u8],
+                _min_write_gen: u64,
+                _max_age: Duration,
+            ) -> Option<usize> {
+                if !self.shm_active.load(Ordering::Acquire) || out.len() < REPORT_MAX {
+                    return None;
+                }
+                out[0] = 0x01;
+                out[29] = 0x5A;
+                Some(REPORT_MAX)
+            }
+        }
+
+        let (tx, _rx) = mpsc::channel();
+        let raw = Arc::new(ReloadingRaw { shm_active: std::sync::atomic::AtomicBool::new(true) });
+        let proxy = Arc::new(HidProxy {
+            path: String::new(),
+            fd: 0,
+            raw: raw.clone(),
+            reads: Mutex::new(tx),
+            pending: AtomicUsize::new(0),
+            session: AtomicU32::new(0),
+            shm_write_gen: AtomicU64::new(0),
+            next_due: Mutex::new(None),
+            latest: Mutex::default(),
+            fresh: Condvar::new(),
+        });
+        let fetcher = proxy.clone();
+        std::thread::spawn(move || fetcher.fetch());
+
+        let mut buf = [0u8; REPORT_MAX];
+        assert_eq!(proxy.try_read_snapshot(&mut buf), Some(REPORT_MAX));
+        assert_eq!(buf[29], 0x5A);
+
+        // Simulate `devices` / `frame.io4` temporarily unclaiming while restarting (`on_read` -> 0).
+        raw.shm_active.store(false, Ordering::Release);
+        assert_eq!(proxy.try_read_snapshot(&mut buf), None);
+
+        let mut report = Vec::new();
+        let start = Instant::now();
+        proxy.wait_report(|| true, &mut report).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(report.len(), REPORT_MAX);
+        assert_eq!(report[29], 0x5A);
+        assert!(elapsed < Duration::from_millis(50), "fallback stalled for {elapsed:?}");
     }
 }
