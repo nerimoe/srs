@@ -168,6 +168,9 @@ static API: Api = Api {
     on_update,
     wait_for_changes,
     hook_detach_stuck,
+    device_set_snapshot,
+    export_wait_changed,
+    hook_count,
 };
 
 /// A handle together with what it stands for and whose it is.
@@ -634,6 +637,10 @@ unsafe extern "C" fn hook_is_empty(hook: *mut Handle) -> i32 {
     live!(HookObject, hook).inner.hook.is_empty() as i32
 }
 
+unsafe extern "C" fn hook_count(hook: *mut Handle) -> usize {
+    live!(HookObject, hook).inner.hook.len()
+}
+
 unsafe extern "C" fn hook_run(
     hook: *mut Handle,
     first: u32,
@@ -823,6 +830,12 @@ unsafe extern "C" fn release_device(device: *mut Handle) {
     device.inner.release(device.plugin);
 }
 
+unsafe extern "C" fn device_set_snapshot(device: *mut Handle, data: *const u8, len: usize) {
+    let device = live!(DeviceObject, device);
+    let payload = (!data.is_null()).then(|| bytes(data, len));
+    device.inner.set_snapshot(device.plugin, payload);
+}
+
 unsafe extern "C" fn add_loader(
     ctx: *mut Handle,
     cb: Option<LoaderFn>,
@@ -938,6 +951,15 @@ unsafe extern "C" fn wait_for_changes(ctx: *mut Handle, timeout_ms: u32) -> i32 
     ctx.inner.context.bus.wait_for_changes(ctx.plugin, timeout) as i32
 }
 
+unsafe extern "C" fn export_wait_changed(export: *mut Handle, seen: u64, timeout_ms: u32) -> u64 {
+    let export = live!(InterfaceObject, export);
+    let watch = export.inner.watch();
+    if timeout_ms == 0 || !export.plugin.alive() {
+        return watch.seq();
+    }
+    watch.wait_changed(seen, Duration::from_millis(timeout_ms as u64))
+}
+
 unsafe extern "C" fn hook_detach_stuck(hook: *mut Handle, min_age_ms: u32) -> u32 {
     let Some(hook) = get::<HookObject>(hook) else {
         return NOBODY;
@@ -1044,6 +1066,27 @@ pub mod test {
             imports: &[&str],
         ) -> (Arc<Plugin>, Ctx) {
             let plugin = self.bus.add_plugin(name, name).unwrap();
+            self.make_ctx_for(plugin, name, provides, imports)
+        }
+
+        pub fn external_plugin_with(
+            &self,
+            name: &str,
+            provides: &[&str],
+            imports: &[&str],
+        ) -> (Arc<Plugin>, Ctx) {
+            let plugin =
+                self.bus.add_plugin_ordered(name, name, bus::PluginOrder::external(0, 0)).unwrap();
+            self.make_ctx_for(plugin, name, provides, imports)
+        }
+
+        fn make_ctx_for(
+            &self,
+            plugin: Arc<Plugin>,
+            name: &str,
+            provides: &[&str],
+            imports: &[&str],
+        ) -> (Arc<Plugin>, Ctx) {
             let ctx = unsafe {
                 // Whatever is in its section, as it has not described its settings.
                 let any = Setting::any();

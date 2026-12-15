@@ -259,7 +259,8 @@ fn watch<L>(ctx: Ctx, game: Interface, config: Keys<L>) -> Result<()> {
         return Ok(());
     }
     ctx.spawn("keyboard", move |stop| {
-        while stop.sleep(Duration::from_millis(2)) {
+        let mut tick = stop.every(Duration::from_millis(1));
+        while tick.wait() {
             for (key, target, was_down) in &mut keys {
                 let down = key.down();
                 if down == *was_down {

@@ -138,6 +138,32 @@ fn fail(e: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+#[cfg(windows)]
+struct TimerPeriod;
+
+#[cfg(windows)]
+impl TimerPeriod {
+    fn new() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        unsafe { timeBeginPeriod(1) };
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TimerPeriod {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(period: u32) -> u32;
+        }
+        unsafe { timeEndPeriod(1) };
+    }
+}
+
 fn main() {
     let args = parse_args();
     let config = std::env::var_os("SRS_CONFIG").map_or_else(|| "srs.toml".into(), PathBuf::from);
@@ -190,6 +216,8 @@ fn main() {
     }
 
     // Hooks connect here, also those of processes that plugins start, so it comes first.
+    #[cfg(windows)]
+    let _timer_period = TimerPeriod::new();
     let handshake = bus::ipc::Handshake {
         hello: Arc::new(move || plugins::core::handshake(bus)),
         // Hooks get the settings of `srs`, which are for them, and what plugins say of the cabinet.
@@ -208,6 +236,8 @@ fn main() {
     let code = exit.recv().unwrap_or(0);
     drop(server);
     host.stop();
+    #[cfg(windows)]
+    drop(_timer_period);
     winhook::log::flush();
     std::process::exit(code as i32);
 }

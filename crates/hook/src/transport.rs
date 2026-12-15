@@ -6,9 +6,107 @@
 //! or DNS/netenv control plane) and forwards raw I/O to `srs.exe` over IPC.
 
 use std::net::Ipv4Addr;
-use std::sync::atomic::{fence, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+mod wait_timer {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateWaitableTimerExW(
+            attrs: *const c_void,
+            name: *const u16,
+            flags: u32,
+            desired_access: u32,
+        ) -> *mut c_void;
+        fn SetWaitableTimer(
+            timer: *mut c_void,
+            due_time: *const i64,
+            period: i32,
+            completion: *const c_void,
+            arg: *const c_void,
+            resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    struct TimerHandle(*mut c_void);
+
+    impl Drop for TimerHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    thread_local! {
+        static TIMER: TimerHandle = TimerHandle(unsafe {
+            let h = CreateWaitableTimerExW(
+                ptr::null(),
+                ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if !h.is_null() {
+                h
+            } else {
+                CreateWaitableTimerExW(ptr::null(), ptr::null(), 0, TIMER_ALL_ACCESS)
+            }
+        });
+    }
+
+    pub fn high_res_sleep(duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let ticks = duration.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64;
+        let due_time = -ticks;
+        let ok = TIMER
+            .try_with(|t| unsafe {
+                !t.0.is_null()
+                    && SetWaitableTimer(t.0, &due_time, 0, ptr::null(), ptr::null(), 0) != 0
+                    && WaitForSingleObject(t.0, INFINITE) == WAIT_OBJECT_0
+            })
+            .unwrap_or(false);
+        if !ok {
+            std::thread::sleep(duration);
+        }
+    }
+
+    /// Sleeps until `deadline` using the OS high-resolution waitable timer for the coarse part
+    /// and a short yield/spin tail for the final sub-millisecond to avoid Windows' ~500 us
+    /// waitable-timer overshoot on 1 kHz HID pacing.
+    pub fn sleep_until(deadline: Instant) {
+        const COARSE_TAIL: Duration = Duration::from_micros(600);
+        const SPIN_TAIL: Duration = Duration::from_micros(50);
+        let now = Instant::now();
+        if let Some(rem) = deadline.checked_duration_since(now) {
+            if rem > COARSE_TAIL {
+                high_res_sleep(rem - COARSE_TAIL);
+            }
+        } else {
+            return;
+        }
+        while deadline.checked_duration_since(Instant::now()).is_some_and(|r| r > Duration::ZERO) {
+            if deadline.saturating_duration_since(Instant::now()) > SPIN_TAIL {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
 
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
@@ -74,12 +172,15 @@ fn raw_ioctl(raw: &dyn RawDevice, irp: &mut Irp) -> Option<HRESULT> {
     }
 }
 
+const SERIAL_THROTTLE_PERIOD: Duration = Duration::from_millis(1);
+
 struct SerialProxy {
     port_no: u32,
     throttle_async_read: bool,
     fd: usize,
     raw: Arc<dyn RawDevice>,
     uart: Mutex<VirtualUart>,
+    next_read: Mutex<Option<Instant>>,
 }
 
 impl SerialProxy {
@@ -91,7 +192,14 @@ impl SerialProxy {
     ) -> Result<Self, HRESULT> {
         let mut uart = VirtualUart::new(port_no)?;
         uart.baud_rate = baud_rate;
-        Ok(Self { port_no, throttle_async_read, fd: uart.fd as usize, raw, uart: Mutex::new(uart) })
+        Ok(Self {
+            port_no,
+            throttle_async_read,
+            fd: uart.fd as usize,
+            raw,
+            uart: Mutex::new(uart),
+            next_read: Mutex::new(None),
+        })
     }
 
     fn matches(&self, irp: &Irp) -> bool {
@@ -107,7 +215,20 @@ impl SerialProxy {
             && !irp.ovl.is_null()
             && self.uart.lock().unwrap().readable.is_empty()
         {
-            std::thread::sleep(Duration::from_millis(1));
+            let wait = self
+                .next_read
+                .lock()
+                .unwrap()
+                .and_then(|due| due.checked_duration_since(Instant::now()));
+            if let Some(wait) = wait {
+                wait_timer::high_res_sleep(wait);
+            }
+            let after = Instant::now();
+            let mut next = self.next_read.lock().unwrap();
+            *next = Some(match *next {
+                Some(due) if due + SERIAL_THROTTLE_PERIOD > after => due + SERIAL_THROTTLE_PERIOD,
+                _ => after + SERIAL_THROTTLE_PERIOD,
+            });
         }
 
         if irp.op == IrpOp::Write {
@@ -117,6 +238,7 @@ impl SerialProxy {
         }
         match irp.op {
             IrpOp::Open => {
+                *self.next_read.lock().unwrap() = None;
                 let hr = self.raw.on_open();
                 if failed(hr) {
                     return hr;
@@ -194,22 +316,31 @@ struct PendingRead {
 struct Latest {
     report: Vec<u8>,
     at: Option<Instant>,
-    /// When the game has asked for one last: reports are only fetched while it does.
-    wanted: Option<Instant>,
-    /// When the game has written to the device last: the next report should say what came of it.
-    written: Option<Instant>,
+    /// Incremented whenever a reader asks for a fresh report.
+    want_seq: u64,
+    /// Highest `want_seq` that `fetch` has finished attempting.
+    done_seq: u64,
+    /// When an in-flight `raw.on_read` started (to detect stalls without stalling every read).
+    in_flight_since: Option<Instant>,
+    /// Incremented after `raw.on_write` returns.
+    write_gen: u64,
+    /// `write_gen` observed before the `raw.on_read` that produced `report`.
+    report_write_gen: u64,
 }
 
 /// A real HID device has an input report ready all the time, and games such as the amdaemon of
 /// CHUNITHM give up on one that has none for a few dozen of their updates (error 6401). So reads
-/// are not answered with a round trip to `srs.exe` each, which may be held up for a while: a
-/// thread keeps fetching reports, and reads get the latest one, as long as it is not [`STALE`].
+/// fetch on demand from `srs.exe` on a 1 ms cadence, and fall back to the latest report while it
+/// is not [`STALE`] if `srs.exe` is held up.
 struct HidProxy {
     path: String,
     fd: usize,
     raw: Arc<dyn RawDevice>,
     reads: Mutex<mpsc::Sender<PendingRead>>,
+    pending: AtomicUsize,
     session: AtomicU32,
+    shm_write_gen: AtomicU64,
+    next_due: Mutex<Option<Instant>>,
     latest: Mutex<Latest>,
     fresh: Condvar,
 }
@@ -217,8 +348,12 @@ struct HidProxy {
 /// How old the latest report may be. Beyond that the device counts as gone, as the game should
 /// learn.
 const STALE: Duration = Duration::from_secs(3);
-/// How long fetching goes on after the last read.
-const IDLE: Duration = Duration::from_secs(1);
+/// Target cadence between completed HID input reports.
+const HID_PERIOD: Duration = Duration::from_millis(1);
+/// Slack (`< HID_PERIOD`) so 1 kHz callers waking early hit synchronous SHM without breaking the 1 kHz cap.
+const SHM_EARLY_SLACK: Duration = Duration::from_micros(800);
+/// How long a normal read waits for an in-flight fresh fetch before falling back to cache.
+const FRESH_WAIT: Duration = Duration::from_millis(4);
 /// How long a read waits for a report that knows of the last write, before it takes the latest.
 const AFTER_WRITE: Duration = Duration::from_millis(20);
 /// What a HID report may hold, here and for the games of SEGA.
@@ -233,7 +368,10 @@ impl HidProxy {
             fd,
             raw,
             reads: Mutex::new(tx),
+            pending: AtomicUsize::new(0),
             session: AtomicU32::new(0),
+            shm_write_gen: AtomicU64::new(0),
+            next_due: Mutex::new(None),
             latest: Mutex::default(),
             fresh: Condvar::new(),
         });
@@ -256,16 +394,18 @@ impl HidProxy {
         }
     }
 
-    /// Fetches reports from `srs.exe` while the game reads, one each millisecond or so.
+    /// Fetches fresh reports from `srs.exe` on demand as reads arrive.
     fn fetch(&self) {
         let mut report = vec![0u8; REPORT_MAX];
         loop {
-            {
+            let (target_seq, gen, fetch_session) = {
                 let mut latest = self.latest.lock().unwrap();
-                while latest.wanted.is_none_or(|at| at.elapsed() > IDLE) {
+                while latest.want_seq <= latest.done_seq {
                     latest = self.fresh.wait(latest).unwrap();
                 }
-            }
+                latest.in_flight_since = Some(Instant::now());
+                (latest.want_seq, latest.write_gen, self.session.load(Ordering::Acquire))
+            };
             report.resize(REPORT_MAX, 0);
             let asked = Instant::now();
             let got = self.raw.on_read(&mut report);
@@ -277,18 +417,27 @@ impl HidProxy {
                     took.as_millis()
                 );
             }
-            if let Ok(n @ 1..) = got {
+            {
                 let mut latest = self.latest.lock().unwrap();
-                latest.report.clear();
-                latest.report.extend_from_slice(&report[..n]);
-                latest.at = Some(Instant::now());
+                latest.in_flight_since = None;
+                if let Ok(n @ 1..) = got {
+                    if self.session.load(Ordering::Acquire) == fetch_session {
+                        latest.report.clear();
+                        latest.report.extend_from_slice(&report[..n]);
+                        latest.at = Some(Instant::now());
+                        latest.report_write_gen = gen;
+                    }
+                }
+                latest.done_seq = latest.done_seq.max(target_seq);
                 self.fresh.notify_all();
             }
-            std::thread::sleep(Duration::from_millis(1));
+            if !matches!(got, Ok(1..)) {
+                wait_timer::high_res_sleep(Duration::from_millis(1));
+            }
         }
     }
 
-    /// The latest report, once there is one that is not stale, unless `keep_waiting` says no.
+    /// Waits for a fresh report from `srs.exe`, or returns the cached report if fresh wait stalls.
     fn wait_report(
         &self,
         keep_waiting: impl Fn() -> bool,
@@ -296,12 +445,20 @@ impl HidProxy {
     ) -> Result<(), HRESULT> {
         let asked = Instant::now();
         let mut latest = self.latest.lock().unwrap();
-        latest.wanted = Some(asked);
+        latest.want_seq += 1;
+        let mut req_seq = latest.want_seq;
         self.fresh.notify_all();
         loop {
-            let after_write = |at: Instant| latest.written.is_none_or(|w| at >= w);
-            let usable = |at: Instant| after_write(at) || asked.elapsed() > AFTER_WRITE;
-            if latest.at.is_some_and(|at| at.elapsed() <= STALE && usable(at)) {
+            let after_write = latest.report_write_gen >= latest.write_gen;
+            let elapsed = asked.elapsed();
+            let fetch_stalled = latest.in_flight_since.is_some_and(|t| t.elapsed() >= FRESH_WAIT);
+            let wait_limit = if after_write { FRESH_WAIT } else { AFTER_WRITE };
+            let fresh_or_fallback =
+                latest.done_seq >= req_seq || elapsed >= wait_limit || (after_write && fetch_stalled);
+            if fresh_or_fallback
+                && latest.at.is_some_and(|at| at.elapsed() <= STALE)
+                && (after_write || elapsed >= AFTER_WRITE)
+            {
                 report.clear();
                 report.extend_from_slice(&latest.report);
                 return Ok(());
@@ -309,34 +466,98 @@ impl HidProxy {
             if !keep_waiting() {
                 return Err(hr_from_win32(ERROR_OPERATION_ABORTED));
             }
-            latest = self.fresh.wait_timeout(latest, Duration::from_millis(5)).unwrap().0;
-            latest.wanted = Some(Instant::now());
+            if latest.done_seq >= req_seq {
+                latest.want_seq += 1;
+                req_seq = latest.want_seq;
+                self.fresh.notify_all();
+            }
+            let timeout = if elapsed >= wait_limit {
+                Duration::from_millis(5)
+            } else {
+                wait_limit
+                    .saturating_sub(elapsed)
+                    .clamp(Duration::from_millis(1), Duration::from_millis(5))
+            };
+            latest = self.fresh.wait_timeout(latest, timeout).unwrap().0;
         }
     }
 
+    fn try_read_snapshot(&self, out: &mut [u8]) -> Option<usize> {
+        self.raw.read_snapshot(out, self.shm_write_gen.load(Ordering::Acquire), STALE)
+    }
+
+    fn try_sync_shm_read(&self, out: &mut [u8]) -> Option<usize> {
+        if self.pending.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let mut due_guard = self.next_due.lock().unwrap();
+        let now = Instant::now();
+        if let Some(due) = *due_guard {
+            if now + SHM_EARLY_SLACK < due {
+                return None;
+            }
+        }
+        let n = self.try_read_snapshot(out)?;
+        *due_guard = Some(match *due_guard {
+            Some(due) if due + HID_PERIOD > now => due + HID_PERIOD,
+            _ => now + HID_PERIOD,
+        });
+        Some(n)
+    }
+
     fn write(&self, data: &[u8]) -> HRESULT {
+        let gen = self.shm_write_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let hr = self.raw.on_write(data);
-        self.latest.lock().unwrap().written = Some(Instant::now());
+        let mut probe = [0u8; REPORT_MAX];
+        let shm_caught_up = self.raw.read_snapshot(&mut probe, gen, STALE).is_some();
+        let mut latest = self.latest.lock().unwrap();
+        latest.write_gen += 1;
+        if !shm_caught_up {
+            latest.want_seq += 1;
+        }
+        self.fresh.notify_all();
         hr
     }
 
     fn complete_read(&self, read: PendingRead) {
-        // As often as a real device has a report.
-        std::thread::sleep(Duration::from_millis(1));
+        // As often as a real device has a report, phase-locked via high-resolution deadline wait.
+        let due = *self.next_due.lock().unwrap();
+        if let Some(due) = due {
+            wait_timer::sleep_until(due);
+        }
+        {
+            let mut due_guard = self.next_due.lock().unwrap();
+            let after_sleep = Instant::now();
+            *due_guard = Some(match *due_guard {
+                Some(due) if due + HID_PERIOD > after_sleep => due + HID_PERIOD,
+                _ => after_sleep + HID_PERIOD,
+            });
+        }
+
         let current = || self.session.load(Ordering::Acquire) == read.session;
-        let mut report = Vec::new();
-        let result = self.wait_report(current, &mut report);
+        let mut stack_buf = [0u8; REPORT_MAX];
+        let mut heap_report = Vec::new();
+        let result = if current() {
+            if let Some(n) = self.try_read_snapshot(&mut stack_buf) {
+                Ok(&stack_buf[..n])
+            } else {
+                self.wait_report(current, &mut heap_report).map(|()| heap_report.as_slice())
+            }
+        } else {
+            Err(hr_from_win32(ERROR_OPERATION_ABORTED))
+        };
         let ovl = read.ovl as *mut OVERLAPPED;
         unsafe {
             let status = match result {
-                Ok(()) => {
-                    let n = report.len().min(read.len);
-                    std::ptr::copy_nonoverlapping(report.as_ptr(), read.buf as *mut u8, n);
+                Ok(bytes) => {
+                    let n = bytes.len().min(read.len);
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), read.buf as *mut u8, n);
                     (*ovl).InternalHigh = n;
                     STATUS_SUCCESS_USIZE
                 }
                 Err(hr) => hr_to_win32(hr) as usize,
             };
+            self.pending.fetch_sub(1, Ordering::AcqRel);
             let event = (*ovl).hEvent;
             fence(Ordering::Release);
             std::ptr::write_volatile(&mut (*ovl).Internal, status);
@@ -349,6 +570,10 @@ impl HidProxy {
     fn handle_read(&self, irp: &mut Irp) -> HRESULT {
         let session = self.session.load(Ordering::Acquire);
         if irp.ovl.is_null() {
+            let mut stack_buf = [0u8; REPORT_MAX];
+            if let Some(n) = self.try_read_snapshot(&mut stack_buf) {
+                return unsafe { irp.write_read_bytes(&stack_buf[..n.min(irp.read_len)]) };
+            }
             let current = || self.session.load(Ordering::Acquire) == session;
             let mut report = Vec::new();
             return match self.wait_report(current, &mut report) {
@@ -358,6 +583,10 @@ impl HidProxy {
                 Err(hr) => hr,
             };
         }
+        let mut stack_buf = [0u8; REPORT_MAX];
+        if let Some(n) = self.try_sync_shm_read(&mut stack_buf) {
+            return unsafe { irp.write_read_bytes(&stack_buf[..n.min(irp.read_len)]) };
+        }
         unsafe {
             (*irp.ovl).Internal = STATUS_PENDING_USIZE;
             (*irp.ovl).InternalHigh = 0;
@@ -365,12 +594,17 @@ impl HidProxy {
                 ResetEvent((*irp.ovl).hEvent);
             }
         }
-        let _ = self.reads.lock().unwrap().send(PendingRead {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        let send_res = self.reads.lock().unwrap().send(PendingRead {
             ovl: irp.ovl as usize,
             buf: irp.read_ptr as usize,
             len: irp.read_len,
             session,
         });
+        if send_res.is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            return E_FAIL;
+        }
         hr_from_win32(ERROR_IO_PENDING)
     }
 
@@ -379,18 +613,27 @@ impl HidProxy {
             IrpOp::Open => {
                 let hr = self.raw.on_open();
                 if !failed(hr) {
+                    *self.next_due.lock().unwrap() = None;
                     irp.fd = self.fd as HANDLE;
                 }
                 hr
             }
             IrpOp::Close => {
                 self.session.fetch_add(1, Ordering::AcqRel);
-                *self.latest.lock().unwrap() = Latest::default();
+                *self.next_due.lock().unwrap() = None;
+                {
+                    let mut latest = self.latest.lock().unwrap();
+                    latest.report.clear();
+                    latest.at = None;
+                    latest.write_gen += 1;
+                }
+                self.fresh.notify_all();
                 self.raw.on_close();
                 S_OK
             }
             IrpOp::Cancel => {
                 self.session.fetch_add(1, Ordering::AcqRel);
+                self.fresh.notify_all();
                 S_OK
             }
             IrpOp::Read => self.handle_read(irp),
@@ -510,4 +753,143 @@ fn handle_irp(irp: &mut Irp) -> HRESULT {
         return d.handle_irp(irp);
     }
     iohook_invoke_next(irp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_res_sleep_paces_around_1ms() {
+        let start = Instant::now();
+        for _ in 0..10 {
+            wait_timer::high_res_sleep(Duration::from_millis(1));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(8) && elapsed < Duration::from_millis(60),
+            "10 x 1ms sleeps took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn hid_wait_report_returns_fresh_without_stalling() {
+        struct MockRaw;
+        impl RawDevice for MockRaw {
+            fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+                out[0] = 0x01;
+                Ok(REPORT_MAX)
+            }
+        }
+
+        let (tx, _rx) = mpsc::channel();
+        let proxy = Arc::new(HidProxy {
+            path: String::new(),
+            fd: 0,
+            raw: Arc::new(MockRaw),
+            reads: Mutex::new(tx),
+            pending: AtomicUsize::new(0),
+            session: AtomicU32::new(0),
+            shm_write_gen: AtomicU64::new(0),
+            next_due: Mutex::new(None),
+            latest: Mutex::default(),
+            fresh: Condvar::new(),
+        });
+        let fetcher = proxy.clone();
+        std::thread::spawn(move || fetcher.fetch());
+
+        let mut report = Vec::new();
+        let mut next_due = None;
+        let start = Instant::now();
+        for _ in 0..10 {
+            if let Some(wait) = next_due.and_then(|due: Instant| due.checked_duration_since(Instant::now())) {
+                wait_timer::high_res_sleep(wait);
+            }
+            let after = Instant::now();
+            next_due = Some(match next_due {
+                Some(due) if due + HID_PERIOD > after => due + HID_PERIOD,
+                _ => after + HID_PERIOD,
+            });
+            proxy.wait_report(|| true, &mut report).unwrap();
+            assert_eq!(report.len(), REPORT_MAX);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(25),
+            "10 HID reads took {elapsed:?} (must not hit FRESH_WAIT)"
+        );
+    }
+
+    #[test]
+    fn hid_sync_shm_respects_1khz_cadence_and_early_slack() {
+        struct ShmMockRaw {
+            cur_gen: AtomicU64,
+        }
+        impl RawDevice for ShmMockRaw {
+            fn read_snapshot(
+                &self,
+                out: &mut [u8],
+                min_write_gen: u64,
+                _max_age: Duration,
+            ) -> Option<usize> {
+                if self.cur_gen.load(Ordering::Acquire) < min_write_gen || out.len() < REPORT_MAX {
+                    return None;
+                }
+                out[0] = 0x01;
+                Some(REPORT_MAX)
+            }
+        }
+
+        let (tx, _rx) = mpsc::channel();
+        let raw = Arc::new(ShmMockRaw { cur_gen: AtomicU64::new(1) });
+        let proxy = HidProxy {
+            path: String::new(),
+            fd: 0,
+            raw: raw.clone(),
+            reads: Mutex::new(tx),
+            pending: AtomicUsize::new(0),
+            session: AtomicU32::new(0),
+            shm_write_gen: AtomicU64::new(1),
+            next_due: Mutex::new(None),
+            latest: Mutex::default(),
+            fresh: Condvar::new(),
+        };
+
+        let mut buf = [0u8; REPORT_MAX];
+        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(REPORT_MAX));
+        assert_eq!(buf[0], 0x01);
+        // Immediate back-to-back poll stays hardware-capped below 1 kHz.
+        assert_eq!(proxy.try_sync_shm_read(&mut buf), None);
+
+        // Once within SHM_EARLY_SLACK of due (or past due), sync SHM read succeeds.
+        wait_timer::high_res_sleep(Duration::from_millis(1));
+        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(REPORT_MAX));
+
+        // Never overtake in-flight async reads.
+        wait_timer::high_res_sleep(Duration::from_millis(1));
+        proxy.pending.store(1, Ordering::Release);
+        assert_eq!(proxy.try_sync_shm_read(&mut buf), None);
+        proxy.pending.store(0, Ordering::Release);
+
+        // Stale write_gen rejects snapshot until writer advances.
+        proxy.shm_write_gen.store(2, Ordering::Release);
+        assert_eq!(proxy.try_sync_shm_read(&mut buf), None);
+        raw.cur_gen.store(2, Ordering::Release);
+        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(REPORT_MAX));
+    }
+
+    #[test]
+    fn sleep_until_hits_1ms_deadline_tightly() {
+        let start = Instant::now();
+        let mut due = start;
+        for _ in 0..10 {
+            due += HID_PERIOD;
+            wait_timer::sleep_until(due);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(9) && elapsed < Duration::from_millis(25),
+            "10 x 1ms sleep_until took {elapsed:?}"
+        );
+    }
 }

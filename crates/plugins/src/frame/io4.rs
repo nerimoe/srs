@@ -1,9 +1,9 @@
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use srs_plugin::builtin;
 use srs_plugin::command::Dispatcher;
-use srs_plugin::device::RawDevice;
+use srs_plugin::device::{Device, RawDevice};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, E_FAIL, S_OK,
@@ -40,16 +40,105 @@ pub const COMMANDS: &[(u32, &str)] = &[
 
 pub struct Board {
     commands: Dispatcher,
+    device: Option<Device>,
+    snapshot_enabled: AtomicBool,
     system_status: AtomicU8,
     poll_buf: Mutex<[u8; REPORT_LEN]>,
 }
 
+/// Claimable IO4 raw device handle backed by a shared [`Board`].
+pub struct RawBoard(Arc<Board>);
+
+impl RawDevice for RawBoard {
+    fn on_open(&self) -> HRESULT {
+        self.0.on_open()
+    }
+
+    fn on_close(&self) {
+        self.0.on_close();
+    }
+
+    fn on_write(&self, data: &[u8]) -> HRESULT {
+        self.0.on_write(data)
+    }
+
+    fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+        self.0.on_read(out)
+    }
+
+    fn on_ioctl(&self, code: u32, input: &[u8], out: &mut [u8]) -> Option<Result<usize, HRESULT>> {
+        self.0.on_ioctl(code, input, out)
+    }
+}
+
 impl Board {
+    #[cfg(test)]
     pub fn new(commands: Dispatcher) -> Self {
         Self {
             commands,
+            device: None,
+            snapshot_enabled: AtomicBool::new(false),
             system_status: AtomicU8::new(0x02),
             poll_buf: Mutex::new([0u8; REPORT_LEN]),
+        }
+    }
+
+    pub fn attach(commands: Dispatcher, device: Device) -> srs_plugin::Result<RawBoard> {
+        let board = Arc::new(Self {
+            commands,
+            device: Some(device),
+            snapshot_enabled: AtomicBool::new(false),
+            system_status: AtomicU8::new(0x02),
+            poll_buf: Mutex::new([0u8; REPORT_LEN]),
+        });
+        let watcher = Arc::downgrade(&board);
+        commands.on_snapshot(move |enabled| {
+            if let Some(board) = watcher.upgrade() {
+                board.on_snapshot(enabled);
+            }
+        })?;
+        Ok(RawBoard(board))
+    }
+
+    fn clear_snapshot(&self) {
+        if let Some(dev) = &self.device {
+            dev.set_snapshot(None);
+        }
+    }
+
+    fn publish_snapshot_bytes(&self, report: &[u8]) {
+        if let Some(dev) = &self.device {
+            if self.snapshot_enabled.load(Ordering::Acquire) && !self.commands.logs_commands() {
+                dev.set_snapshot(Some(report));
+            }
+        }
+    }
+
+    fn on_snapshot(&self, enabled: bool) {
+        let allow = enabled && !self.commands.logs_commands();
+        self.snapshot_enabled.store(allow, Ordering::Release);
+        if allow {
+            self.refresh_snapshot();
+        } else {
+            self.clear_snapshot();
+        }
+    }
+
+    fn refresh_snapshot(&self) {
+        if !self.snapshot_enabled.load(Ordering::Acquire) || self.commands.logs_commands() {
+            self.clear_snapshot();
+            return;
+        }
+        let mut buf = self.poll_buf.lock().unwrap();
+        match self.poll_slice(&mut buf[..]) {
+            Ok(true) => {
+                if self.snapshot_enabled.load(Ordering::Acquire) && !self.commands.logs_commands() {
+                    if let Some(dev) = &self.device {
+                        dev.set_snapshot(Some(&buf[..REPORT_LEN]));
+                    }
+                }
+            }
+            _ => self.clear_snapshot(),
         }
     }
 
@@ -81,6 +170,7 @@ impl Board {
     pub fn write_report(&self, data: &[u8]) -> HRESULT {
         let &[OUT_REPORT_ID, opcode, ref payload @ ..] = data else {
             dprintf!("USB I/O(IO4): Unexpected OUT report {data:02x?}\n");
+            self.clear_snapshot();
             return E_FAIL;
         };
         let payload = &payload[..payload.len().min(REPORT_LEN - 2)];
@@ -94,11 +184,14 @@ impl Board {
         }
         if !answer.answered {
             dprintf!("USB I/O(IO4): Unknown command 0x{opcode:02x}\n");
+            self.clear_snapshot();
             return E_FAIL;
         }
         if answer.status != 0 {
+            self.clear_snapshot();
             return hr_from_win32(answer.status);
         }
+        self.refresh_snapshot();
         S_OK
     }
 }
@@ -106,11 +199,13 @@ impl Board {
 impl RawDevice for Board {
     fn on_open(&self) -> HRESULT {
         self.commands.opened(0, true);
+        self.refresh_snapshot();
         S_OK
     }
 
     fn on_close(&self) {
         self.commands.opened(0, false);
+        self.clear_snapshot();
     }
 
     fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -118,11 +213,21 @@ impl RawDevice for Board {
             return Err(hr_from_win32(ERROR_INSUFFICIENT_BUFFER));
         }
         let mut buf = self.poll_buf.lock().unwrap();
-        if !self.poll_slice(&mut buf[..])? {
-            return Ok(0);
+        match self.poll_slice(&mut buf[..]) {
+            Ok(true) => {
+                out[..REPORT_LEN].copy_from_slice(&buf[..]);
+                self.publish_snapshot_bytes(&buf[..REPORT_LEN]);
+                Ok(REPORT_LEN)
+            }
+            Ok(false) => {
+                self.clear_snapshot();
+                Ok(0)
+            }
+            Err(hr) => {
+                self.clear_snapshot();
+                Err(hr)
+            }
         }
-        out[..REPORT_LEN].copy_from_slice(&buf[..]);
-        Ok(REPORT_LEN)
     }
 
     fn on_write(&self, data: &[u8]) -> HRESULT {

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use winhook::dprintf;
@@ -74,8 +74,55 @@ impl StateStore {
     }
 }
 
+/// Coalesces state and input mutations into a lightweight monotonic version number with wakeups.
+#[derive(Default)]
+pub struct ChangeWatch {
+    seq: AtomicU64,
+    waiters: AtomicUsize,
+    wake: (Mutex<u64>, Condvar),
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ChangeWatch {
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    pub fn notify(&self) {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            *self.wake.0.lock().unwrap() = seq;
+            self.wake.1.notify_all();
+        }
+    }
+
+    pub fn wait_changed(&self, seen: u64, timeout: Duration) -> u64 {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let _guard = WaiterGuard(&self.waiters);
+        if self.seq.load(Ordering::SeqCst) == seen {
+            let guard = self.wake.0.lock().unwrap();
+            let _ = self
+                .wake
+                .1
+                .wait_timeout_while(guard, timeout, |_| self.seq.load(Ordering::Acquire) == seen);
+        }
+        self.seq.load(Ordering::Acquire)
+    }
+}
+
 enum StateKind {
-    Owned(Mutex<StateStore>),
+    Owned {
+        store: Mutex<StateStore>,
+        entry_count: AtomicUsize,
+        watch: OnceLock<Arc<ChangeWatch>>,
+    },
     Mapped {
         target: Arc<State>,
         /// Along with whose function it is.
@@ -88,7 +135,11 @@ pub struct State(StateKind);
 
 impl Default for State {
     fn default() -> Self {
-        Self(StateKind::Owned(Mutex::default()))
+        Self(StateKind::Owned {
+            store: Mutex::default(),
+            entry_count: AtomicUsize::new(0),
+            watch: OnceLock::new(),
+        })
     }
 }
 
@@ -99,19 +150,32 @@ impl State {
         Self(StateKind::Mapped { target, map })
     }
 
+    pub(crate) fn attach_watch(&self, w: Arc<ChangeWatch>) {
+        if let StateKind::Owned { watch, .. } = &self.0 {
+            let _ = watch.set(w);
+        }
+    }
+
     /// Stores `data` under `plugin` and returns a monotonic revision (> 0), or 0 if rejected by a
     /// mapping function.
     pub fn set(&self, plugin: &Arc<Plugin>, data: &[u8]) -> u64 {
         match &self.0 {
-            StateKind::Owned(store) => {
-                let mut store = store.lock().unwrap();
-                // Checked under the lock: a stopping plugin releases its values afterwards.
-                if !plugin.alive() {
-                    return 0;
+            StateKind::Owned { store, entry_count, watch } => {
+                let rev = {
+                    let mut store = store.lock().unwrap();
+                    // Checked under the lock: a stopping plugin releases its values afterwards.
+                    if !plugin.alive() {
+                        return 0;
+                    }
+                    store.next_rev = store.next_rev.wrapping_add(1).max(1);
+                    let rev = store.next_rev;
+                    store.replace(plugin, Some((plugin.clone(), rev, data.into())));
+                    entry_count.store(store.entries.len(), Ordering::Release);
+                    rev
+                };
+                if let Some(w) = watch.get() {
+                    w.notify();
                 }
-                store.next_rev = store.next_rev.wrapping_add(1).max(1);
-                let rev = store.next_rev;
-                store.replace(plugin, Some((plugin.clone(), rev, data.into())));
                 rev
             }
             StateKind::Mapped { target, map } => match map {
@@ -126,7 +190,16 @@ impl State {
 
     pub fn release(&self, plugin: &Arc<Plugin>) {
         match &self.0 {
-            StateKind::Owned(store) => store.lock().unwrap().replace(plugin, None),
+            StateKind::Owned { store, entry_count, watch } => {
+                {
+                    let mut store = store.lock().unwrap();
+                    store.replace(plugin, None);
+                    entry_count.store(store.entries.len(), Ordering::Release);
+                }
+                if let Some(w) = watch.get() {
+                    w.notify();
+                }
+            }
             StateKind::Mapped { target, .. } => target.release(plugin),
         }
     }
@@ -135,7 +208,12 @@ impl State {
     /// Allocates nothing and holds no lock while `f` runs, so `f` may set this state.
     pub fn for_each(&self, mut f: impl FnMut(u32, u64, &[u8])) {
         let entries = match &self.0 {
-            StateKind::Owned(store) => store.lock().unwrap().entries.clone(),
+            StateKind::Owned { store, entry_count, .. } => {
+                if entry_count.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                store.lock().unwrap().entries.clone()
+            }
             StateKind::Mapped { target, .. } => return target.for_each(f),
         };
         for (plugin, rev, data) in entries.iter() {
@@ -155,7 +233,12 @@ impl State {
     /// Current values with the names of the plugins that set them, the plugin loaded last first.
     pub fn sources(&self) -> Vec<(String, Arc<[u8]>)> {
         let entries = match &self.0 {
-            StateKind::Owned(store) => store.lock().unwrap().entries.clone(),
+            StateKind::Owned { store, entry_count, .. } => {
+                if entry_count.load(Ordering::Acquire) == 0 {
+                    return Vec::new();
+                }
+                store.lock().unwrap().entries.clone()
+            }
             StateKind::Mapped { target, .. } => return target.sources(),
         };
         entries
@@ -167,7 +250,7 @@ impl State {
 
     pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
         match &self.0 {
-            StateKind::Owned(store) => {
+            StateKind::Owned { store, .. } => {
                 store.lock().unwrap().entries.iter().map(|(p, ..)| p.clone()).collect()
             }
             StateKind::Mapped { .. } => Vec::new(),
@@ -184,9 +267,14 @@ impl State {
 pub struct Event {
     subs: RwLock<Vec<(Arc<Plugin>, SourcedDataFn)>>,
     sub_count: AtomicUsize,
+    watch: OnceLock<Arc<ChangeWatch>>,
 }
 
 impl Event {
+    pub(crate) fn attach_watch(&self, w: Arc<ChangeWatch>) {
+        let _ = self.watch.set(w);
+    }
+
     /// Lock-free check so producers can skip encoding payloads when nobody is listening.
     pub fn has_subscribers(&self) -> bool {
         self.sub_count.load(Ordering::Relaxed) > 0
@@ -220,6 +308,9 @@ impl Event {
         subs.push((plugin.clone(), callback));
         self.sub_count.store(subs.len(), Ordering::Relaxed);
         drop(subs);
+        if let Some(w) = self.watch.get() {
+            w.notify();
+        }
         let (event, owner) = (self.clone(), plugin.clone());
         plugin.own(move || event.unsubscribe(&owner));
     }
@@ -228,6 +319,10 @@ impl Event {
         let mut subs = self.subs.write().unwrap();
         subs.retain(|(p, _)| !Arc::ptr_eq(p, plugin));
         self.sub_count.store(subs.len(), Ordering::Relaxed);
+        drop(subs);
+        if let Some(w) = self.watch.get() {
+            w.notify();
+        }
     }
 
     pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
@@ -409,6 +504,7 @@ impl Drop for InFlightGuard<'_> {
 /// Single ordered hook chain: last-loaded / highest priority runs first.
 pub struct Hook {
     label: OnceLock<String>,
+    watch: OnceLock<Arc<ChangeWatch>>,
     entries: Mutex<Arc<[HookEntry]>>,
     count: AtomicUsize,
     exclusive: bool,
@@ -420,6 +516,7 @@ impl Default for Hook {
     fn default() -> Self {
         Self {
             label: OnceLock::new(),
+            watch: OnceLock::new(),
             entries: Mutex::new(Arc::from(Vec::new())),
             count: AtomicUsize::new(0),
             exclusive: false,
@@ -444,6 +541,10 @@ impl Hook {
         let _ = self.label.set(label);
     }
 
+    pub(crate) fn attach_watch(&self, w: Arc<ChangeWatch>) {
+        let _ = self.watch.set(w);
+    }
+
     pub fn label(&self) -> &str {
         self.label.get().map(String::as_str).unwrap_or("hook")
     }
@@ -460,6 +561,9 @@ impl Hook {
         self.count.store(entries.len(), Ordering::Relaxed);
         *guard = entries.into();
         drop(guard);
+        if let Some(w) = self.watch.get() {
+            w.notify();
+        }
         let (hook, owner) = (self.clone(), plugin.clone());
         plugin.own(move || hook.detach(&owner));
     }
@@ -468,6 +572,10 @@ impl Hook {
         let mut entries = self.entries.lock().unwrap();
         *entries = without(&entries, plugin, |e| &e.plugin);
         self.count.store(entries.len(), Ordering::Relaxed);
+        drop(entries);
+        if let Some(w) = self.watch.get() {
+            w.notify();
+        }
     }
 
     /// If a handler on this hook has been running for at least `min_age`, detaches its plugin
@@ -489,6 +597,10 @@ impl Hook {
             if entries.iter().any(|e| Arc::ptr_eq(&e.plugin, &plugin)) {
                 *entries = without(&entries, &plugin, |e| &e.plugin);
                 self.count.store(entries.len(), Ordering::Relaxed);
+                drop(entries);
+                if let Some(w) = self.watch.get() {
+                    w.notify();
+                }
                 return Some((plugin, elapsed));
             }
         }
@@ -498,6 +610,11 @@ impl Hook {
     /// In the order in which they are called
     pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
         self.entries.lock().unwrap().iter().map(|e| e.plugin.clone()).collect()
+    }
+
+    /// Number of handlers currently attached to this hook chain.
+    pub fn len(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
     }
 
     /// Lock-free check to skip encoding input when no handlers are attached.
@@ -566,11 +683,21 @@ pub struct Interface {
     pub owner: Arc<Plugin>,
     pub name: String,
     members: Mutex<BTreeMap<String, Member>>,
+    changes: Arc<ChangeWatch>,
 }
 
 impl Interface {
     pub(crate) fn new(owner: &Arc<Plugin>, name: &str) -> Self {
-        Self { owner: owner.clone(), name: name.to_string(), members: Mutex::default() }
+        Self {
+            owner: owner.clone(),
+            name: name.to_string(),
+            members: Mutex::default(),
+            changes: Arc::default(),
+        }
+    }
+
+    pub fn watch(&self) -> Arc<ChangeWatch> {
+        self.changes.clone()
     }
 
     /// False if there already is a member of that name.
@@ -579,8 +706,14 @@ impl Interface {
         if members.contains_key(name) {
             return false;
         }
-        if let Member::Hook(ref hook) = member {
-            hook.set_label(format!("{}.{name}", self.name));
+        match member {
+            Member::State(ref state) => state.attach_watch(self.changes.clone()),
+            Member::Event(ref event) => event.attach_watch(self.changes.clone()),
+            Member::Hook(ref hook) => {
+                hook.set_label(format!("{}.{name}", self.name));
+                hook.attach_watch(self.changes.clone());
+            }
+            Member::Input(_) => {}
         }
         members.insert(name.to_string(), member);
         true
@@ -595,7 +728,11 @@ impl Interface {
             return false;
         };
         let data: Arc<[u8]> = data.into();
-        self.owner.post(move || handler(&data));
+        let watch = self.changes.clone();
+        self.owner.post(move || {
+            handler(&data);
+            watch.notify();
+        });
         true
     }
 

@@ -1,4 +1,4 @@
-# Writing srs Plugins (ABI 1)
+# Writing srs Plugins (ABI 2)
 
 Plugins are 64-bit DLLs, also for x86 games, as they run in `srs.exe` and not in the game. They are placed in `srs_plugins` next to `srs.exe` (or where `[srs] plugins` or `SRS_PLUGINS` say) that export `srs_plugin_register` and `srs_plugin_abi`.
 They run inside `srs.exe` (separate from the game process), communicate with emulated devices and other plugins over the `bus`, and can be written in Rust (`srs-plugin` crate) or C/C++ (`include/srs_plugin.h`).
@@ -14,7 +14,7 @@ Everything in `srs` is built from **3 orthogonal primitives** shared across both
 | Primitive | Semantics |
 |---|---|
 | **`State`** | Multi-source slot (each plugin sets/releases its own value; what that means is up to the plugin that reads it: buttons are merged by OR, of analog axes the one that has changed last applies, of cards that of the plugin loaded last). |
-| **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending `PluginOrder` (built-in plugins naturally sit at the tail). Defining a hook returns a `Hook` (runs the chain, detaches stuck handlers, derefs to `HookRef`); consumers get `HookRef` (attach / `is_empty` only). |
+| **`Hook`** | Single ordered chain returning `Flow::Continue` (pass through) or `Flow::Stop` (handled). Handlers run in descending `PluginOrder` (built-in plugins naturally sit at the tail). Defining a hook returns a `Hook` (runs the chain, detaches stuck handlers, derefs to `HookRef`); consumers get `HookRef` (attach / `is_empty` / `len` only). |
 | **`Event`** | Read-only broadcast with lock-free `has_subscribers()` fast path and three-segment names (`<domain>.<object>.<past_verb>`). |
 
 A panic in a callback of a Rust plugin is logged once and then treated as `Flow::Continue` (an error for raw devices); a panic in `start` means the plugin is not used. This needs unwinding, so don't build plugins with `panic = "abort"`.
@@ -229,11 +229,11 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 - Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_resident`, `srs_reg_on_init`
 - Services in `init`: `srs_open_service(ctx, "name")`, `srs_resolve_service(ctx, "name")`
 - Settings: described with `srs_reg_setting_bool`, `srs_reg_setting_int`, `srs_reg_setting_string` (with `SRS_SETTING_ADVANCED` or `SRS_SETTING_HIDDEN` if need be) and `srs_reg_text` for each language, read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`. Texts other than ASCII need `cl /utf-8`.
-- Primitives: `srs_state_*`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_subscribe` / `srs_get_event` / `srs_event_has_subscribers`, `srs_has_member`
+- Primitives: `srs_state_*`, `srs_export_change_seq`, `srs_export_wait_changed`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty` / `srs_hook_count`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_subscribe` / `srs_get_event` / `srs_event_has_subscribers`, `srs_has_member`
 - Services that come and go: `srs_when`
 - Cleanup: `srs_on_stop`, `srs_is_stopping`
 - Commands: `srs_on_command`, `srs_on_reply`, `srs_claim_commands`, `srs_reply`, `srs_answer`, `srs_set_status`, `srs_hold`, `srs_release`, `srs_keep`
-- Raw devices: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_release_device`
+- Raw devices: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_release_device`, `srs_device_set_snapshot`
 
 ## Built-in Services & Events
 
@@ -251,7 +251,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `srs` | `State`: `config`, `command`, `hooks`, `dlls`, `debug`, `language`; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the hook reads when the game starts; `Input`: `exit`; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings. Use `builtin::Srs` (`dipsw(n)`, `on_handshake`) | `srs.hook.ready`, `srs.settings.declared` |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `devices` | `State`: `declare`, which devices the cabinet has and how the game reaches them, one per line (`device::Devices::declare`); of several plugins, the one loaded last counts. io4, nfc, vfd, nusec, hwmon and net are declared by `devices` itself. The game learns them when it starts. Settings: `[devices.<id>] enable = false` only, for a real device. `Hook`: `resolve` (`device::Devices::get(name)` resolves aliases & on-demand `com<N>` ports; a device may be claimed before it is declared; replaceable via `provide("devices")`) | — |
-| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; the inputs of the cabinet by name, mapped onto `io4` and `slider`)* `State`: the buttons, `test`, `service`; `mu3` `lever`; `chusan` `touch` and `slider.1`..`slider.16`; `Input`: `coin` | — |
+| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; the inputs of the cabinet by name, mapped onto `io4` and `slider`)* `State`: the buttons, `buttons` (atomic word mask), `test`, `service`; `mu3` `lever`; `chusan` `touch` and `slider.1`..`slider.16`; `Input`: `coin` | — |
 | `launch` | `State`: `game`, the game with its arguments when `[launch]` names none; `game_hook`, `[0]` when the game leaves its devices to amdaemon; `Hook`: `daemon`, run before the processes start, for a plugin that sets what to start first. `State`: `game_dlls`, `daemon_dlls`, more DLLs to load into the game or amdaemon, one path per line, merged with those of `[launch]`; only those of the kind of the process are loaded *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
 | `amdaemon` | `State`: `path`, where amdaemon is (set by `auto`); `change`, changes to its JSON, one per line, `key = <JSON>`, the plugin loaded last counting for a key. Setting: `delivery`, `server` or `client`, which is DIP switch 1. It gives `launch` the command line and `devices` the card reader | — |
 | `mux.<device>` | `Hook`: `command`, `reply`. Use `command::Mux` or `srs_on_command` | `commands` |
@@ -276,7 +276,7 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 | `io4` `switch.<group>.<bit>`, `test`, `service`, and all buttons of `mai2` / `mu3` / `chusan` / `chuni` | `u8`: 1 = pressed |
 | `slider` `column.<n>`, `chusan` `slider.<n>` | `u8`: how hard column `n` (1 to 16, from the left as the player sees it) is pressed, both of its cells |
 | `coin` of `mai2` / `mu3` / `chusan` / `chuni` | Nothing for one coin, or chute `u8` and count `u16` as `io4` has it |
-| `io4` `switches`, `active_low` | `[u16; 2]`: one bit per switch of each group. `switches` of all plugins add up, `active_low` is that of the plugin loaded last |
+| `io4` `switches`, `active_low`, and `<game>` `buttons` | `[u16; 2]`: one bit per switch of each group (merged by bitwise OR across all plugins; `<game>` `buttons` remaps game button bits atomically onto `io4` `switches`). `active_low` is that of the plugin loaded last |
 | `io4` `adc.<n>`, `spinner.<n>` | `u16` |
 | `io4` `unique` | Up to 29 raw bytes of the report |
 | `io4` input `coin` | chute `u8` (0 or 1), count `u16` |

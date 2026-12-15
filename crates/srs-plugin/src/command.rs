@@ -37,7 +37,7 @@ use crate::abi::{self, CCommand, NOBODY};
 use crate::mux::TIMEOUT;
 pub use crate::mux::{serve_mux, serve_mux_waiting};
 use crate::{
-    err, guard, leak, slice, Callback, Ctx, Event, Flow, Hook, HookRef, Import, Interface,
+    err, guard, leak, slice, Callback, Ctx, Event, Export, Flow, Hook, HookRef, Import, Interface,
     Result, H,
 };
 
@@ -96,11 +96,14 @@ typed!(Mux, Handlers, MUX);
 
 /// See [`Frame`].
 #[derive(Clone, Copy)]
-pub struct Commands(HookRef);
+pub struct Commands {
+    iface: Interface,
+    hook: HookRef,
+}
 
 impl Commands {
     pub fn new(frame: Interface) -> Result<Self> {
-        frame.hook("commands").map(Self)
+        Ok(Self { iface: frame, hook: frame.hook("commands")? })
     }
 
     /// Answers all commands. The multiplexer stops along with all plugins that depend on it, unless you
@@ -109,7 +112,15 @@ impl Commands {
     where
         F: Fn(&mut Request<'_>) -> Flow + Send + Sync + 'static,
     {
-        attach(&self.0, f)
+        attach(&self.hook, f)
+    }
+
+    /// Notifies the frame parser whether upstream handlers allow fast device snapshots (`true`)
+    /// or require live per-command dispatch (`false`).
+    pub fn notify_snapshot(&self, enabled: bool) {
+        if self.iface.has("snapshot") {
+            let _ = self.iface.send("snapshot", &[u8::from(enabled)]);
+        }
     }
 }
 
@@ -125,14 +136,39 @@ impl Commands {
 /// sure that you are asked first from then on.
 #[derive(Clone, Copy)]
 pub struct Handlers {
+    iface: Interface,
     command: HookRef,
     reply: HookRef,
     log: Event,
 }
 
+/// Handle returned by [`Handlers::snapshot_publisher`] for driving fast device snapshots.
+#[derive(Clone)]
+pub struct SnapshotPublisher {
+    iface: Interface,
+}
+
+impl SnapshotPublisher {
+    /// Requests a snapshot refresh when the mux permits snapshot caching.
+    pub fn publish(&self) {
+        if self.iface.has("snapshot") {
+            let _ = self.iface.send("snapshot", &[1]);
+        }
+    }
+
+    /// Clears/disables device snapshot caching (for example while an extension hook requires live
+    /// per-read polling).
+    pub fn clear(&self) {
+        if self.iface.has("snapshot") {
+            let _ = self.iface.send("snapshot", &[0]);
+        }
+    }
+}
+
 impl Handlers {
     pub fn new(mux: Interface) -> Result<Self> {
         Ok(Self {
+            iface: mux,
             command: mux.hook("command")?,
             reply: mux.hook("reply")?,
             log: mux.event("commands")?,
@@ -165,6 +201,11 @@ impl Handlers {
                 f(record);
             }
         })
+    }
+
+    /// Returns a handle to notify the mux/frame chain when device snapshot data changes.
+    pub fn snapshot_publisher(&self) -> SnapshotPublisher {
+        SnapshotPublisher { iface: self.iface }
     }
 }
 
@@ -389,6 +430,7 @@ const SLOW: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy)]
 pub struct Dispatcher {
     ctx: Ctx,
+    export: Export,
     commands: Hook,
     names: &'static [(u32, &'static str)],
     wait: Option<Wait>,
@@ -418,8 +460,20 @@ impl Wait {
 impl Dispatcher {
     /// Offers the commands of a device as `service`. `names` are for the log.
     pub fn provide(ctx: Ctx, service: &str, names: &'static [(u32, &'static str)]) -> Result<Self> {
-        let commands = ctx.provide(service)?.exclusive_hook("commands")?;
-        Ok(Self { ctx, commands, names, wait: None })
+        let export = ctx.provide(service)?;
+        let commands = export.exclusive_hook("commands")?;
+        Ok(Self { ctx, export, commands, names, wait: None })
+    }
+
+    /// Registers a handler invoked when upstream mux availability for fast device snapshots
+    /// changes or a refresh is requested.
+    pub fn on_snapshot(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
+        self.export.input("snapshot", move |data| f(data.first().copied().unwrap_or(0) != 0))
+    }
+
+    /// Returns `true` when `SRS_LOG_COMMANDS` logging is active.
+    pub fn logs_commands(&self) -> bool {
+        log_commands()
     }
 
     /// The game waits for something with this command, so it may take that long, see [`Wait`].
@@ -545,7 +599,7 @@ pub(crate) fn raw_command(
     }
 }
 
-fn log_commands() -> bool {
+pub(crate) fn log_commands() -> bool {
     static LOG: OnceLock<bool> = OnceLock::new();
     *LOG.get_or_init(|| std::env::var("SRS_LOG_COMMANDS").is_ok_and(|v| v != "0"))
 }

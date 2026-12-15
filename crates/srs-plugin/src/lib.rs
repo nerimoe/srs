@@ -360,7 +360,7 @@ impl Ctx {
     /// ```
     pub fn spawn(&self, name: &str, f: impl FnOnce(Stop) + Send + 'static) -> Result<()> {
         let (ctx, name) = (*self, name.to_string());
-        let stop = Stop(Arc::default());
+        let stop = Stop::new();
         let signal = stop.clone();
         let label = format!("{}-{name}", self.name());
         let thread = std::thread::Builder::new().name(label).spawn(move || {
@@ -556,24 +556,203 @@ impl<T: Clone> When<T> {
 /// How long a thread may take to notice that it has to stop.
 pub(crate) const THREAD_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(windows)]
+mod win_wait {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::time::Duration;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateEventW(
+            attrs: *const c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        pub fn SetEvent(handle: *mut c_void) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        fn CreateWaitableTimerExW(
+            attrs: *const c_void,
+            name: *const u16,
+            flags: u32,
+            desired_access: u32,
+        ) -> *mut c_void;
+        fn SetWaitableTimer(
+            timer: *mut c_void,
+            due_time: *const i64,
+            period: i32,
+            completion: *const c_void,
+            arg: *const c_void,
+            resume: i32,
+        ) -> i32;
+        fn WaitForMultipleObjects(
+            count: u32,
+            handles: *const *mut c_void,
+            wait_all: i32,
+            milliseconds: u32,
+        ) -> u32;
+    }
+
+    struct TimerHandle(*mut c_void);
+
+    impl Drop for TimerHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    thread_local! {
+        static TIMER: TimerHandle = TimerHandle(unsafe {
+            let h = CreateWaitableTimerExW(
+                ptr::null(),
+                ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if !h.is_null() {
+                h
+            } else {
+                CreateWaitableTimerExW(ptr::null(), ptr::null(), 0, TIMER_ALL_ACCESS)
+            }
+        });
+    }
+
+    pub fn sleep_cancellable(stop_event: *mut c_void, duration: Duration) -> Option<bool> {
+        if stop_event.is_null() {
+            return None;
+        }
+        let ticks = duration.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64;
+        let due_time = -ticks;
+        TIMER
+            .try_with(|t| unsafe {
+                if t.0.is_null()
+                    || SetWaitableTimer(t.0, &due_time, 0, ptr::null(), ptr::null(), 0) == 0
+                {
+                    return None;
+                }
+                let handles = [stop_event, t.0];
+                match WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) {
+                    WAIT_OBJECT_0 => Some(false),
+                    w if w == WAIT_OBJECT_0 + 1 => Some(true),
+                    _ => None,
+                }
+            })
+            .ok()
+            .flatten()
+    }
+}
+
+struct StopInner {
+    stopped: AtomicBool,
+    #[cfg(windows)]
+    event: *mut c_void,
+    fallback: (Mutex<bool>, Condvar),
+}
+
+unsafe impl Send for StopInner {}
+unsafe impl Sync for StopInner {}
+
+#[cfg(windows)]
+impl Drop for StopInner {
+    fn drop(&mut self) {
+        if !self.event.is_null() {
+            unsafe { win_wait::CloseHandle(self.event) };
+        }
+    }
+}
+
 /// Tells a thread of [`Ctx::spawn`] when to return.
 #[derive(Clone)]
-pub struct Stop(Arc<(Mutex<bool>, Condvar)>);
+pub struct Stop(Arc<StopInner>);
 
 impl Stop {
+    fn new() -> Self {
+        Self(Arc::new(StopInner {
+            stopped: AtomicBool::new(false),
+            #[cfg(windows)]
+            event: unsafe { win_wait::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) },
+            fallback: (Mutex::new(false), Condvar::new()),
+        }))
+    }
+
     fn set(&self) {
-        *self.0 .0.lock().unwrap() = true;
-        self.0 .1.notify_all();
+        self.0.stopped.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if !self.0.event.is_null() {
+            unsafe { win_wait::SetEvent(self.0.event) };
+        }
+        *self.0.fallback.0.lock().unwrap() = true;
+        self.0.fallback.1.notify_all();
     }
 
     pub fn is_set(&self) -> bool {
-        *self.0 .0.lock().unwrap()
+        self.0.stopped.load(Ordering::Acquire)
     }
 
     /// Waits. Returns false, possibly early, if it is time to return.
     pub fn sleep(&self, duration: Duration) -> bool {
-        let set = self.0 .0.lock().unwrap();
-        !*self.0 .1.wait_timeout_while(set, duration, |set| !*set).unwrap().0
+        if self.is_set() {
+            return false;
+        }
+        if duration.is_zero() {
+            return true;
+        }
+        #[cfg(windows)]
+        if let Some(keep_going) = win_wait::sleep_cancellable(self.0.event, duration) {
+            return keep_going && !self.is_set();
+        }
+        let set = self.0.fallback.0.lock().unwrap();
+        !*self.0.fallback.1.wait_timeout_while(set, duration, |set| !*set).unwrap().0
+    }
+
+    /// Waits until `deadline`. Returns `false` if it is time to return.
+    pub fn sleep_until(&self, deadline: Instant) -> bool {
+        if self.is_set() {
+            return false;
+        }
+        match deadline.checked_duration_since(Instant::now()) {
+            Some(wait) => self.sleep(wait),
+            None => true,
+        }
+    }
+
+    /// Fixed-period ticker whose deadlines do not drift with work time or timer overshoot.
+    pub fn every(&self, period: Duration) -> Every {
+        Every { stop: self.clone(), period, next: None }
+    }
+}
+
+/// Periodic deadline ticker returned by [`Stop::every`].
+pub struct Every {
+    stop: Stop,
+    period: Duration,
+    next: Option<Instant>,
+}
+
+impl Every {
+    /// Waits until the next scheduled tick. Returns `false` if [`Stop`] has been set.
+    pub fn wait(&mut self) -> bool {
+        if let Some(due) = self.next {
+            if !self.stop.sleep_until(due) {
+                return false;
+            }
+        } else if self.stop.is_set() {
+            return false;
+        }
+        let now = Instant::now();
+        self.next = Some(match self.next {
+            Some(due) if due + self.period > now => due + self.period,
+            _ => now + self.period,
+        });
+        true
     }
 }
 
@@ -956,6 +1135,27 @@ impl Export {
         let handle = unsafe { (self.0.api().add_exclusive_hook)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("hook '{name}'")).map(HookRef).map(Hook)
     }
+
+    /// Current change counter for this exported service (bumped on state, input, hook, and event
+    /// membership mutations).
+    pub fn change_seq(&self) -> u64 {
+        unsafe { (self.0.api().export_wait_changed)(self.0 .0, 0, 0) }
+    }
+
+    /// Waits up to `timeout` until this exported service's change counter differs from `seen`,
+    /// returning the current sequence.
+    pub fn wait_changed(&self, seen: u64, timeout: Duration) -> u64 {
+        if timeout.is_zero() {
+            return self.change_seq();
+        }
+        let ms = timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
+        unsafe { (self.0.api().export_wait_changed)(self.0 .0, seen, ms) }
+    }
+
+    /// True once the owning plugin has started stopping.
+    pub fn is_stopping(&self) -> bool {
+        unsafe { (self.0.api().is_stopping)(self.0 .0) != 0 }
+    }
 }
 
 /// A value each plugin can set. It stays until changed or released.
@@ -1134,6 +1334,11 @@ impl HookRef {
         }
     }
 
+    /// Lock-free count of handlers currently attached to this hook chain.
+    pub fn len(&self) -> usize {
+        unsafe { (self.0.api().hook_count)(self.0 .0) }
+    }
+
     /// Lock-free check: returns `true` when no handlers are attached.
     pub fn is_empty(&self) -> bool {
         unsafe { (self.0.api().hook_is_empty)(self.0 .0) != 0 }
@@ -1280,4 +1485,77 @@ macro_rules! export_fn {
             unsafe { $crate::run_register(reg, env!("CARGO_PKG_VERSION"), $register) }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_sleep_high_res_and_zero_duration() {
+        let stop = Stop::new();
+        assert!(stop.sleep(Duration::ZERO));
+
+        let start = Instant::now();
+        for _ in 0..10 {
+            assert!(stop.sleep(Duration::from_millis(1)));
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(60), "10 x 1ms sleeps took {elapsed:?}");
+
+        stop.set();
+        assert!(!stop.sleep(Duration::ZERO));
+        assert!(!stop.sleep(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn stop_sleep_cancels_promptly() {
+        let stop = Stop::new();
+        let worker_stop = stop.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let start = Instant::now();
+            let res = worker_stop.sleep(Duration::from_secs(10));
+            let _ = done_tx.send((res, start.elapsed()));
+        });
+
+        std::thread::sleep(Duration::from_millis(10));
+        stop.set();
+        let (res, elapsed) = done_rx.recv_timeout(Duration::from_millis(500)).unwrap();
+        assert!(!res);
+        assert!(elapsed < Duration::from_millis(200), "cancelled sleep took {elapsed:?}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn stop_every_paces_at_1khz_and_cancels() {
+        let stop = Stop::new();
+        let mut tick = stop.every(Duration::from_millis(1));
+        let start = Instant::now();
+        for _ in 0..50 {
+            assert!(tick.wait());
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40) && elapsed < Duration::from_millis(80),
+            "50 ticks of 1ms took {elapsed:?}"
+        );
+
+        let worker_stop = stop.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut slow = worker_stop.every(Duration::from_secs(10));
+            assert!(slow.wait());
+            let waited = Instant::now();
+            let res = slow.wait();
+            let _ = done_tx.send((res, waited.elapsed()));
+        });
+
+        std::thread::sleep(Duration::from_millis(10));
+        stop.set();
+        let (res, elapsed) = done_rx.recv_timeout(Duration::from_millis(500)).unwrap();
+        assert!(!res);
+        assert!(elapsed < Duration::from_millis(200), "cancelled Every::wait took {elapsed:?}");
+        handle.join().unwrap();
+    }
 }

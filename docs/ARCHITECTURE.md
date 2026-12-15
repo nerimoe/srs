@@ -1,6 +1,6 @@
 # srs 架构说明
 
-本文档描述 `segatools-rs` (`srs`) 当前的运行时架构、总线原语、插件生命周期（ABI 1）与配置模型。关于设计动机与历次重构脉络，见 [docs/HISTORY.md](./HISTORY.md)；插件开发接口见 [docs/plugins.md](./plugins.md)。
+本文档描述 `segatools-rs` (`srs`) 当前的运行时架构、总线原语、插件生命周期（ABI 2）与配置模型。关于设计动机与历次重构脉络，见 [docs/HISTORY.md](./HISTORY.md)；插件开发接口见 [docs/plugins.md](./plugins.md)。
 
 ## 1. 进程模型与分层边界
 
@@ -62,13 +62,14 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 - **游戏不应察觉插件来去，也不应被单个慢插件拖垮**：游戏在设备 2 秒没有回应后就可能放弃它，而且之后恢复了也没用。所以有插件正在启停时命令会等待；没人回答或处理器卡死（1.5 秒）时，重复处理器用 `Request::keep` 标记过的上一个回复，即设备空闲时的样子（没有卡、没有按钮按下）。
 - **慢调用点名与卡死隔离**：`Hook` 层会为每次非独占回调计时，超过 50 ms 时按插件名和钩子名告警（限频）。若 `mux` 内的处理器卡住超过 1.5 秒，复用器会立刻将该插件从 `Hook` 摘除、清理它持有的 `hold`，并启用新的工作线程继续服务，同设备的内置模拟和其他正常插件不受阻塞；宿主同时在后台隔离该插件（若随后返回则标记为 `Failed`、一直不返则标记为 `Stuck`），直到改配置或热重载 DLL 时才重启。处理器在复用器自己的线程上运行，卡死的不会拖住游戏。
 
-### 简单抽象
+### 简单抽象与共享内存快照（`Device::set_snapshot`）
 属于 `emulate.*` 自己，其他层都不知道它的存在：
-- `io4`：按钮按位 OR，投币累加；摇杆等不能合并的值采用**最后变化**的那个，重复写入相同的值不算变化。生成 64 字节 `Io4Frame` 后再执行 `Hook("poll")`。
+- `io4`：同时支持按位开关（`switch.<group>.<bit>`）与整字开关掩码（`switches` / `games::ButtonMask`，单次原子更新不撕裂），并与 `active_low` 异或；摇杆等不能合并的值采用**最后变化**的那个，重复写入相同的值不算变化。生成 64 字节 `Io4Frame` 后再执行 `Hook("poll")`。
+- **四层设备快照通道**：`Device` 与 IPC 携带通用的 `set_snapshot`（SeqLock 共享内存页，含心跳保活与写入代次检查），对内置与外部插件 100% 平权：`emulate` 通过 `Handlers::snapshot_publisher`（结合 `Export::change_seq` / `wait_changed`）在输入变更时经 `mux` → `frame` → `Device::set_snapshot` 发布快照；一旦 `io4.poll` 有钩子、`mux` 存在非单一命令处理器（`HookRef::len() != 1`）、`reply` 钩子、`on_done` 订阅者、`holder` 接管或开启 `SRS_LOG_COMMANDS=1`，缓存会立即退化并透传每次实时读取；设备切换持有者或撤回认领时 `Device` 在 0 ms 内清空旧快照。
 - `nfc`：`State("card")` 或 `card_file` 给出一张卡，经 `Hook("emulate")` 改写后模拟成完整的卡。因此提供改写的插件对所有只给卡号的插件都有效。
 - `net`：声明式规则写入 `State("dns_rules")`，动态拦截挂 `Hook("dns_resolve")`（改写后 `Continue` 或直接返回结果 `Stop`）。
 
-## 4. 插件生命周期、依赖解析与覆盖裁决（ABI 1）
+## 4. 插件生命周期、依赖解析与覆盖裁决（ABI 2）
 
 ### 登记与启动
 

@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use winhook::dprintf;
 
-pub use device::{Claimed, Device, RawDevice, Transport};
+pub use device::{Claimed, Device, RawDevice, SnapshotSink, Transport};
 pub use interface::{
-    DataFn, Event, Hook, HookBuf, HookFlow, HookFn, HookOutcome, Interface, MapFn, Member,
-    SourcedDataFn, State,
+    ChangeWatch, DataFn, Event, Hook, HookBuf, HookFlow, HookFn, HookOutcome, Interface, MapFn,
+    Member, SourcedDataFn, State,
 };
 pub use plugin::{Entered, Plugin, PluginOrder};
 
@@ -301,6 +301,7 @@ impl Bus {
         let (services, ours) = (self.services.clone(), iface.clone());
         plugin.own(move || {
             services.write().unwrap().retain(|_, iface| !Arc::ptr_eq(iface, &ours));
+            ours.watch().notify();
         });
         Some(iface)
     }
@@ -418,6 +419,11 @@ impl DeviceRef {
     /// Gives the device back to whoever else wants it.
     pub fn release(&self, plugin: &Arc<Plugin>) {
         self.device.unclaim(plugin);
+    }
+
+    /// Publishes or clears the byte snapshot for this claimed device.
+    pub fn set_snapshot(&self, plugin: &Arc<Plugin>, data: Option<&[u8]>) {
+        self.device.set_snapshot(plugin, data);
     }
 }
 
@@ -884,5 +890,74 @@ mod tests {
 
         drop(release);
         call.join().unwrap();
+    }
+
+    #[test]
+    fn device_snapshot_only_active_claimant_and_clears_on_handover() {
+        #[derive(Default)]
+        struct SinkState {
+            active: bool,
+            snapshot: Option<Vec<u8>>,
+        }
+        #[derive(Default)]
+        struct DummySink(Mutex<SinkState>);
+        impl SnapshotSink for DummySink {
+            fn set_active(&self, active: bool) {
+                self.0.lock().unwrap().active = active;
+            }
+            fn set_snapshot(&self, data: Option<&[u8]>) {
+                self.0.lock().unwrap().snapshot = data.map(<[u8]>::to_vec);
+            }
+        }
+
+        let bus = Bus::default();
+        let dev = bus.add_device("hid");
+        let sink = Arc::new(DummySink::default());
+        dev.attach_snapshot_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn SnapshotSink>);
+        assert!(!sink.0.lock().unwrap().active);
+        assert_eq!(sink.0.lock().unwrap().snapshot, None);
+
+        let low = bus.add_plugin_ordered("low", "low", PluginOrder::external(0, 0)).unwrap();
+        let high = bus.add_plugin_ordered("high", "high", PluginOrder::external(0, 1)).unwrap();
+
+        let low_ref = bus.device(&low, "hid").unwrap();
+        // Before claim, publishing is ignored.
+        low_ref.set_snapshot(&low, Some(b"too-early"));
+        assert_eq!(dev.snapshot(), None);
+
+        assert!(low_ref.claim(&low, Arc::new(DummyRaw)));
+        assert!(sink.0.lock().unwrap().active);
+        low_ref.set_snapshot(&low, Some(b"low"));
+        assert_eq!(dev.snapshot().as_deref(), Some(&b"low"[..]));
+        assert_eq!(sink.0.lock().unwrap().snapshot.as_deref(), Some(&b"low"[..]));
+
+        // Handover to higher-priority plugin immediately clears old snapshot.
+        let high_ref = bus.device(&high, "hid").unwrap();
+        assert!(high_ref.claim(&high, Arc::new(DummyRaw)));
+        assert_eq!(dev.snapshot(), None);
+        assert!(sink.0.lock().unwrap().active);
+        assert_eq!(sink.0.lock().unwrap().snapshot, None);
+
+        // Stale claimant cannot overwrite the winner's snapshot.
+        low_ref.set_snapshot(&low, Some(b"stale-low"));
+        assert_eq!(dev.snapshot(), None);
+
+        high_ref.set_snapshot(&high, Some(b"high"));
+        assert_eq!(dev.snapshot().as_deref(), Some(&b"high"[..]));
+        assert_eq!(sink.0.lock().unwrap().snapshot.as_deref(), Some(&b"high"[..]));
+
+        // Removing winner clears snapshot and lets fallback claimant republish.
+        bus.remove_plugin(&high);
+        assert_eq!(dev.snapshot(), None);
+        assert!(sink.0.lock().unwrap().active);
+        assert_eq!(sink.0.lock().unwrap().snapshot, None);
+        low_ref.set_snapshot(&low, Some(b"low-again"));
+        assert_eq!(sink.0.lock().unwrap().snapshot.as_deref(), Some(&b"low-again"[..]));
+
+        // Removing the last claimant deactivates the sink (`0 ms`).
+        bus.remove_plugin(&low);
+        assert_eq!(dev.snapshot(), None);
+        assert!(!sink.0.lock().unwrap().active);
+        assert_eq!(sink.0.lock().unwrap().snapshot, None);
     }
 }

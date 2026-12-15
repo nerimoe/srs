@@ -286,6 +286,20 @@ fn start<G: Game>(ctx: Ctx, cabinet: Cabinet, devices: impl Controls) -> Result<
     for spec in G::BUTTONS {
         svc.alias_state(spec.name, io4.switch(spec.group, spec.bit)?.0)?;
     }
+    let buttons = G::BUTTONS;
+    svc.map_state("buttons", io4.switches()?, move |data| {
+        let &[a, b, c, d] = data else { return None };
+        let mask = u32::from_le_bytes([a, b, c, d]);
+        let mut groups = [0u16; 2];
+        for (i, spec) in buttons.iter().enumerate() {
+            if mask & (1u32 << i) != 0 {
+                groups[spec.group] |= 1 << spec.bit;
+            }
+        }
+        let [g0a, g0b] = groups[0].to_le_bytes();
+        let [g1a, g1b] = groups[1].to_le_bytes();
+        Some(vec![g0a, g0b, g1a, g1b])
+    })?;
     svc.alias_state("test", io4.test()?.0)?;
     svc.alias_state("service", io4.service()?.0)?;
     // `[chute: u8, count: u16]` as `io4` has it, or nothing for one coin.
@@ -454,5 +468,25 @@ mod tests {
         let n = slider.on_read(&mut out).unwrap();
         cells[30..32].fill(128);
         assert_eq!(frames(&out[..n])[0].1, cells);
+    }
+
+    #[test]
+    fn atomic_button_masks_match_individual_buttons() {
+        let (t, board) = setup::<Mai2Game>("SDEZ");
+        let (_, user) = t.plugin_with("pad", &[], &["mai2"]);
+        let mai2 = user.service_as::<Mai2>().unwrap();
+        let mask = mai2.buttons().unwrap();
+        // Press p1_button1 (bit 0) + p1_button8 (bit 7) + p2_select (bit 17)
+        mask.set((1 << 0) | (1 << 7) | (1 << 17));
+        assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D ^ 0x0804, 0xF80D ^ 0x0010]);
+        mask.release();
+        assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D, 0xF80D]);
+
+        let (t2, board2) = setup::<ChusanGame>("SDHD");
+        let (_, user2) = t2.plugin_with("slider", &[], &["chusan"]);
+        let chusan = user2.service_as::<Chusan>().unwrap();
+        let irs = chusan.irs().unwrap();
+        irs.set(0x0011); // ir1 + ir5
+        assert_eq!(words(&board2.poll().unwrap(), 29), [0x3800 ^ 0x2800, 0x3800]);
     }
 }

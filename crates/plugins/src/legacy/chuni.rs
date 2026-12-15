@@ -4,16 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dllhost::Arg;
-use srs_plugin::builtin::{Button, Io4, Led15093, Slider, SLIDER_CELLS};
-use srs_plugin::games::{Chuni, Chusan};
+use srs_plugin::builtin::{Io4, Led15093, Slider, SLIDER_CELLS};
+use srs_plugin::games::{ButtonMask, Chuni, Chusan};
 use srs_plugin::{Ctx, Result};
 
 use super::Io;
 
 const OPBTN_TEST: u8 = 0x01;
 const OPBTN_SERVICE: u8 = 0x02;
-/// The air sensors, from the bottom.
-const BEAMS: u8 = 6;
 /// The most LEDs of a light board, and the LED bytes of the slider, as the DLLs expect them.
 const BOARD_BYTES: usize = 66 * 3;
 const SLIDER_BYTES: usize = 32 * 3;
@@ -31,13 +29,11 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     // Both CHUNITHMs have the same cabinet, but each game its own service.
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chusan): (Io4, Chusan)| {
-        let beams = (1..=BEAMS).map(|i| chusan.ir(i)).collect::<Result<_>>()?;
-        watch(ctx, poll.clone(), io4, beams)
+        watch(ctx, poll.clone(), io4, chusan.irs()?)
     })?;
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chuni): (Io4, Chuni)| {
-        let beams = (1..=BEAMS).map(|i| chuni.ir(i)).collect::<Result<_>>()?;
-        watch(ctx, poll.clone(), io4, beams)
+        watch(ctx, poll.clone(), io4, chuni.irs()?)
     })?;
 
     if io.has("slider_start") && io.init("slider_init").is_ok() {
@@ -78,11 +74,12 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
 }
 
 /// Polls TEST, SERVICE, the air sensors and coins, and hands them to the game.
-fn watch(ctx: Ctx, io: Io, io4: Io4, beams: Vec<Button>) -> Result<()> {
+fn watch(ctx: Ctx, io: Io, io4: Io4, irs: ButtonMask) -> Result<()> {
     let op = [io4.test()?, io4.service()?];
     ctx.spawn("poll", move |stop| {
         let (mut last, mut coins) = (None, None);
-        while stop.sleep(Duration::from_millis(2)) {
+        let mut tick = stop.every(Duration::from_millis(1));
+        while tick.wait() {
             let (mut now_op, mut now_beams) = ([0u8], [0u8]);
             if io.call("jvs_poll", &mut [Arg::Out(&mut now_op), Arg::Out(&mut now_beams)]).is_none()
             {
@@ -97,16 +94,19 @@ fn watch(ctx: Ctx, io: Io, io4: Io4, beams: Vec<Button>) -> Result<()> {
                 }
                 coins = Some(total);
             }
-            let now = (now_op[0], now_beams[0]);
+            let op_bits = now_op[0] & (OPBTN_TEST | OPBTN_SERVICE);
+            let now = (op_bits, now_beams[0] & 0x3F);
             if last == Some(now) {
                 continue;
             }
-            last = Some(now);
-            op[0].set(now.0 & OPBTN_TEST != 0);
-            op[1].set(now.0 & OPBTN_SERVICE != 0);
-            for (i, beam) in beams.iter().enumerate() {
-                beam.set(now.1 & 1 << i != 0);
+            if last.is_none_or(|prev| prev.0 != now.0) {
+                op[0].set(now.0 & OPBTN_TEST != 0);
+                op[1].set(now.0 & OPBTN_SERVICE != 0);
             }
+            if last.is_none_or(|prev| prev.1 != now.1) {
+                irs.set(now.1 as u32);
+            }
+            last = Some(now);
         }
     })
 }

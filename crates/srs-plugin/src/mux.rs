@@ -2,13 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::abi::{CCommand, NOBODY};
-use crate::command::{raw_command, run, CommandRecord, Commands, Wait, OP_CLOSE, OP_OPEN};
-use crate::{panic_message, slice, Ctx, Event, Flow, Hook, Result, THREAD_TIMEOUT};
+use crate::command::{
+    log_commands, raw_command, run, CommandRecord, Commands, Wait, OP_CLOSE, OP_OPEN,
+};
+use crate::{panic_message, slice, Ctx, Event, Export, Flow, Hook, Result, THREAD_TIMEOUT};
 
 /// How long a command may take. Games give up on a device that does not answer for 2 seconds, often for
 /// good, no matter whether it works again later. The same as `HANDOVER_TIMEOUT` in `bus::ipc`, which is
@@ -41,18 +44,32 @@ pub fn serve_mux_waiting(
     let worker = Arc::new(Worker::default());
     let mux = Arc::new(Multiplexer {
         ctx,
+        svc,
+        commands,
         wait,
         command: svc.hook("command")?,
         reply: svc.hook("reply")?,
         log: svc.event("commands")?,
         holders: Mutex::default(),
         kept: Mutex::default(),
+        snapshot_requested: AtomicBool::new(false),
+        snapshot_sent: Mutex::new(None),
         active: Mutex::new(ActiveWorker {
             closed: false,
             worker: worker.clone(),
             handle: None,
+            snapshot_watcher: None,
         }),
     });
+    let snap_mux = mux.clone();
+    svc.input("snapshot", move |data| {
+        let want = data.first().copied().unwrap_or(0) != 0;
+        snap_mux.snapshot_requested.store(want, Ordering::Release);
+        if want {
+            snap_mux.ensure_snapshot_watcher();
+        }
+        snap_mux.sync_snapshot(want);
+    })?;
     // Plugins run on a thread of their own, so that the game does not have to wait for them forever.
     let handle = mux.spawn_worker(worker)?;
     {
@@ -63,22 +80,31 @@ pub fn serve_mux_waiting(
     }
     let stopped = mux.clone();
     ctx.on_stop_checked(move || {
-        let (worker, handle) = {
+        let (worker, handle, snap_handle) = {
             let mut active = stopped.active.lock().unwrap();
             active.closed = true;
-            (active.worker.clone(), active.handle.take())
+            (active.worker.clone(), active.handle.take(), active.snapshot_watcher.take())
         };
         worker.close();
-        let Some(handle) = handle else { return true };
         let deadline = Instant::now() + THREAD_TIMEOUT;
-        while !handle.is_finished() {
-            if Instant::now() > deadline {
-                stopped.ctx.log("thread 'commands' does not stop");
-                return false;
+        let join_before = |label: &str, h: JoinHandle<()>| -> bool {
+            while !h.is_finished() {
+                if Instant::now() > deadline {
+                    stopped.ctx.log(format!("thread '{label}' does not stop"));
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
-            std::thread::sleep(Duration::from_millis(1));
+            h.join().is_ok()
+        };
+        let mut clean = true;
+        if let Some(handle) = handle {
+            clean &= join_before("commands", handle);
         }
-        handle.join().is_ok()
+        if let Some(snap_handle) = snap_handle {
+            clean &= join_before("snapshot", snap_handle);
+        }
+        clean
     });
     commands.claim(move |cmd| {
         mux.answer(cmd.raw);
@@ -88,6 +114,8 @@ pub fn serve_mux_waiting(
 
 struct Multiplexer {
     ctx: Ctx,
+    svc: Export,
+    commands: Commands,
     wait: Option<Wait>,
     command: Hook,
     reply: Hook,
@@ -96,6 +124,8 @@ struct Multiplexer {
     holders: Mutex<BTreeMap<(u32, u32), u32>>,
     /// By unit, address and opcode
     kept: Mutex<BTreeMap<(u32, u32, u32), Kept>>,
+    snapshot_requested: AtomicBool,
+    snapshot_sent: Mutex<Option<bool>>,
     active: Mutex<ActiveWorker>,
 }
 
@@ -103,6 +133,7 @@ struct ActiveWorker {
     closed: bool,
     worker: Arc<Worker>,
     handle: Option<JoinHandle<()>>,
+    snapshot_watcher: Option<JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -168,6 +199,62 @@ impl Multiplexer {
             }
         })?;
         Ok(handle)
+    }
+
+    fn can_snapshot(&self) -> bool {
+        self.snapshot_requested.load(Ordering::Acquire)
+            && self.command.len() == 1
+            && self.reply.is_empty()
+            && !self.log.has_subscribers()
+            && !log_commands()
+            && self.holders.lock().unwrap().is_empty()
+    }
+
+    fn sync_snapshot(&self, force_refresh: bool) {
+        let can = self.can_snapshot();
+        let mut last = self.snapshot_sent.lock().unwrap();
+        if !can {
+            if *last != Some(false) {
+                *last = Some(false);
+                self.commands.notify_snapshot(false);
+            }
+        } else if force_refresh || *last != Some(true) {
+            *last = Some(true);
+            self.commands.notify_snapshot(true);
+        }
+    }
+
+    fn ensure_snapshot_watcher(self: &Arc<Self>) {
+        let mut active = self.active.lock().unwrap();
+        if active.closed || active.snapshot_watcher.is_some() {
+            return;
+        }
+        let mux = self.clone();
+        let label = format!("{}-snapshot", self.ctx.name());
+        match std::thread::Builder::new().name(label).spawn(move || {
+            let ctx = mux.ctx;
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| mux.watch_snapshots())) {
+                ctx.log(format!("a thread panicked: {}", panic_message(&*panic)));
+            }
+        }) {
+            Ok(handle) => active.snapshot_watcher = Some(handle),
+            Err(err) => self.ctx.log(format!("cannot start snapshot watcher: {err}")),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.active.lock().unwrap().closed
+    }
+
+    fn watch_snapshots(&self) {
+        while !self.is_closed() && !self.svc.is_stopping() {
+            let seq = self.svc.change_seq();
+            self.sync_snapshot(false);
+            if self.is_closed() || self.svc.is_stopping() {
+                break;
+            }
+            let _ = self.svc.wait_changed(seq, Duration::from_millis(50));
+        }
     }
 
     /// Runs on the thread of the game.
@@ -295,7 +382,15 @@ impl Multiplexer {
             .clamp(Duration::from_millis(100), Duration::from_millis(500));
         let culprit = self.command.detach_stuck(min_age).or_else(|| self.reply.detach_stuck(min_age));
         if let Some(culprit) = culprit {
-            self.holders.lock().unwrap().retain(|_, holder| *holder != culprit);
+            let (had_holders, has_holders) = {
+                let mut holders = self.holders.lock().unwrap();
+                let had = !holders.is_empty();
+                holders.retain(|_, holder| *holder != culprit);
+                (had, !holders.is_empty())
+            };
+            if had_holders != has_holders {
+                self.sync_snapshot(false);
+            }
             {
                 let mut active = self.active.lock().unwrap();
                 if !active.closed && Arc::ptr_eq(&active.worker, abandoned) {
@@ -387,12 +482,23 @@ impl Multiplexer {
                 return;
             }
         }
-        let mut holders = self.holders.lock().unwrap();
-        if matches!(raw.opcode, OP_OPEN | OP_CLOSE) {
-            // The whole device, whatever is on its line.
-            holders.retain(|&(unit, _), _| unit != raw.unit);
-        } else if raw.holder != holder {
-            holders.insert(key, raw.holder);
+        let (had_holders, has_holders) = {
+            let mut holders = self.holders.lock().unwrap();
+            let had = !holders.is_empty();
+            if matches!(raw.opcode, OP_OPEN | OP_CLOSE) {
+                // The whole device, whatever is on its line.
+                holders.retain(|&(unit, _), _| unit != raw.unit);
+            } else if raw.holder != holder {
+                if raw.holder == NOBODY {
+                    holders.remove(&key);
+                } else {
+                    holders.insert(key, raw.holder);
+                }
+            }
+            (had, !holders.is_empty())
+        };
+        if had_holders != has_holders {
+            self.sync_snapshot(false);
         }
     }
 

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use dllhost::Arg;
-use srs_plugin::builtin::{Button, Io4};
+use srs_plugin::builtin::Io4;
 use srs_plugin::games::Mai2;
 use srs_plugin::{Ctx, Result};
 
@@ -11,35 +11,17 @@ const OPBTN_TEST: u8 = 0x01;
 const OPBTN_SERVICE: u8 = 0x02;
 const OPBTN_COIN: u8 = 0x04;
 
-/// Bits of the mai2io button mask.
-const BUTTONS: [&str; 9] = [
-    "button1", "button2", "button3", "button4", "button5", "button6", "button7", "button8",
-    "select",
-];
-
-/// Buttons of one mask, from bit 0 up.
-fn buttons(mai2: &Mai2, names: &[String]) -> Result<Vec<Button>> {
-    names.iter().map(|name| mai2.button(name)).collect()
-}
-
-fn set_buttons(buttons: &[Button], mask: u16) {
-    for (i, button) in buttons.iter().enumerate() {
-        button.set(mask & 1 << i != 0);
-    }
-}
-
 pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     io.start("poll", "init")?;
     let poll_io = io.clone();
     ctx.when(move |ctx, (io4, mai2): (Io4, Mai2)| {
         let op = [io4.test()?, io4.service()?];
-        let players = ["p1", "p2"].map(|p| buttons(&mai2, &BUTTONS.map(|b| format!("{p}_{b}"))));
-        let [p1, p2] = players;
-        let (p1, p2) = (p1?, p2?);
+        let buttons = mai2.buttons()?;
         let io = poll_io.clone();
         ctx.spawn("poll", move |stop| {
             let mut last = (0u8, 0u16, 0u16);
-            while stop.sleep(Duration::from_millis(2)) {
+            let mut tick = stop.every(Duration::from_millis(1));
+            while tick.wait() {
                 if io.hr("poll", &mut []).is_none_or(|hr| hr < 0) {
                     continue;
                 }
@@ -52,13 +34,17 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                 if now_op & OPBTN_COIN != 0 {
                     let _ = io4.insert_coin(0, 1);
                 }
-                let now = (now_op & (OPBTN_TEST | OPBTN_SERVICE), now_p1, now_p2);
+                let op_bits = now_op & (OPBTN_TEST | OPBTN_SERVICE);
+                let now = (op_bits, now_p1, now_p2);
                 if last != now {
+                    if last.0 != op_bits {
+                        op[0].set(now_op & OPBTN_TEST != 0);
+                        op[1].set(now_op & OPBTN_SERVICE != 0);
+                    }
+                    if last.1 != now_p1 || last.2 != now_p2 {
+                        buttons.set((now_p1 as u32 & 0x1FF) | ((now_p2 as u32 & 0x1FF) << 9));
+                    }
                     last = now;
-                    let (test, service) = (now_op & OPBTN_TEST != 0, now_op & OPBTN_SERVICE != 0);
-                    set_buttons(&op, test as u16 | (service as u16) << 1);
-                    set_buttons(&p1, now_p1);
-                    set_buttons(&p2, now_p2);
                 }
             }
         })

@@ -55,6 +55,7 @@ struct Panel {
 /// around does not keep others from working.
 #[derive(Default)]
 struct Latest {
+    has_seen: AtomicBool,
     /// For each plugin, its value and when that has changed
     seen: Mutex<Vec<(u32, Vec<u8>, u64)>>,
 }
@@ -67,6 +68,17 @@ impl Latest {
         valid: impl Fn(&[u8]) -> bool,
         f: impl FnOnce(&[u8]) -> T,
     ) -> Option<T> {
+        if !self.has_seen.load(Ordering::Acquire) {
+            let mut any = false;
+            state.for_each_source(|_, _, data| {
+                if valid(data) {
+                    any = true;
+                }
+            });
+            if !any {
+                return None;
+            }
+        }
         let mut seen = self.seen.lock().unwrap();
         let mut present = 0u64;
         state.for_each_source(|source, rev, data| {
@@ -93,6 +105,7 @@ impl Latest {
             at += 1;
             present & 1 << (at - 1).min(63) != 0
         });
+        self.has_seen.store(!seen.is_empty(), Ordering::Release);
         seen.iter().max_by_key(|(_, _, changed)| *changed).map(|(_, value, _)| f(value))
     }
 
@@ -223,7 +236,7 @@ impl Emulator for Io4Board {
     type Device = builtin::Io4;
     type Config = Settings;
 
-    fn init(_ctx: Ctx, commands: Handlers, iface: Export, _: Settings) -> Result<()> {
+    fn init(ctx: Ctx, commands: Handlers, iface: Export, _: Settings) -> Result<()> {
         let mut bits_vec: Vec<[State; 16]> = Vec::with_capacity(2);
         for group in 0..2 {
             let mut group_bits = Vec::with_capacity(16);
@@ -282,6 +295,23 @@ impl Emulator for Io4Board {
             last_switches: [AtomicU16::new(0), AtomicU16::new(0)],
             has_last_switches: AtomicBool::new(false),
         };
+
+        let snapshots = commands.snapshot_publisher();
+        ctx.spawn("snapshot", move |stop| {
+            while !stop.is_set() && !iface.is_stopping() {
+                let seq = iface.change_seq();
+                if poll_hook.is_empty() {
+                    snapshots.publish();
+                } else {
+                    snapshots.clear();
+                }
+                if stop.is_set() || iface.is_stopping() {
+                    break;
+                }
+                let _ = iface.wait_changed(seq, std::time::Duration::from_millis(50));
+            }
+            snapshots.clear();
+        })?;
 
         commands.on_command(move |cmd| {
             match cmd.opcode {
@@ -497,5 +527,154 @@ mod tests {
         let other: Io4 = srs_plugin::Import::new(ctx.service("io4").unwrap()).unwrap();
         other.set_active_low([1 << 1, 1 << 15]).unwrap();
         assert_eq!(words(&rig.device.poll().unwrap(), 29), [(1 << 1) | (1 << 2), 1 << 15]);
+    }
+
+    #[test]
+    fn four_layer_snapshot_parity_and_observability_fallbacks() {
+        use std::time::{Duration, Instant};
+
+        use bus::{SnapshotSink, Transport};
+        use srs_plugin::command::{serve_mux, Commands, Dispatcher, Mux};
+        use srs_plugin::Import;
+
+        #[derive(Default)]
+        struct TestSink(Mutex<(bool, Option<Vec<u8>>)>);
+        impl SnapshotSink for TestSink {
+            fn set_active(&self, active: bool) {
+                self.0.lock().unwrap().0 = active;
+            }
+            fn set_snapshot(&self, data: Option<&[u8]>) {
+                self.0.lock().unwrap().1 = data.map(<[u8]>::to_vec);
+            }
+        }
+
+        fn wait_snapshot(sink: &TestSink, pred: impl Fn(Option<&[u8]>) -> bool) -> Option<Vec<u8>> {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let cur = sink.0.lock().unwrap().1.clone();
+                if pred(cur.as_deref()) {
+                    return cur;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for snapshot, last={cur:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let t = crate::host::test::TestBus::new("SDEZ", "");
+        let (frame_plugin, frame_ctx) = t.plugin_with("frame.io4", &["frame.io4"], &[]);
+        let sdk_dev = frame_ctx
+            .register_transport("io4", &srs_plugin::device::Transport::Hid {
+                path: r"\\?\hid#io4".into(),
+            })
+            .unwrap();
+        let bus_dev = t.bus.find_device("io4").unwrap();
+        assert!(matches!(bus_dev.transport(), Transport::Hid { .. }));
+        let sink = Arc::new(TestSink::default());
+        bus_dev.attach_snapshot_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn SnapshotSink>);
+
+        let disp = Dispatcher::provide(frame_ctx, "frame.io4", &[]).unwrap();
+        let raw_board = crate::frame::Io4Board::attach(disp, sdk_dev).unwrap();
+        sdk_dev.claim(raw_board).unwrap();
+
+        let (mux_plugin, mux_ctx) = t.plugin_with("mux.io4", &["mux.io4"], &["frame.io4"]);
+        serve_mux(mux_ctx, "mux.io4", Commands::new(mux_ctx.service("frame.io4").unwrap()).unwrap())
+            .unwrap();
+
+        let (emu_plugin, emu_ctx) = t.plugin_with("emulate.io4", &["io4"], &["mux.io4"]);
+        let cmds = emu_ctx.service_as::<Mux<Io4>>().unwrap();
+        Io4Board::init(emu_ctx, *cmds, emu_ctx.provide("io4").unwrap(), Settings {}).unwrap();
+
+        let (_, test_ctx) = t.plugin_with("tester", &[], &["io4"]);
+        let io4 = Io4::new(test_ctx.service("io4").unwrap()).unwrap();
+
+        // 1. Snapshot populates across all 4 layers and reflects state + OUT writes.
+        let snap = wait_snapshot(&sink, |s| s.is_some()).unwrap();
+        assert_eq!((snap.len(), snap[0]), (64, 1));
+        assert_eq!(words(&snap, 29), [0, 0]);
+        assert_eq!(snap[33], 0x02);
+
+        io4.switch(0, 2).unwrap().set(true);
+        let snap = wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == 1 << 2)).unwrap();
+        assert_eq!(words(&snap, 29)[0], 1 << 2);
+
+        let raw = bus_dev.raw().unwrap();
+        assert_eq!(raw.on_open(), 0);
+        assert_eq!(raw.on_write(&[0x10, 0x03]), 0);
+        let snap = wait_snapshot(&sink, |s| s.is_some_and(|b| b[33] == 0)).unwrap();
+        assert_eq!(snap[33], 0);
+
+        // 2. External `io4.poll` hook disables snapshots; unloading restores them.
+        let (p_poll, ctx_poll) = t.external_plugin_with("ext.poll", &[], &["io4"]);
+        ctx_poll.service("io4").unwrap().on_hook("poll", |_| Flow::Continue).unwrap();
+        wait_snapshot(&sink, |s| s.is_none());
+        assert!(t.bus.remove_plugin(&p_poll));
+        wait_snapshot(&sink, |s| s.is_some());
+
+        // 3. External `mux.io4.on_done` subscriber disables snapshots; unloading restores them.
+        let (p_done, ctx_done) = t.external_plugin_with("ext.done", &[], &["mux.io4"]);
+        Mux::<Io4>::new(ctx_done.service("mux.io4").unwrap())
+            .unwrap()
+            .on_done(|_| {})
+            .unwrap();
+        wait_snapshot(&sink, |s| s.is_none());
+        assert!(t.bus.remove_plugin(&p_done));
+        wait_snapshot(&sink, |s| s.is_some());
+
+        // 4. External `mux.io4.on_reply` hook disables snapshots; unloading restores them.
+        let (p_rep, ctx_rep) = t.external_plugin_with("ext.reply", &[], &["mux.io4"]);
+        Mux::<Io4>::new(ctx_rep.service("mux.io4").unwrap())
+            .unwrap()
+            .on_reply(|_| Flow::Continue)
+            .unwrap();
+        wait_snapshot(&sink, |s| s.is_none());
+        assert!(t.bus.remove_plugin(&p_rep));
+        wait_snapshot(&sink, |s| s.is_some());
+
+        // 5. Second `mux.io4.on_command` handler disables snapshots; unloading restores them.
+        let (p_cmd, ctx_cmd) = t.external_plugin_with("ext.cmd", &[], &["mux.io4"]);
+        Mux::<Io4>::new(ctx_cmd.service("mux.io4").unwrap())
+            .unwrap()
+            .on_command(|_| Flow::Continue)
+            .unwrap();
+        wait_snapshot(&sink, |s| s.is_none());
+        assert!(t.bus.remove_plugin(&p_cmd));
+        wait_snapshot(&sink, |s| s.is_some());
+
+        // 6. External `emulate` replacement has 100% snapshot parity & honours hold fallback.
+        assert!(t.bus.remove_plugin(&emu_plugin));
+        wait_snapshot(&sink, |s| s.is_none());
+
+        let (ext_emu, ext_ctx) = t.external_plugin_with("ext.emu", &["io4"], &["mux.io4"]);
+        let _ext_export = ext_ctx.provide("io4").unwrap();
+        let ext_mux = Mux::<Io4>::new(ext_ctx.service("mux.io4").unwrap()).unwrap();
+        let publisher = ext_mux.snapshot_publisher();
+        ext_mux
+            .on_command(|cmd| match cmd.opcode {
+                OP_POLL => {
+                    cmd.reply(&[1, 0xCA, 0xFE]);
+                    Flow::Stop
+                }
+                0x77 => {
+                    cmd.hold();
+                    Flow::Stop
+                }
+                _ => Flow::Continue,
+            })
+            .unwrap();
+        publisher.publish();
+        let snap = wait_snapshot(&sink, |s| s.is_some_and(|b| b[..3] == [1, 0xCA, 0xFE])).unwrap();
+        assert_eq!(&snap[..4], &[1, 0xCA, 0xFE, 0]);
+
+        // Holding disables snapshot; OP_OPEN releases holds and restores snapshot.
+        assert_eq!(raw.on_write(&[0x10, 0x77]), 0);
+        wait_snapshot(&sink, |s| s.is_none());
+        assert_eq!(raw.on_open(), 0);
+        let snap = wait_snapshot(&sink, |s| s.is_some_and(|b| b[..3] == [1, 0xCA, 0xFE])).unwrap();
+        assert_eq!(snap.len(), 64);
+
+        drop(raw);
+        assert!(t.bus.remove_plugin(&ext_emu));
+        assert!(t.bus.remove_plugin(&mux_plugin));
+        assert!(t.bus.remove_plugin(&frame_plugin));
     }
 }

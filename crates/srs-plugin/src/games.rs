@@ -6,6 +6,22 @@
 use crate::builtin::Button;
 use crate::{Import, Interface, Result, State};
 
+/// Atomic bitmask of all buttons/IR sensors of a cabinet, ordered by its button table.
+#[derive(Clone, Copy)]
+pub struct ButtonMask(pub State);
+
+impl ButtonMask {
+    /// Updates all bits of this plugin atomically in a single state write.
+    pub fn set(&self, mask: u32) {
+        self.0.set(&mask.to_le_bytes());
+    }
+
+    /// Withdraws this plugin's button mask cleanly.
+    pub fn release(&self) {
+        self.0.release();
+    }
+}
+
 /// maimai DX (`SDEZ`, `SDGA`, `SDGB`) cabinet controls (`Service("mai2")`).
 #[derive(Clone, Copy)]
 pub struct Mai2 {
@@ -45,6 +61,11 @@ impl Mai2 {
     /// One of [`Self::BUTTONS`]
     pub fn button(&self, name: &str) -> Result<Button> {
         self.interface.state(name).map(Button)
+    }
+
+    /// Atomic bitmask of all [`Self::BUTTONS`], ordered by its button table.
+    pub fn buttons(&self) -> Result<ButtonMask> {
+        self.interface.state("buttons").map(ButtonMask)
     }
 
     pub fn p1_button(&self, index: u8) -> Result<Button> {
@@ -113,6 +134,11 @@ impl Mu3 {
         self.interface.state(name).map(Button)
     }
 
+    /// Atomic bitmask of all [`Self::BUTTONS`], ordered by its button table.
+    pub fn buttons(&self) -> Result<ButtonMask> {
+        self.interface.state("buttons").map(ButtonMask)
+    }
+
     pub fn lever(&self) -> Result<Lever> {
         self.interface.state("lever").map(Lever)
     }
@@ -135,6 +161,11 @@ impl Chusan {
     /// AIR IR beam sensor `1..=6` (`ir1`..`ir6`).
     pub fn ir(&self, index: u8) -> Result<Button> {
         self.interface.state(&format!("ir{index}")).map(Button)
+    }
+
+    /// Atomic 6-bit mask of all IR sensors (`bit 0` = `ir1` .. `bit 5` = `ir6`).
+    pub fn irs(&self) -> Result<ButtonMask> {
+        self.interface.state("buttons").map(ButtonMask)
     }
 
     /// The slider, as [`crate::builtin::Slider::touch`].
@@ -166,5 +197,10 @@ impl Chuni {
     /// AIR IR beam sensor `1..=6` (`ir1`..`ir6`).
     pub fn ir(&self, index: u8) -> Result<Button> {
         self.interface.state(&format!("ir{index}")).map(Button)
+    }
+
+    /// Atomic 6-bit mask of all IR sensors (`bit 0` = `ir1` .. `bit 5` = `ir6`).
+    pub fn irs(&self) -> Result<ButtonMask> {
+        self.interface.state("buttons").map(ButtonMask)
     }
 }

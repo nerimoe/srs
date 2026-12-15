@@ -221,4 +221,13 @@ impl Device {
     pub fn release(&self) {
         unsafe { (self.0.api().release_device)(self.0 .0) }
     }
+
+    /// Publishes (`Some`) or clears (`None`) the fast byte snapshot for this claimed device.
+    pub fn set_snapshot(&self, data: Option<&[u8]>) {
+        let (ptr, len) = match data {
+            Some(bytes) => (bytes.as_ptr(), bytes.len()),
+            None => (std::ptr::null(), 0),
+        };
+        unsafe { (self.0.api().device_set_snapshot)(self.0 .0, ptr, len) };
+    }
 }

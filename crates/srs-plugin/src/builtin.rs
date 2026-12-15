@@ -345,9 +345,16 @@ impl Io4 {
         self.interface.send("coin", &[chute, a, b])
     }
 
+    /// Two groups of switch bits as one bitmask state (`[u16; 2]` LE, merged by bitwise OR).
+    pub fn switches(&self) -> Result<State> {
+        self.interface.state("switches")
+    }
+
     /// The board's two groups of switches as bits, 1 = pressed (merged by bitwise OR).
     pub fn set_switches(&self, groups: [u16; 2]) -> Result<()> {
-        let bytes: Vec<u8> = groups.into_iter().flat_map(u16::to_le_bytes).collect();
+        let [a, b] = groups[0].to_le_bytes();
+        let [c, d] = groups[1].to_le_bytes();
+        let bytes = [a, b, c, d];
         self.interface.state("switches").map(|state| {
             state.set(&bytes);
         })
@@ -355,7 +362,9 @@ impl Io4 {
 
     /// Declares which switch bits are active-low on this cabinet (merged by bitwise OR).
     pub fn set_active_low(&self, masks: [u16; 2]) -> Result<()> {
-        let bytes: Vec<u8> = masks.into_iter().flat_map(u16::to_le_bytes).collect();
+        let [a, b] = masks[0].to_le_bytes();
+        let [c, d] = masks[1].to_le_bytes();
+        let bytes = [a, b, c, d];
         self.interface.state("active_low").map(|state| {
             state.set(&bytes);
         })

@@ -13,7 +13,7 @@ mod vfd;
 use std::marker::PhantomData;
 
 use srs_plugin::command::Dispatcher;
-use srs_plugin::device::{Devices, RawDevice};
+use srs_plugin::device::{Device, Devices, RawDevice};
 use srs_plugin::plugin::register;
 use srs_plugin::{Ctx, Plugin, Registrar, Result};
 
@@ -30,7 +30,7 @@ pub trait Parser: 'static {
     const UNITS: bool = false;
     type Raw: RawDevice;
 
-    fn raw(commands: Dispatcher, unit: u32) -> Self::Raw;
+    fn raw(commands: Dispatcher, device: Device, unit: u32) -> Result<Self::Raw>;
 }
 
 pub struct FrameParser<P>(PhantomData<fn() -> P>);
@@ -49,7 +49,7 @@ impl<P: Parser> Plugin for FrameParser<P> {
         };
         for (unit, name) in names.iter().enumerate() {
             if let Ok(device) = devices.get(name) {
-                device.claim(P::raw(commands, unit as u32))?;
+                device.claim(P::raw(commands, device, unit as u32)?)?;
             }
         }
         Ok(Self(PhantomData))
@@ -66,9 +66,9 @@ macro_rules! parsers {
                 const COMMANDS: &'static [(u32, &'static str)] = $commands;
                 $(const UNITS: bool = $units;)?
                 type Raw = $raw;
-                fn raw(commands: Dispatcher, unit: u32) -> $raw {
-                    let make: fn(Dispatcher, u32) -> $raw = $make;
-                    make(commands, unit)
+                fn raw(commands: Dispatcher, device: Device, unit: u32) -> Result<$raw> {
+                    let make: fn(Dispatcher, Device, u32) -> Result<$raw> = $make;
+                    make(commands, device, unit)
                 }
             }
         )+
@@ -77,13 +77,13 @@ macro_rules! parsers {
 }
 
 parsers! {
-    Hwmon: "hwmon", ioctl::HWMON, ioctl::Ioctls, |c, _| ioctl::Ioctls(c);
-    Io4: "io4", io4::COMMANDS, io4::Board, |c, _| io4::Board::new(c);
-    Led15070: "led15070", led15070::COMMANDS, led15070::Board, led15070::Board::new, units: true;
-    Led15093: "led15093", led15093::COMMANDS, led15093::Board, led15093::Board::new, units: true;
-    Net: "net", ioctl::NET, ioctl::Ioctls, |c, _| ioctl::Ioctls(c);
-    Nfc: "nfc", nfc::COMMANDS, nfc::Reader, |c, _| nfc::Reader::new(c.waits(srs_plugin::builtin::Nfc::WAIT_FOR_CARD));
-    Nusec: "nusec", ioctl::NUSEC, ioctl::Ioctls, |c, _| ioctl::Ioctls(c);
-    Slider: "slider", slider::COMMANDS, slider::Slider, |c, _| slider::Slider::new(c);
-    Vfd: "vfd", vfd::COMMANDS, vfd::Display, |c, _| vfd::Display::new(c);
+    Hwmon: "hwmon", ioctl::HWMON, ioctl::Ioctls, |c, _, _| Ok(ioctl::Ioctls(c));
+    Io4: "io4", io4::COMMANDS, io4::RawBoard, |c, d, _| io4::Board::attach(c, d);
+    Led15070: "led15070", led15070::COMMANDS, led15070::Board, |c, _, u| Ok(led15070::Board::new(c, u)), units: true;
+    Led15093: "led15093", led15093::COMMANDS, led15093::Board, |c, _, u| Ok(led15093::Board::new(c, u)), units: true;
+    Net: "net", ioctl::NET, ioctl::Ioctls, |c, _, _| Ok(ioctl::Ioctls(c));
+    Nfc: "nfc", nfc::COMMANDS, nfc::Reader, |c, _, _| Ok(nfc::Reader::new(c.waits(srs_plugin::builtin::Nfc::WAIT_FOR_CARD)));
+    Nusec: "nusec", ioctl::NUSEC, ioctl::Ioctls, |c, _, _| Ok(ioctl::Ioctls(c));
+    Slider: "slider", slider::COMMANDS, slider::Slider, |c, _, _| Ok(slider::Slider::new(c));
+    Vfd: "vfd", vfd::COMMANDS, vfd::Display, |c, _, _| Ok(vfd::Display::new(c));
 }

@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 
 pub type HResult = i32;
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 pub const S_OK: HResult = 0;
 pub const S_FALSE: HResult = 1;
@@ -286,6 +286,13 @@ pub struct Api {
     /// If a handler on `hook` has been running for at least `min_age_ms`, detaches and quarantines
     /// its plugin and returns its ID (`NOBODY` if none).
     pub hook_detach_stuck: unsafe extern "C" fn(hook: H, min_age_ms: u32) -> u32,
+    /// Publishes (`data != null`) or clears (`data == null`) a fast byte snapshot for a claimed device.
+    pub device_set_snapshot: unsafe extern "C" fn(device: H, data: *const u8, len: usize),
+    /// Waits up to `timeout_ms` until the service's change counter differs from `seen`, returning
+    /// the current sequence (`timeout_ms == 0` reads the current sequence without waiting).
+    pub export_wait_changed: unsafe extern "C" fn(export: H, seen: u64, timeout_ms: u32) -> u64,
+    /// Returns the number of handlers currently attached to `hook`.
+    pub hook_count: unsafe extern "C" fn(hook: H) -> usize,
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -416,6 +423,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [360, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (2, [384, 88, 56, 96, 32, 56]));
     }
 }

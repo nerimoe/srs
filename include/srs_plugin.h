@@ -49,7 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SRS_ABI_VERSION 1
+#define SRS_ABI_VERSION 2
 
 /* Single-chain hook flow & outcome flags */
 #define SRS_HOOK_CONTINUE 0
@@ -265,6 +265,9 @@ struct srs_api {
     HRESULT (*on_update)(srs_ctx *, srs_update_fn, void *user_data);
     int32_t (*wait_for_changes)(srs_ctx *, uint32_t timeout_ms);
     uint32_t (*hook_detach_stuck)(srs_hook *, uint32_t min_age_ms);
+    void (*device_set_snapshot)(srs_device *, const uint8_t *data, size_t len);
+    uint64_t (*export_wait_changed)(srs_exported *, uint64_t seen, uint32_t timeout_ms);
+    size_t (*hook_count)(srs_hook_ref *);
 };
 
 /* ---- Basics ---- */
@@ -687,6 +690,17 @@ static inline srs_exported *srs_open_service(srs_ctx *ctx, const char *name)
     return ctx->api->open_service(ctx, name);
 }
 
+static inline uint64_t srs_export_change_seq(srs_exported *exported)
+{
+    return exported->api->export_wait_changed(exported, 0, 0);
+}
+
+static inline uint64_t srs_export_wait_changed(
+        srs_exported *exported, uint64_t seen, uint32_t timeout_ms)
+{
+    return exported->api->export_wait_changed(exported, seen, timeout_ms);
+}
+
 static inline srs_interface *srs_resolve_service(srs_ctx *ctx, const char *name)
 {
     return ctx->api->resolve_service(ctx, name);
@@ -723,6 +737,11 @@ static inline HRESULT srs_hook_attach(srs_hook_ref *hook, srs_hook_fn callback, 
 static inline int srs_hook_is_empty(srs_hook_ref *hook)
 {
     return hook->api->hook_is_empty(hook) != 0;
+}
+
+static inline size_t srs_hook_count(srs_hook_ref *hook)
+{
+    return hook->api->hook_count(hook);
 }
 
 /* Runs all handlers on `input`. Returns SRS_HOOK_OUT_* flags. If there are any, `write_out` is
@@ -932,6 +951,14 @@ static inline HRESULT srs_claim_device(srs_device *device, const srs_raw_device 
 static inline void srs_release_device(srs_device *device)
 {
     device->api->release_device(device);
+}
+
+/* Publishes (`data != NULL`) or clears (`data == NULL`) a fast byte snapshot for this claimed
+   device. */
+static inline void srs_device_set_snapshot(
+        srs_device *device, const uint8_t *data, size_t len)
+{
+    device->api->device_set_snapshot(device, data, len);
 }
 
 /* ---- Entry points ---- */

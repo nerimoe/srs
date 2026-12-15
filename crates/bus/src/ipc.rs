@@ -7,8 +7,8 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows_sys::core::HRESULT;
@@ -29,6 +29,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX,
 };
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+    FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, SetNamedPipeHandleState, TransactNamedPipe, WaitNamedPipeW,
     PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES,
@@ -38,8 +42,201 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use winhook::dprintf;
 
-use crate::device::{Claimed, RawDevice, Transport};
+use crate::device::{Claimed, Device, RawDevice, SnapshotSink, Transport};
 use crate::Bus;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
+}
+
+fn qpc_now() -> i64 {
+    let mut c = 0i64;
+    unsafe { QueryPerformanceCounter(&mut c) };
+    c
+}
+
+fn qpc_freq() -> i64 {
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    *FREQ.get_or_init(|| {
+        let mut f = 0i64;
+        unsafe { QueryPerformanceFrequency(&mut f) };
+        f.max(1)
+    })
+}
+
+const SNAPSHOT_WORDS: usize = 32;
+const SNAPSHOT_MAX_LEN: usize = SNAPSHOT_WORDS * 8;
+
+#[repr(C)]
+struct SnapshotShm {
+    seq: AtomicU64,
+    write_gen: AtomicU64,
+    updated_qpc: AtomicI64,
+    qpc_freq: AtomicI64,
+    active: AtomicU32,
+    len: AtomicU32,
+    data: [AtomicU64; SNAPSHOT_WORDS],
+}
+
+const _: () = assert!(std::mem::size_of::<SnapshotShm>() == 296);
+
+impl SnapshotShm {
+    fn publish(&self, data: &[u8], write_gen: u64, now_qpc: i64, freq: i64) {
+        let n = data.len().min(SNAPSHOT_MAX_LEN);
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.write_gen.store(write_gen, Ordering::Relaxed);
+        self.updated_qpc.store(now_qpc, Ordering::Relaxed);
+        self.qpc_freq.store(freq, Ordering::Relaxed);
+        self.len.store(n as u32, Ordering::Relaxed);
+        self.active.store(1, Ordering::Relaxed);
+        let words = n.div_ceil(8);
+        for (i, chunk) in data[..n].chunks(8).enumerate() {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.data[i].store(u64::from_le_bytes(word), Ordering::Relaxed);
+        }
+        for slot in &self.data[words..] {
+            slot.store(0, Ordering::Relaxed);
+        }
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    fn deactivate(&self) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.active.store(0, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    fn touch(&self, now_qpc: i64, freq: i64) {
+        if self.active.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.updated_qpc.store(now_qpc, Ordering::Relaxed);
+        self.qpc_freq.store(freq, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    fn read(&self, out: &mut [u8], min_write_gen: u64, max_age: Duration) -> Option<usize> {
+        let mut tmp = [0u64; SNAPSHOT_WORDS];
+        for _ in 0..8 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let active = self.active.load(Ordering::Relaxed);
+            let write_gen = self.write_gen.load(Ordering::Relaxed);
+            let updated_qpc = self.updated_qpc.load(Ordering::Relaxed);
+            let freq = self.qpc_freq.load(Ordering::Relaxed);
+            let len = self.len.load(Ordering::Relaxed) as usize;
+            let clamped = len.min(SNAPSHOT_MAX_LEN);
+            let words = clamped.div_ceil(8);
+            for (slot, dst) in self.data[..words].iter().zip(&mut tmp[..words]) {
+                *dst = slot.load(Ordering::Relaxed);
+            }
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 != s2 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if active == 0 || len == 0 || len > SNAPSHOT_MAX_LEN || write_gen < min_write_gen || freq <= 0 {
+                return None;
+            }
+            let age_ticks = qpc_now().saturating_sub(updated_qpc).max(0) as u128;
+            let max_ticks = (freq as u128).saturating_mul(max_age.as_nanos()) / 1_000_000_000;
+            if age_ticks > max_ticks {
+                return None;
+            }
+            let copy_len = len.min(out.len());
+            let mut pos = 0;
+            for &word in &tmp[..copy_len.div_ceil(8)] {
+                let bytes = word.to_le_bytes();
+                let take = (copy_len - pos).min(8);
+                out[pos..pos + take].copy_from_slice(&bytes[..take]);
+                pos += take;
+            }
+            return Some(copy_len);
+        }
+        None
+    }
+}
+
+struct MappedSnapshot {
+    handle: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+}
+
+unsafe impl Send for MappedSnapshot {}
+unsafe impl Sync for MappedSnapshot {}
+
+impl Drop for MappedSnapshot {
+    fn drop(&mut self) {
+        if !self.view.Value.is_null() {
+            unsafe { UnmapViewOfFile(self.view) };
+        }
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
+impl MappedSnapshot {
+    fn create(sec: &UserSecurity) -> Result<(String, Self), String> {
+        let hex = random_hex()?;
+        let name = format!(r"Local\srs-snap-{}-{hex}", std::process::id());
+        let name_w = to_wide(&name);
+        let sa = sec.attributes();
+        let size = std::mem::size_of::<SnapshotShm>() as u32;
+        let handle = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, size, name_w.as_ptr())
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(format!("CreateFileMappingW failed: {}", unsafe { GetLastError() }));
+        }
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size as usize) };
+        if view.Value.is_null() {
+            let err = unsafe { GetLastError() };
+            unsafe { CloseHandle(handle) };
+            return Err(format!("MapViewOfFile failed: {err}"));
+        }
+        let mapped = Self { handle, view };
+        mapped.shm().qpc_freq.store(qpc_freq(), Ordering::Relaxed);
+        Ok((name, mapped))
+    }
+
+    fn open(name: &str) -> Result<Self, String> {
+        let name_w = to_wide(name);
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name_w.as_ptr()) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(format!("OpenFileMappingW failed: {}", unsafe { GetLastError() }));
+        }
+        let size = std::mem::size_of::<SnapshotShm>();
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, size) };
+        if view.Value.is_null() {
+            let err = unsafe { GetLastError() };
+            unsafe { CloseHandle(handle) };
+            return Err(format!("MapViewOfFile failed: {err}"));
+        }
+        Ok(Self { handle, view })
+    }
+
+    fn shm(&self) -> &SnapshotShm {
+        unsafe { &*(self.view.Value as *const SnapshotShm) }
+    }
+}
 
 /// Buffer size for the stack fast path. Larger messages fall back to the heap via `ERROR_MORE_DATA`.
 const INLINE_BUF: usize = 4096;
@@ -191,7 +388,7 @@ unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
 }
 
-fn random_pipe_name() -> Result<String, String> {
+fn random_hex() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     let status = unsafe {
         BCryptGenRandom(
@@ -209,7 +406,11 @@ fn random_pipe_name() -> Result<String, String> {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    Ok(format!(r"\\.\pipe\srs-{}-{hex}", std::process::id()))
+    Ok(hex)
+}
+
+fn random_pipe_name() -> Result<String, String> {
+    Ok(format!(r"\\.\pipe\srs-{}-{}", std::process::id(), random_hex()?))
 }
 
 fn create_pipe_instance(
@@ -374,12 +575,13 @@ fn le_i32(b: &[u8], at: usize) -> Option<i32> {
 pub struct Server {
     pipe_name: String,
     stopped: Arc<AtomicBool>,
+    hub: Arc<SnapshotHub>,
 }
 
 impl Server {
     pub fn start(bus: &'static Bus, handshake: Handshake) -> Result<Self, String> {
         let pipe_name = random_pipe_name()?;
-        let sec = UserSecurity::current_user()?;
+        let sec = Arc::new(UserSecurity::current_user()?);
         let name_w = to_wide(&pipe_name);
         // Create the first instance before spawning the thread so the pipe exists immediately.
         let first = create_pipe_instance(&name_w, &sec, true)
@@ -387,6 +589,10 @@ impl Server {
 
         let stopped = Arc::new(AtomicBool::new(false));
         let stop_flag = stopped.clone();
+        let hub = Arc::new(SnapshotHub::new());
+        let hb_hub = hub.clone();
+        std::thread::spawn(move || hb_hub.run());
+        let accept_hub = hub.clone();
         std::thread::spawn(move || {
             let mut next = Some(first);
             while !stop_flag.load(Ordering::Acquire) {
@@ -408,11 +614,13 @@ impl Server {
                     break;
                 }
                 let handshake = handshake.clone();
-                std::thread::spawn(move || serve_connection(pipe, bus, &handshake));
+                let sec = sec.clone();
+                let hub = accept_hub.clone();
+                std::thread::spawn(move || serve_connection(pipe, bus, &handshake, &sec, &hub));
             }
         });
 
-        Ok(Self { pipe_name, stopped })
+        Ok(Self { pipe_name, stopped, hub })
     }
 
     pub fn pipe_name(&self) -> &str {
@@ -423,13 +631,20 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.hub.stop();
         // Wake the acceptor thread blocked in ConnectNamedPipe.
         let name_w = to_wide(&self.pipe_name);
         let _ = connect_pipe(&name_w);
     }
 }
 
-fn serve_connection(pipe: PipeHandle, bus: &'static Bus, handshake: &Handshake) {
+fn serve_connection(
+    pipe: PipeHandle,
+    bus: &'static Bus,
+    handshake: &Handshake,
+    sec: &UserSecurity,
+    hub: &Arc<SnapshotHub>,
+) {
     let Ok(first) = read_message(pipe.0) else {
         return;
     };
@@ -478,10 +693,31 @@ fn serve_connection(pipe: PipeHandle, bus: &'static Bus, handshake: &Handshake) 
                 return;
             };
             let claimed = u8::from(device.is_active());
-            if write_message(pipe.0, &[1, claimed]).is_err() {
+            let mut shm = None;
+            let mut reply = Vec::with_capacity(64);
+            reply.push(1);
+            reply.push(claimed);
+            if matches!(device.transport(), Transport::Hid { .. }) {
+                match MappedSnapshot::create(sec) {
+                    Ok((name, mapped)) => {
+                        let nb = name.as_bytes();
+                        reply.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                        reply.extend_from_slice(nb);
+                        shm = Some(mapped);
+                    }
+                    Err(e) => dprintf!("IPC: cannot create snapshot for '{id}': {e}\n"),
+                }
+            }
+            if write_message(pipe.0, &reply).is_err() {
                 return;
             }
-            serve_device(pipe, bus, id);
+            let cs = shm.map(|shm| {
+                let cs = Arc::new(ClientSnapshot::new(shm));
+                device.attach_snapshot_sink(Arc::downgrade(&cs) as Weak<dyn SnapshotSink>);
+                hub.register(&cs);
+                cs
+            });
+            serve_device(pipe, bus, &device, cs);
         }
         _ => {}
     }
@@ -586,8 +822,160 @@ impl Handler<'_> {
     }
 }
 
-fn serve_device(pipe: PipeHandle, bus: &Bus, id: &str) {
-    let mut handler = Handler { bus, id, last: None, open: false, gone: false };
+struct SnapshotClientState {
+    open: bool,
+    active: bool,
+    in_write: bool,
+    write_gen: u64,
+}
+
+/// Server-side owner of one connected game process's shared-memory snapshot page.
+///
+/// Lock order: never lock `ClientSnapshot::state` before `Device::snapshot` or `Device::claims`.
+struct ClientSnapshot {
+    shm: MappedSnapshot,
+    state: Mutex<SnapshotClientState>,
+}
+
+impl ClientSnapshot {
+    fn new(shm: MappedSnapshot) -> Self {
+        Self {
+            shm,
+            state: Mutex::new(SnapshotClientState {
+                open: false,
+                active: false,
+                in_write: false,
+                write_gen: 0,
+            }),
+        }
+    }
+
+    fn apply_locked(&self, st: &SnapshotClientState, data: Option<&[u8]>) {
+        if st.open && st.active && !st.in_write {
+            if let Some(bytes) = data {
+                self.shm.shm().publish(bytes, st.write_gen, qpc_now(), qpc_freq());
+                return;
+            }
+        }
+        self.shm.shm().deactivate();
+    }
+
+    fn set_open(&self, open: bool, active: bool, latest: Option<&[u8]>) {
+        let mut st = self.state.lock().unwrap();
+        st.open = open;
+        st.active = active;
+        self.apply_locked(&st, latest);
+    }
+
+    fn begin_write(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.in_write = true;
+        self.shm.shm().deactivate();
+    }
+
+    fn finish_write(&self, active: bool, updated: bool, latest: Option<&[u8]>) {
+        let mut st = self.state.lock().unwrap();
+        st.in_write = false;
+        st.write_gen = st.write_gen.saturating_add(1);
+        st.active = active;
+        if updated {
+            self.apply_locked(&st, latest);
+        } else {
+            self.shm.shm().deactivate();
+        }
+    }
+
+    fn deactivate(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.open = false;
+        st.in_write = false;
+        self.shm.shm().deactivate();
+    }
+
+    fn touch(&self, now_qpc: i64, freq: i64) {
+        let st = self.state.lock().unwrap();
+        if st.open && st.active && !st.in_write {
+            self.shm.shm().touch(now_qpc, freq);
+        }
+    }
+}
+
+impl SnapshotSink for ClientSnapshot {
+    fn set_active(&self, active: bool) {
+        let mut st = self.state.lock().unwrap();
+        st.active = active;
+        if !active {
+            self.shm.shm().deactivate();
+        }
+    }
+
+    fn set_snapshot(&self, data: Option<&[u8]>) {
+        let st = self.state.lock().unwrap();
+        self.apply_locked(&st, data);
+    }
+}
+
+/// Server-wide low-frequency heartbeat keeping unchanged snapshots from timing out while `srs`
+/// is healthy.
+struct SnapshotHub {
+    sinks: Mutex<Vec<Weak<ClientSnapshot>>>,
+    wake: Condvar,
+    stopped: AtomicBool,
+}
+
+impl SnapshotHub {
+    fn new() -> Self {
+        Self { sinks: Mutex::default(), wake: Condvar::new(), stopped: AtomicBool::new(false) }
+    }
+
+    fn register(&self, cs: &Arc<ClientSnapshot>) {
+        let mut sinks = self.sinks.lock().unwrap();
+        sinks.retain(|s| s.strong_count() > 0);
+        sinks.push(Arc::downgrade(cs));
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let _guard = self.sinks.lock().unwrap();
+        self.wake.notify_all();
+    }
+
+    fn run(&self) {
+        let mut sinks = self.sinks.lock().unwrap();
+        while !self.stopped.load(Ordering::Acquire) {
+            let now = qpc_now();
+            let freq = qpc_freq();
+            sinks.retain(|weak| {
+                let Some(cs) = weak.upgrade() else {
+                    return false;
+                };
+                cs.touch(now, freq);
+                true
+            });
+            let (guard, _) = self.wake.wait_timeout(sinks, Duration::from_millis(500)).unwrap();
+            sinks = guard;
+        }
+    }
+}
+
+struct DeactivateGuard(Option<Arc<ClientSnapshot>>);
+
+impl Drop for DeactivateGuard {
+    fn drop(&mut self) {
+        if let Some(cs) = self.0.take() {
+            cs.deactivate();
+        }
+    }
+}
+
+fn serve_device(
+    pipe: PipeHandle,
+    bus: &'static Bus,
+    device: &Arc<Device>,
+    cs: Option<Arc<ClientSnapshot>>,
+) {
+    let _deactivate = DeactivateGuard(cs.clone());
+    let mut handler = Handler { bus, id: &device.id, last: None, open: false, gone: false };
     let mut reply_buf = [0u8; INLINE_BUF];
     loop {
         let Ok(msg) = read_message(pipe.0) else {
@@ -602,18 +990,39 @@ fn serve_device(pipe: PipeHandle, bus: &Bus, id: &str) {
         let ok = match tag {
             MSG_RAW_OPEN => {
                 handler.open = true;
-                let hr = raw.map_or(S_OK, |r| r.on_open());
+                let hr = raw.as_ref().map_or(S_OK, |r| r.on_open());
+                if hr >= 0 {
+                    if let Some(cs) = &cs {
+                        device.with_snapshot(|active, _, latest| {
+                            cs.set_open(true, active, latest);
+                        });
+                    }
+                }
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
             }
             MSG_RAW_CLOSE => {
                 handler.open = false;
+                if let Some(cs) = &cs {
+                    cs.deactivate();
+                }
                 if let Some(raw) = raw {
                     raw.on_close();
                 }
                 write_message(pipe.0, &[0]).is_ok()
             }
             MSG_RAW_WRITE => {
-                let hr = raw.map_or(S_OK, |r| r.on_write(&req[1..]));
+                let pre_rev = cs.as_ref().map(|cs| {
+                    device.with_snapshot(|_, rev, _| {
+                        cs.begin_write();
+                        rev
+                    })
+                });
+                let hr = raw.as_ref().map_or(S_OK, |r| r.on_write(&req[1..]));
+                if let (Some(cs), Some(pre_rev)) = (&cs, pre_rev) {
+                    device.with_snapshot(|active, rev, latest| {
+                        cs.finish_write(active, rev != pre_rev, latest);
+                    });
+                }
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
             }
             MSG_RAW_READ => handle_raw_read(pipe.0, raw, &req[1..], &mut reply_buf),
@@ -761,7 +1170,22 @@ impl Client {
         if rep.len() < 2 || rep[0] == 0 {
             return Err(format!("device '{id}' is not registered in srs.exe"));
         }
-        Ok(Arc::new(RemoteRaw { pipe: Arc::new(Mutex::new(pipe)) }))
+        let shm = if rep.len() >= 4 {
+            le_u16(rep, 2)
+                .map(usize::from)
+                .and_then(|n| rep.get(4..4 + n))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|name| match MappedSnapshot::open(name) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        dprintf!("IPC: cannot open snapshot '{name}': {e}\n");
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        Ok(Arc::new(RemoteRaw { pipe: Arc::new(Mutex::new(pipe)), shm }))
     }
 }
 
@@ -805,6 +1229,7 @@ fn decode_hello(mut data: &[u8]) -> Option<Vec<DeviceSummary>> {
 
 struct RemoteRaw {
     pipe: Arc<Mutex<PipeHandle>>,
+    shm: Option<MappedSnapshot>,
 }
 
 impl RawDevice for RemoteRaw {
@@ -886,5 +1311,64 @@ impl RawDevice for RemoteRaw {
         let n = payload.len().min(out.len());
         out[..n].copy_from_slice(&payload[..n]);
         Ok(n)
+    }
+
+    fn read_snapshot(
+        &self,
+        out: &mut [u8],
+        min_write_gen: u64,
+        max_age: Duration,
+    ) -> Option<usize> {
+        self.shm.as_ref()?.shm().read(out, min_write_gen, max_age)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_roundtrip_write_gen_active_and_stale() {
+        let shm = SnapshotShm {
+            seq: AtomicU64::new(0),
+            write_gen: AtomicU64::new(0),
+            updated_qpc: AtomicI64::new(0),
+            qpc_freq: AtomicI64::new(0),
+            active: AtomicU32::new(0),
+            len: AtomicU32::new(0),
+            data: std::array::from_fn(|_| AtomicU64::new(0)),
+        };
+        let mut out = [0u8; 64];
+        assert_eq!(shm.read(&mut out, 0, Duration::from_secs(3)), None);
+
+        let freq = qpc_freq();
+        let now = qpc_now();
+        let mut report = [0u8; 64];
+        report[0] = 0x01;
+        report[29] = 0xAB;
+        report[30] = 0xCD;
+        report[63] = 0xEF;
+
+        shm.publish(&report, 3, now, freq);
+        assert_eq!(shm.read(&mut out, 3, Duration::from_secs(3)), Some(64));
+        assert_eq!(out, report);
+
+        assert_eq!(shm.read(&mut out, 4, Duration::from_secs(3)), None);
+        assert_eq!(shm.read(&mut out, 2, Duration::from_secs(3)), Some(64));
+
+        // Expired snapshot older than `max_age` must fall back.
+        shm.publish(&report, 4, now - 4 * freq, freq);
+        assert_eq!(shm.read(&mut out, 4, Duration::from_secs(3)), None);
+
+        // Fresh publish followed by heartbeat touch refreshes age without rewriting data.
+        shm.publish(&report, 5, now - 4 * freq, freq);
+        assert_eq!(shm.read(&mut out, 5, Duration::from_secs(3)), None);
+        shm.touch(qpc_now(), freq);
+        assert_eq!(shm.read(&mut out, 5, Duration::from_secs(3)), Some(64));
+
+        // Deactivation must reject reads and prevent touch from reviving it.
+        shm.deactivate();
+        shm.touch(qpc_now(), freq);
+        assert_eq!(shm.read(&mut out, 5, Duration::from_secs(3)), None);
     }
 }
