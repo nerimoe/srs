@@ -842,8 +842,7 @@ mod tests {
     fn hook_tracks_label_and_detaches_stuck_handler() {
         let bus = Bus::default();
         let base = bus.add_plugin("base", "base").unwrap();
-        let good =
-            bus.add_plugin_ordered("good", "good.dll", PluginOrder::external(0, 0)).unwrap();
+        let good = bus.add_plugin_ordered("good", "good.dll", PluginOrder::external(0, 0)).unwrap();
         let bad = bus.add_plugin_ordered("bad", "bad.dll", PluginOrder::external(0, 1)).unwrap();
 
         let svc = bus.provide_service(&base, "svc").unwrap();

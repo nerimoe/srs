@@ -4,6 +4,7 @@
 mod amdaemon;
 mod auto;
 mod config;
+pub mod core;
 mod data;
 mod devices;
 mod duolinguo;
@@ -14,7 +15,6 @@ mod games;
 mod host;
 mod icf;
 mod instances;
-pub mod core;
 mod keyboard;
 mod launch;
 mod legacy;

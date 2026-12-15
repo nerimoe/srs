@@ -175,10 +175,10 @@ unsafe fn install_d3d9_hooks(obj: *mut c_void, is_ex: bool) {
     let create_slot = *vtbl.add(D3D9_CREATE_DEVICE);
     let hook_rel = hook_d3d9_release as *const () as usize;
     let hook_create = hook_d3d9_create_device as *const () as usize;
-    let entry = guard.d3d9_vtbls.entry(vtbl as usize).or_insert(D3d9VtblOrig {
-        release: rel_slot,
-        create_device: create_slot,
-    });
+    let entry = guard
+        .d3d9_vtbls
+        .entry(vtbl as usize)
+        .or_insert(D3d9VtblOrig { release: rel_slot, create_device: create_slot });
     if rel_slot != hook_rel {
         entry.release = rel_slot;
         patch_slot(vtbl, D3D9_RELEASE, hook_rel);
@@ -258,7 +258,10 @@ unsafe extern "system" fn hook_direct3d_create9(sdk_ver: u32) -> *mut c_void {
             install_d3d9_hooks(api_ex, true);
             return api_ex;
         }
-        dprintf!("Gfx: Direct3DCreate9Ex returned 0x{:08x}, falling back to Direct3DCreate9\n", hr as u32);
+        dprintf!(
+            "Gfx: Direct3DCreate9Ex returned 0x{:08x}, falling back to Direct3DCreate9\n",
+            hr as u32
+        );
     }
 
     if NEXT_DIRECT3D_CREATE9.is_null() {
@@ -273,10 +276,7 @@ unsafe extern "system" fn hook_direct3d_create9(sdk_ver: u32) -> *mut c_void {
     api
 }
 
-unsafe extern "system" fn hook_direct3d_create9_ex(
-    sdk_ver: u32,
-    out: *mut *mut c_void,
-) -> HRESULT {
+unsafe extern "system" fn hook_direct3d_create9_ex(sdk_ver: u32, out: *mut *mut c_void) -> HRESULT {
     dprintf!("Gfx: Direct3DCreate9Ex hook hit\n");
     ensure_d3d9_fns();
 
@@ -717,12 +717,8 @@ mod tests {
 
             let mut pp = base_pp();
             let mut out_dev = ptr::null_mut();
-            let create: D3d9CreateDeviceFn =
-                std::mem::transmute(d3d9_vtbl[D3D9_CREATE_DEVICE]);
-            assert_eq!(
-                create(d3d9_ptr, 0, 1, ptr::null_mut(), 0, &mut pp, &mut out_dev),
-                S_OK
-            );
+            let create: D3d9CreateDeviceFn = std::mem::transmute(d3d9_vtbl[D3D9_CREATE_DEVICE]);
+            assert_eq!(create(d3d9_ptr, 0, 1, ptr::null_mut(), 0, &mut pp, &mut out_dev), S_OK);
             assert_eq!(out_dev, fake_dev.as_mut() as *mut FakeDevice as *mut c_void);
             assert_eq!(fake_d3d9.last_adapter, 1);
             let sent_pp = fake_d3d9.last_pp.unwrap();
@@ -761,10 +757,7 @@ mod tests {
             let ex_before = fake_dev.present_ex_calls.load(Ordering::SeqCst);
             install_d3d9_hooks(d3d9_ptr, true);
             let mut pp_ex = base_pp();
-            assert_eq!(
-                create(d3d9_ptr, 0, 1, ptr::null_mut(), 0, &mut pp_ex, &mut out_dev),
-                S_OK
-            );
+            assert_eq!(create(d3d9_ptr, 0, 1, ptr::null_mut(), 0, &mut pp_ex, &mut out_dev), S_OK);
             assert_eq!(
                 present(out_dev, ptr::null(), ptr::null(), ptr::null_mut(), ptr::null()),
                 S_OK

@@ -453,8 +453,9 @@ impl HidProxy {
             let elapsed = asked.elapsed();
             let fetch_stalled = latest.in_flight_since.is_some_and(|t| t.elapsed() >= FRESH_WAIT);
             let wait_limit = if after_write { FRESH_WAIT } else { AFTER_WRITE };
-            let fresh_or_fallback =
-                latest.done_seq >= req_seq || elapsed >= wait_limit || (after_write && fetch_stalled);
+            let fresh_or_fallback = latest.done_seq >= req_seq
+                || elapsed >= wait_limit
+                || (after_write && fetch_stalled);
             if fresh_or_fallback
                 && latest.at.is_some_and(|at| at.elapsed() <= STALE)
                 && (after_write || elapsed >= AFTER_WRITE)
@@ -802,7 +803,9 @@ mod tests {
         let mut next_due = None;
         let start = Instant::now();
         for _ in 0..10 {
-            if let Some(wait) = next_due.and_then(|due: Instant| due.checked_duration_since(Instant::now())) {
+            if let Some(wait) =
+                next_due.and_then(|due: Instant| due.checked_duration_since(Instant::now()))
+            {
                 wait_timer::high_res_sleep(wait);
             }
             let after = Instant::now();

@@ -579,10 +579,9 @@ unsafe fn add_hook_object(
 ) -> *mut Handle {
     let export = live!(InterfaceObject, export);
     match export.inner.add(text(name), Member::Hook(hook.clone())) {
-        true => make(
-            export.plugin,
-            HookObject { hook, owner: true, context: export.inner.context },
-        ),
+        true => {
+            make(export.plugin, HookObject { hook, owner: true, context: export.inner.context })
+        }
         false => std::ptr::null_mut(),
     }
 }
@@ -1262,10 +1261,9 @@ mod tests {
             std::mem::transmute::<srs_plugin::HookRef, usize>(h)
         };
         assert_eq!(addr(p1_hook), addr(p1_svc.hook("work").unwrap()));
-        assert_eq!(
-            addr(work.as_hook_ref()),
-            unsafe { std::mem::transmute::<srs_plugin::Hook, usize>(work) }
-        );
+        assert_eq!(addr(work.as_hook_ref()), unsafe {
+            std::mem::transmute::<srs_plugin::Hook, usize>(work)
+        });
         let _ = (p1, p2);
     }
 

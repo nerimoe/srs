@@ -32,9 +32,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
         watch(ctx, poll.clone(), io4, chusan.irs()?)
     })?;
     let poll = io.clone();
-    ctx.when(move |ctx, (io4, chuni): (Io4, Chuni)| {
-        watch(ctx, poll.clone(), io4, chuni.irs()?)
-    })?;
+    ctx.when(move |ctx, (io4, chuni): (Io4, Chuni)| watch(ctx, poll.clone(), io4, chuni.irs()?))?;
 
     if io.has("slider_start") && io.init("slider_init").is_ok() {
         let io = io.clone();

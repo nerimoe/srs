@@ -471,13 +471,7 @@ impl<'a> InFlightGuard<'a> {
             plugin: entry.plugin.clone(),
             started,
         });
-        Self {
-            hook,
-            token,
-            plugin: &entry.plugin,
-            warned_ms: &entry.slow_warned_ms,
-            started,
-        }
+        Self { hook, token, plugin: &entry.plugin, warned_ms: &entry.slow_warned_ms, started }
     }
 }
 
@@ -552,11 +546,7 @@ impl Hook {
     pub fn attach(self: &Arc<Self>, plugin: &Arc<Plugin>, handler: HookFn) {
         let mut guard = self.entries.lock().unwrap();
         let mut entries: Vec<HookEntry> = guard.iter().cloned().collect();
-        entries.push(HookEntry {
-            plugin: plugin.clone(),
-            handler,
-            slow_warned_ms: Arc::default(),
-        });
+        entries.push(HookEntry { plugin: plugin.clone(), handler, slow_warned_ms: Arc::default() });
         entries.sort_by_key(|e| std::cmp::Reverse(e.plugin.priority_key()));
         self.count.store(entries.len(), Ordering::Relaxed);
         *guard = entries.into();

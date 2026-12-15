@@ -152,7 +152,12 @@ impl SnapshotShm {
                 std::hint::spin_loop();
                 continue;
             }
-            if active == 0 || len == 0 || len > SNAPSHOT_MAX_LEN || write_gen < min_write_gen || freq <= 0 {
+            if active == 0
+                || len == 0
+                || len > SNAPSHOT_MAX_LEN
+                || write_gen < min_write_gen
+                || freq <= 0
+            {
                 return None;
             }
             let age_ticks = qpc_now().saturating_sub(updated_qpc).max(0) as u128;
@@ -206,7 +211,8 @@ impl MappedSnapshot {
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return Err(format!("CreateFileMappingW failed: {}", unsafe { GetLastError() }));
         }
-        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size as usize) };
+        let view =
+            unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size as usize) };
         if view.Value.is_null() {
             let err = unsafe { GetLastError() };
             unsafe { CloseHandle(handle) };

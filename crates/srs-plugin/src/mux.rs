@@ -380,7 +380,8 @@ impl Multiplexer {
             .map(|w| TIMEOUT.saturating_sub(w.within) / 2)
             .unwrap_or(TIMEOUT / 3)
             .clamp(Duration::from_millis(100), Duration::from_millis(500));
-        let culprit = self.command.detach_stuck(min_age).or_else(|| self.reply.detach_stuck(min_age));
+        let culprit =
+            self.command.detach_stuck(min_age).or_else(|| self.reply.detach_stuck(min_age));
         if let Some(culprit) = culprit {
             let (had_holders, has_holders) = {
                 let mut holders = self.holders.lock().unwrap();

@@ -23,10 +23,10 @@ use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::config::{Level, Setting, Text, SECTION};
+use crate::core::{self, Core};
 use crate::exports::{inspect, Dll};
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
-use crate::core::{self, Core};
 use crate::{
     amdaemon, auto, config, data, devices, duolinguo, emulate, frame, games, keyboard, launch,
     legacy, mux,

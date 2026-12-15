@@ -161,11 +161,7 @@ impl Device {
 
     fn is_winner(&self, plugin: &Arc<Plugin>) -> bool {
         let claims = self.claims.read().unwrap();
-        claims
-            .iter()
-            .rev()
-            .find(|(p, _)| p.alive())
-            .is_some_and(|(p, _)| Arc::ptr_eq(p, plugin))
+        claims.iter().rev().find(|(p, _)| p.alive()).is_some_and(|(p, _)| Arc::ptr_eq(p, plugin))
     }
 
     /// Publishes or clears a snapshot for `plugin` if it is currently the winning claimant.
@@ -214,10 +210,7 @@ impl Device {
     }
 
     /// Reads the current snapshot state under the `Device::snapshot` lock.
-    pub fn with_snapshot<R>(
-        &self,
-        f: impl FnOnce(bool, u64, Option<&[u8]>) -> R,
-    ) -> R {
+    pub fn with_snapshot<R>(&self, f: impl FnOnce(bool, u64, Option<&[u8]>) -> R) -> R {
         let snap = self.snapshot.read().unwrap();
         let active = self.is_active();
         let payload = (active && snap.valid).then_some(snap.latest.as_slice());

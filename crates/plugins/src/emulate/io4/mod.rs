@@ -563,9 +563,10 @@ mod tests {
         let t = crate::host::test::TestBus::new("SDEZ", "");
         let (frame_plugin, frame_ctx) = t.plugin_with("frame.io4", &["frame.io4"], &[]);
         let sdk_dev = frame_ctx
-            .register_transport("io4", &srs_plugin::device::Transport::Hid {
-                path: r"\\?\hid#io4".into(),
-            })
+            .register_transport(
+                "io4",
+                &srs_plugin::device::Transport::Hid { path: r"\\?\hid#io4".into() },
+            )
             .unwrap();
         let bus_dev = t.bus.find_device("io4").unwrap();
         assert!(matches!(bus_dev.transport(), Transport::Hid { .. }));
@@ -577,8 +578,12 @@ mod tests {
         sdk_dev.claim(raw_board).unwrap();
 
         let (mux_plugin, mux_ctx) = t.plugin_with("mux.io4", &["mux.io4"], &["frame.io4"]);
-        serve_mux(mux_ctx, "mux.io4", Commands::new(mux_ctx.service("frame.io4").unwrap()).unwrap())
-            .unwrap();
+        serve_mux(
+            mux_ctx,
+            "mux.io4",
+            Commands::new(mux_ctx.service("frame.io4").unwrap()).unwrap(),
+        )
+        .unwrap();
 
         let (emu_plugin, emu_ctx) = t.plugin_with("emulate.io4", &["io4"], &["mux.io4"]);
         let cmds = emu_ctx.service_as::<Mux<Io4>>().unwrap();
@@ -612,10 +617,7 @@ mod tests {
 
         // 3. External `mux.io4.on_done` subscriber disables snapshots; unloading restores them.
         let (p_done, ctx_done) = t.external_plugin_with("ext.done", &[], &["mux.io4"]);
-        Mux::<Io4>::new(ctx_done.service("mux.io4").unwrap())
-            .unwrap()
-            .on_done(|_| {})
-            .unwrap();
+        Mux::<Io4>::new(ctx_done.service("mux.io4").unwrap()).unwrap().on_done(|_| {}).unwrap();
         wait_snapshot(&sink, |s| s.is_none());
         assert!(t.bus.remove_plugin(&p_done));
         wait_snapshot(&sink, |s| s.is_some());

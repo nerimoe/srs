@@ -1043,8 +1043,7 @@ mod tests {
             let config = dir.join("srs.toml");
             std::fs::write(&config, format!("[srs.platform]\ngame_id = '{game_id}'\n")).unwrap();
             let bus: &'static bus::Bus = Box::leak(Box::default());
-            let host =
-                Host::new(bus, crate::Core { config: config.clone(), ..Default::default() });
+            let host = Host::new(bus, crate::Core { config: config.clone(), ..Default::default() });
             host.start();
             let context = host.context();
             let before = registrations(context);

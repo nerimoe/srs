@@ -44,13 +44,8 @@ type CreateWindowExAFn = unsafe extern "system" fn(
     *const c_void,
 ) -> HWND;
 
-const DEFAULT_CFG: GfxConfig = GfxConfig {
-    enable: false,
-    windowed: false,
-    framed: true,
-    monitor: 0,
-    dpi_aware: true,
-};
+const DEFAULT_CFG: GfxConfig =
+    GfxConfig { enable: false, windowed: false, framed: true, monitor: 0, dpi_aware: true };
 
 pub(crate) fn config() -> GfxConfig {
     #[cfg(test)]
@@ -136,12 +131,8 @@ unsafe extern "system" fn hook_create_window_ex_a(
 
         let left = if x == CW_USEDEFAULT { 0 } else { x };
         let top = if y == CW_USEDEFAULT { 0 } else { y };
-        let mut rect = RECT {
-            left,
-            top,
-            right: left.wrapping_add(width),
-            bottom: top.wrapping_add(height),
-        };
+        let mut rect =
+            RECT { left, top, right: left.wrapping_add(width), bottom: top.wrapping_add(height) };
         AdjustWindowRect(&mut rect, style, i32::from(!menu.is_null()));
 
         if x != CW_USEDEFAULT {
