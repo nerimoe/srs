@@ -46,6 +46,7 @@ pub const OP_OPEN: u32 = 0xFFFF_FF01;
 pub const OP_CLOSE: u32 = 0xFFFF_FF02;
 pub(crate) const OP_MIRROR_DROPPED: u32 = 0xFFFF_FF03;
 pub(crate) const CMD_HANDLED_MIRRORED: u32 = 2;
+pub(crate) const CMD_HANDLED_PREBUILD: u32 = 3;
 
 /// A device with commands. Its name is that of the service of its built-in emulation.
 pub trait HasCommands: 'static {
@@ -173,6 +174,33 @@ impl SnapshotPublisher {
     }
 }
 
+/// Keeps shared-memory mirroring disabled for one device while held (or until plugin stop).
+pub struct PerReadOptOut(State);
+
+impl PerReadOptOut {
+    /// Updates the human-readable reason shown on the bus (`mux.<dev>.mirror.per_read`).
+    pub fn set_reason(&self, reason: &str) {
+        let name = unsafe {
+            let h = self.0.raw_handle();
+            let ptr = (h.api().plugin_name)(h.0);
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        };
+        let reason = reason.trim();
+        let line = if reason.is_empty() {
+            format!("{name} per-read handler\n")
+        } else {
+            format!("{name} {reason}\n")
+        };
+        self.0.set(line.as_bytes());
+    }
+}
+
+impl Drop for PerReadOptOut {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 impl Handlers {
     pub fn new(mux: Interface) -> Result<Self> {
         Ok(Self {
@@ -181,6 +209,22 @@ impl Handlers {
             reply: mux.hook("reply")?,
             log: mux.state("commands")?,
         })
+    }
+
+    /// Explicitly opts this device out of shared-memory mirroring while the returned guard lives
+    /// (use only when consecutive identical reads must execute synchronously on every game read).
+    pub fn require_per_read(&self, reason: &str) -> Result<PerReadOptOut> {
+        let opt_out = PerReadOptOut(self.iface.state("mirror.per_read")?);
+        opt_out.set_reason(reason);
+        Ok(opt_out)
+    }
+
+    /// Asks the mux/frame pipeline to rebuild mirrored answers through the current handler chain.
+    pub fn refresh(&self) -> Result<()> {
+        if self.iface.has("refresh") {
+            self.iface.state("refresh")?.set(&[]);
+        }
+        Ok(())
     }
 
     pub fn on_command<F>(&self, f: F) -> Result<()>
@@ -239,7 +283,7 @@ where
         _: *mut std::ffi::c_void,
     ) -> i32 {
         let Some(raw) = command_in(slice(input, input_len)) else { return abi::HOOK_CONTINUE };
-        if raw.handled == CMD_HANDLED_MIRRORED {
+        if matches!(raw.handled, CMD_HANDLED_MIRRORED | CMD_HANDLED_PREBUILD) {
             let flow = guard(user_data, None, |f: &F| Some(f(&mut Request::new(raw, NOBODY))));
             return flow.unwrap_or(Flow::Continue) as i32;
         }
@@ -581,13 +625,49 @@ impl Dispatcher {
 
     /// Reports overflow drops from the SHM mirror event ring.
     pub fn record_mirror_overflow(&self, delta: u64, total: u64) {
-        if delta > 0 {
+        if delta > 0 && overflow_log_allowed() {
             self.ctx.log(format!("mirror ring overflowed: dropped {delta} events (total {total})"));
         }
         let payload = total.to_le_bytes();
         let mut raw = raw_command(0, 0, OP_MIRROR_DROPPED, &payload, &mut [], 0, false);
         raw.handled = CMD_HANDLED_MIRRORED;
         run(&self.commands, NOBODY, &mut raw);
+    }
+
+    /// Dispatches through the full mux chain (handlers, holders, reply, emulate/frame) to
+    /// prebuild a mirrored response without recording a live command in logs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_mirror_build(
+        &self,
+        unit: u32,
+        addr: u32,
+        opcode: u32,
+        data: &[u8],
+        out: &mut [u8],
+        status: u32,
+        reply: bool,
+    ) -> Answer {
+        let mut raw = raw_command(unit, addr, opcode, data, out, status, reply);
+        raw.handled = CMD_HANDLED_PREBUILD;
+        run(&self.commands, NOBODY, &mut raw);
+        let mut answer = Answer {
+            answered: raw.handled != 0,
+            status: raw.status,
+            reply: raw.reply != 0,
+            len: raw.out_len.min(out.len()),
+        };
+        if !answer.answered && self.ctx.wait_for_changes(TIMEOUT) {
+            raw = raw_command(unit, addr, opcode, data, out, status, reply);
+            raw.handled = CMD_HANDLED_PREBUILD;
+            run(&self.commands, NOBODY, &mut raw);
+            answer = Answer {
+                answered: raw.handled != 0,
+                status: raw.status,
+                reply: raw.reply != 0,
+                len: raw.out_len.min(out.len()),
+            };
+        }
+        answer
     }
 
     /// The same, for the board at `addr` on the line, as the protocol says.
@@ -690,4 +770,16 @@ pub(crate) fn raw_command(
 pub(crate) fn log_commands() -> bool {
     static LOG: OnceLock<bool> = OnceLock::new();
     *LOG.get_or_init(|| std::env::var("SRS_LOG_COMMANDS").is_ok_and(|v| v != "0"))
+}
+
+fn overflow_log_allowed() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < 5_000 {
+        return false;
+    }
+    LAST_MS.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }

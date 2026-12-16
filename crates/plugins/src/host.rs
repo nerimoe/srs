@@ -156,6 +156,7 @@ static API: Api = Api {
     hook_attach,
     hook_is_empty,
     hook_count,
+    hook_rev,
     hook_run,
     hook_detach_stuck,
     register_transport,
@@ -738,6 +739,10 @@ unsafe extern "C" fn hook_is_empty(hook: *mut Handle) -> i32 {
 
 unsafe extern "C" fn hook_count(hook: *mut Handle) -> usize {
     live!(HookObject, hook).inner.hook.len()
+}
+
+unsafe extern "C" fn hook_rev(hook: *mut Handle) -> u64 {
+    live!(HookObject, hook).inner.hook.rev()
 }
 
 unsafe extern "C" fn hook_run(
@@ -1443,8 +1448,13 @@ pub mod test {
             provides: &[&str],
             imports: &[&str],
         ) -> (Arc<Plugin>, Ctx) {
-            let plugin =
-                self.bus.add_plugin_ordered(name, name, bus::PluginOrder::external(0, 0)).unwrap();
+            static NEXT_EXT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let pos = NEXT_EXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let plugin = self
+                .bus
+                .add_plugin_ordered(name, name, bus::PluginOrder::external(1, pos))
+                .unwrap();
             self.make_ctx_for(plugin, name, provides, imports)
         }
 

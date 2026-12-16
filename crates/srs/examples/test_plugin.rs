@@ -4,14 +4,15 @@
 //! optionally stalls `nfc.get_fw_version` to verify that a stuck device does not delay others, or
 //! panics to verify that the game does not notice.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::builtin::{Card, Io4, Nfc};
 use srs_plugin::command::Mux;
 use srs_plugin::device::{Devices, RawDevice};
-use srs_plugin::{config, export, Ctx, Import, Plugin, Result};
+use srs_plugin::{config, export, Ctx, Flow, Import, Plugin, Result};
 
 const TEST_IOCTL: u32 = 0x8000_2000;
 
@@ -21,6 +22,8 @@ config! {
         present_card: bool = false,
         panic_in: String = "",
         io4_answer_byte: u64 = 0,
+        io4_reply_byte: u64 = 0,
+        io4_per_read: String = "",
         log_io4: bool = false,
     }
 }
@@ -114,6 +117,38 @@ impl Plugin for TestPlugin {
             ctx.when_service("mux.io4", move |_, svc| {
                 Mux::<Io4>::new(svc)?.on_done(move |rec| {
                     ctx.log(format!("io4_done: op=0x{:02x} mirrored={}", rec.opcode, rec.mirrored));
+                })?;
+                Ok(())
+            })?;
+        }
+
+        let reply_byte = config.io4_reply_byte as u8;
+        if reply_byte != 0 {
+            ctx.when_service("mux.io4", move |_, svc| {
+                Mux::<Io4>::new(svc)?.on_reply(move |cmd| {
+                    if cmd.opcode == Io4::POLL && cmd.out().len() >= 37 {
+                        cmd.out_mut()[36] = reply_byte;
+                    }
+                    Flow::Continue
+                })?;
+                Ok(())
+            })?;
+        }
+        let per_read_reason = config.io4_per_read.clone();
+        if !per_read_reason.is_empty() {
+            let calls = Arc::new(AtomicU8::new(0));
+            ctx.when_service("mux.io4", move |_, svc| {
+                let mux = Mux::<Io4>::new(svc)?;
+                let guard = mux.require_per_read(&per_read_reason)?;
+                // Intentional: plugin unload/stop closes the connection automatically.
+                std::mem::forget(guard);
+                let calls = Arc::clone(&calls);
+                mux.on_reply(move |cmd| {
+                    if cmd.opcode == Io4::POLL && cmd.out().len() >= 38 {
+                        let n = calls.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                        cmd.out_mut()[37] = n;
+                    }
+                    Flow::Continue
                 })?;
                 Ok(())
             })?;

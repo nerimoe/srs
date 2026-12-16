@@ -2,15 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::abi::{CCommand, NOBODY};
 use crate::command::{
-    raw_command, run, CommandRecord, Commands, Wait, CMD_HANDLED_MIRRORED, OP_CLOSE,
-    OP_MIRROR_DROPPED, OP_OPEN,
+    raw_command, run, CommandRecord, Commands, Wait, CMD_HANDLED_MIRRORED, CMD_HANDLED_PREBUILD,
+    OP_CLOSE, OP_MIRROR_DROPPED, OP_OPEN,
 };
 use crate::{
     panic_message, slice, Ctx, Export, Flow, Hook, MergeMode, Result, State, THREAD_TIMEOUT,
@@ -47,6 +47,8 @@ pub fn serve_mux_waiting(
     let worker = Arc::new(Worker::default());
     let dropped = svc.state("commands.dropped", MergeMode::Latest)?;
     dropped.set(&0u64.to_le_bytes());
+    let per_read = svc.state("mirror.per_read", MergeMode::Keyed)?;
+    let _refresh = svc.state("refresh", MergeMode::Latest)?;
     let mux = Arc::new(Multiplexer {
         ctx,
         svc,
@@ -56,7 +58,9 @@ pub fn serve_mux_waiting(
         reply: svc.hook("reply")?,
         log: svc.state("commands", MergeMode::Latest)?,
         dropped,
+        per_read: per_read.clone(),
         holders: Mutex::default(),
+        holders_rev: AtomicU64::new(0),
         kept: Mutex::default(),
         snapshot_requested: AtomicBool::new(false),
         snapshot_sent: Mutex::new(None),
@@ -76,6 +80,14 @@ pub fn serve_mux_waiting(
             snap_mux.ensure_snapshot_watcher();
         }
         snap_mux.sync_snapshot(want);
+    })?;
+    let per_read_mux = mux.clone();
+    per_read.subscribe(true, move |_| {
+        per_read_mux.sync_snapshot(true);
+    })?;
+    let refresh_mux = mux.clone();
+    _refresh.subscribe(false, move |_| {
+        refresh_mux.sync_snapshot(true);
     })?;
     // Plugins run on a thread of their own, so that the game does not have to wait for them forever.
     let handle = mux.spawn_worker(worker)?;
@@ -128,8 +140,10 @@ struct Multiplexer {
     reply: Hook,
     log: State,
     dropped: State,
+    per_read: State,
     /// By unit and address: holding the card reader does not hold its LED board.
     holders: Mutex<BTreeMap<(u32, u32), u32>>,
+    holders_rev: AtomicU64,
     /// By unit, address and opcode
     kept: Mutex<BTreeMap<(u32, u32, u32), Kept>>,
     snapshot_requested: AtomicBool,
@@ -177,6 +191,7 @@ struct Job {
     status: u32,
     reply: u32,
     handled: bool,
+    prebuild: bool,
     keep: bool,
     /// When the game asked.
     asked: Option<Instant>,
@@ -211,9 +226,7 @@ impl Multiplexer {
 
     fn can_snapshot(&self) -> bool {
         self.snapshot_requested.load(Ordering::Acquire)
-            && self.command.len() == 1
-            && self.reply.is_empty()
-            && self.holders.lock().unwrap().is_empty()
+            && self.per_read.value(|v| v.is_none_or(|b| b.is_empty()))
     }
 
     fn sync_snapshot(&self, force_refresh: bool) {
@@ -253,9 +266,20 @@ impl Multiplexer {
     }
 
     fn watch_snapshots(&self) {
+        let mut last_cmd_rev = self.command.rev();
+        let mut last_reply_rev = self.reply.rev();
+        let mut last_holders = self.holders_rev.load(Ordering::Acquire);
         while !self.is_closed() && !self.svc.is_stopping() {
             let seq = self.svc.change_seq();
-            self.sync_snapshot(false);
+            let cmd_rev = self.command.rev();
+            let reply_rev = self.reply.rev();
+            let holders = self.holders_rev.load(Ordering::Acquire);
+            let changed =
+                cmd_rev != last_cmd_rev || reply_rev != last_reply_rev || holders != last_holders;
+            last_cmd_rev = cmd_rev;
+            last_reply_rev = reply_rev;
+            last_holders = holders;
+            self.sync_snapshot(changed);
             if self.is_closed() || self.svc.is_stopping() {
                 break;
             }
@@ -263,7 +287,7 @@ impl Multiplexer {
         }
     }
 
-    /// Runs on the thread of the game (or mirror drainer for async mirrored observations).
+    /// Runs on the thread of the game (or mirror drainer/prebuilder).
     fn answer(self: &Arc<Self>, raw: &mut CCommand) {
         if raw.handled == CMD_HANDLED_MIRRORED {
             if raw.opcode == OP_MIRROR_DROPPED {
@@ -283,12 +307,14 @@ impl Multiplexer {
             }
             return;
         }
+        let prebuild = raw.handled == CMD_HANDLED_PREBUILD;
+        raw.handled = 0;
         let deadline = Instant::now() + TIMEOUT;
-        if self.ask(raw, deadline) {
+        if self.ask(raw, deadline, prebuild) {
             self.remember(raw);
             return;
         }
-        if matches!(raw.opcode, OP_OPEN | OP_CLOSE) {
+        if matches!(raw.opcode, OP_OPEN | OP_CLOSE) || prebuild {
             return;
         }
         let mut kept = self.kept.lock().unwrap();
@@ -316,7 +342,7 @@ impl Multiplexer {
     }
 
     /// Hands the command to the worker. False if there is no answer in time.
-    fn ask(self: &Arc<Self>, raw: &mut CCommand, deadline: Instant) -> bool {
+    fn ask(self: &Arc<Self>, raw: &mut CCommand, deadline: Instant, prebuild: bool) -> bool {
         loop {
             let worker = {
                 let active = self.active.lock().unwrap();
@@ -325,7 +351,7 @@ impl Multiplexer {
                 }
                 active.worker.clone()
             };
-            if let Some(handled) = self.ask_worker(&worker, raw, deadline) {
+            if let Some(handled) = self.ask_worker(&worker, raw, deadline, prebuild) {
                 return handled;
             }
         }
@@ -336,6 +362,7 @@ impl Multiplexer {
         worker: &Arc<Worker>,
         raw: &mut CCommand,
         deadline: Instant,
+        prebuild: bool,
     ) -> Option<bool> {
         let mut job = worker.job.lock().unwrap();
         // Another process may use the device, too.
@@ -362,6 +389,7 @@ impl Multiplexer {
         }
         job.phase = Phase::Waiting;
         job.asked = Some(Instant::now());
+        job.prebuild = prebuild;
         (job.opcode, job.unit, job.addr) = (raw.opcode, raw.unit, raw.addr);
         (job.status, job.reply) = (raw.default_status, raw.default_reply);
         job.data.clear();
@@ -407,14 +435,15 @@ impl Multiplexer {
         let culprit =
             self.command.detach_stuck(min_age).or_else(|| self.reply.detach_stuck(min_age));
         if let Some(culprit) = culprit {
-            let (had_holders, has_holders) = {
+            let changed = {
                 let mut holders = self.holders.lock().unwrap();
-                let had = !holders.is_empty();
+                let before = holders.len();
                 holders.retain(|_, holder| *holder != culprit);
-                (had, !holders.is_empty())
+                holders.len() != before
             };
-            if had_holders != has_holders {
-                self.sync_snapshot(false);
+            if changed {
+                self.holders_rev.fetch_add(1, Ordering::Release);
+                self.sync_snapshot(true);
             }
             {
                 let mut active = self.active.lock().unwrap();
@@ -447,11 +476,11 @@ impl Multiplexer {
             job.phase = Phase::Running;
             let (data, mut out) = (std::mem::take(&mut job.data), std::mem::take(&mut job.out));
             let (unit, addr, opcode) = (job.unit, job.addr, job.opcode);
-            let (status, reply) = (job.status, job.reply != 0);
+            let (status, reply, prebuild) = (job.status, job.reply != 0, job.prebuild);
             let asked = job.asked.unwrap_or_else(Instant::now);
             drop(job);
             let mut raw = raw_command(unit, addr, opcode, &data, &mut out, status, reply);
-            self.run(&worker, &mut raw);
+            self.run(&worker, &mut raw, prebuild);
             // Whoever is going to answer it may just be starting.
             let special = matches!(raw.opcode, OP_OPEN | OP_CLOSE);
             let still_wanted = || {
@@ -460,20 +489,22 @@ impl Multiplexer {
             };
             if raw.handled == 0 && !special && still_wanted() && self.ctx.wait_for_changes(TIMEOUT)
             {
-                self.run(&worker, &mut raw);
+                self.run(&worker, &mut raw, prebuild);
             }
-            if let Some(wait) = self.wait {
-                while wait.nothing_in(&raw) && asked.elapsed() + AGAIN_EVERY <= wait.within {
-                    if !still_wanted() {
-                        break;
+            if !prebuild {
+                if let Some(wait) = self.wait {
+                    while wait.nothing_in(&raw) && asked.elapsed() + AGAIN_EVERY <= wait.within {
+                        if !still_wanted() {
+                            break;
+                        }
+                        std::thread::sleep(AGAIN_EVERY);
+                        raw = raw_command(unit, addr, opcode, &data, &mut out, status, reply);
+                        self.run(&worker, &mut raw, prebuild);
                     }
-                    std::thread::sleep(AGAIN_EVERY);
-                    raw = raw_command(unit, addr, opcode, &data, &mut out, status, reply);
-                    self.run(&worker, &mut raw);
                 }
             }
             if still_wanted() {
-                self.answered(&mut raw);
+                self.answered(&mut raw, prebuild);
             }
             job = worker.job.lock().unwrap();
             if job.closed {
@@ -493,7 +524,7 @@ impl Multiplexer {
     }
 
     /// Runs on the thread of the worker.
-    fn run(&self, worker: &Worker, raw: &mut CCommand) {
+    fn run(&self, worker: &Worker, raw: &mut CCommand, prebuild: bool) {
         let key = (raw.unit, raw.addr);
         let holder = match raw.opcode {
             OP_OPEN | OP_CLOSE => NOBODY,
@@ -507,32 +538,38 @@ impl Multiplexer {
                 return;
             }
         }
-        let (had_holders, has_holders) = {
+        if prebuild {
+            return;
+        }
+        let changed = {
             let mut holders = self.holders.lock().unwrap();
-            let had = !holders.is_empty();
             if matches!(raw.opcode, OP_OPEN | OP_CLOSE) {
                 // The whole device, whatever is on its line.
+                let before = holders.len();
                 holders.retain(|&(unit, _), _| unit != raw.unit);
+                holders.len() != before
             } else if raw.holder != holder {
                 if raw.holder == NOBODY {
-                    holders.remove(&key);
+                    holders.remove(&key).is_some()
                 } else {
-                    holders.insert(key, raw.holder);
+                    holders.insert(key, raw.holder) != Some(raw.holder)
                 }
+            } else {
+                false
             }
-            (had, !holders.is_empty())
         };
-        if had_holders != has_holders {
-            self.sync_snapshot(false);
+        if changed {
+            self.holders_rev.fetch_add(1, Ordering::Release);
+            self.sync_snapshot(true);
         }
     }
 
     /// Runs on the thread of the worker, once a command has its answer.
-    fn answered(&self, raw: &mut CCommand) {
+    fn answered(&self, raw: &mut CCommand, prebuild: bool) {
         if raw.handled != 0 && !self.reply.is_empty() {
             run(&self.reply, NOBODY, raw);
         }
-        if self.log.has_subscribers() {
+        if !prebuild && self.log.has_subscribers() {
             let record = CommandRecord {
                 opcode: raw.opcode,
                 unit: raw.unit,

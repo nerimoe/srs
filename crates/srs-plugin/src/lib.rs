@@ -1619,6 +1619,11 @@ impl HookRef {
         unsafe { (self.0.api().hook_count)(self.0 .0) }
     }
 
+    /// Monotonic revision bumped whenever handlers attach or detach on this hook.
+    pub fn rev(&self) -> u64 {
+        unsafe { (self.0.api().hook_rev)(self.0 .0) }
+    }
+
     /// Lock-free check: returns `true` when no handlers are attached.
     pub fn is_empty(&self) -> bool {
         unsafe { (self.0.api().hook_is_empty)(self.0 .0) != 0 }

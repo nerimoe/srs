@@ -1310,6 +1310,7 @@ pub struct Hook {
     watch: OnceLock<Arc<ChangeWatch>>,
     entries: Mutex<Arc<[HookEntry]>>,
     count: AtomicUsize,
+    rev: AtomicU64,
     exclusive: bool,
     next_token: AtomicU64,
     in_flight: Mutex<Vec<InFlight>>,
@@ -1322,6 +1323,7 @@ impl Default for Hook {
             watch: OnceLock::new(),
             entries: Mutex::new(Arc::from(Vec::new())),
             count: AtomicUsize::new(0),
+            rev: AtomicU64::new(0),
             exclusive: false,
             next_token: AtomicU64::new(0),
             in_flight: Mutex::default(),
@@ -1358,6 +1360,7 @@ impl Hook {
         entries.push(HookEntry { plugin: plugin.clone(), handler, slow_warned_ms: Arc::default() });
         entries.sort_by_key(|e| std::cmp::Reverse(e.plugin.priority_key()));
         self.count.store(entries.len(), Ordering::Relaxed);
+        self.rev.fetch_add(1, Ordering::Release);
         *guard = entries.into();
         drop(guard);
         if let Some(w) = self.watch.get() {
@@ -1369,8 +1372,12 @@ impl Hook {
 
     fn detach(&self, plugin: &Arc<Plugin>) {
         let mut entries = self.entries.lock().unwrap();
+        let before = entries.len();
         *entries = without(&entries, plugin, |e| &e.plugin);
         self.count.store(entries.len(), Ordering::Relaxed);
+        if entries.len() != before {
+            self.rev.fetch_add(1, Ordering::Release);
+        }
         drop(entries);
         if let Some(w) = self.watch.get() {
             w.notify();
@@ -1396,6 +1403,7 @@ impl Hook {
             if entries.iter().any(|e| Arc::ptr_eq(&e.plugin, &plugin)) {
                 *entries = without(&entries, &plugin, |e| &e.plugin);
                 self.count.store(entries.len(), Ordering::Relaxed);
+                self.rev.fetch_add(1, Ordering::Release);
                 drop(entries);
                 if let Some(w) = self.watch.get() {
                     w.notify();
@@ -1411,9 +1419,14 @@ impl Hook {
         self.entries.lock().unwrap().iter().map(|e| e.plugin.clone()).collect()
     }
 
-    /// Number of handlers currently attached to this hook chain.
+    /// Lock-free count of handlers currently attached to this hook chain.
     pub fn len(&self) -> usize {
         self.count.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic revision bumped whenever handlers attach or detach.
+    pub fn rev(&self) -> u64 {
+        self.rev.load(Ordering::Acquire)
     }
 
     /// Lock-free check to skip encoding input when no handlers are attached.

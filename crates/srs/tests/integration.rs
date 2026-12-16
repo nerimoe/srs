@@ -418,6 +418,54 @@ fn fake_game_io4_mirror_observe() {
 
 #[test]
 #[ignore]
+fn fake_game_io4_mux_chain_and_per_read_opt_out() {
+    let io4 = open_device(r"$io4\vid_0ca3");
+
+    // 1. Wait for `io4_reply_byte = 0x5B` applied via `mux.io4.on_reply` and mirrored in SHM.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = poll_io4(&io4);
+        if r[36] == 0x5B {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never saw on_reply byte in mirror: {r:02x?}");
+    }
+
+    // 2. Enable explicit per-read opt-out live: consecutive reads now execute in srs and increment r[37].
+    let edit = |from: &str, to: &str| {
+        let text = std::fs::read_to_string("srs.toml").unwrap();
+        assert!(text.contains(from), "{from}\n{text}");
+        std::fs::write("srs.toml", text.replace(from, to)).unwrap();
+    };
+    edit("io4_per_read = \"\"", "io4_per_read = \"counter per poll\"");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let first = loop {
+        let r = poll_io4(&io4);
+        if r[37] != 0 {
+            break r[37];
+        }
+        assert!(Instant::now() < deadline, "per-read opt-out never activated");
+    };
+    let next = poll_io4(&io4)[37];
+    assert!(next > first, "expected incrementing counter per read: first={first}, next={next}");
+
+    // 3. Clearing opt-out restores fast mirrored answer with r[37] == 0.
+    edit("io4_per_read = \"counter per poll\"", "io4_per_read = \"\"");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = poll_io4(&io4);
+        if r[36] == 0x5B && r[37] == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mirror never restored after releasing per-read: {r:02x?}"
+        );
+    }
+}
+
+#[test]
+#[ignore]
 fn fake_game_unhooked() {
     // When game_hook = false, the hook DLL is not loaded so virtual devices do not exist.
     let w = to_wide(r"$io4\vid_0ca3");
@@ -840,6 +888,7 @@ fn io4_mirror_state_overrides_and_falls_back_over_ipc() {
     ));
     let log = dir.run("fake_game_io4_mirror_and_fallback");
     assert!(log.contains("test_plugin has stopped"), "{log}");
+    assert!(log.contains("test_plugin: cleaned up"), "{log}");
     assert!(log.contains("emulate.io4 has stopped"), "{log}");
 }
 
@@ -870,4 +919,16 @@ fn io4_mirror_observes_commands_and_logs_without_disabling_fast_path() {
         stderr.contains("test_plugin: io4_done: op=0x100 mirrored=true"),
         "expected mirrored CommandRecord on mux.io4.commands:\n{stderr}"
     );
+}
+
+#[test]
+fn io4_mux_chain_mirrors_and_per_read_opt_out_work_end_to_end() {
+    let dir = TestDir::new("io4_mux_opt_out");
+    dir.install_test_plugin();
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[emulate.io4]\nenable = true\n\n[test_plugin]\nio4_reply_byte = 91\nio4_per_read = \"\"\n"
+    ));
+    let log = dir.run("fake_game_io4_mux_chain_and_per_read_opt_out");
+    assert!(log.contains("Plugins: test_plugin starts again with new settings"), "{log}");
+    assert!(log.contains("test_plugin: cleaned up"), "{log}");
 }

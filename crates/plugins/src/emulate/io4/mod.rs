@@ -210,7 +210,7 @@ impl Emulator for Io4Board {
         )?;
 
         let frame_hook = iface.hook("frame")?;
-        let _ = iface.state("refresh", MergeMode::Latest)?;
+        let refresh = iface.state("refresh", MergeMode::Latest)?;
         let button_changed = iface.state("io4.button.changed", MergeMode::Latest)?;
         let coin_inserted = iface.state("io4.coin.inserted", MergeMode::Latest)?;
         let gpio_changed = iface.state("io4.gpio.changed", MergeMode::Latest)?;
@@ -220,6 +220,7 @@ impl Emulator for Io4Board {
         let coins: Arc<[AtomicU16; 2]> = Arc::default();
         let counter = coins.clone();
         let coin_ev = coin_inserted;
+        let coin_refresh = refresh.clone();
         iface.state("coin", MergeMode::Latest)?.subscribe(false, move |u| {
             let Some(data) = u.data else { return };
             let (chute, added) = match *data {
@@ -234,6 +235,7 @@ impl Emulator for Io4Board {
                 let [c, d] = total.to_le_bytes();
                 coin_ev.set(&[chute, a, b, c, d]);
             }
+            coin_refresh.set(&[]);
         })?;
         iface.describe(
             "coin",
@@ -725,27 +727,46 @@ mod tests {
             wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == (1 << 2))).unwrap();
         assert_eq!(words(&snap, 29)[0], 1 << 2);
 
-        // 4. External `mux.io4.on_reply` hook disables snapshots; unloading restores them.
+        // 4. External `mux.io4.on_reply` hook patches replies live and keeps snapshots enabled.
         let (p_rep, ctx_rep) = t.external_plugin_with("ext.reply", &[], &["mux.io4"]);
         Mux::<Io4>::new(ctx_rep.service("mux.io4").unwrap())
             .unwrap()
-            .on_reply(|_| Flow::Continue)
+            .on_reply(|cmd| {
+                if cmd.opcode == OP_POLL && cmd.out().len() >= 36 {
+                    cmd.out_mut()[35] = 0x77;
+                }
+                Flow::Continue
+            })
             .unwrap();
-        wait_snapshot(&sink, |s| s.is_none());
+        let snap = wait_snapshot(&sink, |s| s.is_some_and(|b| b[35] == 0x77)).unwrap();
+        assert_eq!(words(&snap, 29)[0], 1 << 2);
         assert!(t.bus.remove_plugin(&p_rep));
-        wait_snapshot(&sink, |s| s.is_some());
+        let snap = wait_snapshot(&sink, |s| s.is_some_and(|b| b[35] == 0)).unwrap();
+        assert_eq!(words(&snap, 29)[0], 1 << 2);
 
-        // 5. Second `mux.io4.on_command` handler disables snapshots; unloading restores them.
+        // 5. Second `mux.io4.on_command` handler keeps snapshots enabled and rebuilds answers.
         let (p_cmd, ctx_cmd) = t.external_plugin_with("ext.cmd", &[], &["mux.io4"]);
         Mux::<Io4>::new(ctx_cmd.service("mux.io4").unwrap())
             .unwrap()
-            .on_command(|_| Flow::Continue)
+            .on_command(|cmd| {
+                if cmd.opcode == OP_POLL {
+                    let mut buf = [0u8; 64];
+                    buf[0] = 1;
+                    buf[35] = 0x42;
+                    cmd.reply(&buf);
+                    return Flow::Stop;
+                }
+                Flow::Continue
+            })
             .unwrap();
-        wait_snapshot(&sink, |s| s.is_none());
+        wait_snapshot(&sink, |s| s.is_some_and(|b| b[35] == 0x42));
         assert!(t.bus.remove_plugin(&p_cmd));
-        wait_snapshot(&sink, |s| s.is_some());
+        let snap =
+            wait_snapshot(&sink, |s| s.is_some_and(|b| b[35] == 0 && words(b, 29)[0] == (1 << 2)))
+                .unwrap();
+        assert_eq!(words(&snap, 29)[0], 1 << 2);
 
-        // 6. External `emulate` replacement has 100% snapshot parity & honours hold fallback.
+        // 6. External `emulate` replacement + higher-priority override + `hold()` routing stays mirrored.
         assert!(t.bus.remove_plugin(&emu_plugin));
         wait_snapshot(&sink, |s| s.is_none());
 
@@ -770,12 +791,42 @@ mod tests {
         let snap = wait_snapshot(&sink, |s| s.is_some_and(|b| b[..3] == [1, 0xCA, 0xFE])).unwrap();
         assert_eq!(&snap[..4], &[1, 0xCA, 0xFE, 0]);
 
-        // Holding disables snapshot; OP_OPEN releases holds and restores snapshot.
+        let (ext_hi, hi_ctx) = t.external_plugin_with("ext.hi", &[], &["mux.io4"]);
+        Mux::<Io4>::new(hi_ctx.service("mux.io4").unwrap())
+            .unwrap()
+            .on_command(|cmd| match cmd.opcode {
+                OP_POLL => {
+                    cmd.reply(&[1, 0x11, 0x22]);
+                    Flow::Stop
+                }
+                _ => Flow::Continue,
+            })
+            .unwrap();
+        wait_snapshot(&sink, |s| s.is_some_and(|b| b[..3] == [1, 0x11, 0x22]));
+
+        // Holding routes OP_POLL to `ext_emu` first while keeping snapshots active; OP_OPEN releases.
         assert_eq!(raw.on_write(&[0x10, 0x77]), 0);
-        wait_snapshot(&sink, |s| s.is_none());
+        wait_snapshot(&sink, |s| s.is_some_and(|b| b[..3] == [1, 0xCA, 0xFE]));
         assert_eq!(raw.on_open(), 0);
-        let snap = wait_snapshot(&sink, |s| s.is_some_and(|b| b[..3] == [1, 0xCA, 0xFE])).unwrap();
-        assert_eq!(snap.len(), 64);
+        wait_snapshot(&sink, |s| s.is_some_and(|b| b[..3] == [1, 0x11, 0x22]));
+        assert!(t.bus.remove_plugin(&ext_hi));
+        wait_snapshot(&sink, |s| s.is_some_and(|b| b[..3] == [1, 0xCA, 0xFE]));
+
+        // 7. Explicit per-read opt-out disables the mirror and exposes `<plugin> <reason>` on the bus.
+        let (p_pr, ctx_pr) = t.external_plugin_with("ext.per_read", &[], &["mux.io4"]);
+        let mux_iface = ctx_pr.service("mux.io4").unwrap();
+        let opt_out = Mux::<Io4>::new(mux_iface)
+            .unwrap()
+            .require_per_read("dynamic answer per poll")
+            .unwrap();
+        wait_snapshot(&sink, |s| s.is_none());
+        let per_read_state = mux_iface.state("mirror.per_read").unwrap();
+        let val = per_read_state.value(|v| v.map(<[u8]>::to_vec)).expect("mirror.per_read value");
+        assert_eq!(String::from_utf8_lossy(&val), "ext.per_read dynamic answer per poll");
+        drop(opt_out);
+        wait_snapshot(&sink, |s| s.is_some_and(|b| b[..3] == [1, 0xCA, 0xFE]));
+        assert!(per_read_state.value(|v| v.is_none_or(|b| b.is_empty())));
+        assert!(t.bus.remove_plugin(&p_pr));
 
         drop(raw);
         assert!(t.bus.remove_plugin(&ext_emu));

@@ -331,6 +331,7 @@ struct srs_api {
     HRESULT (*hook_attach)(srs_hook_ref *, srs_hook_fn, void *user_data);
     int32_t (*hook_is_empty)(srs_hook_ref *);
     size_t (*hook_count)(srs_hook_ref *);
+    uint64_t (*hook_rev)(srs_hook_ref *);
     int32_t (*hook_run)(
             srs_hook *, uint32_t first, const uint8_t *input, size_t input_len,
             uint32_t *out_provider, srs_write_bytes_fn write_out, void *write_data);

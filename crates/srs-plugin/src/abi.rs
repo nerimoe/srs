@@ -344,6 +344,8 @@ pub struct Api {
     pub hook_is_empty: unsafe extern "C" fn(hook: H) -> i32,
     /// Returns the number of handlers currently attached to `hook`.
     pub hook_count: unsafe extern "C" fn(hook: H) -> usize,
+    /// Monotonic revision bumped whenever handlers attach or detach on `hook`.
+    pub hook_rev: unsafe extern "C" fn(hook: H) -> u64,
     /// `first` is the ID of the plugin whose handlers come before all others, or `NOBODY`.
     pub hook_run: unsafe extern "C" fn(
         hook: H,
@@ -560,6 +562,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [384, 88, 72, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [392, 88, 72, 96, 32, 56]));
     }
 }

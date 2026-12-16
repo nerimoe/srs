@@ -137,7 +137,7 @@ impl Board {
             return;
         }
         let mut buf = self.poll_buf.lock().unwrap();
-        match self.poll_slice(&mut buf[..]) {
+        match self.poll_slice_preview(&mut buf[..]) {
             Ok(true) => {
                 if self.snapshot_enabled.load(Ordering::Acquire) {
                     self.answer_poll.set(&buf[..REPORT_LEN]);
@@ -176,6 +176,16 @@ impl Board {
     fn poll_slice(&self, out: &mut [u8]) -> Result<bool, HRESULT> {
         let status = [self.system_status.load(Ordering::Relaxed)];
         let answer = self.commands.dispatch(0, OP_POLL, &status, out, 0, true);
+        if answer.status != 0 {
+            return Err(hr_from_win32(answer.status));
+        }
+        out[answer.len..].fill(0);
+        Ok(answer.answered)
+    }
+
+    fn poll_slice_preview(&self, out: &mut [u8]) -> Result<bool, HRESULT> {
+        let status = [self.system_status.load(Ordering::Relaxed)];
+        let answer = self.commands.dispatch_mirror_build(0, 0, OP_POLL, &status, out, 0, true);
         if answer.status != 0 {
             return Err(hr_from_win32(answer.status));
         }
