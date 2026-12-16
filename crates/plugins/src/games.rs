@@ -201,12 +201,22 @@ impl ChusanSettings {
     }
 }
 
+type GroupTexts = &'static [(&'static str, &'static str)];
+
+const GROUP_1P: GroupTexts = &[("en", "Player 1"), ("zh", "1P 玩家"), ("ja", "1P")];
+const GROUP_2P: GroupTexts = &[("en", "Player 2"), ("zh", "2P 玩家"), ("ja", "2P")];
+const GROUP_CABINET: GroupTexts = &[("en", "Cabinet"), ("zh", "机台"), ("ja", "筐体")];
+const GROUP_IR: GroupTexts = &[("en", "AIR Sensors"), ("zh", "红外感应"), ("ja", "AIR センサー")];
+const GROUP_SLIDER: GroupTexts = &[("en", "Slider"), ("zh", "滑条"), ("ja", "スライダー")];
+const GROUP_LEVER: GroupTexts = &[("en", "Lever"), ("zh", "摇杆"), ("ja", "レバー")];
+
 struct ButtonSpec {
     name: &'static str,
     group: usize,
     bit: u8,
     active_low: bool,
     section: &'static str,
+    section_texts: GroupTexts,
     order: u16,
     en: &'static str,
     zh: &'static str,
@@ -214,13 +224,14 @@ struct ButtonSpec {
 }
 
 macro_rules! btn {
-    ($name:literal, $group:expr, $bit:expr, $al:expr, $sec:literal, $ord:expr, $en:literal, $zh:literal, $ja:literal) => {
+    ($name:literal, $group:expr, $bit:expr, $al:expr, $sec:literal, $sec_texts:expr, $ord:expr, $en:literal, $zh:literal, $ja:literal) => {
         ButtonSpec {
             name: $name,
             group: $group,
             bit: $bit,
             active_low: $al,
             section: $sec,
+            section_texts: $sec_texts,
             order: $ord,
             en: $en,
             zh: $zh,
@@ -230,46 +241,46 @@ macro_rules! btn {
 }
 
 const MAI2_BUTTONS: &[ButtonSpec] = &[
-    btn!("p1_button1", 0, 2, true, "1P", 0, "P1 Button 1", "1P 按键 1", "1P ボタン 1"),
-    btn!("p1_button2", 0, 3, true, "1P", 1, "P1 Button 2", "1P 按键 2", "1P ボタン 2"),
-    btn!("p1_button3", 0, 0, true, "1P", 2, "P1 Button 3", "1P 按键 3", "1P ボタン 3"),
-    btn!("p1_button4", 0, 15, true, "1P", 3, "P1 Button 4", "1P 按键 4", "1P ボタン 4"),
-    btn!("p1_button5", 0, 14, true, "1P", 4, "P1 Button 5", "1P 按键 5", "1P ボタン 5"),
-    btn!("p1_button6", 0, 13, true, "1P", 5, "P1 Button 6", "1P 按键 6", "1P ボタン 6"),
-    btn!("p1_button7", 0, 12, true, "1P", 6, "P1 Button 7", "1P 按键 7", "1P ボタン 7"),
-    btn!("p1_button8", 0, 11, true, "1P", 7, "P1 Button 8", "1P 按键 8", "1P ボタン 8"),
-    btn!("p1_select", 0, 1, false, "1P", 8, "P1 Select", "1P 选择键", "1P セレクト"),
-    btn!("p2_button1", 1, 2, true, "2P", 9, "P2 Button 1", "2P 按键 1", "2P ボタン 1"),
-    btn!("p2_button2", 1, 3, true, "2P", 10, "P2 Button 2", "2P 按键 2", "2P ボタン 2"),
-    btn!("p2_button3", 1, 0, true, "2P", 11, "P2 Button 3", "2P 按键 3", "2P ボタン 3"),
-    btn!("p2_button4", 1, 15, true, "2P", 12, "P2 Button 4", "2P 按键 4", "2P ボタン 4"),
-    btn!("p2_button5", 1, 14, true, "2P", 13, "P2 Button 5", "2P 按键 5", "2P ボタン 5"),
-    btn!("p2_button6", 1, 13, true, "2P", 14, "P2 Button 6", "2P 按键 6", "2P ボタン 6"),
-    btn!("p2_button7", 1, 12, true, "2P", 15, "P2 Button 7", "2P 按键 7", "2P ボタン 7"),
-    btn!("p2_button8", 1, 11, true, "2P", 16, "P2 Button 8", "2P 按键 8", "2P ボタン 8"),
-    btn!("p2_select", 1, 4, false, "2P", 17, "P2 Select", "2P 选择键", "2P セレクト"),
+    btn!("p1_button1", 0, 2, true, "1P", GROUP_1P, 0, "P1 Button 1", "1P 按键 1", "1P ボタン 1"),
+    btn!("p1_button2", 0, 3, true, "1P", GROUP_1P, 1, "P1 Button 2", "1P 按键 2", "1P ボタン 2"),
+    btn!("p1_button3", 0, 0, true, "1P", GROUP_1P, 2, "P1 Button 3", "1P 按键 3", "1P ボタン 3"),
+    btn!("p1_button4", 0, 15, true, "1P", GROUP_1P, 3, "P1 Button 4", "1P 按键 4", "1P ボタン 4"),
+    btn!("p1_button5", 0, 14, true, "1P", GROUP_1P, 4, "P1 Button 5", "1P 按键 5", "1P ボタン 5"),
+    btn!("p1_button6", 0, 13, true, "1P", GROUP_1P, 5, "P1 Button 6", "1P 按键 6", "1P ボタン 6"),
+    btn!("p1_button7", 0, 12, true, "1P", GROUP_1P, 6, "P1 Button 7", "1P 按键 7", "1P ボタン 7"),
+    btn!("p1_button8", 0, 11, true, "1P", GROUP_1P, 7, "P1 Button 8", "1P 按键 8", "1P ボタン 8"),
+    btn!("p1_select", 0, 1, false, "1P", GROUP_1P, 8, "P1 Select", "1P 选择键", "1P セレクト"),
+    btn!("p2_button1", 1, 2, true, "2P", GROUP_2P, 9, "P2 Button 1", "2P 按键 1", "2P ボタン 1"),
+    btn!("p2_button2", 1, 3, true, "2P", GROUP_2P, 10, "P2 Button 2", "2P 按键 2", "2P ボタン 2"),
+    btn!("p2_button3", 1, 0, true, "2P", GROUP_2P, 11, "P2 Button 3", "2P 按键 3", "2P ボタン 3"),
+    btn!("p2_button4", 1, 15, true, "2P", GROUP_2P, 12, "P2 Button 4", "2P 按键 4", "2P ボタン 4"),
+    btn!("p2_button5", 1, 14, true, "2P", GROUP_2P, 13, "P2 Button 5", "2P 按键 5", "2P ボタン 5"),
+    btn!("p2_button6", 1, 13, true, "2P", GROUP_2P, 14, "P2 Button 6", "2P 按键 6", "2P ボタン 6"),
+    btn!("p2_button7", 1, 12, true, "2P", GROUP_2P, 15, "P2 Button 7", "2P 按键 7", "2P ボタン 7"),
+    btn!("p2_button8", 1, 11, true, "2P", GROUP_2P, 16, "P2 Button 8", "2P 按键 8", "2P ボタン 8"),
+    btn!("p2_select", 1, 4, false, "2P", GROUP_2P, 17, "P2 Select", "2P 选择键", "2P セレクト"),
 ];
 
 const MU3_BUTTONS: &[ButtonSpec] = &[
-    btn!("left1", 0, 0, false, "1P", 0, "Left 1", "左 1", "左 1"),
-    btn!("left2", 0, 5, false, "1P", 1, "Left 2", "左 2", "左 2"),
-    btn!("left3", 0, 4, false, "1P", 2, "Left 3", "左 3", "左 3"),
-    btn!("right1", 0, 1, false, "1P", 3, "Right 1", "右 1", "右 1"),
-    btn!("right2", 1, 0, false, "1P", 4, "Right 2", "右 2", "右 2"),
-    btn!("right3", 0, 15, false, "1P", 5, "Right 3", "右 3", "右 3"),
-    btn!("left_side", 1, 15, true, "1P", 6, "Left Side", "左侧键", "左サイド"),
-    btn!("right_side", 0, 14, true, "1P", 7, "Right Side", "右侧键", "右サイド"),
-    btn!("left_menu", 1, 14, false, "1P", 8, "Left Menu", "左菜单", "左メニュー"),
-    btn!("right_menu", 0, 13, false, "1P", 9, "Right Menu", "右菜单", "右メニュー"),
+    btn!("left1", 0, 0, false, "1P", GROUP_1P, 0, "Left 1", "左 1", "左 1"),
+    btn!("left2", 0, 5, false, "1P", GROUP_1P, 1, "Left 2", "左 2", "左 2"),
+    btn!("left3", 0, 4, false, "1P", GROUP_1P, 2, "Left 3", "左 3", "左 3"),
+    btn!("right1", 0, 1, false, "1P", GROUP_1P, 3, "Right 1", "右 1", "右 1"),
+    btn!("right2", 1, 0, false, "1P", GROUP_1P, 4, "Right 2", "右 2", "右 2"),
+    btn!("right3", 0, 15, false, "1P", GROUP_1P, 5, "Right 3", "右 3", "右 3"),
+    btn!("left_side", 1, 15, true, "1P", GROUP_1P, 6, "Left Side", "左侧键", "左サイド"),
+    btn!("right_side", 0, 14, true, "1P", GROUP_1P, 7, "Right Side", "右侧键", "右サイド"),
+    btn!("left_menu", 1, 14, false, "1P", GROUP_1P, 8, "Left Menu", "左菜单", "左メニュー"),
+    btn!("right_menu", 0, 13, false, "1P", GROUP_1P, 9, "Right Menu", "右菜单", "右メニュー"),
 ];
 
 const CHUNI_IR_BUTTONS: &[ButtonSpec] = &[
-    btn!("ir1", 0, 13, true, "ir", 0, "AIR 1", "红外 1", "AIR 1"),
-    btn!("ir2", 1, 13, true, "ir", 1, "AIR 2", "红外 2", "AIR 2"),
-    btn!("ir3", 0, 12, true, "ir", 2, "AIR 3", "红外 3", "AIR 3"),
-    btn!("ir4", 1, 12, true, "ir", 3, "AIR 4", "红外 4", "AIR 4"),
-    btn!("ir5", 0, 11, true, "ir", 4, "AIR 5", "红外 5", "AIR 5"),
-    btn!("ir6", 1, 11, true, "ir", 5, "AIR 6", "红外 6", "AIR 6"),
+    btn!("ir1", 0, 13, true, "ir", GROUP_IR, 0, "AIR 1", "红外 1", "AIR 1"),
+    btn!("ir2", 1, 13, true, "ir", GROUP_IR, 1, "AIR 2", "红外 2", "AIR 2"),
+    btn!("ir3", 0, 12, true, "ir", GROUP_IR, 2, "AIR 3", "红外 3", "AIR 3"),
+    btn!("ir4", 1, 12, true, "ir", GROUP_IR, 3, "AIR 4", "红外 4", "AIR 4"),
+    btn!("ir5", 0, 11, true, "ir", GROUP_IR, 4, "AIR 5", "红外 5", "AIR 5"),
+    btn!("ir6", 1, 11, true, "ir", GROUP_IR, 5, "AIR 6", "红外 6", "AIR 6"),
 ];
 
 fn active_low_mask(specs: &[ButtonSpec]) -> [u16; 2] {
@@ -332,6 +343,7 @@ fn start<G: Game + FromGameHandles>(
             RefTransform::Identity,
             Control::button()
                 .group(spec.section)
+                .group_texts(spec.section_texts)
                 .order(spec.order)
                 .text("en", spec.en, "")
                 .text("zh", spec.zh, "")
@@ -357,6 +369,7 @@ fn start<G: Game + FromGameHandles>(
         RefTransform::Identity,
         Control::button()
             .group("cabinet")
+            .group_texts(GROUP_CABINET)
             .order(base)
             .text("en", "Test", "")
             .text("zh", "测试", "")
@@ -368,6 +381,7 @@ fn start<G: Game + FromGameHandles>(
         RefTransform::Identity,
         Control::button()
             .group("cabinet")
+            .group_texts(GROUP_CABINET)
             .order(base + 1)
             .text("en", "Service", "")
             .text("zh", "服务", "")
@@ -379,6 +393,7 @@ fn start<G: Game + FromGameHandles>(
         RefTransform::Identity,
         Control::pulse()
             .group("cabinet")
+            .group_texts(GROUP_CABINET)
             .order(base + 2)
             .text("en", "Insert coin", "")
             .text("zh", "投币", "")
@@ -391,7 +406,8 @@ fn start<G: Game + FromGameHandles>(
             io4.target("adc.0"),
             RefTransform::IntConvert { offset: 32768, invert: true },
             Control::axis()
-                .group("1P")
+                .group("lever")
+                .group_texts(GROUP_LEVER)
                 .order(10)
                 .text("en", "Lever", "")
                 .text("zh", "摇杆", "")
@@ -415,6 +431,7 @@ fn start<G: Game + FromGameHandles>(
                 RefTransform::Identity,
                 Control::pressure()
                     .group("slider")
+                    .group_texts(GROUP_SLIDER)
                     .order(5 + column as u16)
                     .text("en", &format!("Slider {column}"), "")
                     .text("zh", &format!("滑条 {column}"), "")
@@ -507,6 +524,17 @@ mod tests {
         let (_, viewer) = t.plugin("viewer");
         let graph = viewer.graph();
         assert_eq!(graph.find("chusan.ir1").unwrap().control().unwrap().level, Level::Normal);
+        assert_eq!(
+            graph
+                .find("chusan.ir1")
+                .unwrap()
+                .control()
+                .unwrap()
+                .pick_group_text("zh")
+                .unwrap()
+                .name,
+            "红外感应"
+        );
         assert_eq!(
             graph.find("chusan.slider.1").unwrap().control().unwrap().kind,
             ControlKind::Pressure

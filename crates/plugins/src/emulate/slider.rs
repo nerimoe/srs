@@ -29,6 +29,7 @@ impl Emulator for Slider {
                 &Control::pressure()
                     .advanced()
                     .group("slider")
+                    .group_texts(&[("en", "Slider"), ("zh", "滑条"), ("ja", "スライダー")])
                     .order(c as u16)
                     .text("en", &format!("Slider column {c}"), "")
                     .text("zh", &format!("滑条第 {c} 列"), "")

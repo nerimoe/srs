@@ -1,14 +1,14 @@
 //! Control descriptors attached to service members.
 //!
 //! The bus treats member descriptors as opaque bytes. Standard controls use a compact versioned
-//! binary format (`"SRSC\x01"`) so UI panels, input mappers, and CLI inspectors can discover
-//! controls, payload formats, grouping, ordering, visibility levels, and i18n labels without
-//! hard-coding game tables:
+//! binary format (`"SRSC\x01"` / `"SRSC\x02"`) so UI panels, input mappers, and CLI inspectors can
+//! discover controls, payload formats, grouping, ordering, visibility levels, and i18n labels
+//! without hard-coding game tables:
 //!
 //! ```text
 //! offset  size   field
 //! 0       4      magic = b"SRSC"
-//! 4       1      version = 1
+//! 4       1      version = 1 or 2
 //! 5       1      kind: 0=Button(u8 0/1), 1=Pressure(u8 0..=255), 2=Axis(i16 LE),
 //!                      3=Analog(u16 LE), 4=Pulse(empty payload)
 //! 6       1      level: 0=Normal, 1=Advanced, 2=Hidden
@@ -18,12 +18,14 @@
 //!                  lang_len: u8, lang UTF-8
 //!                  name_len: u16 LE, name UTF-8
 //!                  doc_len: u16 LE, doc UTF-8
+//! [v2]    1      group_text_count: u8, followed by group_text_count entries (same layout)
 //! ```
 
 pub use crate::settings::{Level, Text};
 
 const MAGIC: &[u8; 4] = b"SRSC";
-const VERSION: u8 = 1;
+const VERSION_V1: u8 = 1;
+const VERSION_V2: u8 = 2;
 
 /// Payload format and interaction model of a control.
 #[repr(u8)]
@@ -62,11 +64,19 @@ pub struct Control {
     pub group: String,
     pub order: u16,
     pub texts: Vec<Text>,
+    pub group_texts: Vec<Text>,
 }
 
 impl Control {
     pub fn new(kind: ControlKind) -> Self {
-        Self { kind, level: Level::Normal, group: String::new(), order: 0, texts: Vec::new() }
+        Self {
+            kind,
+            level: Level::Normal,
+            group: String::new(),
+            order: 0,
+            texts: Vec::new(),
+            group_texts: Vec::new(),
+        }
     }
 
     pub fn button() -> Self {
@@ -112,6 +122,22 @@ impl Control {
         self
     }
 
+    pub fn group_text(mut self, lang: &str, name: &str) -> Self {
+        self.group_texts.push(Text { lang: lang.into(), name: name.into(), doc: String::new() });
+        self
+    }
+
+    pub fn group_texts(mut self, texts: &[(&str, &str)]) -> Self {
+        for &(lang, name) in texts {
+            self.group_texts.push(Text {
+                lang: lang.into(),
+                name: name.into(),
+                doc: String::new(),
+            });
+        }
+        self
+    }
+
     pub fn order(mut self, order: u16) -> Self {
         self.order = order;
         self
@@ -119,17 +145,19 @@ impl Control {
 
     /// Best matching `(name, doc)` for `lang`, falling back to `"en"` then the first text.
     pub fn pick_text(&self, lang: &str) -> Option<&Text> {
-        self.texts
-            .iter()
-            .find(|t| t.lang == lang)
-            .or_else(|| self.texts.iter().find(|t| t.lang == "en"))
-            .or_else(|| self.texts.first())
+        pick_from(&self.texts, lang)
+    }
+
+    /// Best matching localized group display text for `lang`.
+    pub fn pick_group_text(&self, lang: &str) -> Option<&Text> {
+        pick_from(&self.group_texts, lang)
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
         out.extend_from_slice(MAGIC);
-        out.push(VERSION);
+        let ver = if self.group_texts.is_empty() { VERSION_V1 } else { VERSION_V2 };
+        out.push(ver);
         out.push(self.kind as u8);
         out.push(match self.level {
             Level::Normal => 0,
@@ -143,23 +171,9 @@ impl Control {
         out.push(group_len as u8);
         out.extend_from_slice(&group_bytes[..group_len]);
 
-        let text_count = self.texts.len().min(u8::MAX as usize);
-        out.push(text_count as u8);
-        for t in &self.texts[..text_count] {
-            let lang_b = t.lang.as_bytes();
-            let lang_len = lang_b.len().min(u8::MAX as usize);
-            out.push(lang_len as u8);
-            out.extend_from_slice(&lang_b[..lang_len]);
-
-            let name_b = t.name.as_bytes();
-            let name_len = name_b.len().min(u16::MAX as usize);
-            out.extend_from_slice(&(name_len as u16).to_le_bytes());
-            out.extend_from_slice(&name_b[..name_len]);
-
-            let doc_b = t.doc.as_bytes();
-            let doc_len = doc_b.len().min(u16::MAX as usize);
-            out.extend_from_slice(&(doc_len as u16).to_le_bytes());
-            out.extend_from_slice(&doc_b[..doc_len]);
+        encode_texts(&mut out, &self.texts);
+        if ver == VERSION_V2 {
+            encode_texts(&mut out, &self.group_texts);
         }
         out
     }
@@ -170,7 +184,7 @@ impl Control {
             return None;
         }
         let (&ver, rest) = rest.split_first()?;
-        if ver != VERSION {
+        if ver != VERSION_V1 && ver != VERSION_V2 {
             return None;
         }
         let (&kind_b, rest) = rest.split_first()?;
@@ -186,28 +200,68 @@ impl Control {
         let order = u16::from_le_bytes(*order_b);
 
         let (&group_len, rest) = rest.split_first()?;
-        let (group_b, mut rest) = rest.split_at_checked(group_len as usize)?;
+        let (group_b, rest) = rest.split_at_checked(group_len as usize)?;
         let group = std::str::from_utf8(group_b).ok()?.to_string();
 
-        let (&text_count, more) = rest.split_first()?;
-        rest = more;
-        let mut texts = Vec::with_capacity(text_count as usize);
-        for _ in 0..text_count {
-            let (&lang_len, more) = rest.split_first()?;
-            let (lang_b, more) = more.split_at_checked(lang_len as usize)?;
-            let (name_len_b, more) = more.split_first_chunk::<2>()?;
-            let (name_b, more) = more.split_at_checked(u16::from_le_bytes(*name_len_b) as usize)?;
-            let (doc_len_b, more) = more.split_first_chunk::<2>()?;
-            let (doc_b, more) = more.split_at_checked(u16::from_le_bytes(*doc_len_b) as usize)?;
-            texts.push(Text {
-                lang: std::str::from_utf8(lang_b).ok()?.to_string(),
-                name: std::str::from_utf8(name_b).ok()?.to_string(),
-                doc: std::str::from_utf8(doc_b).ok()?.to_string(),
-            });
-            rest = more;
-        }
-        Some(Self { kind, level, group, order, texts })
+        let (texts, rest) = decode_texts(rest)?;
+        let group_texts = if ver == VERSION_V2 {
+            let (gt, _) = decode_texts(rest)?;
+            gt
+        } else {
+            Vec::new()
+        };
+        Some(Self { kind, level, group, order, texts, group_texts })
     }
+}
+
+fn pick_from<'a>(texts: &'a [Text], lang: &str) -> Option<&'a Text> {
+    texts
+        .iter()
+        .find(|t| t.lang == lang)
+        .or_else(|| texts.iter().find(|t| t.lang == "en"))
+        .or_else(|| texts.first())
+}
+
+fn encode_texts(out: &mut Vec<u8>, texts: &[Text]) {
+    let text_count = texts.len().min(u8::MAX as usize);
+    out.push(text_count as u8);
+    for t in &texts[..text_count] {
+        let lang_b = t.lang.as_bytes();
+        let lang_len = lang_b.len().min(u8::MAX as usize);
+        out.push(lang_len as u8);
+        out.extend_from_slice(&lang_b[..lang_len]);
+
+        let name_b = t.name.as_bytes();
+        let name_len = name_b.len().min(u16::MAX as usize);
+        out.extend_from_slice(&(name_len as u16).to_le_bytes());
+        out.extend_from_slice(&name_b[..name_len]);
+
+        let doc_b = t.doc.as_bytes();
+        let doc_len = doc_b.len().min(u16::MAX as usize);
+        out.extend_from_slice(&(doc_len as u16).to_le_bytes());
+        out.extend_from_slice(&doc_b[..doc_len]);
+    }
+}
+
+fn decode_texts(mut rest: &[u8]) -> Option<(Vec<Text>, &[u8])> {
+    let (&count, more) = rest.split_first()?;
+    rest = more;
+    let mut texts = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let (&lang_len, more) = rest.split_first()?;
+        let (lang_b, more) = more.split_at_checked(lang_len as usize)?;
+        let (name_len_b, more) = more.split_first_chunk::<2>()?;
+        let (name_b, more) = more.split_at_checked(u16::from_le_bytes(*name_len_b) as usize)?;
+        let (doc_len_b, more) = more.split_first_chunk::<2>()?;
+        let (doc_b, more) = more.split_at_checked(u16::from_le_bytes(*doc_len_b) as usize)?;
+        texts.push(Text {
+            lang: std::str::from_utf8(lang_b).ok()?.to_string(),
+            name: std::str::from_utf8(name_b).ok()?.to_string(),
+            doc: std::str::from_utf8(doc_b).ok()?.to_string(),
+        });
+        rest = more;
+    }
+    Some((texts, rest))
 }
 
 #[cfg(test)]
@@ -226,5 +280,14 @@ mod tests {
         assert_eq!(&bytes[..5], b"SRSC\x01");
         assert_eq!(Control::decode(&bytes), Some(orig));
         assert_eq!(Control::decode(b"bad"), None);
+
+        let with_group_texts = Control::button()
+            .group("ir")
+            .group_text("en", "AIR Sensors")
+            .group_text("zh", "红外感应")
+            .text("en", "AIR 1", "");
+        let v2 = with_group_texts.encode();
+        assert_eq!(&v2[..5], b"SRSC\x02");
+        assert_eq!(Control::decode(&v2), Some(with_group_texts));
     }
 }

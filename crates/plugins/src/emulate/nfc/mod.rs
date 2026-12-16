@@ -393,6 +393,11 @@ impl Emulator for NfcReader {
                     "scan",
                     &Control::button()
                         .group("card")
+                        .group_texts(&[
+                            ("en", "Card Reader"),
+                            ("zh", "读卡器"),
+                            ("ja", "カードリーダー"),
+                        ])
                         .order(0)
                         .text("en", "Scan card", "Hold to place card on the reader")
                         .text("zh", "刷卡", "按住以将卡片放在读卡器上")

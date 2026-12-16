@@ -170,6 +170,7 @@ impl Emulator for Io4Board {
                     &Control::button()
                         .advanced()
                         .group("switches")
+                        .group_texts(&[("en", "Switches"), ("zh", "开关引脚"), ("ja", "スイッチ")])
                         .order((group * 16 + bit) as u16)
                         .text("en", &format!("Switch {group}.{bit}"), ""),
                 )?;
@@ -180,6 +181,7 @@ impl Emulator for Io4Board {
         let bits: [[State; 16]; 2] = bits_vec.try_into().ok().unwrap();
 
         // Standard cabinet operator switches on every SEGA cabinet.
+        let cabinet_group = &[("en", "Cabinet"), ("zh", "机台"), ("ja", "筐体")];
         iface.control(
             "test",
             iface.target("switch.0.9"),
@@ -187,6 +189,7 @@ impl Emulator for Io4Board {
             Control::button()
                 .advanced()
                 .group("cabinet")
+                .group_texts(cabinet_group)
                 .order(0)
                 .text("en", "Test", "")
                 .text("zh", "测试", "")
@@ -199,6 +202,7 @@ impl Emulator for Io4Board {
             Control::button()
                 .advanced()
                 .group("cabinet")
+                .group_texts(cabinet_group)
                 .order(1)
                 .text("en", "Service", "")
                 .text("zh", "服务", "")
@@ -235,6 +239,7 @@ impl Emulator for Io4Board {
             &Control::pulse()
                 .advanced()
                 .group("cabinet")
+                .group_texts(cabinet_group)
                 .order(2)
                 .text("en", "Insert coin", "")
                 .text("zh", "投币", "")
@@ -247,11 +252,16 @@ impl Emulator for Io4Board {
             let state = iface.state(&name, MergeMode::Latest)?;
             iface.describe(
                 &name,
-                &Control::analog().advanced().group("adc").order(i as u16).text(
-                    "en",
-                    &format!("ADC {i}"),
-                    "",
-                ),
+                &Control::analog()
+                    .advanced()
+                    .group("adc")
+                    .group_texts(&[
+                        ("en", "Analog (ADC)"),
+                        ("zh", "模拟量 (ADC)"),
+                        ("ja", "アナログ (ADC)"),
+                    ])
+                    .order(i as u16)
+                    .text("en", &format!("ADC {i}"), ""),
             )?;
             adcs.push(state);
         }
@@ -261,11 +271,12 @@ impl Emulator for Io4Board {
             let state = iface.state(&name, MergeMode::Latest)?;
             iface.describe(
                 &name,
-                &Control::analog().advanced().group("spinner").order(i as u16).text(
-                    "en",
-                    &format!("Spinner {i}"),
-                    "",
-                ),
+                &Control::analog()
+                    .advanced()
+                    .group("spinner")
+                    .group_texts(&[("en", "Spinners"), ("zh", "旋转编码器"), ("ja", "スピナー")])
+                    .order(i as u16)
+                    .text("en", &format!("Spinner {i}"), ""),
             )?;
             spinners.push(state);
         }
