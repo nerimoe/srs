@@ -9,19 +9,22 @@ For the current runtime architecture, see [`docs/ARCHITECTURE.md`](./ARCHITECTUR
 
 ## Core Concepts
 
-The bus exposes three primitives — **State**, **Event**, and **Hook** — organized across services via **Members**, **Refs**, **Connections**, and **Values**, plus read-only **Graph** enumeration and topology notifications:
+Governing rule: **the core never runs one plugin's code on another plugin's thread, except `Hook`, whose purpose is an explicit synchronous chain.**
+
+The bus exposes **two primitives** — **State** and **Hook** (`Event` was unified into `State`) — organized across services via **Members**, **Refs**, **Connections**, and core-merged **Values**, plus read-only **Graph** enumeration and topology notifications:
 
 | Concept | Semantics |
 |---|---|
-| **Member (`State`, `Event`, `Hook`)** | What a service provides, optionally carrying opaque descriptor bytes (`srs_plugin::control::Control`, encoded as `SRSC\x01`, describes `ControlKind`, `Level`, `group`, `order`, and i18n `Text`). |
-| **Ref** | A `State` or `Event` whose backing storage/subscribers belong to another service's member, with optional bidirectional `RefCodec` (`encode` on write/publish, `decode` on read/subscribe; write-only if `decode` is omitted, marking `readable = false`, while messages where `decode` returns `None` are dropped). Writes and publishes preserve original caller identity, priority, and connection label. |
-| **Connection** | A writer (`Interface::writer`) or publisher (`Interface::publisher`) handle `(plugin, via service.member, label)`, or a plugin's own `Interface::state` / `Interface::event` once it first writes/publishes. State stores one row per connection (priority by `PluginOrder`, ties broken by newest connection); dropping a labelled handle closes its connection and withdraws any state row. |
-| **Value** | Per-connection state row, readable together with plugin ID, connection ID, and label. |
-| **`Event` & `Hook`** | `Event` is an asynchronous one-shot message channel: anyone may publish (`Event::publish -> usize`), anyone may subscribe (`(sender, label, data)`), owners can handle it inline via `Export::on`, and `has_subscribers()` is lock-free with zero-allocation skip when empty. `Hook` is a single ordered interceptor chain (`Hook` runs/detaches, `HookRef` attaches). |
+| **Member (`State`, `Hook`)** | What a service provides, optionally carrying opaque descriptor bytes (`srs_plugin::control::Control`, encoded as `SRSC\x01`, describes `ControlKind`, `Level`, `group`, `order`, and i18n `Text`). |
+| **Ref & `RefTransform`** | A `State` whose backing storage and subscribers belong to another service's `State`, with a declarative core-executed transform (`RefTransform::Identity`, `BitRemap`, or `IntConvert` — no plugin callbacks). Encodes on `set`, decodes on `value`/`sources`/`subscribe`, and preserves caller identity, priority, and connection label. |
+| **Connection & Handles** | `Interface::state(name)` returns the plugin's shared unlabelled handle (connected lazily on first `set`, never closed by drop); `Interface::state_as(name, label)` opens a separate labelled connection `(plugin, via service.member, label)`, visible immediately and closed when all clones drop. |
+| **Sources, Merge Modes & `Value`** | Each connected source stores `(plugin_id, plugin_name, label, data, rev, changed_rev)`. The provider selects a fixed `MergeMode` when creating the state (`Highest` [default], `Or`, `Max`, `Latest`, `Keyed`), and the core recomputes `value` synchronously on `set`/`release`/close so reads allocate nothing. |
+| **State Updates (`subscribe`)** | `subscribe(replay, callback)` delivers `StateUpdate { source, data, value, changed }` asynchronously onto the subscriber's own bounded queue (`data: None` means released; `replay = true` first replays existing sources). Every `set` is delivered even if `changed` is `false`; zero subscribers = zero notification work (`has_subscribers()` is lock-free). |
+| **`Hook`** | A single ordered synchronous interceptor chain (`Export::hook` / `exclusive_hook` owns run/detach via `Hook`; consumers attach/inspect via `HookRef`). |
 
 A panic in a callback of a Rust plugin is logged once and then treated as `Flow::Continue` (an error for raw devices); a panic in `start` means the plugin is not used. This needs unwinding, so don't build plugins with `panic = "abort"`.
 
-Prefer the asynchronous high-level services in `srs_plugin::builtin` and `srs_plugin::games`: writing a `State` (e.g. `nfc.set_card`, `io4.switch`, `mai2.p1_button`) and listening to `Event`s (e.g. `nfc.on_led_changed`, `io4.on_button_changed`) run asynchronously on your plugin's own thread, so slow hardware or network calls in one plugin can never stall the game or other plugins.
+Prefer the asynchronous high-level services in `srs_plugin::builtin` and `srs_plugin::games`: writing a `State` (e.g. `nfc.set_card`, `io4.switch`, `mai2.p1_button`) and subscribing to `State`s (e.g. `nfc.on_led_changed`, `io4.on_button_changed`) run asynchronously on your plugin's own thread, so slow hardware or network calls in one plugin can never stall the game or other plugins.
 
 ## Writing a Plugin in Rust
 
@@ -49,7 +52,7 @@ impl Plugin for MyPlugin {
     type Uses = Nfc;
 
     fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
-        // Events run asynchronously on a thread of this plugin's own.
+        // State updates run asynchronously on a thread of this plugin's own.
         nfc.on_led_changed(move |r, g, b| ctx.log(format!("light: {r},{g},{b}")))?;
 
         // States can be updated from your own polling thread without stalling anyone else.
@@ -66,7 +69,7 @@ impl Plugin for MyPlugin {
 
 - **`Config`**: the settings, see below. `()` for none.
 - **`Uses`**: the services it needs, as a type or a tuple of up to four: `Nfc`, `(Mai2, Io4)`. `()` for none. `builtin` and `games` have types for the built-in ones; `srs_plugin::service!` makes one for any other.
-- **`PROVIDES`**: the services it offers, opened with `ctx.provide("name")` in `start`. Only their provider can add states, hooks, events and so on to them.
+- **`PROVIDES`**: the services it offers, opened with `ctx.provide("name")` in `start`. Only their provider can add states, references, and hooks to them.
 - **`GAMES`**, **`MIN_SRS`**, **`VERSION`**: where it runs.
 - **`RESIDENT`**: for plugins that cannot start over, e.g. because of global state. They run until srs ends, and cannot use services except in `ctx.when`.
 - **`ctx`** is how a plugin does everything else: `log`, `provide`, `when`, `spawn`, `on_stop`. It stands for what is running right now, and what you register through it, or through services you got from it, goes away with that.
@@ -175,7 +178,7 @@ Plugin DLLs can be replaced while srs runs, e.g. by building them straight into 
 
 Plugins can be stopped at any time, and `start` may run again afterwards.
 
-- `Interface::state(name)` / `Interface::event(name)` are the plugin's own handles on a state or event: the same handle however often it is asked for, connected on the first `set()` / `publish()` (reading a state or subscribing to an event never creates a writer/publisher connection) and kept until `release()` (for states) or the plugin stops; dropping it changes nothing. `Interface::writer(name, label)` / `Interface::publisher(name, label)` with a non-empty label open a connection of their own, shown on the bus right away with its label (a key, a pad button); dropping all clones closes it and withdraws any state row. `release()` withdraws a state row without closing the handle, so you can `set()` again later.
+- `Interface::state(name)` is the plugin's own handle on a state: the same handle however often it is asked for, connected lazily on the first `set()` (reading `value()` / `sources()` or calling `subscribe()` never creates a connection) and kept until `release()` or the plugin stops; dropping it changes nothing. `Interface::state_as(name, label)` opens a separate connection of its own, visible immediately with its label (a key, a pad button); dropping all clones closes it and withdraws its source. `release()` withdraws a connection's source while keeping the handle open so you can `set()` again later.
 - Whatever you register through a `Ctx` or `when` scope (hooks, subscriptions, connections, claims, services) is automatically torn down when the plugin or scope stops.
 - Start threads with `ctx.spawn("name", |stop| ...)` instead of `std::thread::spawn`. Use `stop.sleep(...)` to pause; it returns false once the thread has to return. Don't block without a timeout: make sockets non-blocking, and use `recv_timeout` for channels.
 - Hardware that is missing or unplugged is no reason to fail. Keep running, look for it on a thread, and take back what it has set, e.g. the card. Claim a device only once you can answer for it, and `release` it when you cannot any more. `start` returns an error only for what the user has to change, such as a missing setting. See [serial-bridge](../examples/serial-bridge/src/lib.rs).
@@ -187,7 +190,7 @@ In C, use `srs_on_stop` to end threads (they can ask `srs_is_stopping`) and to f
 
 ## Advanced: Synchronous Command & Raw Device Layers
 
-Only use `srs_plugin::command` (`Mux`, `Frame`, `Request`) or `srs_plugin::device` (`Devices`, `Device`, `RawDevice`) when your plugin needs to answer protocol transactions in real time (e.g., forwarding MIFARE auth or FeliCa commands to real reader hardware) or claim raw OS transports. If you only want to observe commands passively, use `mux.on_done` (an asynchronous `Event`) instead.
+Only use `srs_plugin::command` (`Mux`, `Frame`, `Request`) or `srs_plugin::device` (`Devices`, `Device`, `RawDevice`) when your plugin needs to answer protocol transactions in real time (e.g., forwarding MIFARE auth or FeliCa commands to real reader hardware) or claim raw OS transports. If you only want to observe commands passively, subscribe to `mux.on_done` (an asynchronous `State`) instead.
 
 All of these are plugins on an equal footing that only know each other's services, and any of them can be replaced:
 
@@ -198,7 +201,7 @@ devices ──── frame.nfc ──── mux.nfc ─┬─ emulate.nfc ──
 
 | What you want | Use | What it means |
 |---|---|---|
-| Put a card on the reader, press a button, listen to events | `builtin::Nfc`, `builtin::Io4`, ... | Asynchronous; works along with everybody else |
+| Put a card on the reader, press a button, subscribe to state updates | `builtin::Nfc`, `builtin::Io4`, ... | Asynchronous; works along with everybody else |
 | Answer some of the commands, or change a reply | `command::Mux<Nfc>` | Synchronous; side by side with the built-in emulation, which gets what you don't want |
 | Answer all commands alone | `command::Frame<Nfc>`, `claim` | Synchronous; `mux.nfc` and all that depends on it stop until you do |
 | Speak to the game in bytes | `device::Devices`, `claim` | `frame.nfc` and all that depends on it stop |
@@ -226,21 +229,23 @@ If commands belong together, call `cmd.hold()` with the first one. From then on 
 
 Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)`:
 
-- `srs_state_*` and `srs_subscribe` are asynchronous (callbacks run on your plugin's own thread, so slow work is safe); `srs_on_command` and `srs_on_reply` are synchronous on the mux worker thread and are disabled if they stall past 1.5 seconds.
+- `srs_state_*` subscriptions are asynchronous (callbacks run on your plugin's own thread, so slow work is safe); `srs_on_command` and `srs_on_reply` are synchronous on the mux worker thread and are disabled if they stall past 1.5 seconds.
 
 - Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_resident`, `srs_reg_on_init`
 - Services in `init`: `srs_open_service(ctx, "name")`, `srs_resolve_service(ctx, "name")`
 - Settings: described with `srs_reg_setting_bool`, `srs_reg_setting_int`, `srs_reg_setting_string` (with `SRS_SETTING_ADVANCED` or `SRS_SETTING_HIDDEN` if need be) and `srs_reg_text` for each language, read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`. Texts other than ASCII need `cl /utf-8`.
-- Primitives & Connections: `srs_add_state`, `srs_get_state`, `srs_open_writer`, `srs_state_set`, `srs_state_release`, `srs_state_close`, `srs_state_for_each`, `srs_state_for_each_source`, `srs_add_event`, `srs_get_event`, `srs_open_publisher`, `srs_event_close`, `srs_publish`, `srs_subscribe`, `srs_subscribe_sourced`, `srs_event_has_subscribers`, `srs_add_ref`, `srs_set_descriptor`, `srs_export_change_seq`, `srs_export_wait_changed`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty` / `srs_hook_count`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_has_member`
+- Primitives & Connections: `srs_add_state` (with `SRS_MERGE_{HIGHEST,OR,MAX,LATEST,KEYED}`), `srs_get_state`, `srs_open_state`, `srs_state_set`, `srs_state_release`, `srs_state_close`, `srs_state_value`, `srs_state_sources`, `srs_state_subscribe`, `srs_state_has_subscribers`, `srs_add_ref` (with `srs_transform` / `SRS_TRANSFORM_*`), `srs_set_descriptor`, `srs_export_change_seq`, `srs_export_wait_changed`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty` / `srs_hook_count`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_has_member`
 - Topology & Graph: `srs_enum_services`, `srs_enum_members`, `srs_enum_connections`, `srs_topology_seq`, `srs_topology_wait_changed`
 - Services that come and go: `srs_when`
 - Cleanup: `srs_on_stop`, `srs_is_stopping`
 - Commands: `srs_on_command`, `srs_on_reply`, `srs_claim_commands`, `srs_reply`, `srs_answer`, `srs_set_status`, `srs_hold`, `srs_release`, `srs_keep`
 - Raw devices: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_release_device`, `srs_device_set_snapshot`
 
-## Built-in Services & Events
+## Built-in Services
 
-| Service | Key States / Hooks | Events |
+All state- and notification-bearing members are `State`s (with an explicit `MergeMode`); custom extension chains are `Hook`s.
+
+| Service | Key States & Hooks | Notification States |
 |---|---|---|
 | `io4` | `State`: `switch.<group>.<bit>`, `switches`, `test`, `service`, `active_low`, `adc.0..7`, `spinner.0..3`, `unique`; `Hook`: `poll` | `coin`, `io4.button.changed`, `io4.coin.inserted`, `io4.gpio.changed`, `io4.pwm.changed`, `io4.unique.changed` |
 | `nfc` | `State`: `card`, `scan` (`Control::button` Normal); `Hook`: `emulate` | `nfc.polling.changed`, `nfc.card.detected`, `nfc.card.read`, `nfc.card.removed`, `nfc.led.changed`, `nfc.led.thinca`, `nfc.mode.normal` |
@@ -254,13 +259,15 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 | `srs` | `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks`, `dlls`, `debug`, `language`; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the hook reads when the game starts; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings. Use `builtin::Srs` (`dipsw(n)`, `on_handshake`) | `exit`, `srs.hook.ready`, `srs.settings.declared` |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `update` | — *(replaceable via `provide("update")`; checks `[update] url` in the background and replaces `srs.exe` for the next launch)* | — |
-| `devices` | `State`: `declare`, which devices the cabinet has and how the game reaches them, one per line (`device::Devices::declare`); of several plugins, the one loaded last counts. io4, nfc, vfd, nusec, hwmon and net are declared by `devices` itself. The game learns them when it starts. Settings: `[devices.<id>] enable = false` only, for a real device. `Hook`: `resolve` (`device::Devices::get(name)` resolves aliases & on-demand `com<N>` ports; a device may be claimed before it is declared; replaceable via `provide("devices")`) | — |
-| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; self-describing `Control` refs onto `io4` and `slider`)* `State`: player buttons, `test`, `service`, `mu3` `lever` (bidirectional `Axis`), `chusan` `slider.1`..`slider.16`, plus undescribed internal refs `buttons` (bidirectional mask) and `chusan.touch` | `coin` (ref onto `io4.coin`) |
+| `http` | *(off by default; `[http] enable = true`, `listen = "127.0.0.1:48080"`, `allow_remote = false`)* `State`: `listen`; `Hook`: `request` (receives HTTP/1.1 request bytes, return `Flow::Stop` with full HTTP response bytes for custom routes outside `/api/*`) | — |
+| `webui` | *(off by default; `[webui] enable = true`, `Uses = Http`)* Attaches to `http.hook("request")` to serve a cabinet-agnostic Web UI built dynamically from `/api/graph`, `/api/states`, `/api/events`, and `/api/controls` | — |
+| `devices` | `State`: `declare` (`MergeMode::Keyed`), which devices the cabinet has and how the game reaches them, one per line (`device::Devices::declare`); of several plugins, the one loaded last counts for a key. io4, nfc, vfd, nusec, hwmon and net are declared by `devices` itself. The game learns them when it starts. Settings: `[devices.<id>] enable = false` only, for a real device. `Hook`: `resolve` (`device::Devices::get(name)` resolves aliases & on-demand `com<N>` ports; a device may be claimed before it is declared; replaceable via `provide("devices")`) | — |
+| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; declarative `Control` refs onto `io4` and `slider`)* `State`: player buttons, `test`, `service`, `mu3` `lever` (`IntConvert` `Axis`), `chusan` `slider.1`..`slider.16`, `coin` (ref onto `io4.coin`), plus undescribed internal refs `buttons` (`BitRemap` mask) and `chusan.touch` | `coin` |
 | `launch` | `State`: `game`, the game with its arguments when `[launch]` names none; `game_hook`, `[0]` when the game leaves its devices to amdaemon; `Hook`: `daemon`, run before the processes start, for a plugin that sets what to start first. `State`: `game_dlls`, `daemon_dlls`, more DLLs to load into the game or amdaemon, one path per line, merged with those of `[launch]`; only those of the kind of the process are loaded *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
-| `amdaemon` | `State`: `path`, where amdaemon is (set by `auto`); `change`, changes to its JSON, one per line, `key = <JSON>`, the plugin loaded last counting for a key. Setting: `delivery`, `server` or `client`, which is DIP switch 1. It gives `launch` the command line and `devices` the card reader | — |
-| `mux.<device>` | `Hook`: `command`, `reply`. Use `command::Mux` or `srs_on_command` | `commands` |
+| `amdaemon` | `State`: `path`, where amdaemon is (set by `auto`); `change` (`MergeMode::Keyed`), changes to its JSON, one per line, `key = <JSON>`, the plugin loaded last counting for a key. Setting: `delivery`, `server` or `client`, which is DIP switch 1. It gives `launch` the command line and `devices` the card reader | — |
+| `mux.<device>` | `Hook`: `command`, `reply`; `State`: `snapshot` (`MergeMode::Latest`). Use `command::Mux` or `srs_on_command` | `commands` |
 | *(commands)* | Some commands are asked by the frame parser, not by the game: `io4` `0x100` for each report (`Io4::POLL`), `slider` `0x01` for each report while the scan runs (`Slider::REPORT`) | — |
-| `frame.<device>` | `Hook`: `commands`, for one plugin alone. Use `command::Frame` or `srs_claim_commands` | — |
+| `frame.<device>` | `Hook`: `commands`, for one plugin alone; `State`: `snapshot` (`MergeMode::Latest`). Use `command::Frame` or `srs_claim_commands` | — |
 
 ## Payloads
 
@@ -299,7 +306,7 @@ Everything is little endian and without padding unless noted. The Rust SDK has t
 
 Defining a hook (`Export::hook` / `Export::exclusive_hook`, or `srs_add_hook`) returns an owning `Hook` / `srs_hook *` that runs the chain and derefs (or converts via `srs_hook_ref_of`) to `HookRef` / `srs_hook_ref *`. Consumers only get `HookRef` / `srs_hook_ref *` (attach and inspect only), so handlers can trust what they are given, such as the address of a command.
 
-**Events**
+**Notification & Edge-Triggered States** *(formerly Events; subscribe with `State::subscribe`)*
 
 | Name | Payload |
 |---|---|
