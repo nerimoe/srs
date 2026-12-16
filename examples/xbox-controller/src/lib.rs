@@ -1,5 +1,5 @@
-//! Plays with an Xbox controller. Shows how to feed buttons and levers through the game
-//! services (`mai2`, `mu3`) and `io4`.
+//! Plays with an Xbox controller. Shows how to feed buttons, coins, and levers through
+//! the game services (`mai2`, `mu3`) with labelled writer/sender connections.
 //!
 //! Every button can be changed in srs.toml:
 //!
@@ -12,10 +12,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use srs_plugin::builtin::{Button, Io4};
+use srs_plugin::builtin::Button;
 use srs_plugin::games::{Lever, Mai2, Mu3};
 use srs_plugin::settings::{Config, Setting, Settings};
-use srs_plugin::{export, Ctx, Plugin, Result};
+use srs_plugin::{export, Ctx, Input, Interface, Plugin, Result};
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
 };
@@ -93,28 +93,30 @@ fn lever(pad: &XINPUT_GAMEPAD) -> i16 {
 }
 
 struct Controller {
-    io4: Io4,
     buttons: Vec<(u32, Button)>,
     lever: Option<Lever>,
-    coin: u32,
+    coin: Option<(u32, Input)>,
     last: u32,
 }
 
 impl Controller {
-    fn new(
-        io4: Io4,
-        bits: &[(&str, u32)],
-        lever: Option<Lever>,
-        button: impl Fn(&str) -> Result<Button>,
-    ) -> Result<Self> {
-        let (mut buttons, mut coin) = (Vec::new(), 0);
+    fn new(game: &Interface, bits: &[(&str, u32)], has_lever: bool) -> Result<Self> {
+        let (mut buttons, mut coin) = (Vec::new(), None);
         for &(name, bit) in bits {
+            if bit == 0 {
+                continue;
+            }
+            let pad_label = PAD.iter().find(|(_, b)| *b == bit).map_or("xbox", |(n, _)| *n);
             match name {
-                "coin" => coin = bit,
-                _ => buttons.push((bit, button(name)?)),
+                "coin" => coin = Some((bit, game.sender("coin", pad_label)?)),
+                _ => buttons.push((bit, Button(game.writer(name, pad_label)?))),
             }
         }
-        Ok(Self { io4, buttons, lever, coin, last: 0 })
+        let lever = match has_lever {
+            true => Some(Lever(game.writer("lever", "LS")?)),
+            false => None,
+        };
+        Ok(Self { buttons, lever, coin, last: 0 })
     }
 
     fn update(&mut self, pad: &XINPUT_GAMEPAD) {
@@ -123,8 +125,10 @@ impl Controller {
             for (bit, button) in &self.buttons {
                 button.set(now & bit != 0);
             }
-            if now & !self.last & self.coin != 0 {
-                let _ = self.io4.insert_coin(0, 1);
+            if let Some((coin_bit, sender)) = &self.coin {
+                if now & !self.last & coin_bit != 0 {
+                    sender.send(&[]);
+                }
             }
             self.last = now;
         }
@@ -192,13 +196,12 @@ impl Plugin for XboxController {
     fn start(ctx: Ctx, config: Mapping, (): ()) -> Result<Self> {
         let Mapping { pad, mai2, mu3 } = config;
         // Only one of these games is there.
-        ctx.when(move |ctx, (game, io4): (Mai2, Io4)| {
-            let controller = Controller::new(io4, &mai2, None, |name| game.button(name))?;
+        ctx.when(move |ctx, game: Mai2| {
+            let controller = Controller::new(&game.interface, &mai2, false)?;
             spawn_worker(ctx, pad, controller)
         })?;
-        ctx.when(move |ctx, (game, io4): (Mu3, Io4)| {
-            let lever = Some(game.lever()?);
-            let controller = Controller::new(io4, &mu3, lever, |name| game.button(name))?;
+        ctx.when(move |ctx, game: Mu3| {
+            let controller = Controller::new(&game.interface, &mu3, true)?;
             spawn_worker(ctx, pad, controller)
         })?;
         Ok(Self)

@@ -1,6 +1,6 @@
 # srs 架构说明
 
-本文档描述 `segatools-rs` (`srs`) 当前的运行时架构、总线原语、插件生命周期（ABI 1）与配置模型。关于设计动机与历次重构脉络，见 [docs/HISTORY.md](./HISTORY.md)；插件开发接口见 [docs/plugins.md](./plugins.md)。
+本文档描述 `segatools-rs` (`srs`) 当前的运行时架构、总线原语（ABI 2）、插件生命周期与配置模型。关于设计动机与历次重构脉络，见 [docs/HISTORY.md](./HISTORY.md)；插件开发接口见 [docs/plugins.md](./plugins.md)。
 
 ## 1. 进程模型与分层边界
 
@@ -26,15 +26,23 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 
 内建模块与第三方插件在总线上完全平权：全部通过统一 ABI（`Ctx::register_transport`、`device::Devices::get`、`State`、`Hook`、`Event`）协作，并受同样的启动检查约束。配置由内核解析，不属于任何插件。
 
-## 2. 总线核心原语
+## 2. 总线核心原语与拓扑模型
 
-内核 `bus` 不含任何具体硬件或业务特化逻辑，仅提供 **3 个正交原语**（外加一次性异步 `Input` 消息用于投币、一次性推卡等瞬时输入）：
+内核 `bus` 保持完全的语义无关，只围绕 **Member / Ref / Connection / Value** 四要素组织服务成员，并提供状态、输入、钩子与事件能力：
+
+1. **`Member`**（`State` / `Input` / `Event` / `Hook`）：挂载在服务的 `Interface` 上，可附带由服务提供方写入的不透明描述字节（`descriptor`）；总线原样存储与返回，不解析其内容。SDK 使用紧凑二进制 `Control`（`SRSC\x01`）在描述字节中编码控件类型（`Button` / `Pressure` / `Axis` / `Analog` / `Pulse`）、可见层级（`Normal` / `Advanced` / `Hidden`）、分组、排序与多语言文本。
+2. **`Ref`**：把本服务的 `State` 或 `Input` 成员指向另一个服务的成员（替代旧的 `Mapped` / 回调转发），可由创建者附带可选的双向 `RefCodec`（写/发时 `encode`，读时 `decode`；仅 `encode` 时为只写引用，通过它读取无返回值且图谱标记 `readable = false`）。通过 `Ref` 写入或发送始终保留原始调用方身份、优先级与连接标签，没有中间转发跳。
+3. **`Connection`**：插件通过 `Interface::writer(member, label)` 或 `Interface::sender(member, label)` 获取句柄时登记在总线上，记录 `(plugin, via service.member, label)`。`State` 按 `Connection` 存储行（同一插件的不同连接如按键 `"W"` 与 `"Up"` 互不覆盖；先按 `PluginOrder`、同插件按创建顺序倒序）。释放或丢弃连接句柄即自动撤回行与连接记录；插件或 `when` 作用域停止时也会全部清理。
+4. **`Value`**：按连接存储的当前值，读出时可同时获得源插件 ID、连接 ID 与连接标签。
 
 | 原语 | 语义 | 典型用途 |
 | :--- | :--- | :--- |
-| **`State`** | 多源状态槽：每个插件写入独立槽位并支持 `release` 让位；读取方按字段语义做按位 OR 合并或取最高优先级活跃值 | `io4` 按钮/摇杆、`nfc` 虚拟卡片 `card`、`net` `dns_rules` |
-| **`Hook`** | 单条有序链：回调返回 `Flow::Continue`（传递/改写）或 `Flow::Stop`（接管截断）；服务默认实现排在链尾。`Export::hook` / `exclusive_hook` 返回拥有调用与摘除权的 `Hook`（可 `Deref` 为 `HookRef`），`Interface::hook` 仅返回用于挂载与判空的消费端 `HookRef` | `mux.<设备>` 的 `command`、`nfc` 的 `emulate`、`io4` 的 `poll`、`net` 的 `dns_resolve` |
-| **`Event`** | 只读异步广播：统一三段式命名；仅在状态边沿或离散节点触发；发送前无锁检查 `has_subscribers()`，无订阅者零分配跳过 | `nfc.card.detected`、`io4.button.changed`、`net.dns.resolved` |
+| **`State`** | 按连接的多源状态槽：支持 `release` 让位与关闭句柄自动清理；读取方按语义做 OR 合并、取最大压力、或取最高优先级/最新改变值 | `io4` 开关/摇杆、`nfc` `card`/`scan`、`net` `dns_rules`、`devices` `declare` |
+| **`Input`** | 带调用方 ID 与连接标签的异步一次性消息通道，支持 `Ref` 直接转发并保留原始发送者身份 | `io4` `coin`、各游戏服务转发的 `coin`、`srs` `exit` |
+| **`Hook`** | 单条有序链：返回 `Flow::Continue`（传递/改写）或 `Flow::Stop`（接管截断）；服务默认实现排在链尾。`Export::hook` / `exclusive_hook` 返回拥有调用与摘除权的 `Hook`，`Interface::hook` 返回只读的 `HookRef` | `mux.<设备>` `command`、`nfc` `emulate`、`io4` `poll`、`net` `dns_resolve` |
+| **`Event`** | 只读异步广播：统一三段式命名；发送前无锁检查 `has_subscribers()`，无订阅者零分配跳过 | `nfc.card.detected`、`io4.button.changed`、`net.dns.resolved` |
+
+总线提供完整图谱枚举（服务、成员、引用边、描述字节、活跃连接）和 `topology_wait_changed` 变更通知；SDK 将其封装为只读 `Ctx::graph()`（`Graph`）。
 
 ### 排序规则（`PluginOrder`）
 - 运行时钩子与状态优先级由 `PluginOrder` 决定，与拓扑启动顺序解耦，不暴露手写数字优先级。
@@ -154,7 +162,7 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 
 ### 机台描述
 
-机台描述不是一份文档，而是各服务下一组带名字的状态，每个值都知道是谁给的。`srs.exe --describe` 启动全部插件、什么进程都不启动，按服务打印总线上的每个值及其来源，生效的排在前面（列表则全部有效），再列出每个钩子上有谁：
+机台描述不是静态文档，而是各服务下的成员、引用关系与按连接记录的活跃状态。`srs.exe --describe` 启动全部插件、不启动外部游戏进程，按服务打印所有状态值、引用边（`ref name -> target`）、每条连接的插件名与标签（`<- keyboard [F1]`）以及钩子链：
 
 ```
 [devices]  (devices)
@@ -163,11 +171,17 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
     led15093.0 serial 20 115200 throttled
     slider serial 1 115200 throttled
   declare = nfc serial 4 115200  <- amdaemon
+[mai2]  (game.mai2)
+  p1_button1 -> io4.switch.0.2
+  input coin -> io4.coin
 [srs]  (srs)
   dipsw.1 = 00  <- data.my-cabinet
   dipsw.1 = 01  <- amdaemon
   dipsw.2 = 00  <- game.chusan
   hook handshake: amdaemon -> devices
+  conn test <- keyboard [F1]
+[nfc]  (emulate.nfc)
+  conn scan <- keyboard [Enter]
 ```
 
 ### 各插件的分工
@@ -184,13 +198,13 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 
 | 映射 | 是什么 | 归谁 |
 | :--- | :--- | :--- |
-| 硬件地址 → 名字 | 机台知识，固定不变：`chusan.ir1` 是 io4 组 0 第 13 位 | 游戏插件，用状态别名实现 |
-| 名字 → 按键 | 玩家的意图 | 输入插件的配置，如 `[keyboard] "chusan.ir1" = "1"` |
-| 输入设备本身 | 键盘、鼠标、手柄、手台 | 各自独立的输入插件，地位相同 |
+| 硬件地址 → 名字与控件描述 | 机台知识，固定不变：`chusan.ir1` 是 `io4.switch.0.13` | 游戏插件，用 `Export::control` / `control_with` 一步定义引用与 `Control` 描述 |
+| 名字 → 按键 | 玩家的意图 | 单一 `keyboard` 插件的配置 `[keyboard]`（如 `chusan.ir1 = "1"`、`io4.switch.0.2 = "Space"`、`nfc.scan = "Enter"`） |
+| 输入设备本身 | 键盘、鼠标、手柄、网页面板、手台 | 各自独立的插件，通过 `Graph` 发现控件并打开带标签的 `writer` / `sender` 连接 |
 
-- 游戏插件给每个输入起名字，包括 `test`、`service`、`coin`，不碰键盘。
-- 滑条按列命名：`chusan.slider.1` 到 `chusan.slider.16`，从玩家看过去**从左到右**，一列同时按上下两格；`emulate.slider` 提供按列的状态，与整组的 `touch` 一起合并（取最大值）。
-- `keyboard` 插件读键盘和鼠标，配置就是名字到键位，带默认值；音击的鼠标摇杆也在这里。
+- `emulate.io4`、`emulate.slider` 将硬件引脚/滑条列描述为 `Advanced` 控件；`emulate.nfc` 提供 `Normal` 级别的 `scan` 状态供 `card_file` 触发，彻底不再直接读键盘。
+- 游戏插件用 `control` / `control_with` 在单一真值表上声明玩家按键（`Normal` 级别，含多语言、分组、顺序）、`test`/`service`/`coin`（作为到 `io4` 的透明 `Ref`）、`mu3.lever`（双向编解码 `Axis`）以及 `chusan.slider.1..16`；旧式字节位图 `buttons`（双向）和 `touch` 保留为无描述的内部引用供 `legacy/*` 使用。
+- 单一 `keyboard` 插件通过 `Ctx::graph()` 发现活跃控件，为需要的服务动态挂载 `ctx.when_service` 并维持不可变快照供 1 ms 轮询线程使用；服务或拓扑变更时重建并释放消失的连接，保证不卡键。
 
 ### 和现状相比要改的
 

@@ -455,7 +455,7 @@ enable = false
 [devices.vfd]
 enable = true
 
-[keyboard.mai2]
+[keyboard]
 enable = false
 
 [emulate.nfc.card_file]
@@ -610,7 +610,7 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
     let marker = dir.0.join("daemon_ready.txt");
     let exe = self_exe_quoted();
     // The game of CHUNITHM talks to devices itself, too.
-    let base = BASE_CONFIG.replace("SDEZ", "SDBT").replace("keyboard.mai2", "keyboard.chuni");
+    let base = BASE_CONFIG.replace("SDEZ", "SDBT");
     dir.write_config(&format!(
         "{base}\n\
          [launch]\n\
@@ -729,4 +729,31 @@ fn self_check_outputs_valid_json() {
     assert!(ver.status.success());
     let ver_text = String::from_utf8(ver.stdout).expect("utf-8 stdout");
     assert!(ver_text.starts_with(&format!("srs {}", env!("CARGO_PKG_VERSION"))), "{ver_text}");
+}
+
+#[test]
+fn describe_prints_refs_controls_and_connections() {
+    let dir = TestDir::new("describe");
+    dir.write_config(
+        "[srs.platform]\ngame_id = 'SDEZ'\nplatform_id = 'ACA1'\n[srs.vfs]\nenable = false\n",
+    );
+    let out = Command::new(srs_exe())
+        .current_dir(&dir.0)
+        .env("SRS_PLUGINS", dir.0.join("plugins"))
+        .env("SRS_UPDATE", "0")
+        .arg("--describe")
+        .output()
+        .expect("run srs.exe --describe");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status.code()
+    );
+    assert!(stdout.contains("[mai2]"), "stdout:\n{stdout}");
+    assert!(stdout.contains("  p1_button1 -> io4.switch.0.2"), "stdout:\n{stdout}");
+    assert!(stdout.contains("  input coin -> io4.coin"), "stdout:\n{stdout}");
+    assert!(stdout.contains("  conn coin <- keyboard [F3]"), "stdout:\n{stdout}");
+    assert!(stdout.contains("keyboard"), "stdout:\n{stdout}");
 }

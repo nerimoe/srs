@@ -37,7 +37,10 @@ config! {
     }
 }
 
-struct NetRouter;
+struct NetRouter {
+    #[allow(dead_code)]
+    rules: Option<srs_plugin::State>,
+}
 export!(NetRouter);
 
 fn format_rules(raw: &str) -> String {
@@ -62,9 +65,13 @@ impl Plugin for NetRouter {
 
         // 1. Declarative DNS rules via State("dns_rules")
         let formatted = format_rules(&config.rules);
-        if !formatted.is_empty() {
-            net.state("dns_rules")?.set(formatted.as_bytes());
-        }
+        let rules = if !formatted.is_empty() {
+            let st = net.writer("dns_rules", "net_router")?;
+            st.set(formatted.as_bytes());
+            Some(st)
+        } else {
+            None
+        };
 
         // 2. Dynamic DNS hook ahead of built-in `net`'s default rule matcher
         if !block_suffix.is_empty() {
@@ -97,7 +104,7 @@ impl Plugin for NetRouter {
             })?;
         }
 
-        Ok(Self)
+        Ok(Self { rules })
     }
 }
 

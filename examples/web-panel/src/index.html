@@ -28,26 +28,27 @@ let queue = Promise.resolve()
 const post = path => queue = queue.then(() => fetch(path, { method: 'POST' })).catch(() => {})
 
 let shown = ''
-function showButtons(names, coin) {
-  if (shown === (shown = names + coin)) return
-  $('buttons').replaceChildren(...names.map(name => {
+function showControls(controls) {
+  const key = JSON.stringify(controls)
+  if (shown === key) return
+  shown = key
+  $('buttons').replaceChildren(...controls.map(ctrl => {
     const b = document.createElement('button')
-    b.textContent = name.replaceAll('_', ' ')
-    const set = on => {
-      if (b.classList.contains('on') === on) return
-      b.classList.toggle('on', on)
-      post((on ? '/press/' : '/release/') + name)
+    b.textContent = ctrl.label || ctrl.id
+    b.title = ctrl.id
+    if (ctrl.kind === 'pulse') {
+      b.onclick = () => post('/pulse/' + ctrl.id)
+    } else {
+      const set = on => {
+        if (b.classList.contains('on') === on) return
+        b.classList.toggle('on', on)
+        post((on ? '/press/' : '/release/') + ctrl.id)
+      }
+      b.onpointerdown = e => { b.setPointerCapture(e.pointerId); set(true) }
+      b.onpointerup = b.onpointercancel = () => set(false)
     }
-    b.onpointerdown = e => { b.setPointerCapture(e.pointerId); set(true) }
-    b.onpointerup = b.onpointercancel = () => set(false)
     return b
   }))
-  if (coin) {
-    const b = document.createElement('button')
-    b.textContent = 'coin'
-    b.onclick = () => post('/coin')
-    $('buttons').append(b)
-  }
 }
 
 const led = color => {
@@ -62,7 +63,7 @@ events.onopen = () => $('lost').hidden = true
 events.onerror = () => $('lost').hidden = false
 events.onmessage = e => {
   const s = JSON.parse(e.data)
-  showButtons(s.buttons, s.coin)
+  showControls(s.controls)
   $('display').textContent = s.display ?? ''
   $('display').classList.toggle('off', s.display === null)
   $('reader').style.background = s.reader ?? ''

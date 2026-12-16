@@ -1,23 +1,25 @@
-//! A web page with what the cabinet is doing, and buttons to press. Uses whatever is there and
-//! goes without the rest, so it also works if a device is off or belongs to another plugin.
+//! A web page with what the cabinet is doing, and live controls enumerated from the bus Graph.
+//! Uses whatever is there and goes without the rest, so it works with any game or device layout.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use srs_plugin::builtin::{Button, Card, Io4, Led15070, Nfc, Vfd};
-use srs_plugin::games::{Mai2, Mu3};
-use srs_plugin::{config, export, Ctx, Plugin, Result, When};
+use srs_plugin::builtin::{Card, Io4, Led15070, Nfc, Vfd};
+use srs_plugin::control::{ControlKind, Level};
+use srs_plugin::graph::MemberKind;
+use srs_plugin::{config, export, Ctx, Input, Interface, Plugin, Result, State, When};
 
 config! {
     #[name(en = "Web panel", zh = "网页面板", ja = "Web パネル")]
     #[doc(
-        en = "A web page that shows lights, texts and cards, and has buttons to press.",
-        zh = "显示灯光、文字和卡片，并能按按钮的网页。",
-        ja = "ライト、文字、カードを表示し、ボタンも押せる Web ページ。",
+        en = "A web page that shows lights, texts and cards, and has live controls to press.",
+        zh = "显示灯光、文字和卡片，并按总线控件动态生成操作按钮的网页。",
+        ja = "ライト、文字、カードを表示し、バス上の操作ボタンを動的に表示する Web ページ。",
     )]
     struct Settings {
         #[name(en = "Address", zh = "地址", ja = "アドレス")]
@@ -33,16 +35,41 @@ config! {
 const PAGE: &str = include_str!("index.html");
 const LOG_LINES: usize = 50;
 
-type Buttons = Vec<(&'static str, Button)>;
+#[derive(Clone)]
+enum ControlHandle {
+    State { state: State, down_byte: u8 },
+    Pulse { input: Input },
+}
+
+#[derive(Clone)]
+struct LiveControl {
+    id: String,
+    service: String,
+    order: u16,
+    label: String,
+    group: String,
+    kind: &'static str,
+    svc_gen: u64,
+    handle: ControlHandle,
+}
+
+#[derive(Default)]
+struct ControlsState {
+    next_gen: AtomicU64,
+    watched_services: Mutex<BTreeSet<String>>,
+    live_services: Mutex<HashMap<String, (u64, Interface)>>,
+    controls: Mutex<BTreeMap<String, LiveControl>>,
+}
 
 /// What the page shows and controls. Anything may be missing, and come back later.
+type LedBoards = Arc<Mutex<BTreeMap<u8, Vec<[u8; 4]>>>>;
 struct Cabinet {
-    io4: When<Io4>,
-    buttons: Vec<When<Buttons>>,
+    ctx: Ctx,
+    state: Arc<ControlsState>,
     /// Color of the card reader
     reader: When<Arc<Mutex<[u8; 3]>>>,
     display: When<Arc<Mutex<String>>>,
-    boards: When<Arc<Mutex<BTreeMap<u8, Vec<[u8; 4]>>>>>,
+    boards: When<LedBoards>,
     log: Log,
 }
 
@@ -59,26 +86,16 @@ impl Log {
     }
 }
 
-fn all_buttons(names: &[&'static str], get: impl Fn(&str) -> Result<Button>) -> Result<Buttons> {
-    names.iter().map(|name| Ok((*name, get(name)?))).collect()
-}
-
 impl Cabinet {
     fn new(ctx: Ctx) -> Result<Self> {
         let log = Log::default();
 
         let lines = log.clone();
-        let io4 = ctx.when(move |_, io4: Io4| {
+        let _io4 = ctx.when(move |_, io4: Io4| {
             let lines = lines.clone();
             io4.on_coin_inserted(move |_, _, total| lines.add(format!("coin {total}")))?;
             Ok(io4)
         })?;
-        let buttons = vec![
-            ctx.when(|_, io4: Io4| Ok(vec![("test", io4.test()?), ("service", io4.service()?)]))?,
-            // Only one of these games is there.
-            ctx.when(|_, game: Mai2| all_buttons(Mai2::BUTTONS, |name| game.button(name)))?,
-            ctx.when(|_, game: Mu3| all_buttons(Mu3::BUTTONS, |name| game.button(name)))?,
-        ];
 
         let lines = log.clone();
         let reader = ctx.when(move |_, nfc: Nfc| {
@@ -118,7 +135,117 @@ impl Cabinet {
             let lines = lines.clone();
             card.subscribe("scanned", move |_| lines.add("card sent over the network"))
         })?;
-        Ok(Self { io4, buttons, reader, display, boards, log })
+
+        let cabinet = Self { ctx, state: Arc::default(), reader, display, boards, log };
+        cabinet.sync_controls();
+        Ok(cabinet)
+    }
+
+    fn sync_controls(&self) {
+        let graph = self.ctx.graph();
+        let members = graph.members(None);
+
+        let mut want = Vec::new();
+        for m in members {
+            let Some(ctrl) = m.control() else { continue };
+            if ctrl.level != Level::Normal {
+                continue;
+            }
+            let kind_str = match (m.kind, ctrl.kind) {
+                (MemberKind::State, ControlKind::Button) => "button",
+                (MemberKind::State, ControlKind::Pressure) => "pressure",
+                (MemberKind::Input, ControlKind::Pulse) => "pulse",
+                _ => continue,
+            };
+            want.push((m, ctrl, kind_str));
+        }
+
+        // Watch each service providing at least one Normal control.
+        let needed_services: BTreeSet<String> =
+            want.iter().map(|(m, _, _)| m.service.clone()).collect();
+        for svc in &needed_services {
+            if self.state.watched_services.lock().unwrap().insert(svc.clone()) {
+                let state = Arc::clone(&self.state);
+                let svc_name = svc.clone();
+                let _ = self.ctx.when_service(svc, move |scope_ctx, iface| {
+                    let gen = state.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    state.live_services.lock().unwrap().insert(svc_name.clone(), (gen, iface));
+
+                    let stop_state = Arc::clone(&state);
+                    let stop_svc = svc_name.clone();
+                    scope_ctx.on_stop(move || {
+                        let mut live = stop_state.live_services.lock().unwrap();
+                        if live.get(&stop_svc).is_some_and(|&(g, _)| g == gen) {
+                            live.remove(&stop_svc);
+                        }
+                        drop(live);
+                        stop_state
+                            .controls
+                            .lock()
+                            .unwrap()
+                            .retain(|_, c| !(c.service == stop_svc && c.svc_gen == gen));
+                    });
+                    Ok(())
+                });
+            }
+        }
+
+        let live = self.state.live_services.lock().unwrap().clone();
+        let mut controls = self.state.controls.lock().unwrap();
+        let mut keep_ids = BTreeSet::new();
+
+        for (m, ctrl, kind_str) in want {
+            let Some(&(svc_gen, iface)) = live.get(&m.service) else {
+                continue;
+            };
+            let id = m.id();
+            keep_ids.insert(id.clone());
+
+            let already = controls.get(&id).is_some_and(|c| c.svc_gen == svc_gen);
+            if already {
+                continue;
+            }
+            let handle = match kind_str {
+                "button" => match iface.writer(&m.name, "web-panel") {
+                    Ok(state) => ControlHandle::State { state, down_byte: 1 },
+                    Err(_) => continue,
+                },
+                "pressure" => match iface.writer(&m.name, "web-panel") {
+                    Ok(state) => ControlHandle::State { state, down_byte: 128 },
+                    Err(_) => continue,
+                },
+                "pulse" => match iface.sender(&m.name, "web-panel") {
+                    Ok(input) => ControlHandle::Pulse { input },
+                    Err(_) => continue,
+                },
+                _ => continue,
+            };
+            let label =
+                ctrl.pick_text("en").map(|t| t.name.clone()).unwrap_or_else(|| m.name.clone());
+            controls.insert(
+                id.clone(),
+                LiveControl {
+                    id,
+                    service: m.service,
+                    order: ctrl.order,
+                    label,
+                    group: ctrl.group,
+                    kind: kind_str,
+                    svc_gen,
+                    handle,
+                },
+            );
+        }
+        controls.retain(|id, _| keep_ids.contains(id));
+    }
+
+    fn ordered_controls(&self) -> Vec<LiveControl> {
+        let mut items: Vec<LiveControl> =
+            self.state.controls.lock().unwrap().values().cloned().collect();
+        items.sort_by(|a, b| {
+            a.service.cmp(&b.service).then(a.order.cmp(&b.order)).then(a.id.cmp(&b.id))
+        });
+        items
     }
 
     fn json(&self) -> String {
@@ -128,10 +255,18 @@ impl Cabinet {
         let rgb = |[r, g, b]: [u8; 3]| format!("\"rgb({r},{g},{b})\"");
         let optional = |value: Option<String>| value.unwrap_or("null".into());
         let boards = self.boards.get().unwrap_or_default();
+        let controls = self.ordered_controls();
         format!(
-            "{{\"buttons\":{},\"coin\":{},\"reader\":{},\"display\":{},\"boards\":{},\"log\":{}}}",
-            list(&mut self.all_buttons().map(|(name, _)| quote(name))),
-            self.io4.get().is_some(),
+            "{{\"controls\":{},\"reader\":{},\"display\":{},\"boards\":{},\"log\":{}}}",
+            list(&mut controls.into_iter().map(|c| {
+                format!(
+                    "{{\"id\":{},\"label\":{},\"group\":{},\"kind\":{}}}",
+                    quote(&c.id),
+                    quote(&c.label),
+                    quote(&c.group),
+                    quote(c.kind),
+                )
+            })),
             optional(self.reader.get().map(|color| rgb(*color.lock().unwrap()))),
             optional(self.display.get().map(|text| quote(&text.lock().unwrap()))),
             list(
@@ -145,22 +280,25 @@ impl Cabinet {
         )
     }
 
-    fn all_buttons(&self) -> impl Iterator<Item = (&'static str, Button)> + '_ {
-        self.buttons.iter().filter_map(When::get).flatten()
-    }
-
-    /// `POST /press/<button>`, `/release/<button>`, `/coin`. False if there is no such thing.
+    /// `POST /press/<id>`, `/release/<id>`, `/pulse/<id>`. False if there is no such control.
     fn control(&self, path: &str) -> bool {
-        let button = |name, pressed| {
-            let found = self.all_buttons().find(|(n, _)| *n == name);
-            found.map(|(_, button)| button.set(pressed)).is_some()
+        let Some((action, id)) = path.trim_start_matches('/').split_once('/') else {
+            return false;
         };
-        match path.trim_start_matches('/').split_once('/') {
-            Some(("press", name)) => button(name, true),
-            Some(("release", name)) => button(name, false),
-            None if path == "/coin" => {
-                self.io4.get().is_some_and(|io4| io4.insert_coin(0, 1).is_ok())
+        let controls = self.state.controls.lock().unwrap();
+        let Some(ctrl) = controls.get(id) else {
+            return false;
+        };
+        match (action, &ctrl.handle) {
+            ("press", ControlHandle::State { state, down_byte }) => {
+                state.set(&[*down_byte]);
+                true
             }
+            ("release", ControlHandle::State { state, .. }) => {
+                state.set(&[0]);
+                true
+            }
+            ("pulse", ControlHandle::Pulse { input }) => input.send(&[]),
             _ => false,
         }
     }
@@ -189,6 +327,7 @@ fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
 struct Server {
     listener: TcpListener,
     cabinet: Cabinet,
+    topo_seq: u64,
     /// Their requests have not arrived completely yet.
     waiting: Vec<(TcpStream, Vec<u8>)>,
     /// Pages that want to know what changes
@@ -200,6 +339,11 @@ struct Server {
 
 impl Server {
     fn step(&mut self) {
+        let seq = self.cabinet.ctx.graph().topology_seq();
+        if seq != self.topo_seq {
+            self.topo_seq = seq;
+            self.cabinet.sync_controls();
+        }
         while let Ok((stream, _)) = self.listener.accept() {
             if stream.set_nonblocking(true).is_ok() && self.waiting.len() < 64 {
                 self.waiting.push((stream, Vec::new()));
@@ -284,6 +428,7 @@ impl Plugin for WebPanel {
 
         let mut server = Server {
             listener,
+            topo_seq: ctx.graph().topology_seq(),
             cabinet: Cabinet::new(ctx)?,
             waiting: Vec::new(),
             watching: Vec::new(),
@@ -311,7 +456,7 @@ mod tests {
 
     #[test]
     fn finds_headers() {
-        let request = "POST /coin HTTP/1.1\r\nHost: a:1\r\norigin:http://a:1\r\n\r\n";
+        let request = "POST /pulse/mai2.coin HTTP/1.1\r\nHost: a:1\r\norigin:http://a:1\r\n\r\n";
         assert_eq!(header(request, "host"), Some("a:1"));
         assert_eq!(header(request, "Origin"), Some("http://a:1"));
         assert_eq!(header(request, "x"), None);

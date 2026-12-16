@@ -23,7 +23,10 @@ config! {
     }
 }
 
-struct TestPlugin;
+struct TestPlugin {
+    #[allow(dead_code)]
+    nfc: Nfc,
+}
 export!(TestPlugin);
 
 struct EchoPort {
@@ -109,6 +112,6 @@ impl Plugin for TestPlugin {
             _ => {}
         }
 
-        Ok(Self)
+        Ok(Self { nfc })
     }
 }

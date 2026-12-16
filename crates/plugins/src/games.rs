@@ -314,10 +314,11 @@ fn describe(ctx: Ctx, cabinet: Cabinet) -> Result<()> {
     Ok(())
 }
 
-fn start<G: Game>(ctx: Ctx, cabinet: Cabinet, devices: impl Controls) -> Result<G>
-where
-    G: FromGameHandles,
-{
+fn start<G: Game + FromGameHandles>(
+    ctx: Ctx,
+    cabinet: Cabinet,
+    devices: impl Controls,
+) -> Result<G> {
     describe(ctx, cabinet)?;
     let io4 = devices.io4();
     let svc = ctx.provide(G::SERVICE)?;
