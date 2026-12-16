@@ -28,19 +28,18 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 
 ## 2. 总线核心原语与拓扑模型
 
-内核 `bus` 保持完全的语义无关，只围绕 **Member / Ref / Connection / Value** 四要素组织服务成员，并提供状态、输入、钩子与事件能力：
+内核 `bus` 保持完全的语义无关，只围绕 **Member / Ref / Connection / Value** 四要素组织服务成员，并提供状态、事件与钩子三种原语：
 
-1. **`Member`**（`State` / `Input` / `Event` / `Hook`）：挂载在服务的 `Interface` 上，可附带由服务提供方写入的不透明描述字节（`descriptor`）；总线原样存储与返回，不解析其内容。SDK 使用紧凑二进制 `Control`（`SRSC\x01`）在描述字节中编码控件类型（`Button` / `Pressure` / `Axis` / `Analog` / `Pulse`）、可见层级（`Normal` / `Advanced` / `Hidden`）、分组、排序与多语言文本。
-2. **`Ref`**：把本服务的 `State` 或 `Input` 成员指向另一个服务的成员（替代旧的 `Mapped` / 回调转发），可由创建者附带可选的双向 `RefCodec`（写/发时 `encode`，读时 `decode`；仅 `encode` 时为只写引用，通过它读取无返回值且图谱标记 `readable = false`）。通过 `Ref` 写入或发送始终保留原始调用方身份、优先级与连接标签，没有中间转发跳。
-3. **`Connection`**：插件通过 `Interface::writer(member, label)` 或 `Interface::sender(member, label)` 获取句柄时登记在总线上，记录 `(plugin, via service.member, label)`。`State` 按 `Connection` 存储行（同一插件的不同连接如按键 `"W"` 与 `"Up"` 互不覆盖；先按 `PluginOrder`、同插件按创建顺序倒序）。丢弃带标签的连接句柄即自动撤回行与连接记录。`Interface::state(member)` / `Interface::input(member)` 则是插件自己在该成员上的句柄：多次获取都是同一个句柄，首次写入或发送时才登记连接（只读状态不会成为写入方），直到 `release()`（状态）或插件停止。插件或 `when` 作用域停止时全部清理。
+1. **`Member`**（`State` / `Event` / `Hook`）：挂载在服务的 `Interface` 上，可附带由服务提供方写入的不透明描述字节（`descriptor`）；总线原样存储与返回，不解析其内容。SDK 使用紧凑二进制 `Control`（`SRSC\x01`）在描述字节中编码控件类型（`Button` / `Pressure` / `Axis` / `Analog` / `Pulse`）、可见层级（`Normal` / `Advanced` / `Hidden`）、分组、排序与多语言文本。
+2. **`Ref`**：把本服务的 `State` 或 `Event` 成员指向另一个服务的同类成员（替代旧的 `Mapped` / 回调转发），可由创建者附带可选的双向 `RefCodec`（写/发布时 `encode`，读/订阅时 `decode`；仅 `encode` 时为只写引用，通过它读取无返回值、订阅无消息且图谱标记 `readable = false`；`decode` 返回 `None` 时丢弃该条消息）。通过 `Ref` 写入或发布始终保留原始调用方身份、优先级与连接标签，没有中间转发跳。
+3. **`Connection`**：插件通过 `Interface::writer(member, label)` 或 `Interface::publisher(member, label)` 获取句柄时登记在总线上，记录 `(plugin, via service.member, label)`。`State` 按 `Connection` 存储行（同一插件的不同连接如按键 `"W"` 与 `"Up"` 互不覆盖；先按 `PluginOrder`、同插件按创建顺序倒序）。丢弃带标签的连接句柄即自动撤回行与连接记录。`Interface::state(member)` / `Interface::event(member)` 则是插件自己在该成员上的句柄：多次获取都是同一个句柄，首次写入或发布时才登记连接（只读状态或只订阅事件不会成为写入/发布方），直到 `release()`（状态）或插件停止。插件或 `when` 作用域停止时全部清理。
 4. **`Value`**：按连接存储的当前值，读出时可同时获得源插件 ID、连接 ID 与连接标签。
 
 | 原语 | 语义 | 典型用途 |
 | :--- | :--- | :--- |
 | **`State`** | 按连接的多源状态槽：支持 `release` 让位与关闭句柄自动清理；读取方按语义做 OR 合并、取最大压力、或取最高优先级/最新改变值 | `io4` 开关/摇杆、`nfc` `card`/`scan`、`net` `dns_rules`、`devices` `declare` |
-| **`Input`** | 带调用方 ID 与连接标签的异步一次性消息通道，支持 `Ref` 直接转发并保留原始发送者身份 | `io4` `coin`、各游戏服务转发的 `coin`、`srs` `exit` |
+| **`Event`** | 异步一次性消息通道：任何人可发布（`publish` 返回投递到的订阅者数量）、任何人可订阅（接收 `(sender, label, data)`），支持所有者直接处理（`Export::on`）、`Ref` 转发/编解码与发布者连接追踪；发送前无锁检查 `has_subscribers()`，无订阅者零分配跳过 | `nfc.card.detected`、`io4.button.changed`、`io4` `coin`、各游戏转发的 `coin`、`srs` `exit`、`mux` `snapshot` |
 | **`Hook`** | 单条有序链：返回 `Flow::Continue`（传递/改写）或 `Flow::Stop`（接管截断）；服务默认实现排在链尾。`Export::hook` / `exclusive_hook` 返回拥有调用与摘除权的 `Hook`，`Interface::hook` 返回只读的 `HookRef` | `mux.<设备>` `command`、`nfc` `emulate`、`io4` `poll`、`net` `dns_resolve` |
-| **`Event`** | 只读异步广播：统一三段式命名；发送前无锁检查 `has_subscribers()`，无订阅者零分配跳过 | `nfc.card.detected`、`io4.button.changed`、`net.dns.resolved` |
 
 总线提供完整图谱枚举（服务、成员、引用边、描述字节、活跃连接）和 `topology_wait_changed` 变更通知；SDK 将其封装为只读 `Ctx::graph()`（`Graph`）。
 
@@ -113,7 +112,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 
 | 插件 / 服务 | 依赖 | 职责 |
 | :--- | :--- | :--- |
-| **`srs`** | `provides = ["srs"]` | 内核对插件的出口：配置路径、命令行、hook DLL 路径（`hooks`，x64 与 x86 各一）、调试开关、配置语言（`State`），`exit` 输入，`srs.hook.ready`、`srs.settings.declared` 事件；`dipsw.1`..`dipsw.8` 状态（机台的 DIP 开关，由插件设置，hook 握手时读）；`handshake` 钩子，游戏进程连上、拿到设备和设置之前运行 |
+| **`srs`** | `provides = ["srs"]` | 内核对插件的出口：配置路径、命令行、hook DLL 路径（`hooks`，x64 与 x86 各一）、调试开关、配置语言（`State`），`exit` 事件，`srs.hook.ready`、`srs.settings.declared` 事件；`dipsw.1`..`dipsw.8` 状态（机台的 DIP 开关，由插件设置，hook 握手时读）；`handshake` 钩子，游戏进程连上、拿到设备和设置之前运行 |
 | **`auto`** | `provides = ["auto"]`, `uses = ["srs"]` | 识别游戏目录。找到的游戏（带参数）写进 `launch` 的状态 `game`，amdaemon 的位置写进 `amdaemon` 的状态 `path`；只往文件里写游戏与平台 ID、vfs 目录和 `segatools.ini` 里玩家的设置；每次启动收到 `srs.settings.declared` 时都按声明把整个文件重写一遍：顺序与多语言说明来自声明，值保留用户写的，缺的补默认值；没有运行中插件声明的项及其注释、文件开头用户自己的注释都原样保留；有读不懂的内容时不动文件 |
 | **`devices`** | `provides = ["devices"]`, `uses = ["srs"]` | 设备由插件经状态 `declare` 声明（`device::Devices::declare`，每行 `<id> serial <口> <速率> [throttled]` / `hid` / `ioctl` / `net` / `off`），同一设备取最后加载的插件的；每台机台都有的 io4、读卡器、VFD、keychip、hwmon、网络是它自己声明的。玩家只能写 `[devices.<id>] enable = false`，表示接了真设备、srs 别管。游戏握手时（`srs` 的 `handshake`）按当时的声明注册裸传输，插件可以在声明之前就 `claim`；仅被 `claim` 的设备才通知 `hook` 拦截，其余直通真实硬件 |
 | **`launch`** | `provides = ["launch"]`, `uses = ["srs"]`，`amdaemon` 可有可无 | 按命令行或 `[launch]` 启动 daemon 与游戏、注入 hook（进程注入本身在 `winhook::inject`，x64 / x86 都由它处理）、游戏结束时让 srs 退出；`game` 留空时用状态 `game`（`auto` 找到的），`daemon` 留空时运行自己的钩子 `daemon`（`amdaemon` 在上面填命令行），游戏本体是否加载 hook 看状态 `game_hook`（游戏插件给的）；`game_dlls` / `daemon_dlls`（配置加上插件经同名状态添加的）按角色注入、按位数筛选；广播 `launch.process.started`、`launch.process.exited`。关掉它，srs 只托管设备 |
@@ -123,7 +122,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | **`frame.*`（9 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
 | **`mux.*`（9 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |
 | **`emulate.*`（9 个）** | `provides = ["<dev>"]`, `uses = ["mux.<dev>"]` | 内置处理器，管理 `[emulate.<dev>.*]` 配置并提供简单抽象 |
-| **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]`（`game.chusan` 另加 `slider`） | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`：机台知识。给机台的输入起名字（硬件地址 → 名字），包括 `test`、`service`、输入 `coin`、摇杆、滑条的列，不碰键盘；把灯板、滑条等设备声明给 `devices`，DIP 开关交给 `srs`，amdaemon 的改动交给 `amdaemon`，游戏本体要不要 hook 交给 `launch`。`[game.chusan] cabinet = "sp" / "cvt"` 决定其中的差别 |
+| **`game.*`（4 个）** | `provides = ["<game>"]`, `uses = ["io4"]`（`game.chusan` 另加 `slider`） | `game.mai2`、`game.mu3`、`game.chusan`、`game.chuni`：机台知识。给机台的输入起名字（硬件地址 → 名字），包括 `test`、`service`、事件 `coin`、摇杆、滑条的列，不碰键盘；把灯板、滑条等设备声明给 `devices`，DIP 开关交给 `srs`，amdaemon 的改动交给 `amdaemon`，游戏本体要不要 hook 交给 `launch`。`[game.chusan] cabinet = "sp" / "cvt"` 决定其中的差别 |
 | **`keyboard.*`（4 个）** | `uses = ["<game>"]` | `keyboard.mai2` 等：用键盘（音击的摇杆用鼠标）玩，配置就是名字 → 键位；和手柄、手台插件地位相同 |
 | **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载 segatools 的 `aimeio` / `mai2io` / `mu3io` / `chuniio` DLL 的 `legacy` 插件（DLL 导出的每一组都会初始化，与游戏无关，因为 DLL 内部可能互相依赖）。各适配器只通过 `dllhost` 按名字调用函数：x64 DLL 在 srs.exe 里调用；x86 DLL 由 SysWOW64 的 rundll32 加载 x86 hook（入口 `DllHostW`）作宿主，经两条命名管道（调用 / 回调）转发，宿主随 srs 退出 |
 
@@ -173,7 +172,7 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
   declare = nfc serial 4 115200  <- amdaemon
 [mai2]  (game.mai2)
   p1_button1 -> io4.switch.0.2
-  input coin -> io4.coin
+  event coin -> io4.coin
 [srs]  (srs)
   dipsw.1 = 00  <- data.my-cabinet
   dipsw.1 = 01  <- amdaemon
@@ -200,7 +199,7 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 | :--- | :--- | :--- |
 | 硬件地址 → 名字与控件描述 | 机台知识，固定不变：`chusan.ir1` 是 `io4.switch.0.13` | 游戏插件，用 `Export::control` / `control_with` 一步定义引用与 `Control` 描述 |
 | 名字 → 按键 | 玩家的意图 | 单一 `keyboard` 插件的配置 `[keyboard]`（如 `chusan.ir1 = "1"`、`io4.switch.0.2 = "Space"`、`nfc.scan = "Enter"`） |
-| 输入设备本身 | 键盘、鼠标、手柄、网页面板、手台 | 各自独立的插件，通过 `Graph` 发现控件并打开带标签的 `writer` / `sender` 连接 |
+| 输入设备本身 | 键盘、鼠标、手柄、网页面板、手台 | 各自独立的插件，通过 `Graph` 发现控件并打开带标签的 `writer` / `publisher` 连接 |
 
 - `emulate.io4`、`emulate.slider` 将硬件引脚/滑条列描述为 `Advanced` 控件；`emulate.nfc` 提供 `Normal` 级别的 `scan` 状态供 `card_file` 触发，彻底不再直接读键盘。
 - 游戏插件用 `control` / `control_with` 在单一真值表上声明玩家按键（`Normal` 级别，含多语言、分组、顺序）、`test`/`service`/`coin`（作为到 `io4` 的透明 `Ref`）、`mu3.lever`（双向编解码 `Axis`）以及 `chusan.slider.1..16`；旧式字节位图 `buttons`（双向）和 `touch` 保留为无描述的内部引用供 `legacy/*` 使用。
@@ -225,6 +224,7 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 | `nfc` | `nfc.led.changed` | RGB 灯光变更 (`r, g, b`) |
 | `nfc` | `nfc.led.thinca` | 原始 `0x82` Thinca 灯光载荷 |
 | `nfc` | `nfc.mode.normal` | 收到 `TO_NORMAL_MODE` (`0x62`) |
+| `io4` | `io4.coin` | 投币事件（空载荷为 0 号投币口 1 枚，或 `chute: u8, count: u16`） |
 | `io4` | `io4.button.changed` | 边沿触发：开关位图变化 (`[u16; 2]` LE) |
 | `io4` | `io4.coin.inserted` | 投币计数增加 (`chute: u8, added: u16, total: u16`) |
 | `io4` | `io4.gpio.changed` | OUT 报告 `0x04` GPIO 载荷 |
@@ -236,7 +236,7 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 | `vfd` | `vfd.state.changed` / `vfd.text.written` / `vfd.image.drawn` | VFD 显示更新 |
 | `nusec` | `nusec.play_count.added` | 游玩次数增加 |
 | `net` | `net.dns.resolved` / `net.netenv.queried` | DNS 解析结果与虚拟局域网参数查询 |
-| `srs` | `srs.hook.ready` / `srs.settings.declared` | 带 hook 的进程已读到配置；运行中插件声明的设置与段，带按配置语言写好的说明 |
+| `srs` | `srs.hook.ready` / `srs.settings.declared` / `exit` | 带 hook 的进程已读到配置；运行中插件声明的设置与段；退出请求（`code: u32`） |
 | `launch` | `launch.process.started` / `launch.process.exited` | 子进程启动/退出 |
 | `mux.<device>` | `commands` | 原始命令与回复快照（仅在有订阅者时构造与广播） |
 
