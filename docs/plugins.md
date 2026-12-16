@@ -234,7 +234,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 - Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_resident`, `srs_reg_on_init`
 - Services in `init`: `srs_open_service(ctx, "name")`, `srs_resolve_service(ctx, "name")`
 - Settings: described with `srs_reg_setting_bool`, `srs_reg_setting_int`, `srs_reg_setting_string` (with `SRS_SETTING_ADVANCED` or `SRS_SETTING_HIDDEN` if need be) and `srs_reg_text` for each language, read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`. Texts other than ASCII need `cl /utf-8`.
-- Primitives & Connections: `srs_add_state` (with `SRS_MERGE_{HIGHEST,OR,MAX,LATEST,KEYED}`), `srs_get_state`, `srs_open_state`, `srs_state_set`, `srs_state_release`, `srs_state_close`, `srs_state_value`, `srs_state_sources`, `srs_state_subscribe`, `srs_state_has_subscribers`, `srs_add_ref` (with `srs_transform` / `SRS_TRANSFORM_*`), `srs_set_descriptor`, `srs_export_change_seq`, `srs_export_wait_changed`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty` / `srs_hook_count`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_has_member`
+- Primitives & Connections: `srs_add_state` (with `SRS_MERGE_{HIGHEST,OR,MAX,LATEST,KEYED}`), `srs_get_state`, `srs_open_state`, `srs_state_set`, `srs_state_release`, `srs_state_close`, `srs_state_value`, `srs_state_sources`, `srs_state_subscribe`, `srs_state_subscribe_scoped`, `srs_state_unsubscribe`, `srs_state_has_subscribers`, `srs_add_ref` (with `srs_transform` / `SRS_TRANSFORM_*`), `srs_set_descriptor`, `srs_export_change_seq`, `srs_export_wait_changed`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty` / `srs_hook_count`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_has_member`
 - Topology & Graph: `srs_enum_services`, `srs_enum_members`, `srs_enum_connections`, `srs_topology_seq`, `srs_topology_wait_changed`
 - Services that come and go: `srs_when`
 - Cleanup: `srs_on_stop`, `srs_is_stopping`
@@ -259,8 +259,8 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `srs` | `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks`, `dlls`, `debug`, `language`; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the hook reads when the game starts; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings. Use `builtin::Srs` (`dipsw(n)`, `on_handshake`) | `exit`, `srs.hook.ready`, `srs.settings.declared` |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `update` | — *(replaceable via `provide("update")`; checks `[update] url` in the background and replaces `srs.exe` for the next launch)* | — |
-| `http` | *(off by default; `[http] enable = true`, `listen = "127.0.0.1:48080"`, `allow_remote = false`)* `State`: `listen`; `Hook`: `request` (receives HTTP/1.1 request bytes, return `Flow::Stop` with full HTTP response bytes for custom routes outside `/api/*`). No CORS: browsers may only call it from its own pages (`Origin` / `Sec-Fetch-Site` checked), and without `allow_remote` the `Host` must be localhost or a loopback address, so other sites can neither read the bus (card numbers are on it) nor press buttons, also not by DNS rebinding | — |
-| `webui` | *(off by default; `[webui] enable = true`, `Uses = Http`)* Attaches to `http.hook("request")` to serve a cabinet-agnostic Web UI built dynamically from `/api/graph`, `/api/states`, `/api/events`, and `/api/controls` | — |
+| `http` | *(off by default; `[http] enable = true`, `listen = "127.0.0.1:48080"`, `allow_remote = false`)* `State`: `listen`; `Hook`: `request` (receives HTTP/1.1 request bytes, return `Flow::Stop` with full HTTP response bytes for custom routes outside `/api/*`). Read-only REST (`/api/graph`, `/api/states`) + single RFC 6455 WebSocket (`/api/ws`) with client-driven ref-counted subscriptions and socket-scoped control inputs. No CORS: browsers may only call or upgrade it from its own pages (`Origin` / `Sec-Fetch-Site` checked), and without `allow_remote` the `Host` must be localhost or a loopback address | — |
+| `webui` | *(off by default; `[webui] enable = true`, `Uses = Http`)* Attaches to `http.hook("request")` to serve a cabinet-agnostic Web UI built dynamically from `/api/graph` and `/api/ws` (subscribing only to displayed controls/ref roots, and internal states only when Advanced is on) | — |
 | `devices` | `State`: `declare` (`MergeMode::Keyed`), which devices the cabinet has and how the game reaches them, one per line (`device::Devices::declare`); of several plugins, the one loaded last counts for a key. io4, nfc, vfd, nusec, hwmon and net are declared by `devices` itself. The game learns them when it starts. Settings: `[devices.<id>] enable = false` only, for a real device. `Hook`: `resolve` (`device::Devices::get(name)` resolves aliases & on-demand `com<N>` ports; a device may be claimed before it is declared; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; declarative `Control` refs onto `io4` and `slider`)* `State`: player buttons, `test`, `service`, `mu3` `lever` (`IntConvert` `Axis`), `chusan` `slider.1`..`slider.16`, `coin` (ref onto `io4.coin`), plus undescribed internal refs `buttons` (`BitRemap` mask) and `chusan.touch` | `coin` |
 | `launch` | `State`: `game`, the game with its arguments when `[launch]` names none; `game_hook`, `[0]` when the game leaves its devices to amdaemon; `Hook`: `daemon`, run before the processes start, for a plugin that sets what to start first. `State`: `game_dlls`, `daemon_dlls`, more DLLs to load into the game or amdaemon, one path per line, merged with those of `[launch]`; only those of the kind of the process are loaded *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
@@ -269,20 +269,58 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | *(commands)* | Some commands are asked by the frame parser, not by the game: `io4` `0x100` for each report (`Io4::POLL`), `slider` `0x01` for each report while the scan runs (`Slider::REPORT`) | — |
 | `frame.<device>` | `Hook`: `commands`, for one plugin alone; `State`: `snapshot` (`MergeMode::Latest`). Use `command::Frame` or `srs_claim_commands` | — |
 
-## HTTP & SSE API (`http`)
+## HTTP & WebSocket API (`http`)
 
-When `[http] enable = true`, the built-in `http` plugin exposes a local JSON + Server-Sent Events API on top of `Ctx::graph()` and `State`:
+When `[http] enable = true`, the built-in `http` plugin exposes a read-only local JSON REST API and an RFC 6455 WebSocket channel on top of `Ctx::graph()` and `State`:
 
 | Endpoint | Response / Behavior |
 |---|---|
 | `GET /api/graph` | `{ seq, services, members, connections }`. `seq` is `Graph::topology_seq()`. Each member includes `ref_target`, `transform`, and decoded `control` (`kind`, `level`, `group`, `group_texts`, `order`, `texts`). Each connection includes `id`, `plugin_id`, `plugin_name`, `via_service`, `via_member`, `label`, allowing clients to resolve every connection that reaches a control or root member through any `ref_target` chain. |
-| `GET /api/states` (`?service=...`) | `{ states: [...] }` with each `State` member's merged `value` and active `sources` (`plugin_id`, `plugin_name`, `conn`, `label`, `rev`, `changed_rev`, `data`). |
+| `GET /api/states` (`?service=...`) | `{ states: [...] }` with each `State` member's merged `value` (`{ hex, bytes, text?, control_value? }` or `null`) and active `sources` (`plugin_id`, `plugin_name`, `conn`, `label`, `rev`, `changed_rev`, `data`). |
 | `GET /api/states/<service>/<member>` | Single `State` object with `value` and `sources`. |
-| `POST` / `PUT /api/controls/<service>/<member>` | Writes a described `Control` (`403` for undescribed states or hooks). Accepts `{ value | pressed | hex, session?, label?, lease_ms?, release? }`. Holds are tied to the SSE `session` (released immediately on disconnect) or expire after `lease_ms` (default 5000 ms, max 60000 ms). `Pulse` controls set `&[]` and release immediately. |
-| `DELETE /api/controls/<service>/<member>` | Releases held control connections matching optional `session` and `label`. |
-| `GET /api/events` (`?session=...&filter=...&replay=0\|1`) | SSE stream emitting `session` (`{ session, default_label }`), initial `snapshot` (`{ graph, states }` when `replay != 0`), live `state` updates (`{ service, member, id, source: { plugin_id, plugin_name, label }, data, value, changed }`), and lean `topology` notifications (`{ seq }`). On `topology`, clients re-fetch `GET /api/graph` when needed instead of receiving the full graph and connection list on every change. |
+| `GET /api/ws` | RFC 6455 WebSocket upgrade — the sole live event stream and control input channel. Subscriptions are driven on demand by connected clients and reference-counted per member (`0` clients = `0` bus subscriptions). |
 
-Browser cross-origin access is disabled (no CORS headers, `Origin` and `Sec-Fetch-Site` checked, and `Host` must be `localhost` or loopback unless `[http] allow_remote = true`). Other plugins can serve custom routes outside `/api/*` by attaching to `http.hook("request")`.
+**Security & Lifecycle:** Browser cross-origin access is disabled (no CORS headers). Both REST requests and WebSocket handshakes must pass `Origin`, `Sec-Fetch-Site` (`same-origin` or `none`), and `Host` (`localhost` / loopback unless `[http] allow_remote = true`); non-browser clients without `Origin` are accepted. Every control input opened by a WebSocket is released immediately when the socket closes (close frame, TCP reset, read error, or ping timeout). Other plugins can serve custom routes outside `/api/*` by attaching to `http.hook("request")`.
+
+**WebSocket Messages (Client → Server JSON text frames):**
+
+- Subscribe (`ids` and/or `prefixes`; high-rate internal logs such as `mux.*.commands` are skipped by `prefixes` and only subscribed when explicitly named in `ids`; `replay: true` delivers current `value` + `sources` of newly subscribed members first):
+  ```json
+  {"op":"subscribe","ids":["chusan.ir1"],"prefixes":["mai2."],"replay":true,"req":1}
+  ```
+- Unsubscribe:
+  ```json
+  {"op":"unsubscribe","ids":["chusan.ir1"],"prefixes":["mai2."],"req":2}
+  ```
+- Set a described `Control` (`Button`, `Pressure`, `Axis`, `Analog`, `Pulse`; non-control states and hooks return an `error`; accepts `value`, `pressed`, or `hex`; a `Pulse` is a `set` with no `value`; `label` defaults to the socket's `"ws:<n>"`):
+  ```json
+  {"op":"set","id":"chusan.ir1","value":1,"label":"my-pad","req":7}
+  {"op":"set","id":"chusan.coin","label":"my-pad","req":8}
+  ```
+- Release a held control connection:
+  ```json
+  {"op":"release","id":"chusan.ir1","label":"my-pad","req":9}
+  ```
+
+**WebSocket Messages (Server → Client JSON text frames):**
+
+- Greeting on connect:
+  ```json
+  {"type":"hello","label":"ws:1","seq":14}
+  ```
+- Live or replayed state update:
+  ```json
+  {"type":"state","id":"chusan.ir1","service":"chusan","member":"ir1","source":{"plugin_id":4,"plugin_name":"http","label":"my-pad"},"data":{"hex":"01","bytes":[1],"control_value":1},"value":{"hex":"01","bytes":[1],"control_value":1},"changed":true}
+  ```
+- Topology change notification (clients re-fetch `GET /api/graph` when needed):
+  ```json
+  {"type":"topology","seq":15}
+  ```
+- Command acknowledgement (`rev` included for `set`, `released` included for `release`) and errors (`req` included when present):
+  ```json
+  {"type":"result","req":7,"ok":true,"rev":1}
+  {"type":"error","req":7,"error":"member 'io4.secret' is not a described control"}
+  ```
 
 ## Payloads
 
