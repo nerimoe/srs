@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 
-use crate::abi::{self, CRawDevice, HResult};
+use crate::abi::{self, CMirrorPatch, CMirrorSpec, CRawDevice, HResult};
 use crate::{c_str, err, guard, leak, slice, Flow, HookCtx, Import, Interface, Result, State, H};
 
 /// Replaces a device, including its command parser.
@@ -135,6 +135,96 @@ pub enum Transport {
     Net,
 }
 
+/// Request/response transport mode for a mirrored state.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MirrorKind {
+    #[default]
+    None = abi::MIRROR_NONE,
+    HidRead = abi::MIRROR_HID_READ,
+    Ioctl = abi::MIRROR_IOCTL,
+    SerialReqReply = abi::MIRROR_SERIAL_REQ_REPLY,
+    SerialStream = abi::MIRROR_SERIAL_STREAM,
+    WriteBehind = abi::MIRROR_WRITE_BEHIND,
+}
+
+/// Wire framing & checksum codec applied by the hook when matching requests or formatting replies.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WireCodec {
+    #[default]
+    Raw = abi::WIRE_RAW,
+    Sg = abi::WIRE_SG,
+    Led15070 = abi::WIRE_LED15070,
+    Slider = abi::WIRE_SLIDER,
+}
+
+/// Copies `len` bytes from the unframed request at `src_offset` to the unframed reply at `dst_offset`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MirrorPatch {
+    pub src_offset: u8,
+    pub dst_offset: u8,
+    pub len: u8,
+}
+
+/// Declarative description of which requests match a mirrored [`State`] and how to format replies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MirrorSpec {
+    pub kind: MirrorKind,
+    pub codec: WireCodec,
+    /// IOCTL code for [`MirrorKind::Ioctl`], or period in microseconds for [`MirrorKind::SerialStream`].
+    pub code: u32,
+    /// Required unframed request length, or `0` to match any length `>= key_bytes.len()`.
+    pub exact_len: u8,
+    pub key_bytes: Vec<u8>,
+    pub key_mask: Vec<u8>,
+    pub patches: Vec<MirrorPatch>,
+}
+
+impl MirrorSpec {
+    pub fn hid_read() -> Self {
+        Self { kind: MirrorKind::HidRead, ..Self::default() }
+    }
+
+    pub fn ioctl(code: u32) -> Self {
+        Self { kind: MirrorKind::Ioctl, code, ..Self::default() }
+    }
+
+    pub fn serial_req(codec: WireCodec, key_bytes: &[u8], key_mask: &[u8]) -> Self {
+        Self {
+            kind: MirrorKind::SerialReqReply,
+            codec,
+            key_bytes: key_bytes.to_vec(),
+            key_mask: key_mask.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    pub fn serial_stream(codec: WireCodec, period_us: u32) -> Self {
+        Self { kind: MirrorKind::SerialStream, codec, code: period_us, ..Self::default() }
+    }
+
+    pub fn write_behind(codec: WireCodec, key_bytes: &[u8], key_mask: &[u8]) -> Self {
+        Self {
+            kind: MirrorKind::WriteBehind,
+            codec,
+            key_bytes: key_bytes.to_vec(),
+            key_mask: key_mask.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_exact_len(mut self, exact_len: u8) -> Self {
+        self.exact_len = exact_len;
+        self
+    }
+
+    pub fn with_patch(mut self, src_offset: u8, dst_offset: u8, len: u8) -> Self {
+        self.patches.push(MirrorPatch { src_offset, dst_offset, len });
+        self
+    }
+}
+
 /// Handle to a raw OS transport device (`Serial`, `Hid`, `Ioctl`, `Net`).
 #[derive(Clone, Copy)]
 pub struct Device(pub(crate) H);
@@ -223,12 +313,65 @@ impl Device {
         unsafe { (self.0.api().release_device)(self.0 .0) }
     }
 
-    /// Publishes (`Some`) or clears (`None`) the fast byte snapshot for this claimed device.
-    pub fn set_snapshot(&self, data: Option<&[u8]>) {
-        let (ptr, len) = match data {
-            Some(bytes) => (bytes.as_ptr(), bytes.len()),
-            None => (std::ptr::null(), 0),
+    /// Binds a keyed response [`State`] to be mirrored to the game process for matching requests.
+    pub fn mirror(&self, name: &str, spec: &MirrorSpec, state: &State) -> Result<()> {
+        let c_name = c_str(name);
+        let patches: Vec<CMirrorPatch> = spec
+            .patches
+            .iter()
+            .map(|p| CMirrorPatch {
+                src_offset: p.src_offset,
+                dst_offset: p.dst_offset,
+                len: p.len,
+                _pad: 0,
+            })
+            .collect();
+        let c_spec = CMirrorSpec {
+            struct_size: std::mem::size_of::<CMirrorSpec>() as u32,
+            kind: spec.kind as u32,
+            codec: spec.codec as u32,
+            code: spec.code,
+            exact_len: spec.exact_len as u32,
+            _pad: 0,
+            key_bytes: if spec.key_bytes.is_empty() {
+                std::ptr::null()
+            } else {
+                spec.key_bytes.as_ptr()
+            },
+            key_mask: if spec.key_mask.is_empty() {
+                std::ptr::null()
+            } else {
+                spec.key_mask.as_ptr()
+            },
+            key_len: spec.key_bytes.len(),
+            patches: if patches.is_empty() { std::ptr::null() } else { patches.as_ptr() },
+            patch_count: patches.len(),
         };
-        unsafe { (self.0.api().device_set_snapshot)(self.0 .0, ptr, len) };
+        let hr = unsafe {
+            (self.0.api().device_mirror)(self.0 .0, c_name.as_ptr(), &c_spec, state.raw_handle().0)
+        };
+        if hr < 0 {
+            err(format!("cannot mirror '{name}' on device"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Clears a previously declared mirror slot on this device.
+    pub fn clear_mirror(&self, name: &str) -> Result<()> {
+        let c_name = c_str(name);
+        let hr = unsafe {
+            (self.0.api().device_mirror)(
+                self.0 .0,
+                c_name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        if hr < 0 {
+            err(format!("cannot clear mirror '{name}' on device"))
+        } else {
+            Ok(())
+        }
     }
 }

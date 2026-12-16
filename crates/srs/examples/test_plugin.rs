@@ -20,6 +20,7 @@ config! {
         stall_nfc_ms: u64 = 0,
         present_card: bool = false,
         panic_in: String = "",
+        io4_answer_byte: u64 = 0,
     }
 }
 
@@ -94,6 +95,17 @@ impl Plugin for TestPlugin {
                     srs_plugin::Flow::Stop
                 }
                 _ => srs_plugin::Flow::Continue,
+            })?;
+        }
+
+        let answer_byte = config.io4_answer_byte as u8;
+        if answer_byte != 0 {
+            ctx.when_service("frame.io4", move |_, frame| {
+                let mut report = [0u8; 64];
+                report[0] = 0x01;
+                report[34] = answer_byte;
+                frame.state("answer.poll")?.set(&report);
+                Ok(())
             })?;
         }
 

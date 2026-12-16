@@ -86,6 +86,20 @@
 #define SRS_TRANSPORT_NET     4
 #define SRS_TRANSPORT_FLAG_THROTTLE_ASYNC_READ (1u << 0)
 
+/* Mirror request/response modes (srs_mirror_spec::kind) */
+#define SRS_MIRROR_NONE             0
+#define SRS_MIRROR_HID_READ         1
+#define SRS_MIRROR_IOCTL            2
+#define SRS_MIRROR_SERIAL_REQ_REPLY 3
+#define SRS_MIRROR_SERIAL_STREAM    4
+#define SRS_MIRROR_WRITE_BEHIND     5
+
+/* Wire framing codecs (srs_mirror_spec::codec) */
+#define SRS_WIRE_RAW      0
+#define SRS_WIRE_SG       1
+#define SRS_WIRE_LED15070 2
+#define SRS_WIRE_SLIDER   3
+
 /* First byte of a setting's value, and what kind of setting it is */
 #define SRS_VALUE_ANY  0 /* Only for describing settings */
 #define SRS_VALUE_BOOL 1 /* 1 byte */
@@ -126,6 +140,27 @@ typedef struct srs_transform {
     const srs_bit_map *pairs;
     size_t pair_count;
 } srs_transform;
+
+typedef struct srs_mirror_patch {
+    uint8_t src_offset;
+    uint8_t dst_offset;
+    uint8_t len;
+    uint8_t _pad;
+} srs_mirror_patch;
+
+typedef struct srs_mirror_spec {
+    uint32_t struct_size;
+    uint32_t kind;      /* SRS_MIRROR_* */
+    uint32_t codec;     /* SRS_WIRE_* */
+    uint32_t code;      /* IOCTL code or SerialStream period (us) */
+    uint32_t exact_len; /* Exact unframed request length, or 0 for prefix match */
+    uint32_t _pad;
+    const uint8_t *key_bytes;
+    const uint8_t *key_mask;
+    size_t key_len;
+    const srs_mirror_patch *patches;
+    size_t patch_count;
+} srs_mirror_spec;
 
 /* One command. Framing, escaping and checksums are already handled. */
 typedef struct srs_command srs_command;
@@ -291,7 +326,8 @@ struct srs_api {
     srs_device *(*get_device)(srs_interface *, const char *name);
     HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
     void (*release_device)(srs_device *);
-    void (*device_set_snapshot)(srs_device *, const uint8_t *data, size_t len);
+    HRESULT (*device_mirror)(
+            srs_device *, const char *name, const srs_mirror_spec *spec, srs_state *state);
 
     HRESULT (*add_loader)(srs_ctx *, srs_loader_fn, void *user_data);
     HRESULT (*on_stop)(void *handle, srs_stop_fn, void *user_data); /* Any handle */
@@ -1023,12 +1059,12 @@ static inline void srs_release_device(srs_device *device)
     device->api->release_device(device);
 }
 
-/* Publishes (`data != NULL`) or clears (`data == NULL`) a fast byte snapshot for this claimed
+/* Mirrors (`state != NULL`) or clears (`state == NULL`) a response state on this claimed
    device. */
-static inline void srs_device_set_snapshot(
-        srs_device *device, const uint8_t *data, size_t len)
+static inline HRESULT srs_device_mirror(
+        srs_device *device, const char *name, const srs_mirror_spec *spec, srs_state *state)
 {
-    device->api->device_set_snapshot(device, data, len);
+    return device->api->device_mirror(device, name, spec, state);
 }
 
 /* ---- Entry points ---- */

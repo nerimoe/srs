@@ -475,6 +475,11 @@ impl Dispatcher {
         Ok(Self { ctx, export, commands, names, wait: None })
     }
 
+    /// Creates a response state `answer.<name>` on this `frame.<dev>` service.
+    pub fn answer_state(&self, name: &str) -> Result<State> {
+        self.export.state(&format!("answer.{name}"), MergeMode::Highest)
+    }
+
     /// Registers a handler invoked when upstream mux availability for fast device snapshots
     /// changes or a refresh is requested.
     pub fn on_snapshot(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<Subscription> {

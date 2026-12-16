@@ -4,6 +4,8 @@ use std::time::Duration;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
 
+use crate::interface::{State, StateMirror};
+use crate::mirror::{MirrorQuery, MirrorSpec, ShmMirrorSpec, MAX_MIRROR_SLOTS};
 use crate::plugin::{Entered, Plugin};
 
 /// Raw Win32 I/O handler for a claimed OS transport.
@@ -23,11 +25,12 @@ pub trait RawDevice: Send + Sync {
     fn on_ioctl(&self, _code: u32, _data: &[u8], _out: &mut [u8]) -> Result<usize, HRESULT> {
         Err(S_FALSE)
     }
-    /// Fast-path snapshot read (e.g. lock-free shared memory for HID reports).
-    /// Returns `Some(n)` when a fresh, consistent snapshot with `write_gen >= min_write_gen`
-    /// and age `<= max_age` was copied into `out`; `None` falls back to `on_read`.
-    fn read_snapshot(
+    /// Fast-path lookup against core-mirrored response states in shared memory.
+    /// Returns `Some(n)` when a fresh, consistent answer with `write_gen >= min_write_gen`
+    /// and age `<= max_age` was formatted into `out`; `None` falls back to IPC.
+    fn read_mirror(
         &self,
+        _query: MirrorQuery<'_>,
         _out: &mut [u8],
         _min_write_gen: u64,
         _max_age: Duration,
@@ -75,37 +78,88 @@ pub enum Transport {
     Net,
 }
 
-/// Receives live byte-snapshot updates and claim state for a bus [`Device`].
-pub trait SnapshotSink: Send + Sync {
+/// Receives live keyed-mirror slot updates and claim state for a bus [`Device`].
+pub trait MirrorSink: Send + Sync {
     /// Updates whether the device currently has a live claiming plugin.
     fn set_active(&self, active: bool);
-    /// Writes a consistent snapshot payload, or `None` to invalidate/clear it.
-    fn set_snapshot(&self, data: Option<&[u8]>);
+    /// Writes a consistent mirrored slot `(spec, data)`, or clears/deactivates the slot when `None`.
+    fn set_slot(&self, slot: usize, spec: Option<&ShmMirrorSpec>, data: Option<&[u8]>);
+}
+
+struct SlotBinding {
+    device: Weak<Device>,
+    entry_id: u64,
+}
+
+impl StateMirror for SlotBinding {
+    fn on_value(&self, rev: u64, value: Option<&[u8]>, changed: bool) {
+        if let Some(device) = self.device.upgrade() {
+            device.on_mirror_value(self.entry_id, rev, value, changed);
+        }
+    }
+}
+
+struct MirrorEntry {
+    id: u64,
+    owner: Arc<Plugin>,
+    name: String,
+    slot_idx: usize,
+    spec: ShmMirrorSpec,
+    _state: Arc<State>,
+    last_state_rev: u64,
+    valid: bool,
+    latest: Vec<u8>,
+    _binding: Arc<SlotBinding>,
 }
 
 #[derive(Default)]
-struct SnapshotState {
-    valid: bool,
+struct MirrorState {
+    next_id: u64,
     rev: u64,
-    latest: Vec<u8>,
-    sinks: Vec<Weak<dyn SnapshotSink>>,
+    last_winner: Option<usize>,
+    entries: Vec<MirrorEntry>,
+    sinks: Vec<Weak<dyn MirrorSink>>,
 }
 
-impl SnapshotState {
-    fn notify_sinks(&mut self, active: bool, clear: bool) {
-        let payload = if clear || !self.valid { None } else { Some(self.latest.as_slice()) };
+impl MirrorState {
+    fn sync_all_sinks(&mut self, active: bool, winner: Option<&Arc<Plugin>>) {
+        let winner_ptr = winner.map(|p| Arc::as_ptr(p) as usize);
+        self.last_winner = winner_ptr;
         self.sinks.retain(|weak| {
             let Some(sink) = weak.upgrade() else {
                 return false;
             };
-            // Always clear/invalidate payload before updating active flag on handover or close.
-            if clear {
-                sink.set_snapshot(None);
-                sink.set_active(active);
-            } else {
-                sink.set_active(active);
-                sink.set_snapshot(payload);
+            // Always clear all slots before updating active/repopulating on handover or close.
+            for slot in 0..MAX_MIRROR_SLOTS {
+                sink.set_slot(slot, None, None);
             }
+            sink.set_active(active);
+            if active {
+                if let Some(w_ptr) = winner_ptr {
+                    for e in &self.entries {
+                        if Arc::as_ptr(&e.owner) as usize == w_ptr && e.valid {
+                            sink.set_slot(e.slot_idx, Some(&e.spec), Some(&e.latest));
+                        }
+                    }
+                }
+            }
+            true
+        });
+    }
+
+    fn notify_slot(
+        &mut self,
+        active: bool,
+        slot_idx: usize,
+        spec: Option<&ShmMirrorSpec>,
+        data: Option<&[u8]>,
+    ) {
+        self.sinks.retain(|weak| {
+            let Some(sink) = weak.upgrade() else {
+                return false;
+            };
+            sink.set_active(active);
+            sink.set_slot(slot_idx, spec, data);
             true
         });
     }
@@ -121,8 +175,8 @@ pub struct Device {
     /// How the game reaches it, which may change until a game is told.
     transport: RwLock<Transport>,
     claims: RwLock<Vec<(Arc<Plugin>, Arc<dyn RawDevice>)>>,
-    // Lock order invariant: always lock `snapshot` BEFORE `claims` and BEFORE any `SnapshotSink`.
-    snapshot: RwLock<SnapshotState>,
+    // Lock order invariant: always lock `mirrors` BEFORE `claims` and BEFORE any `MirrorSink`.
+    mirrors: RwLock<MirrorState>,
 }
 
 impl Device {
@@ -131,7 +185,7 @@ impl Device {
             id,
             transport: RwLock::new(transport),
             claims: RwLock::default(),
-            snapshot: RwLock::default(),
+            mirrors: RwLock::default(),
         }
     }
 
@@ -148,78 +202,273 @@ impl Device {
         claims.push((plugin.clone(), raw));
         claims.sort_by_key(|(plugin, _)| plugin.priority_key());
         drop(claims);
-        // Clear any prior claimant's snapshot immediately on claim/handover (`0 ms`).
-        self.clear_snapshot();
+        // Clear any prior claimant's mirrors immediately on claim/handover (`0 ms`).
+        self.sync_mirrors();
         let (device, owner) = (self.clone(), plugin.clone());
         plugin.own(move || device.unclaim(&owner));
     }
 
     pub(crate) fn unclaim(&self, plugin: &Arc<Plugin>) {
         self.claims.write().unwrap().retain(|(p, _)| !Arc::ptr_eq(p, plugin));
-        self.clear_snapshot();
+        self.remove_mirrors_of(plugin);
+    }
+
+    fn winner_plugin(&self) -> Option<Arc<Plugin>> {
+        let claims = self.claims.read().unwrap();
+        claims.iter().rev().find(|(p, _)| p.alive()).map(|(p, _)| p.clone())
     }
 
     fn is_winner(&self, plugin: &Arc<Plugin>) -> bool {
-        let claims = self.claims.read().unwrap();
-        claims.iter().rev().find(|(p, _)| p.alive()).is_some_and(|(p, _)| Arc::ptr_eq(p, plugin))
+        self.winner_plugin().is_some_and(|w| Arc::ptr_eq(&w, plugin))
     }
 
-    /// Publishes or clears a snapshot for `plugin` if it is currently the winning claimant.
-    pub fn set_snapshot(&self, plugin: &Arc<Plugin>, data: Option<&[u8]>) {
-        let mut snap = self.snapshot.write().unwrap();
-        if !self.is_winner(plugin) {
+    fn sync_mirrors(&self) {
+        let mut state = self.mirrors.write().unwrap();
+        let winner = self.winner_plugin();
+        let active = winner.is_some();
+        state.rev = state.rev.wrapping_add(1);
+        state.sync_all_sinks(active, winner.as_ref());
+    }
+
+    fn remove_mirrors_of(&self, plugin: &Arc<Plugin>) {
+        let mut state = self.mirrors.write().unwrap();
+        let had = state.entries.iter().any(|e| Arc::ptr_eq(&e.owner, plugin));
+        if had {
+            state.entries.retain(|e| !Arc::ptr_eq(&e.owner, plugin));
+        }
+        let winner = self.winner_plugin();
+        let winner_ptr = winner.as_ref().map(|p| Arc::as_ptr(p) as usize);
+        let was_winner = state.last_winner == Some(Arc::as_ptr(plugin) as usize);
+        if had || was_winner || winner_ptr != state.last_winner {
+            state.rev = state.rev.wrapping_add(1);
+            state.sync_all_sinks(winner.is_some(), winner.as_ref());
+        }
+    }
+
+    /// Binds or clears a keyed mirror slot on this device backed by `state`.
+    /// Only the active winning claimant's mirrors are published to sinks.
+    pub fn set_mirror(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        name: &str,
+        spec: &MirrorSpec,
+        state_opt: Option<&Arc<State>>,
+    ) -> Result<(), String> {
+        let Some(target_state) = state_opt else {
+            let mut m = self.mirrors.write().unwrap();
+            let Some(pos) =
+                m.entries.iter().position(|e| Arc::ptr_eq(&e.owner, plugin) && e.name == name)
+            else {
+                return Ok(());
+            };
+            let removed = m.entries.remove(pos);
+            m.rev = m.rev.wrapping_add(1);
+            if self.is_winner(plugin) {
+                m.notify_slot(true, removed.slot_idx, None, None);
+            }
+            return Ok(());
+        };
+
+        if target_state.transform().is_some_and(|t| *t != crate::interface::RefTransform::Identity)
+        {
+            return Err("cannot mirror a state with a non-identity ref transform".into());
+        }
+        let shm_spec = ShmMirrorSpec::compile(spec)?;
+        let root_state = target_state.root();
+
+        let entry_id = {
+            let mut m = self.mirrors.write().unwrap();
+            m.next_id = m.next_id.wrapping_add(1).max(1);
+            m.next_id
+        };
+        let binding = Arc::new(SlotBinding { device: Arc::downgrade(self), entry_id });
+        let (init_rev, init_val) = root_state
+            .attach_mirror(Arc::downgrade(&binding) as Weak<dyn StateMirror>)
+            .ok_or_else(|| "cannot attach mirror to target state".to_string())?;
+
+        let mut m = self.mirrors.write().unwrap();
+        let first_for_plugin = !m.entries.iter().any(|e| Arc::ptr_eq(&e.owner, plugin));
+        let winner = self.winner_plugin();
+        let is_win = winner.as_ref().is_some_and(|w| Arc::ptr_eq(w, plugin));
+        let active = winner.is_some();
+
+        let (slot_idx, notify_payload) = if let Some(pos) =
+            m.entries.iter().position(|e| Arc::ptr_eq(&e.owner, plugin) && e.name == name)
+        {
+            let entry = &mut m.entries[pos];
+            entry.id = entry_id;
+            entry.spec = shm_spec;
+            entry._state = root_state;
+            entry._binding = binding;
+            if init_rev >= entry.last_state_rev {
+                entry.last_state_rev = init_rev;
+                match init_val.as_deref() {
+                    Some(bytes) => {
+                        entry.latest.clear();
+                        entry.latest.extend_from_slice(bytes);
+                        entry.valid = true;
+                    }
+                    None => {
+                        entry.latest.clear();
+                        entry.valid = false;
+                    }
+                }
+            }
+            let idx = entry.slot_idx;
+            let payload = entry.valid.then(|| (entry.spec, entry.latest.clone()));
+            m.rev = m.rev.wrapping_add(1);
+            (idx, payload)
+        } else {
+            let mut used = [false; MAX_MIRROR_SLOTS];
+            for e in &m.entries {
+                if Arc::ptr_eq(&e.owner, plugin) && e.slot_idx < MAX_MIRROR_SLOTS {
+                    used[e.slot_idx] = true;
+                }
+            }
+            let Some(slot_idx) = used.iter().position(|&u| !u) else {
+                return Err(format!("exceeded {MAX_MIRROR_SLOTS} mirror slots on '{}'", self.id));
+            };
+            let (valid, latest) = match init_val.as_deref() {
+                Some(bytes) => (true, bytes.to_vec()),
+                None => (false, Vec::new()),
+            };
+            m.entries.push(MirrorEntry {
+                id: entry_id,
+                owner: plugin.clone(),
+                name: name.to_string(),
+                slot_idx,
+                spec: shm_spec,
+                _state: root_state,
+                last_state_rev: init_rev,
+                valid,
+                latest: latest.clone(),
+                _binding: binding,
+            });
+            m.rev = m.rev.wrapping_add(1);
+            (slot_idx, valid.then_some((shm_spec, latest)))
+        };
+
+        if is_win {
+            match notify_payload {
+                Some((spec, bytes)) => m.notify_slot(active, slot_idx, Some(&spec), Some(&bytes)),
+                None => m.notify_slot(active, slot_idx, None, None),
+            }
+        }
+        drop(m);
+
+        if first_for_plugin {
+            let (dev, owner) = (self.clone(), plugin.clone());
+            plugin.own(move || dev.remove_mirrors_of(&owner));
+        }
+        Ok(())
+    }
+
+    fn on_mirror_value(&self, entry_id: u64, rev: u64, value: Option<&[u8]>, changed: bool) {
+        let mut m = self.mirrors.write().unwrap();
+        let Some(pos) = m.entries.iter().position(|e| e.id == entry_id) else {
+            return;
+        };
+        let entry = &mut m.entries[pos];
+        if rev <= entry.last_state_rev {
             return;
         }
-        snap.rev = snap.rev.wrapping_add(1);
-        match data {
+        entry.last_state_rev = rev;
+        let was_valid = entry.valid;
+        let bytes_changed = match value {
             Some(bytes) => {
-                snap.latest.clear();
-                snap.latest.extend_from_slice(bytes);
-                snap.valid = true;
-                snap.notify_sinks(true, false);
+                let diff = !was_valid || entry.latest.as_slice() != bytes;
+                if diff {
+                    entry.latest.clear();
+                    entry.latest.extend_from_slice(bytes);
+                    entry.valid = true;
+                }
+                diff
             }
             None => {
-                snap.valid = false;
-                snap.latest.clear();
-                snap.notify_sinks(true, true);
+                entry.latest.clear();
+                entry.valid = false;
+                was_valid
+            }
+        };
+        let owner_ptr = Arc::as_ptr(&entry.owner) as usize;
+        let slot_idx = entry.slot_idx;
+        let spec = entry.spec;
+        let valid = entry.valid;
+        m.rev = m.rev.wrapping_add(1);
+
+        if !changed && !bytes_changed {
+            return;
+        }
+        let winner = self.winner_plugin();
+        let active = winner.is_some();
+        if winner.is_some_and(|w| Arc::as_ptr(&w) as usize == owner_ptr) {
+            if valid {
+                let ptr_len = m.entries[pos].latest.len();
+                let mut tmp = [0u8; crate::mirror::MIRROR_MAX_LEN];
+                let n = ptr_len.min(tmp.len());
+                tmp[..n].copy_from_slice(&m.entries[pos].latest[..n]);
+                m.notify_slot(active, slot_idx, Some(&spec), Some(&tmp[..n]));
+            } else {
+                m.notify_slot(active, slot_idx, None, None);
             }
         }
     }
 
-    /// Immediately invalidates the cached snapshot and refreshes live sinks' `active` state.
-    pub fn clear_snapshot(&self) {
-        let mut snap = self.snapshot.write().unwrap();
-        let active = self.is_active();
-        snap.valid = false;
-        snap.rev = snap.rev.wrapping_add(1);
-        snap.latest.clear();
-        snap.notify_sinks(active, true);
-    }
-
-    /// Registers a snapshot sink and synchronizes it with the current claim/snapshot state.
-    pub fn attach_snapshot_sink(&self, sink: Weak<dyn SnapshotSink>) {
-        let mut snap = self.snapshot.write().unwrap();
-        let active = self.is_active();
+    /// Registers a mirror sink and synchronizes it with the current claim/mirror state.
+    pub fn attach_mirror_sink(&self, sink: Weak<dyn MirrorSink>) {
+        let mut m = self.mirrors.write().unwrap();
+        let winner = self.winner_plugin();
+        let active = winner.is_some();
         if let Some(live) = sink.upgrade() {
+            for slot in 0..MAX_MIRROR_SLOTS {
+                live.set_slot(slot, None, None);
+            }
             live.set_active(active);
-            let payload = (active && snap.valid).then_some(snap.latest.as_slice());
-            live.set_snapshot(payload);
+            if let Some(w) = &winner {
+                let w_ptr = Arc::as_ptr(w) as usize;
+                for e in &m.entries {
+                    if Arc::as_ptr(&e.owner) as usize == w_ptr && e.valid {
+                        live.set_slot(e.slot_idx, Some(&e.spec), Some(&e.latest));
+                    }
+                }
+            }
         }
-        snap.sinks.retain(|s| s.strong_count() > 0);
-        snap.sinks.push(sink);
+        m.sinks.retain(|s| s.strong_count() > 0);
+        m.sinks.push(sink);
     }
 
-    /// Reads the current snapshot state under the `Device::snapshot` lock.
-    pub fn with_snapshot<R>(&self, f: impl FnOnce(bool, u64, Option<&[u8]>) -> R) -> R {
-        let snap = self.snapshot.read().unwrap();
-        let active = self.is_active();
-        let payload = (active && snap.valid).then_some(snap.latest.as_slice());
-        f(active, snap.rev, payload)
+    /// Reads all active winning mirrors under the `Device::mirrors` lock with zero allocations.
+    pub fn with_mirrors<R>(
+        &self,
+        f: impl FnOnce(bool, u64, &[Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS]) -> R,
+    ) -> R {
+        let m = self.mirrors.read().unwrap();
+        let winner = self.winner_plugin();
+        let active = winner.is_some();
+        let mut slots: [Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS] =
+            [None; MAX_MIRROR_SLOTS];
+        if let Some(w) = &winner {
+            let w_ptr = Arc::as_ptr(w) as usize;
+            for e in &m.entries {
+                if Arc::as_ptr(&e.owner) as usize == w_ptr
+                    && e.valid
+                    && e.slot_idx < MAX_MIRROR_SLOTS
+                {
+                    slots[e.slot_idx] = Some((e.spec, e.latest.as_slice()));
+                }
+            }
+        }
+        f(active, m.rev, &slots)
     }
 
     #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> Option<Vec<u8>> {
-        self.with_snapshot(|_, _, data| data.map(<[u8]>::to_vec))
+    pub(crate) fn mirror_value(&self, name: &str) -> Option<Vec<u8>> {
+        let m = self.mirrors.read().unwrap();
+        let winner = self.winner_plugin()?;
+        m.entries
+            .iter()
+            .find(|e| Arc::ptr_eq(&e.owner, &winner) && e.name == name && e.valid)
+            .map(|e| e.latest.clone())
     }
 
     /// True when at least one live plugin has claimed this raw transport.

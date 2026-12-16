@@ -345,6 +345,66 @@ fn fake_game_wait_for_kill() {
 
 #[test]
 #[ignore]
+fn fake_game_io4_mirror_and_fallback() {
+    let io4 = open_device(r"$io4\vid_0ca3");
+
+    // 1. External plugin (`test_plugin`) overrides `frame.io4.answer.poll` directly and is
+    //    mirrored into the game process' shared-memory page.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = poll_io4(&io4);
+        if r[34] == 0x5A {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never saw mirrored answer.poll override: {r:02x?}");
+    }
+
+    // 2. Disable `test_plugin` live: `MergeMode::Highest` falls back to `frame.io4`'s answer.
+    let edit = |from: &str, to: &str| {
+        let text = std::fs::read_to_string("srs.toml").unwrap();
+        assert!(text.contains(from), "{from}");
+        std::fs::write("srs.toml", text.replace(from, to)).unwrap();
+    };
+    edit("io4_answer_byte = 90", "io4_answer_byte = 0\nenable = false");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = poll_io4(&io4);
+        if r[34] == 0 && r[33] == 0x02 && u16::from_le_bytes([r[29], r[30]]) == 0xF80D {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never fell back to emulate.io4 answer: {r:02x?}");
+    }
+
+    // 3. Write OUT report and verify `write_gen` invalidation + refresh consistency.
+    let r3 = poll_io4(&io4);
+    assert_eq!(r3[33], 0x02, "unexpected r3: {r3:02x?}");
+    write_bytes(&io4, &[0x10, 0x01]);
+    assert_eq!(poll_io4(&io4)[33], 0x30);
+
+    // 4. Disable `emulate.io4` live so `answer.poll` is withdrawn: game still gets valid reports
+    //    via IPC fallback without stalling, and re-enabling restores `game.mai2` + mirrored answer.
+    edit("[emulate.io4]\nenable = true", "[emulate.io4]\nenable = false");
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_millis(700) {
+        let r = poll_io4(&io4);
+        assert_eq!(r[33], 0x30);
+    }
+    edit("[emulate.io4]\nenable = false", "[emulate.io4]\nenable = true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = poll_io4(&io4);
+        if u16::from_le_bytes([r[29], r[30]]) == 0xF80D {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never restored mirrored 0xF80D after re-enable: {r:02x?}"
+        );
+    }
+}
+
+#[test]
+#[ignore]
 fn fake_game_unhooked() {
     // When game_hook = false, the hook DLL is not loaded so virtual devices do not exist.
     let w = to_wide(r"$io4\vid_0ca3");
@@ -756,4 +816,16 @@ fn describe_prints_refs_controls_and_connections() {
     assert!(stdout.contains("  coin -> io4.coin"), "stdout:\n{stdout}");
     assert!(stdout.contains("  conn coin <- keyboard [F3]"), "stdout:\n{stdout}");
     assert!(stdout.contains("keyboard"), "stdout:\n{stdout}");
+}
+
+#[test]
+fn io4_mirror_state_overrides_and_falls_back_over_ipc() {
+    let dir = TestDir::new("io4_mirror");
+    dir.install_test_plugin();
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[emulate.io4]\nenable = true\n\n[test_plugin]\nio4_answer_byte = 90\n"
+    ));
+    let log = dir.run("fake_game_io4_mirror_and_fallback");
+    assert!(log.contains("test_plugin has stopped"), "{log}");
+    assert!(log.contains("emulate.io4 has stopped"), "{log}");
 }

@@ -588,25 +588,25 @@ mod tests {
     fn four_layer_snapshot_parity_and_observability_fallbacks() {
         use std::time::{Duration, Instant};
 
-        use bus::{SnapshotSink, Transport};
+        use bus::{MirrorSink, ShmMirrorSpec, Transport, MAX_MIRROR_SLOTS};
         use srs_plugin::command::{serve_mux, Commands, Dispatcher, Mux};
         use srs_plugin::Import;
 
         #[derive(Default)]
-        struct TestSink(Mutex<(bool, Option<Vec<u8>>)>);
-        impl SnapshotSink for TestSink {
+        struct TestSink(Mutex<(bool, [Option<Vec<u8>>; MAX_MIRROR_SLOTS])>);
+        impl MirrorSink for TestSink {
             fn set_active(&self, active: bool) {
                 self.0.lock().unwrap().0 = active;
             }
-            fn set_snapshot(&self, data: Option<&[u8]>) {
-                self.0.lock().unwrap().1 = data.map(<[u8]>::to_vec);
+            fn set_slot(&self, slot: usize, spec: Option<&ShmMirrorSpec>, data: Option<&[u8]>) {
+                self.0.lock().unwrap().1[slot] = spec.and(data).map(<[u8]>::to_vec);
             }
         }
 
         fn wait_snapshot(sink: &TestSink, pred: impl Fn(Option<&[u8]>) -> bool) -> Option<Vec<u8>> {
             let deadline = Instant::now() + Duration::from_millis(500);
             loop {
-                let cur = sink.0.lock().unwrap().1.clone();
+                let cur = sink.0.lock().unwrap().1.iter().find_map(|s| s.clone());
                 if pred(cur.as_deref()) {
                     return cur;
                 }
@@ -626,7 +626,7 @@ mod tests {
         let bus_dev = t.bus.find_device("io4").unwrap();
         assert!(matches!(bus_dev.transport(), Transport::Hid { .. }));
         let sink = Arc::new(TestSink::default());
-        bus_dev.attach_snapshot_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn SnapshotSink>);
+        bus_dev.attach_mirror_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn MirrorSink>);
 
         let disp = Dispatcher::provide(frame_ctx, "frame.io4", &[]).unwrap();
         let raw_board = crate::frame::Io4Board::attach(disp, sdk_dev).unwrap();

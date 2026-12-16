@@ -48,6 +48,20 @@ pub const TRANSPORT_HID: u32 = 2;
 pub const TRANSPORT_IOCTL: u32 = 3;
 pub const TRANSPORT_NET: u32 = 4;
 
+/// Mirror request/response modes (`CMirrorSpec::kind`).
+pub const MIRROR_NONE: u32 = 0;
+pub const MIRROR_HID_READ: u32 = 1;
+pub const MIRROR_IOCTL: u32 = 2;
+pub const MIRROR_SERIAL_REQ_REPLY: u32 = 3;
+pub const MIRROR_SERIAL_STREAM: u32 = 4;
+pub const MIRROR_WRITE_BEHIND: u32 = 5;
+
+/// Wire framing codecs (`CMirrorSpec::codec`).
+pub const WIRE_RAW: u32 = 0;
+pub const WIRE_SG: u32 = 1;
+pub const WIRE_LED15070: u32 = 2;
+pub const WIRE_SLIDER: u32 = 3;
+
 /// First byte of a setting's value, and what kind of setting it is. Followed by 1 byte (0 or 1), 8
 /// bytes LE, UTF-8, and for lists by each item as `u32` LE length and value.
 pub const VALUE_BOOL: u8 = 1;
@@ -139,6 +153,31 @@ pub struct CTransform {
     pub offset: i32,
     pub pairs: *const CBitMap,
     pub pair_count: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CMirrorPatch {
+    pub src_offset: u8,
+    pub dst_offset: u8,
+    pub len: u8,
+    pub _pad: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CMirrorSpec {
+    pub struct_size: u32,
+    pub kind: u32,
+    pub codec: u32,
+    pub code: u32,
+    pub exact_len: u32,
+    pub _pad: u32,
+    pub key_bytes: *const u8,
+    pub key_mask: *const u8,
+    pub key_len: usize,
+    pub patches: *const CMirrorPatch,
+    pub patch_count: usize,
 }
 
 pub type Str = *const c_char;
@@ -314,8 +353,9 @@ pub struct Api {
     pub get_device: unsafe extern "C" fn(devices: H, name: Str) -> H,
     pub claim_device: unsafe extern "C" fn(device: H, raw: *const CRawDevice) -> HResult,
     pub release_device: unsafe extern "C" fn(device: H),
-    /// Publishes (`data != null`) or clears (`data == null`) a fast byte snapshot for a claimed device.
-    pub device_set_snapshot: unsafe extern "C" fn(device: H, data: *const u8, len: usize),
+    /// Mirrors (`state != null`) or clears (`state == null`) a response state on a claimed device.
+    pub device_mirror:
+        unsafe extern "C" fn(device: H, name: Str, spec: *const CMirrorSpec, state: H) -> HResult,
 
     pub add_loader:
         unsafe extern "C" fn(ctx: H, cb: Option<LoaderFn>, user_data: *mut c_void) -> HResult,
@@ -478,6 +518,8 @@ mod tests {
             ("pub struct CSetting {", "typedef struct srs_setting {"),
             ("pub struct CBitMap {", "typedef struct srs_bit_map {"),
             ("pub struct CTransform {", "typedef struct srs_transform {"),
+            ("pub struct CMirrorPatch {", "typedef struct srs_mirror_patch {"),
+            ("pub struct CMirrorSpec {", "typedef struct srs_mirror_spec {"),
         ] {
             let names = fields(rust, rust_start, rust_name);
             assert!(names.len() > 1, "{rust_start}");

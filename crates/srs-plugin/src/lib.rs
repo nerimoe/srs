@@ -1346,6 +1346,10 @@ impl State {
         Self(Arc::new(StateInner(h)))
     }
 
+    pub(crate) fn raw_handle(&self) -> H {
+        self.0 .0
+    }
+
     /// Whether both are the same handle.
     pub fn is_same(&self, other: &State) -> bool {
         self.0 .0 .0 == other.0 .0 .0

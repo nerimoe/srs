@@ -602,12 +602,18 @@ impl Drop for Leave<'_> {
     }
 }
 
+pub(crate) trait StateMirror: Send + Sync {
+    fn on_value(&self, rev: u64, value: Option<&[u8]>, changed: bool);
+}
+
 enum StateKind {
     Owned {
         inner: Mutex<StateInner>,
         entry_count: AtomicUsize,
         sub_count: AtomicUsize,
         watch: OnceLock<Arc<ChangeWatch>>,
+        mirrors: Mutex<Vec<Weak<dyn StateMirror>>>,
+        mirror_count: AtomicUsize,
     },
     Ref {
         target: Arc<State>,
@@ -636,6 +642,8 @@ impl State {
                 entry_count: AtomicUsize::new(0),
                 sub_count: AtomicUsize::new(0),
                 watch: OnceLock::new(),
+                mirrors: Mutex::default(),
+                mirror_count: AtomicUsize::new(0),
             },
         }
     }
@@ -698,6 +706,24 @@ impl State {
         }
     }
 
+    /// Attaches a core mirror listener to this owned state and returns `(rev, current_value)`.
+    pub(crate) fn attach_mirror(
+        &self,
+        mirror: Weak<dyn StateMirror>,
+    ) -> Option<(u64, Option<Arc<[u8]>>)> {
+        let StateKind::Owned { inner, mirrors, mirror_count, .. } = &self.kind else {
+            return None;
+        };
+        {
+            let mut list = mirrors.lock().unwrap();
+            list.retain(|w| w.strong_count() > 0);
+            list.push(mirror);
+            mirror_count.store(list.len(), Ordering::Release);
+        }
+        let guard = inner.lock().unwrap();
+        Some((guard.next_rev, guard.value.clone()))
+    }
+
     /// Stores `data` under `conn`, synchronously recomputes `value`, and queues notifications
     /// asynchronously if there are subscribers. Returns monotonic revision (> 0), or 0 if rejected.
     pub fn set_with(&self, conn: &Arc<Connection>, data: &[u8]) -> u64 {
@@ -705,8 +731,8 @@ impl State {
             return 0;
         }
         match &self.kind {
-            StateKind::Owned { inner, entry_count, watch, .. } => {
-                let rev = {
+            StateKind::Owned { inner, entry_count, watch, mirrors, mirror_count, .. } => {
+                let (rev, mirror_snap) = {
                     let mut guard = inner.lock().unwrap();
                     if !conn.is_alive() {
                         return 0;
@@ -743,9 +769,14 @@ impl State {
                     entry_count.store(guard.entries.len(), Ordering::Release);
                     let changed = if needs_recompute { guard.recompute() } else { false };
                     let value = guard.value.clone();
-                    guard.post_update(conn, Some(arc_data), value, changed);
-                    rev
+                    guard.post_update(conn, Some(arc_data), value.clone(), changed);
+                    let mirror_snap =
+                        (mirror_count.load(Ordering::Acquire) > 0).then_some((rev, value, changed));
+                    (rev, mirror_snap)
                 };
+                if let Some((rev, value, changed)) = mirror_snap {
+                    notify_mirrors(mirrors, mirror_count, rev, value.as_deref(), changed);
+                }
                 if let Some(w) = watch.get() {
                     w.notify();
                 }
@@ -765,24 +796,27 @@ impl State {
     /// synchronously recomputing `value` and notifying subscribers if a row was present.
     pub fn remove_connection(&self, conn_id: u64) {
         match &self.kind {
-            StateKind::Owned { inner, entry_count, watch, .. } => {
-                let removed = {
+            StateKind::Owned { inner, entry_count, watch, mirrors, mirror_count, .. } => {
+                let mirror_snap = {
                     let mut guard = inner.lock().unwrap();
                     let Some(pos) = guard.entries.iter().position(|e| e.conn.id == conn_id) else {
                         return;
                     };
+                    guard.next_rev = guard.next_rev.wrapping_add(1).max(1);
+                    let rev = guard.next_rev;
                     let removed_entry = guard.entries.remove(pos);
                     guard.entries_cache = None;
                     entry_count.store(guard.entries.len(), Ordering::Release);
                     let changed = guard.recompute();
                     let value = guard.value.clone();
-                    guard.post_update(&removed_entry.conn, None, value, changed);
-                    true
+                    guard.post_update(&removed_entry.conn, None, value.clone(), changed);
+                    (mirror_count.load(Ordering::Acquire) > 0).then_some((rev, value, changed))
                 };
-                if removed {
-                    if let Some(w) = watch.get() {
-                        w.notify();
-                    }
+                if let Some((rev, value, changed)) = mirror_snap {
+                    notify_mirrors(mirrors, mirror_count, rev, value.as_deref(), changed);
+                }
+                if let Some(w) = watch.get() {
+                    w.notify();
                 }
             }
             StateKind::Ref { target, .. } => target.remove_connection(conn_id),
@@ -1040,6 +1074,54 @@ impl State {
                 writers.chain(subs).collect()
             }
             StateKind::Ref { .. } => Vec::new(),
+        }
+    }
+}
+
+fn notify_mirrors(
+    mirrors: &Mutex<Vec<Weak<dyn StateMirror>>>,
+    mirror_count: &AtomicUsize,
+    rev: u64,
+    value: Option<&[u8]>,
+    changed: bool,
+) {
+    let mut stack: [Option<Arc<dyn StateMirror>>; 4] = [None, None, None, None];
+    let mut stack_len = 0usize;
+    let mut overflow: Option<Vec<Arc<dyn StateMirror>>> = None;
+    {
+        let mut list = mirrors.lock().unwrap();
+        let mut i = 0;
+        while i < list.len() {
+            if let Some(m) = list[i].upgrade() {
+                if let Some(vec) = &mut overflow {
+                    vec.push(m);
+                } else if stack_len < stack.len() {
+                    stack[stack_len] = Some(m);
+                    stack_len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(list.len());
+                    for item in &mut stack {
+                        if let Some(x) = item.take() {
+                            vec.push(x);
+                        }
+                    }
+                    vec.push(m);
+                    overflow = Some(vec);
+                }
+                i += 1;
+            } else {
+                list.swap_remove(i);
+            }
+        }
+        mirror_count.store(list.len(), Ordering::Release);
+    }
+    if let Some(vec) = overflow {
+        for m in vec {
+            m.on_value(rev, value, changed);
+        }
+    } else {
+        for m in stack[..stack_len].iter().flatten() {
+            m.on_value(rev, value, changed);
         }
     }
 }

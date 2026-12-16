@@ -8,6 +8,7 @@
 mod device;
 mod interface;
 pub mod ipc;
+mod mirror;
 mod plugin;
 
 use std::collections::{BTreeMap, HashSet};
@@ -17,11 +18,15 @@ use std::time::{Duration, Instant};
 
 use winhook::dprintf;
 
-pub use device::{Claimed, Device, RawDevice, SnapshotSink, Transport};
+pub use device::{Claimed, Device, MirrorSink, RawDevice, Transport};
 pub use interface::{
     ChangeWatch, Connection, ConnectionInfo, Hook, HookBuf, HookFlow, HookFn, HookOutcome,
     Interface, Member, MemberInfo, MemberKind, MergeMode, RefTransform, ServiceInfo, State,
     StateSource, StateUpdate, StateUpdateFn, Subscription,
+};
+pub use mirror::{
+    CopyPatch, MirrorKind, MirrorQuery, MirrorSpec, ShmMirrorSpec, WireCodec, MAX_MIRROR_SLOTS,
+    MIRROR_MAX_LEN,
 };
 pub use plugin::{Entered, HandleToken, Plugin, PluginOrder};
 
@@ -572,9 +577,15 @@ impl DeviceRef {
         self.device.unclaim(plugin);
     }
 
-    /// Publishes or clears the byte snapshot for this claimed device.
-    pub fn set_snapshot(&self, plugin: &Arc<Plugin>, data: Option<&[u8]>) {
-        self.device.set_snapshot(plugin, data);
+    /// Binds or clears a keyed mirror slot backed by a bus [`State`] on this claimed device.
+    pub fn set_mirror(
+        &self,
+        plugin: &Arc<Plugin>,
+        name: &str,
+        spec: &MirrorSpec,
+        state: Option<&Arc<State>>,
+    ) -> Result<(), String> {
+        self.device.set_mirror(plugin, name, spec, state)
     }
 }
 
@@ -1395,72 +1406,94 @@ mod tests {
     }
 
     #[test]
-    fn device_snapshot_only_active_claimant_and_clears_on_handover() {
+    fn device_mirror_only_active_claimant_and_clears_on_handover() {
         #[derive(Default)]
         struct SinkState {
             active: bool,
-            snapshot: Option<Vec<u8>>,
+            slots: [Option<(ShmMirrorSpec, Vec<u8>)>; MAX_MIRROR_SLOTS],
         }
         #[derive(Default)]
         struct DummySink(Mutex<SinkState>);
-        impl SnapshotSink for DummySink {
+        impl MirrorSink for DummySink {
             fn set_active(&self, active: bool) {
                 self.0.lock().unwrap().active = active;
             }
-            fn set_snapshot(&self, data: Option<&[u8]>) {
-                self.0.lock().unwrap().snapshot = data.map(<[u8]>::to_vec);
+            fn set_slot(&self, slot: usize, spec: Option<&ShmMirrorSpec>, data: Option<&[u8]>) {
+                self.0.lock().unwrap().slots[slot] = spec.copied().zip(data.map(<[u8]>::to_vec));
             }
         }
+        let first_slot = |sink: &DummySink| {
+            sink.0.lock().unwrap().slots.iter().find_map(|s| s.as_ref().map(|(_, b)| b.clone()))
+        };
 
         let bus = Bus::default();
         let dev = bus.add_device("hid");
         let sink = Arc::new(DummySink::default());
-        dev.attach_snapshot_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn SnapshotSink>);
+        dev.attach_mirror_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn MirrorSink>);
         assert!(!sink.0.lock().unwrap().active);
-        assert_eq!(sink.0.lock().unwrap().snapshot, None);
+        assert_eq!(first_slot(&sink), None);
 
         let low = bus.add_plugin_ordered("low", "low", PluginOrder::external(0, 0)).unwrap();
         let high = bus.add_plugin_ordered("high", "high", PluginOrder::external(0, 1)).unwrap();
 
+        let svc_low = bus.provide_service(&low, "low_svc").unwrap();
+        let st_low = Arc::new(State::new(MergeMode::Highest));
+        svc_low.add("poll", Member::State(st_low.clone()));
+        let (_, conn_low) = bus.connect_state(&low, &svc_low, "poll", "").unwrap();
+
+        let svc_high = bus.provide_service(&high, "high_svc").unwrap();
+        let st_high = Arc::new(State::new(MergeMode::Highest));
+        svc_high.add("poll", Member::State(st_high.clone()));
+        let (_, conn_high) = bus.connect_state(&high, &svc_high, "poll", "").unwrap();
+
         let low_ref = bus.device(&low, "hid").unwrap();
-        // Before claim, publishing is ignored.
-        low_ref.set_snapshot(&low, Some(b"too-early"));
-        assert_eq!(dev.snapshot(), None);
+        st_low.set_with(&conn_low, b"too-early");
+        low_ref.set_mirror(&low, "poll", &MirrorSpec::hid_read(), Some(&st_low)).unwrap();
+        // Before claim, mirror is not active on sinks.
+        assert_eq!(dev.mirror_value("poll"), None);
+        assert_eq!(first_slot(&sink), None);
 
         assert!(low_ref.claim(&low, Arc::new(DummyRaw)));
         assert!(sink.0.lock().unwrap().active);
-        low_ref.set_snapshot(&low, Some(b"low"));
-        assert_eq!(dev.snapshot().as_deref(), Some(&b"low"[..]));
-        assert_eq!(sink.0.lock().unwrap().snapshot.as_deref(), Some(&b"low"[..]));
+        assert_eq!(dev.mirror_value("poll").as_deref(), Some(&b"too-early"[..]));
+        assert_eq!(first_slot(&sink).as_deref(), Some(&b"too-early"[..]));
 
-        // Handover to higher-priority plugin immediately clears old snapshot.
+        st_low.set_with(&conn_low, b"low");
+        assert_eq!(dev.mirror_value("poll").as_deref(), Some(&b"low"[..]));
+        assert_eq!(first_slot(&sink).as_deref(), Some(&b"low"[..]));
+
+        // Handover to higher-priority plugin immediately clears old mirror slots.
         let high_ref = bus.device(&high, "hid").unwrap();
         assert!(high_ref.claim(&high, Arc::new(DummyRaw)));
-        assert_eq!(dev.snapshot(), None);
+        assert_eq!(dev.mirror_value("poll"), None);
         assert!(sink.0.lock().unwrap().active);
-        assert_eq!(sink.0.lock().unwrap().snapshot, None);
+        assert_eq!(first_slot(&sink), None);
 
-        // Stale claimant cannot overwrite the winner's snapshot.
-        low_ref.set_snapshot(&low, Some(b"stale-low"));
-        assert_eq!(dev.snapshot(), None);
+        // Stale claimant state updates cannot overwrite the winner's mirrors.
+        st_low.set_with(&conn_low, b"stale-low");
+        assert_eq!(dev.mirror_value("poll"), None);
 
-        high_ref.set_snapshot(&high, Some(b"high"));
-        assert_eq!(dev.snapshot().as_deref(), Some(&b"high"[..]));
-        assert_eq!(sink.0.lock().unwrap().snapshot.as_deref(), Some(&b"high"[..]));
+        high_ref.set_mirror(&high, "poll", &MirrorSpec::hid_read(), Some(&st_high)).unwrap();
+        st_high.set_with(&conn_high, b"high");
+        assert_eq!(dev.mirror_value("poll").as_deref(), Some(&b"high"[..]));
+        assert_eq!(first_slot(&sink).as_deref(), Some(&b"high"[..]));
 
-        // Removing winner clears snapshot and lets fallback claimant republish.
+        // Removing winner clears its mirrors and lets fallback claimant's live mirror resume.
         bus.remove_plugin(&high);
-        assert_eq!(dev.snapshot(), None);
         assert!(sink.0.lock().unwrap().active);
-        assert_eq!(sink.0.lock().unwrap().snapshot, None);
-        low_ref.set_snapshot(&low, Some(b"low-again"));
-        assert_eq!(sink.0.lock().unwrap().snapshot.as_deref(), Some(&b"low-again"[..]));
+        assert_eq!(first_slot(&sink).as_deref(), Some(&b"stale-low"[..]));
+        st_low.set_with(&conn_low, b"low-again");
+        assert_eq!(first_slot(&sink).as_deref(), Some(&b"low-again"[..]));
+
+        // Releasing state withdraws the mirrored slot immediately.
+        st_low.remove_connection(conn_low.id);
+        assert_eq!(first_slot(&sink), None);
 
         // Removing the last claimant deactivates the sink (`0 ms`).
         bus.remove_plugin(&low);
-        assert_eq!(dev.snapshot(), None);
+        assert_eq!(dev.mirror_value("poll"), None);
         assert!(!sink.0.lock().unwrap().active);
-        assert_eq!(sink.0.lock().unwrap().snapshot, None);
+        assert_eq!(first_slot(&sink), None);
     }
 
     #[test]

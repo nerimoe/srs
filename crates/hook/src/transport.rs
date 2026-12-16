@@ -117,7 +117,7 @@ use windows_sys::Win32::System::Threading::{ResetEvent, SetEvent};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use bus::ipc::Client;
-use bus::{RawDevice, Transport};
+use bus::{MirrorQuery, RawDevice, Transport};
 use winhook::dns::{dns_hook_set_resolver, DnsDecision};
 use winhook::iobuf::failed;
 use winhook::iohook::{
@@ -492,7 +492,7 @@ impl HidProxy {
     fn try_read_snapshot(&self, out: &mut [u8]) -> Option<usize> {
         let session = self.session.load(Ordering::Acquire);
         let min_gen = self.shm_write_gen.load(Ordering::Acquire);
-        let n = self.raw.read_snapshot(out, min_gen, STALE)?;
+        let n = self.raw.read_mirror(MirrorQuery::HidRead, out, min_gen, STALE)?;
         // Seed `latest` on SHM hits so a transient device/plugin reload still has the 4 ms fallback
         // cache instead of blocking until the reload completes.
         if let Ok(mut latest) = self.latest.try_lock() {
@@ -532,7 +532,7 @@ impl HidProxy {
         let gen = self.shm_write_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let hr = self.raw.on_write(data);
         let mut probe = [0u8; REPORT_MAX];
-        let shm_caught_up = self.raw.read_snapshot(&mut probe, gen, STALE);
+        let shm_caught_up = self.raw.read_mirror(MirrorQuery::HidRead, &mut probe, gen, STALE);
         let mut latest = self.latest.lock().unwrap();
         latest.write_gen += 1;
         match shm_caught_up {
@@ -855,13 +855,17 @@ mod tests {
             cur_gen: AtomicU64,
         }
         impl RawDevice for ShmMockRaw {
-            fn read_snapshot(
+            fn read_mirror(
                 &self,
+                query: MirrorQuery<'_>,
                 out: &mut [u8],
                 min_write_gen: u64,
                 _max_age: Duration,
             ) -> Option<usize> {
-                if self.cur_gen.load(Ordering::Acquire) < min_write_gen || out.len() < REPORT_MAX {
+                if !matches!(query, MirrorQuery::HidRead)
+                    || self.cur_gen.load(Ordering::Acquire) < min_write_gen
+                    || out.len() < REPORT_MAX
+                {
                     return None;
                 }
                 out[0] = 0x01;
@@ -928,13 +932,17 @@ mod tests {
             shm_active: std::sync::atomic::AtomicBool,
         }
         impl RawDevice for ReloadingRaw {
-            fn read_snapshot(
+            fn read_mirror(
                 &self,
+                query: MirrorQuery<'_>,
                 out: &mut [u8],
                 _min_write_gen: u64,
                 _max_age: Duration,
             ) -> Option<usize> {
-                if !self.shm_active.load(Ordering::Acquire) || out.len() < REPORT_MAX {
+                if !matches!(query, MirrorQuery::HidRead)
+                    || !self.shm_active.load(Ordering::Acquire)
+                    || out.len() < REPORT_MAX
+                {
                     return None;
                 }
                 out[0] = 0x01;

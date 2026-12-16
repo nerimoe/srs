@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use srs_plugin::builtin;
 use srs_plugin::command::Dispatcher;
-use srs_plugin::device::{Device, RawDevice};
+use srs_plugin::device::{Device, MirrorSpec, RawDevice};
+use srs_plugin::State;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, E_FAIL, S_OK,
@@ -40,7 +41,7 @@ pub const COMMANDS: &[(u32, &str)] = &[
 
 pub struct Board {
     commands: Dispatcher,
-    device: Option<Device>,
+    answer_poll: State,
     snapshot_enabled: AtomicBool,
     system_status: AtomicU8,
     poll_buf: Mutex<[u8; REPORT_LEN]>,
@@ -74,9 +75,10 @@ impl RawDevice for RawBoard {
 impl Board {
     #[cfg(test)]
     pub fn new(commands: Dispatcher) -> Self {
+        let answer_poll = commands.answer_state("poll").expect("answer.poll state");
         Self {
             commands,
-            device: None,
+            answer_poll,
             snapshot_enabled: AtomicBool::new(false),
             system_status: AtomicU8::new(0x02),
             poll_buf: Mutex::new([0u8; REPORT_LEN]),
@@ -84,9 +86,11 @@ impl Board {
     }
 
     pub fn attach(commands: Dispatcher, device: Device) -> srs_plugin::Result<RawBoard> {
+        let answer_poll = commands.answer_state("poll")?;
+        device.mirror("poll", &MirrorSpec::hid_read(), &answer_poll)?;
         let board = Arc::new(Self {
             commands,
-            device: Some(device),
+            answer_poll,
             snapshot_enabled: AtomicBool::new(false),
             system_status: AtomicU8::new(0x02),
             poll_buf: Mutex::new([0u8; REPORT_LEN]),
@@ -101,16 +105,12 @@ impl Board {
     }
 
     fn clear_snapshot(&self) {
-        if let Some(dev) = &self.device {
-            dev.set_snapshot(None);
-        }
+        self.answer_poll.release();
     }
 
     fn publish_snapshot_bytes(&self, report: &[u8]) {
-        if let Some(dev) = &self.device {
-            if self.snapshot_enabled.load(Ordering::Acquire) && !self.commands.logs_commands() {
-                dev.set_snapshot(Some(report));
-            }
+        if self.snapshot_enabled.load(Ordering::Acquire) && !self.commands.logs_commands() {
+            self.answer_poll.set(report);
         }
     }
 
@@ -133,9 +133,7 @@ impl Board {
         match self.poll_slice(&mut buf[..]) {
             Ok(true) => {
                 if self.snapshot_enabled.load(Ordering::Acquire) && !self.commands.logs_commands() {
-                    if let Some(dev) = &self.device {
-                        dev.set_snapshot(Some(&buf[..REPORT_LEN]));
-                    }
+                    self.answer_poll.set(&buf[..REPORT_LEN]);
                 }
             }
             _ => self.clear_snapshot(),

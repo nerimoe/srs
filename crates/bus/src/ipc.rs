@@ -42,7 +42,11 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use winhook::dprintf;
 
-use crate::device::{Claimed, Device, RawDevice, SnapshotSink, Transport};
+use crate::device::{Claimed, Device, MirrorSink, RawDevice, Transport};
+use crate::mirror::{
+    decode_request, format_reply, matches_key, MirrorKind, MirrorQuery, ShmMirrorSpec, WireCodec,
+    MAX_MIRROR_SLOTS, MIRROR_MAX_LEN, MIRROR_SPEC_WORDS, MIRROR_WORDS,
+};
 use crate::Bus;
 
 #[link(name = "kernel32")]
@@ -66,25 +70,34 @@ fn qpc_freq() -> i64 {
     })
 }
 
-const SNAPSHOT_WORDS: usize = 32;
-const SNAPSHOT_MAX_LEN: usize = SNAPSHOT_WORDS * 8;
+const MIRROR_SHM_MAGIC: u64 = 0x5352_534D_4952_5231;
 
 #[repr(C)]
-struct SnapshotShm {
+struct MirrorSlotShm {
     seq: AtomicU64,
     write_gen: AtomicU64,
     updated_qpc: AtomicI64,
     qpc_freq: AtomicI64,
     active: AtomicU32,
     len: AtomicU32,
-    data: [AtomicU64; SNAPSHOT_WORDS],
+    spec: [AtomicU64; MIRROR_SPEC_WORDS],
+    data: [AtomicU64; MIRROR_WORDS],
 }
 
-const _: () = assert!(std::mem::size_of::<SnapshotShm>() == 296);
+const _: () = assert!(std::mem::size_of::<MirrorSlotShm>() == 384);
 
-impl SnapshotShm {
-    fn publish(&self, data: &[u8], write_gen: u64, now_qpc: i64, freq: i64) {
-        let n = data.len().min(SNAPSHOT_MAX_LEN);
+#[repr(C)]
+struct MirrorShm {
+    magic: AtomicU64,
+    qpc_freq: AtomicI64,
+    slots: [MirrorSlotShm; MAX_MIRROR_SLOTS],
+}
+
+const _: () = assert!(std::mem::size_of::<MirrorShm>() == 16 + 384 * MAX_MIRROR_SLOTS);
+
+impl MirrorSlotShm {
+    fn publish(&self, spec: &ShmMirrorSpec, data: &[u8], write_gen: u64, now_qpc: i64, freq: i64) {
+        let n = data.len().min(MIRROR_MAX_LEN);
         let s = self.seq.load(Ordering::Relaxed);
         self.seq.store(s.wrapping_add(1), Ordering::Release);
         fence(Ordering::SeqCst);
@@ -93,6 +106,9 @@ impl SnapshotShm {
         self.qpc_freq.store(freq, Ordering::Relaxed);
         self.len.store(n as u32, Ordering::Relaxed);
         self.active.store(1, Ordering::Relaxed);
+        for (dst, word) in self.spec.iter().zip(spec.to_words()) {
+            dst.store(word, Ordering::Relaxed);
+        }
         let words = n.div_ceil(8);
         for (i, chunk) in data[..n].chunks(8).enumerate() {
             let mut word = [0u8; 8];
@@ -106,6 +122,9 @@ impl SnapshotShm {
     }
 
     fn deactivate(&self) {
+        if self.seq.load(Ordering::Relaxed) == 0 && self.active.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let s = self.seq.load(Ordering::Relaxed);
         self.seq.store(s.wrapping_add(1), Ordering::Release);
         fence(Ordering::SeqCst);
@@ -125,9 +144,15 @@ impl SnapshotShm {
         self.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
-    fn read(&self, out: &mut [u8], min_write_gen: u64, max_age: Duration) -> Option<usize> {
-        let mut tmp = [0u64; SNAPSHOT_WORDS];
-        for _ in 0..8 {
+    fn read_slot(
+        &self,
+        min_write_gen: u64,
+        max_age: Duration,
+        out_buf: &mut [u8; MIRROR_MAX_LEN],
+    ) -> Option<(ShmMirrorSpec, usize)> {
+        let mut tmp = [0u64; MIRROR_WORDS];
+        let mut spec_words = [0u64; MIRROR_SPEC_WORDS];
+        for _ in 0..64 {
             let s1 = self.seq.load(Ordering::Acquire);
             if s1 == 0 {
                 return None;
@@ -141,7 +166,10 @@ impl SnapshotShm {
             let updated_qpc = self.updated_qpc.load(Ordering::Relaxed);
             let freq = self.qpc_freq.load(Ordering::Relaxed);
             let len = self.len.load(Ordering::Relaxed) as usize;
-            let clamped = len.min(SNAPSHOT_MAX_LEN);
+            for (slot, dst) in self.spec.iter().zip(&mut spec_words) {
+                *dst = slot.load(Ordering::Relaxed);
+            }
+            let clamped = len.min(MIRROR_MAX_LEN);
             let words = clamped.div_ceil(8);
             for (slot, dst) in self.data[..words].iter().zip(&mut tmp[..words]) {
                 *dst = slot.load(Ordering::Relaxed);
@@ -152,12 +180,7 @@ impl SnapshotShm {
                 std::hint::spin_loop();
                 continue;
             }
-            if active == 0
-                || len == 0
-                || len > SNAPSHOT_MAX_LEN
-                || write_gen < min_write_gen
-                || freq <= 0
-            {
+            if active == 0 || len > MIRROR_MAX_LEN || write_gen < min_write_gen || freq <= 0 {
                 return None;
             }
             let age_ticks = qpc_now().saturating_sub(updated_qpc).max(0) as u128;
@@ -165,29 +188,87 @@ impl SnapshotShm {
             if age_ticks > max_ticks {
                 return None;
             }
-            let copy_len = len.min(out.len());
             let mut pos = 0;
-            for &word in &tmp[..copy_len.div_ceil(8)] {
+            for &word in &tmp[..words] {
                 let bytes = word.to_le_bytes();
-                let take = (copy_len - pos).min(8);
-                out[pos..pos + take].copy_from_slice(&bytes[..take]);
+                let take = (len - pos).min(8);
+                out_buf[pos..pos + take].copy_from_slice(&bytes[..take]);
                 pos += take;
             }
-            return Some(copy_len);
+            return Some((ShmMirrorSpec::from_words(&spec_words), len));
         }
         None
     }
 }
 
-struct MappedSnapshot {
+impl MirrorShm {
+    fn read_query(
+        &self,
+        query: MirrorQuery<'_>,
+        out: &mut [u8],
+        min_write_gen: u64,
+        max_age: Duration,
+    ) -> Option<usize> {
+        if self.magic.load(Ordering::Acquire) != MIRROR_SHM_MAGIC {
+            return None;
+        }
+        let mut raw_buf = [0u8; MIRROR_MAX_LEN];
+        let mut req_buf = [0u8; MIRROR_MAX_LEN];
+        let mut cached_codec: Option<(WireCodec, Option<usize>)> = None;
+
+        for slot in &self.slots {
+            if slot.seq.load(Ordering::Acquire) == 0 || slot.active.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let Some((spec, len)) = slot.read_slot(min_write_gen, max_age, &mut raw_buf) else {
+                continue;
+            };
+            let matched_req: Option<&[u8]> = match (query, spec.kind()) {
+                (MirrorQuery::HidRead, MirrorKind::HidRead) if len > 0 => Some(&[]),
+                (MirrorQuery::Ioctl { code, input }, MirrorKind::Ioctl)
+                    if spec.code == code && matches_key(&spec, input) =>
+                {
+                    Some(input)
+                }
+                (MirrorQuery::SerialReq { raw_write }, MirrorKind::SerialReqReply)
+                | (MirrorQuery::WriteBehind { raw_write }, MirrorKind::WriteBehind) => {
+                    let codec = spec.codec();
+                    let unframed_len = match cached_codec {
+                        Some((c, res)) if c == codec => res,
+                        _ => {
+                            let res = decode_request(codec, raw_write, &mut req_buf);
+                            cached_codec = Some((codec, res));
+                            res
+                        }
+                    };
+                    let Some(ulen) = unframed_len else { continue };
+                    let req = &req_buf[..ulen];
+                    if matches_key(&spec, req) {
+                        Some(req)
+                    } else {
+                        None
+                    }
+                }
+                (MirrorQuery::SerialStream, MirrorKind::SerialStream) if len > 0 => Some(&[]),
+                _ => None,
+            };
+            if let Some(req) = matched_req {
+                return format_reply(&spec, req, &raw_buf[..len], out);
+            }
+        }
+        None
+    }
+}
+
+struct MappedMirror {
     handle: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
 }
 
-unsafe impl Send for MappedSnapshot {}
-unsafe impl Sync for MappedSnapshot {}
+unsafe impl Send for MappedMirror {}
+unsafe impl Sync for MappedMirror {}
 
-impl Drop for MappedSnapshot {
+impl Drop for MappedMirror {
     fn drop(&mut self) {
         if !self.view.Value.is_null() {
             unsafe { UnmapViewOfFile(self.view) };
@@ -198,13 +279,13 @@ impl Drop for MappedSnapshot {
     }
 }
 
-impl MappedSnapshot {
+impl MappedMirror {
     fn create(sec: &UserSecurity) -> Result<(String, Self), String> {
         let hex = random_hex()?;
         let name = format!(r"Local\srs-snap-{}-{hex}", std::process::id());
         let name_w = to_wide(&name);
         let sa = sec.attributes();
-        let size = std::mem::size_of::<SnapshotShm>() as u32;
+        let size = std::mem::size_of::<MirrorShm>() as u32;
         let handle = unsafe {
             CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, size, name_w.as_ptr())
         };
@@ -220,6 +301,7 @@ impl MappedSnapshot {
         }
         let mapped = Self { handle, view };
         mapped.shm().qpc_freq.store(qpc_freq(), Ordering::Relaxed);
+        mapped.shm().magic.store(MIRROR_SHM_MAGIC, Ordering::Release);
         Ok((name, mapped))
     }
 
@@ -229,18 +311,22 @@ impl MappedSnapshot {
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return Err(format!("OpenFileMappingW failed: {}", unsafe { GetLastError() }));
         }
-        let size = std::mem::size_of::<SnapshotShm>();
+        let size = std::mem::size_of::<MirrorShm>();
         let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, size) };
         if view.Value.is_null() {
             let err = unsafe { GetLastError() };
             unsafe { CloseHandle(handle) };
             return Err(format!("MapViewOfFile failed: {err}"));
         }
-        Ok(Self { handle, view })
+        let mapped = Self { handle, view };
+        if mapped.shm().magic.load(Ordering::Acquire) != MIRROR_SHM_MAGIC {
+            return Err("invalid mirror SHM magic".into());
+        }
+        Ok(mapped)
     }
 
-    fn shm(&self) -> &SnapshotShm {
-        unsafe { &*(self.view.Value as *const SnapshotShm) }
+    fn shm(&self) -> &MirrorShm {
+        unsafe { &*(self.view.Value as *const MirrorShm) }
     }
 }
 
@@ -581,7 +667,7 @@ fn le_i32(b: &[u8], at: usize) -> Option<i32> {
 pub struct Server {
     pipe_name: String,
     stopped: Arc<AtomicBool>,
-    hub: Arc<SnapshotHub>,
+    hub: Arc<MirrorHub>,
 }
 
 impl Server {
@@ -595,7 +681,7 @@ impl Server {
 
         let stopped = Arc::new(AtomicBool::new(false));
         let stop_flag = stopped.clone();
-        let hub = Arc::new(SnapshotHub::new());
+        let hub = Arc::new(MirrorHub::new());
         let hb_hub = hub.clone();
         std::thread::spawn(move || hb_hub.run());
         let accept_hub = hub.clone();
@@ -649,7 +735,7 @@ fn serve_connection(
     bus: &'static Bus,
     handshake: &Handshake,
     sec: &UserSecurity,
-    hub: &Arc<SnapshotHub>,
+    hub: &Arc<MirrorHub>,
 ) {
     let Ok(first) = read_message(pipe.0) else {
         return;
@@ -703,23 +789,23 @@ fn serve_connection(
             let mut reply = Vec::with_capacity(64);
             reply.push(1);
             reply.push(claimed);
-            if matches!(device.transport(), Transport::Hid { .. }) {
-                match MappedSnapshot::create(sec) {
+            if !matches!(device.transport(), Transport::Virtual) {
+                match MappedMirror::create(sec) {
                     Ok((name, mapped)) => {
                         let nb = name.as_bytes();
                         reply.extend_from_slice(&(nb.len() as u16).to_le_bytes());
                         reply.extend_from_slice(nb);
                         shm = Some(mapped);
                     }
-                    Err(e) => dprintf!("IPC: cannot create snapshot for '{id}': {e}\n"),
+                    Err(e) => dprintf!("IPC: cannot create mirror for '{id}': {e}\n"),
                 }
             }
             if write_message(pipe.0, &reply).is_err() {
                 return;
             }
             let cs = shm.map(|shm| {
-                let cs = Arc::new(ClientSnapshot::new(shm));
-                device.attach_snapshot_sink(Arc::downgrade(&cs) as Weak<dyn SnapshotSink>);
+                let cs = Arc::new(ClientMirror::new(shm));
+                device.attach_mirror_sink(Arc::downgrade(&cs) as Weak<dyn MirrorSink>);
                 hub.register(&cs);
                 cs
             });
@@ -828,26 +914,26 @@ impl Handler<'_> {
     }
 }
 
-struct SnapshotClientState {
+struct MirrorClientState {
     open: bool,
     active: bool,
     in_write: bool,
     write_gen: u64,
 }
 
-/// Server-side owner of one connected game process's shared-memory snapshot page.
+/// Server-side owner of one connected game process's shared-memory mirror page.
 ///
-/// Lock order: never lock `ClientSnapshot::state` before `Device::snapshot` or `Device::claims`.
-struct ClientSnapshot {
-    shm: MappedSnapshot,
-    state: Mutex<SnapshotClientState>,
+/// Lock order: never lock `ClientMirror::state` before `Device::mirrors` or `Device::claims`.
+struct ClientMirror {
+    shm: MappedMirror,
+    state: Mutex<MirrorClientState>,
 }
 
-impl ClientSnapshot {
-    fn new(shm: MappedSnapshot) -> Self {
+impl ClientMirror {
+    fn new(shm: MappedMirror) -> Self {
         Self {
             shm,
-            state: Mutex::new(SnapshotClientState {
+            state: Mutex::new(MirrorClientState {
                 open: false,
                 active: false,
                 in_write: false,
@@ -856,38 +942,81 @@ impl ClientSnapshot {
         }
     }
 
-    fn apply_locked(&self, st: &SnapshotClientState, data: Option<&[u8]>) {
+    fn apply_slot_locked(
+        &self,
+        st: &MirrorClientState,
+        slot: usize,
+        spec: Option<&ShmMirrorSpec>,
+        data: Option<&[u8]>,
+    ) {
+        if slot >= MAX_MIRROR_SLOTS {
+            return;
+        }
         if st.open && st.active && !st.in_write {
-            if let Some(bytes) = data {
-                self.shm.shm().publish(bytes, st.write_gen, qpc_now(), qpc_freq());
+            if let (Some(spec), Some(bytes)) = (spec, data) {
+                self.shm.shm().slots[slot].publish(
+                    spec,
+                    bytes,
+                    st.write_gen,
+                    qpc_now(),
+                    qpc_freq(),
+                );
                 return;
             }
         }
-        self.shm.shm().deactivate();
+        self.shm.shm().slots[slot].deactivate();
     }
 
-    fn set_open(&self, open: bool, active: bool, latest: Option<&[u8]>) {
+    fn deactivate_all_slots(&self) {
+        for slot in &self.shm.shm().slots {
+            slot.deactivate();
+        }
+    }
+
+    fn set_open(
+        &self,
+        open: bool,
+        active: bool,
+        slots: &[Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS],
+    ) {
         let mut st = self.state.lock().unwrap();
         st.open = open;
         st.active = active;
-        self.apply_locked(&st, latest);
+        for (idx, entry) in slots.iter().enumerate() {
+            match entry {
+                Some((spec, bytes)) => self.apply_slot_locked(&st, idx, Some(spec), Some(bytes)),
+                None => self.apply_slot_locked(&st, idx, None, None),
+            }
+        }
     }
 
     fn begin_write(&self) {
         let mut st = self.state.lock().unwrap();
         st.in_write = true;
-        self.shm.shm().deactivate();
+        self.deactivate_all_slots();
     }
 
-    fn finish_write(&self, active: bool, updated: bool, latest: Option<&[u8]>) {
+    fn finish_write(
+        &self,
+        active: bool,
+        updated: bool,
+        slots: &[Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS],
+    ) {
         let mut st = self.state.lock().unwrap();
         st.in_write = false;
         st.write_gen = st.write_gen.saturating_add(1);
         st.active = active;
         if updated {
-            self.apply_locked(&st, latest);
+            for (idx, entry) in slots.iter().enumerate() {
+                match entry {
+                    Some((spec, bytes)) => {
+                        self.apply_slot_locked(&st, idx, Some(spec), Some(bytes));
+                    }
+                    None => self.apply_slot_locked(&st, idx, None, None),
+                }
+            }
         } else {
-            self.shm.shm().deactivate();
+            self.deactivate_all_slots();
         }
     }
 
@@ -895,46 +1024,48 @@ impl ClientSnapshot {
         let mut st = self.state.lock().unwrap();
         st.open = false;
         st.in_write = false;
-        self.shm.shm().deactivate();
+        self.deactivate_all_slots();
     }
 
     fn touch(&self, now_qpc: i64, freq: i64) {
         let st = self.state.lock().unwrap();
         if st.open && st.active && !st.in_write {
-            self.shm.shm().touch(now_qpc, freq);
+            for slot in &self.shm.shm().slots {
+                slot.touch(now_qpc, freq);
+            }
         }
     }
 }
 
-impl SnapshotSink for ClientSnapshot {
+impl MirrorSink for ClientMirror {
     fn set_active(&self, active: bool) {
         let mut st = self.state.lock().unwrap();
         st.active = active;
         if !active {
-            self.shm.shm().deactivate();
+            self.deactivate_all_slots();
         }
     }
 
-    fn set_snapshot(&self, data: Option<&[u8]>) {
+    fn set_slot(&self, slot: usize, spec: Option<&ShmMirrorSpec>, data: Option<&[u8]>) {
         let st = self.state.lock().unwrap();
-        self.apply_locked(&st, data);
+        self.apply_slot_locked(&st, slot, spec, data);
     }
 }
 
-/// Server-wide low-frequency heartbeat keeping unchanged snapshots from timing out while `srs`
+/// Server-wide low-frequency heartbeat keeping unchanged mirrors from timing out while `srs`
 /// is healthy.
-struct SnapshotHub {
-    sinks: Mutex<Vec<Weak<ClientSnapshot>>>,
+struct MirrorHub {
+    sinks: Mutex<Vec<Weak<ClientMirror>>>,
     wake: Condvar,
     stopped: AtomicBool,
 }
 
-impl SnapshotHub {
+impl MirrorHub {
     fn new() -> Self {
         Self { sinks: Mutex::default(), wake: Condvar::new(), stopped: AtomicBool::new(false) }
     }
 
-    fn register(&self, cs: &Arc<ClientSnapshot>) {
+    fn register(&self, cs: &Arc<ClientMirror>) {
         let mut sinks = self.sinks.lock().unwrap();
         sinks.retain(|s| s.strong_count() > 0);
         sinks.push(Arc::downgrade(cs));
@@ -964,7 +1095,7 @@ impl SnapshotHub {
     }
 }
 
-struct DeactivateGuard(Option<Arc<ClientSnapshot>>);
+struct DeactivateGuard(Option<Arc<ClientMirror>>);
 
 impl Drop for DeactivateGuard {
     fn drop(&mut self) {
@@ -978,7 +1109,7 @@ fn serve_device(
     pipe: PipeHandle,
     bus: &'static Bus,
     device: &Arc<Device>,
-    cs: Option<Arc<ClientSnapshot>>,
+    cs: Option<Arc<ClientMirror>>,
 ) {
     let _deactivate = DeactivateGuard(cs.clone());
     let mut handler = Handler { bus, id: &device.id, last: None, open: false, gone: false };
@@ -999,8 +1130,8 @@ fn serve_device(
                 let hr = raw.as_ref().map_or(S_OK, |r| r.on_open());
                 if hr >= 0 {
                     if let Some(cs) = &cs {
-                        device.with_snapshot(|active, _, latest| {
-                            cs.set_open(true, active, latest);
+                        device.with_mirrors(|active, _, slots| {
+                            cs.set_open(true, active, slots);
                         });
                     }
                 }
@@ -1018,15 +1149,15 @@ fn serve_device(
             }
             MSG_RAW_WRITE => {
                 let pre_rev = cs.as_ref().map(|cs| {
-                    device.with_snapshot(|_, rev, _| {
+                    device.with_mirrors(|_, rev, _| {
                         cs.begin_write();
                         rev
                     })
                 });
                 let hr = raw.as_ref().map_or(S_OK, |r| r.on_write(&req[1..]));
                 if let (Some(cs), Some(pre_rev)) = (&cs, pre_rev) {
-                    device.with_snapshot(|active, rev, latest| {
-                        cs.finish_write(active, rev != pre_rev, latest);
+                    device.with_mirrors(|active, rev, slots| {
+                        cs.finish_write(active, rev != pre_rev, slots);
                     });
                 }
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
@@ -1181,10 +1312,10 @@ impl Client {
                 .map(usize::from)
                 .and_then(|n| rep.get(4..4 + n))
                 .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(|name| match MappedSnapshot::open(name) {
+                .and_then(|name| match MappedMirror::open(name) {
                     Ok(m) => Some(m),
                     Err(e) => {
-                        dprintf!("IPC: cannot open snapshot '{name}': {e}\n");
+                        dprintf!("IPC: cannot open mirror '{name}': {e}\n");
                         None
                     }
                 })
@@ -1235,7 +1366,7 @@ fn decode_hello(mut data: &[u8]) -> Option<Vec<DeviceSummary>> {
 
 struct RemoteRaw {
     pipe: Arc<Mutex<PipeHandle>>,
-    shm: Option<MappedSnapshot>,
+    shm: Option<MappedMirror>,
 }
 
 impl RawDevice for RemoteRaw {
@@ -1319,33 +1450,44 @@ impl RawDevice for RemoteRaw {
         Ok(n)
     }
 
-    fn read_snapshot(
+    fn read_mirror(
         &self,
+        query: MirrorQuery<'_>,
         out: &mut [u8],
         min_write_gen: u64,
         max_age: Duration,
     ) -> Option<usize> {
-        self.shm.as_ref()?.shm().read(out, min_write_gen, max_age)
+        self.shm.as_ref()?.shm().read_query(query, out, min_write_gen, max_age)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mirror::MirrorSpec;
 
-    #[test]
-    fn snapshot_roundtrip_write_gen_active_and_stale() {
-        let shm = SnapshotShm {
+    fn empty_slot() -> MirrorSlotShm {
+        MirrorSlotShm {
             seq: AtomicU64::new(0),
             write_gen: AtomicU64::new(0),
             updated_qpc: AtomicI64::new(0),
             qpc_freq: AtomicI64::new(0),
             active: AtomicU32::new(0),
             len: AtomicU32::new(0),
+            spec: std::array::from_fn(|_| AtomicU64::new(0)),
             data: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    #[test]
+    fn mirror_roundtrip_write_gen_active_stale_and_keyed_patch() {
+        let shm = MirrorShm {
+            magic: AtomicU64::new(MIRROR_SHM_MAGIC),
+            qpc_freq: AtomicI64::new(qpc_freq()),
+            slots: std::array::from_fn(|_| empty_slot()),
         };
         let mut out = [0u8; 64];
-        assert_eq!(shm.read(&mut out, 0, Duration::from_secs(3)), None);
+        assert_eq!(shm.read_query(MirrorQuery::HidRead, &mut out, 0, Duration::from_secs(3)), None);
 
         let freq = qpc_freq();
         let now = qpc_now();
@@ -1355,26 +1497,51 @@ mod tests {
         report[30] = 0xCD;
         report[63] = 0xEF;
 
-        shm.publish(&report, 3, now, freq);
-        assert_eq!(shm.read(&mut out, 3, Duration::from_secs(3)), Some(64));
+        let hid_spec = ShmMirrorSpec::compile(&MirrorSpec::hid_read()).unwrap();
+        shm.slots[0].publish(&hid_spec, &report, 3, now, freq);
+        assert_eq!(
+            shm.read_query(MirrorQuery::HidRead, &mut out, 3, Duration::from_secs(3)),
+            Some(64)
+        );
         assert_eq!(out, report);
 
-        assert_eq!(shm.read(&mut out, 4, Duration::from_secs(3)), None);
-        assert_eq!(shm.read(&mut out, 2, Duration::from_secs(3)), Some(64));
+        assert_eq!(shm.read_query(MirrorQuery::HidRead, &mut out, 4, Duration::from_secs(3)), None);
+        assert_eq!(
+            shm.read_query(MirrorQuery::HidRead, &mut out, 2, Duration::from_secs(3)),
+            Some(64)
+        );
 
-        // Expired snapshot older than `max_age` must fall back.
-        shm.publish(&report, 4, now - 4 * freq, freq);
-        assert_eq!(shm.read(&mut out, 4, Duration::from_secs(3)), None);
+        // Expired mirror older than `max_age` must fall back.
+        shm.slots[0].publish(&hid_spec, &report, 4, now - 4 * freq, freq);
+        assert_eq!(shm.read_query(MirrorQuery::HidRead, &mut out, 4, Duration::from_secs(3)), None);
 
         // Fresh publish followed by heartbeat touch refreshes age without rewriting data.
-        shm.publish(&report, 5, now - 4 * freq, freq);
-        assert_eq!(shm.read(&mut out, 5, Duration::from_secs(3)), None);
-        shm.touch(qpc_now(), freq);
-        assert_eq!(shm.read(&mut out, 5, Duration::from_secs(3)), Some(64));
+        shm.slots[0].publish(&hid_spec, &report, 5, now - 4 * freq, freq);
+        assert_eq!(shm.read_query(MirrorQuery::HidRead, &mut out, 5, Duration::from_secs(3)), None);
+        shm.slots[0].touch(qpc_now(), freq);
+        assert_eq!(
+            shm.read_query(MirrorQuery::HidRead, &mut out, 5, Duration::from_secs(3)),
+            Some(64)
+        );
+
+        // Second keyed slot (IOCTL) coexists in the same SHM page.
+        let ioctl_spec = ShmMirrorSpec::compile(&MirrorSpec::ioctl(0x8000_6000)).unwrap();
+        shm.slots[1].publish(&ioctl_spec, &52u32.to_le_bytes(), 5, qpc_now(), freq);
+        let mut ioctl_out = [0u8; 8];
+        assert_eq!(
+            shm.read_query(
+                MirrorQuery::Ioctl { code: 0x8000_6000, input: &[] },
+                &mut ioctl_out,
+                0,
+                Duration::from_secs(3),
+            ),
+            Some(4)
+        );
+        assert_eq!(&ioctl_out[..4], &52u32.to_le_bytes());
 
         // Deactivation must reject reads and prevent touch from reviving it.
-        shm.deactivate();
-        shm.touch(qpc_now(), freq);
-        assert_eq!(shm.read(&mut out, 5, Duration::from_secs(3)), None);
+        shm.slots[0].deactivate();
+        shm.slots[0].touch(qpc_now(), freq);
+        assert_eq!(shm.read_query(MirrorQuery::HidRead, &mut out, 5, Duration::from_secs(3)), None);
     }
 }

@@ -1815,7 +1815,7 @@ mod tests {
 
     use crate::host::Context;
     use crate::loader::{builtin_spec, collect_builtin};
-    use bus::{PluginOrder, SnapshotSink};
+    use bus::PluginOrder;
 
     use super::*;
 
@@ -2451,20 +2451,25 @@ mod tests {
     #[test]
     fn io4_snapshot_stays_enabled_with_http_webui_and_game_view_client() {
         #[derive(Default)]
-        struct TestSink(Mutex<(bool, Option<Vec<u8>>)>);
-        impl SnapshotSink for TestSink {
+        struct TestSink(Mutex<(bool, [Option<Vec<u8>>; bus::MAX_MIRROR_SLOTS])>);
+        impl bus::MirrorSink for TestSink {
             fn set_active(&self, active: bool) {
                 self.0.lock().unwrap().0 = active;
             }
-            fn set_snapshot(&self, data: Option<&[u8]>) {
-                self.0.lock().unwrap().1 = data.map(<[u8]>::to_vec);
+            fn set_slot(
+                &self,
+                slot: usize,
+                spec: Option<&bus::ShmMirrorSpec>,
+                data: Option<&[u8]>,
+            ) {
+                self.0.lock().unwrap().1[slot] = spec.and(data).map(<[u8]>::to_vec);
             }
         }
 
         fn wait_snapshot(sink: &TestSink, pred: impl Fn(Option<&[u8]>) -> bool) -> Option<Vec<u8>> {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                let cur = sink.0.lock().unwrap().1.clone();
+                let cur = sink.0.lock().unwrap().1.iter().find_map(|s| s.clone());
                 if pred(cur.as_deref()) {
                     return cur;
                 }
@@ -2492,8 +2497,8 @@ mod tests {
                     )
                     .unwrap();
                 let bus_dev = bus.find_device("io4").unwrap();
-                bus_dev.attach_snapshot_sink(
-                    Arc::downgrade(&sink_attach) as std::sync::Weak<dyn SnapshotSink>
+                bus_dev.attach_mirror_sink(
+                    Arc::downgrade(&sink_attach) as std::sync::Weak<dyn bus::MirrorSink>
                 );
                 let disp = Dispatcher::provide(ctx, "frame.io4", &[])?;
                 let raw_board = crate::frame::Io4Board::attach(disp, sdk_dev)?;
@@ -2541,8 +2546,8 @@ mod tests {
         // 1. With no client connected, snapshot is active and `mux.io4.commands` has 0 subscribers.
         let snap = wait_snapshot(&sink, |s| s.is_some()).unwrap();
         assert_eq!((snap.len(), snap[0]), (64, 1));
-        let (_, snap_state) = http_request(addr, "GET", "/api/states/frame.io4/snapshot", None);
-        assert_eq!(snap_state["value"]["bytes"], json!([1]));
+        let (_, snap_state) = http_request(addr, "GET", "/api/states/frame.io4/answer.poll", None);
+        assert_eq!(snap_state["value"]["bytes"].as_array().unwrap().len(), 64);
 
         // 2. Connect WS client viewing Game View (subscribing to game controls + ref roots, plus a
         //    broad `mux.` prefix that must NOT touch `mux.io4.commands`).
@@ -2579,8 +2584,8 @@ mod tests {
             wait_snapshot(&sink, |s| s.is_some_and(|b| u16::from_le_bytes([b[29], b[30]]) == 0))
                 .unwrap();
         assert_eq!(u16::from_le_bytes([snap[29], snap[30]]), 0);
-        let (_, snap_state) = http_request(addr, "GET", "/api/states/frame.io4/snapshot", None);
-        assert_eq!(snap_state["value"]["bytes"], json!([1]));
+        let (_, snap_state) = http_request(addr, "GET", "/api/states/frame.io4/answer.poll", None);
+        assert_eq!(snap_state["value"]["bytes"].as_array().unwrap().len(), 64);
 
         context.instances.stop_all(context);
     }

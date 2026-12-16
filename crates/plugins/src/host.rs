@@ -9,16 +9,18 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
-    Bus, Connection, DeviceRef, HandleToken, Hook, HookBuf, HookFlow, HookOutcome, Interface,
-    Member, MergeMode, Plugin, RawDevice, RefTransform, State, StateSource, StateUpdate, Transport,
+    Bus, Connection, CopyPatch, DeviceRef, HandleToken, Hook, HookBuf, HookFlow, HookOutcome,
+    Interface, Member, MergeMode, MirrorKind, MirrorSpec, Plugin, RawDevice, RefTransform, State,
+    StateSource, StateUpdate, Transport, WireCodec,
 };
 use srs_plugin::abi::{
-    Api, CBitMap, CRawDevice, CTransform, ConnectionEnumFn, DropFn, Handle, HookFn, InitFn,
-    LoaderFn, MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn,
-    WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP, NOBODY,
-    TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
+    Api, CBitMap, CMirrorSpec, CRawDevice, CTransform, ConnectionEnumFn, DropFn, Handle, HookFn,
+    InitFn, LoaderFn, MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, UpdateFn,
+    ValueFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP,
+    MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE, MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM,
+    MIRROR_WRITE_BEHIND, NOBODY, TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
     TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_NET,
-    TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
+    TRANSPORT_SERIAL, TRANSPORT_VIRTUAL, WIRE_LED15070, WIRE_RAW, WIRE_SG, WIRE_SLIDER,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -159,7 +161,7 @@ static API: Api = Api {
     get_device,
     claim_device,
     release_device,
-    device_set_snapshot,
+    device_mirror,
     add_loader,
     on_stop,
     is_stopping,
@@ -967,10 +969,71 @@ unsafe extern "C" fn release_device(device: *mut Handle) {
     device.inner.release(device.plugin);
 }
 
-unsafe extern "C" fn device_set_snapshot(device: *mut Handle, data: *const u8, len: usize) {
-    let device = live!(DeviceObject, device);
-    let payload = (!data.is_null()).then(|| bytes(data, len));
-    device.inner.set_snapshot(device.plugin, payload);
+unsafe extern "C" fn device_mirror(
+    device: *mut Handle,
+    name: *const c_char,
+    spec: *const CMirrorSpec,
+    state: *mut Handle,
+) -> HRESULT {
+    let device = live!(DeviceObject, device, E_HANDLE);
+    let name = text(name);
+    if state.is_null() {
+        return match device.inner.set_mirror(device.plugin, name, &MirrorSpec::default(), None) {
+            Ok(()) => S_OK,
+            Err(msg) => {
+                dprintf!("Plugins: {}: {msg}\n", device.plugin.name);
+                E_INVALIDARG
+            }
+        };
+    }
+    if spec.is_null() || ((*spec).struct_size as usize) < std::mem::size_of::<CMirrorSpec>() {
+        return E_INVALIDARG;
+    }
+    let s = &*spec;
+    let kind = match s.kind {
+        MIRROR_NONE => MirrorKind::None,
+        MIRROR_HID_READ => MirrorKind::HidRead,
+        MIRROR_IOCTL => MirrorKind::Ioctl,
+        MIRROR_SERIAL_REQ_REPLY => MirrorKind::SerialReqReply,
+        MIRROR_SERIAL_STREAM => MirrorKind::SerialStream,
+        MIRROR_WRITE_BEHIND => MirrorKind::WriteBehind,
+        _ => return E_INVALIDARG,
+    };
+    let codec = match s.codec {
+        WIRE_RAW => WireCodec::Raw,
+        WIRE_SG => WireCodec::Sg,
+        WIRE_LED15070 => WireCodec::Led15070,
+        WIRE_SLIDER => WireCodec::Slider,
+        _ => return E_INVALIDARG,
+    };
+    let key_bytes = bytes(s.key_bytes, s.key_len).to_vec();
+    let key_mask =
+        if s.key_mask.is_null() { Vec::new() } else { bytes(s.key_mask, s.key_len).to_vec() };
+    let patches = if s.patches.is_null() || s.patch_count == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(s.patches, s.patch_count)
+            .iter()
+            .map(|p| CopyPatch { src_offset: p.src_offset, dst_offset: p.dst_offset, len: p.len })
+            .collect()
+    };
+    let mirror_spec = MirrorSpec {
+        kind,
+        codec,
+        code: s.code,
+        exact_len: s.exact_len as u8,
+        key_bytes,
+        key_mask,
+        patches,
+    };
+    let state_obj = live!(StateObject, state, E_HANDLE);
+    match device.inner.set_mirror(device.plugin, name, &mirror_spec, Some(&state_obj.inner.state)) {
+        Ok(()) => S_OK,
+        Err(msg) => {
+            dprintf!("Plugins: {}: {msg}\n", device.plugin.name);
+            E_INVALIDARG
+        }
+    }
 }
 
 unsafe extern "C" fn add_loader(
