@@ -44,8 +44,8 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 
 | 原语 | 语义 | 典型用途 |
 | :--- | :--- | :--- |
-| **`State`** | 多源状态 + 内核同步合并 + 异步更新：提供 `set(data)`、`release()`、零分配 `value()` 与 `sources()` 枚举，以及 `subscribe(replay, cb)`（投递 `StateUpdate { source, data, value, changed }` 到订阅方自带队列，有界丢最旧；`replay = true` 先补发当前每个源；每次 `set` 都会投递并附带 `changed` 标记供只关心结果变化者过滤；无订阅者时零通知开销） | `io4` 开关/摇杆/投币/按键边沿、`nfc` `card`/`scan`/通知、`net` `dns_rules`、`devices` `declare`、灯光、`srs.hook.ready`、`srs.settings.declared`、`exit`、`mux` `snapshot` |
-| **`Hook`** | 单条有序链：返回 `Flow::Continue`（传递/改写）或 `Flow::Stop`（接管截断）；服务默认实现排在链尾。`Export::hook` / `exclusive_hook` 返回拥有调用与摘除权的 `Hook`，`Interface::hook` 返回只读的 `HookRef` | `mux.<设备>` `command`、`nfc` `emulate`、`io4` `poll`、`net` `dns_resolve`、`http` `request` |
+| **`State`** | 多源状态 + 内核同步合并 + 异步更新：提供 `set(data)`、`release()`、零分配 `value()` 与 `sources()` 枚举，以及 `subscribe(replay, cb) -> Subscription`（投递 `StateUpdate { source, data, value, changed }` 到订阅方自带队列，有界丢最旧；`replay = true` 先补发当前每个源；每次 `set` 都会投递并附带 `changed` 标记供只关心结果变化者过滤；丢弃 `Subscription` 不取消，仅 `cancel()` 或插件停止时结束并安全释放回调；无订阅者时零通知开销） | `io4` 开关/摇杆/投币/按键边沿/快照触发 `refresh`、`nfc` `card`/`scan`/通知、`net` `dns_rules`、`devices` `declare`、灯光、`srs.hook.ready`、`srs.settings.declared`、`exit`、`mux` `snapshot` |
+| **`Hook`** | 单条有序链：返回 `Flow::Continue`（传递/改写）或 `Flow::Stop`（接管截断）；服务默认实现排在链尾。`Export::hook` / `exclusive_hook` 返回拥有调用与摘除权的 `Hook`，`Interface::hook` 返回只读的 `HookRef` | `mux.<设备>` `command`、`nfc` `emulate`、`io4` `frame`、`net` `dns_resolve`、`http` `request` |
 
 总线提供完整图谱枚举（服务、成员、`merge_mode`、引用边与声明式 `RefTransform`、描述字节、活跃连接）和 `topology_wait_changed` 变更通知；SDK 将其封装为只读 `Ctx::graph()`（`Graph`）。
 
@@ -77,8 +77,8 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 
 ### 简单抽象与共享内存快照（`Device::set_snapshot`）
 属于 `emulate.*` 自己，其他层都不知道它的存在：
-- `io4`：内核按 `MergeMode::Or` 自动合并按位开关（`switch.<group>.<bit>`）与整字开关掩码（`switches` / `games::ButtonMask`）并与 `active_low` 异或；摇杆（`adc.*`）等状态则由内核按 `MergeMode::Highest` / `Latest` 同步合并后零分配读出。生成 64 字节 `Io4Frame` 后再执行 `Hook("poll")`。
-- **四层设备快照通道**：`Device` 与 IPC 携带通用的 `set_snapshot`（SeqLock 共享内存页，含心跳保活与写入代次检查），对内置与外部插件 100% 平权：`emulate` 通过 `Handlers::snapshot_publisher`（结合 `Export::change_seq` / `wait_changed`）在输入变更时经 `mux` → `frame` → `Device::set_snapshot` 发布快照；一旦 `io4.poll` 有钩子、`mux` 存在非单一命令处理器（`HookRef::len() != 1`）、`reply` 钩子、`commands` 订阅者、`holder` 接管或开启 `SRS_LOG_COMMANDS=1`，缓存会立即退化并透传每次实时读取；设备切换持有者或撤回认领时 `Device` 在 0 ms 内清空旧快照。
+- `io4`：内核按 `MergeMode::Or` 自动合并按位开关（`switch.<group>.<bit>`）与整字开关掩码（`switches` / `games::ButtonMask`）并与 `active_low` 异或；摇杆（`adc.*`）等状态则由内核按 `MergeMode::Highest` / `Latest` 同步合并后零分配读出。生成 64 字节 `Io4Frame` 后执行 `Hook("frame")`——无论是在构建共享内存快照时，还是快路径因其他原因关闭而走每次实时读取路径时都会运行，因此挂载 `io4.frame` **不会**关闭快路径。连发等时变效果推荐由插件在自己的定时器线程上直接写 `io4`/游戏 `State`；若 `frame` 钩子的输出依赖 `io4` 状态之外的输入（时间、其他服务），可写入命令型状态 `io4.refresh` 触发快照重建。
+- **四层设备快照通道**：`Device` 与 IPC 携带通用的 `set_snapshot`（SeqLock 共享内存页，含心跳保活与写入代次检查），对内置与外部插件 100% 平权：`emulate` 通过 `Handlers::snapshot_publisher`（结合 `Export::change_seq` / `wait_changed`）在自身状态、`frame` 钩子链或 `refresh` 变更时经 `mux` → `frame` → `Device::set_snapshot` 发布快照；仅当 `mux` 存在真正需要每次读取拦截/观测的条件——非单一命令处理器（`HookRef::len() != 1`）、`reply` 钩子、`commands` 订阅者、`holder` 接管或开启 `SRS_LOG_COMMANDS=1`——缓存才会退化并透传每次实时读取；设备切换持有者或撤回认领时 `Device` 在 0 ms 内清空旧快照。
 - `nfc`：`State("card")` 或 `card_file` 给出一张卡，经 `Hook("emulate")` 改写后模拟成完整的卡。因此提供改写的插件对所有只给卡号的插件都有效。
 - `net`：声明式规则写入 `State("dns_rules")`，动态拦截挂 `Hook("dns_resolve")`（改写后 `Continue` 或直接返回结果 `Stop`）。
 

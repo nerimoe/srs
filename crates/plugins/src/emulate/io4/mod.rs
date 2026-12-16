@@ -44,7 +44,7 @@ struct Panel {
     spinners: [State; 4],
     unique: State,
     coins: Arc<[AtomicU16; 2]>,
-    poll_hook: Hook,
+    frame_hook: Hook,
     button_changed: State,
     last_switches: [AtomicU16; 2],
     has_last_switches: AtomicBool,
@@ -112,8 +112,8 @@ impl Panel {
             }
         });
         let mut len = buf.len();
-        if !self.poll_hook.is_empty() {
-            self.poll_hook.run_in_place(&mut buf, &mut len);
+        if !self.frame_hook.is_empty() {
+            self.frame_hook.run_in_place(&mut buf, &mut len);
         }
         let sw0 = u16::from_le_bytes([buf[29], buf[30]]);
         let sw1 = u16::from_le_bytes([buf[31], buf[32]]);
@@ -209,7 +209,8 @@ impl Emulator for Io4Board {
                 .text("ja", "サービス", ""),
         )?;
 
-        let poll_hook = iface.hook("poll")?;
+        let frame_hook = iface.hook("frame")?;
+        let _ = iface.state("refresh", MergeMode::Latest)?;
         let button_changed = iface.state("io4.button.changed", MergeMode::Latest)?;
         let coin_inserted = iface.state("io4.coin.inserted", MergeMode::Latest)?;
         let gpio_changed = iface.state("io4.gpio.changed", MergeMode::Latest)?;
@@ -289,7 +290,7 @@ impl Emulator for Io4Board {
             spinners: spinners.try_into().ok().unwrap(),
             unique: iface.state("unique", MergeMode::Latest)?,
             coins,
-            poll_hook,
+            frame_hook,
             button_changed,
             last_switches: [AtomicU16::new(0), AtomicU16::new(0)],
             has_last_switches: AtomicBool::new(false),
@@ -299,11 +300,7 @@ impl Emulator for Io4Board {
         ctx.spawn("snapshot", move |stop| {
             while !stop.is_set() && !iface.is_stopping() {
                 let seq = iface.change_seq();
-                if poll_hook.is_empty() {
-                    snapshots.publish();
-                } else {
-                    snapshots.clear();
-                }
+                snapshots.publish();
                 if stop.is_set() || iface.is_stopping() {
                     break;
                 }
@@ -453,13 +450,13 @@ mod tests {
     }
 
     #[test]
-    fn poll_hook_runs_zero_alloc_and_merges_with_simple_state() {
+    fn frame_hook_runs_zero_alloc_and_merges_with_simple_state() {
         let (rig, io4) = rig("SDEZ", "");
         // Simple State plugin sets switch(0, 2)
         let _sw = io4.switch(0, 2).unwrap();
         _sw.set(true);
-        // Hardware / macro plugin hooks `poll` and ORs switch(0, 4) into the aggregated frame
-        io4.on_hook("poll", |h| {
+        // Extension plugin hooks `frame` and ORs switch(0, 4) into the assembled report
+        io4.on_hook("frame", |h| {
             let mut frame = srs_plugin::builtin::Io4Frame::from_slice(h.data()).unwrap();
             let mut sw = frame.switches();
             sw[0] |= 1 << 4;
@@ -668,12 +665,49 @@ mod tests {
         let snap = wait_snapshot(&sink, |s| s.is_some_and(|b| b[33] == 0)).unwrap();
         assert_eq!(snap[33], 0);
 
-        // 2. External `io4.poll` hook disables snapshots; unloading restores them.
-        let (p_poll, ctx_poll) = t.external_plugin_with("ext.poll", &[], &["io4"]);
-        ctx_poll.service("io4").unwrap().on_hook("poll", |_| Flow::Continue).unwrap();
+        // 2. External `io4.frame` hook keeps snapshots enabled, applies in snapshots and per-read
+        //    reads alike, and `io4.refresh` re-runs it when external state changes.
+        let extra_bits = Arc::new(AtomicU16::new(1 << 4));
+        let extra_cb = Arc::clone(&extra_bits);
+        let (p_frame, ctx_frame) = t.external_plugin_with("ext.frame", &[], &["io4"]);
+        ctx_frame
+            .service("io4")
+            .unwrap()
+            .on_hook("frame", move |h| {
+                let mut frame = srs_plugin::builtin::Io4Frame::from_slice(h.data()).unwrap();
+                let mut sw = frame.switches();
+                sw[0] |= extra_cb.load(Ordering::Acquire);
+                frame.set_switches(sw);
+                h.set(frame.as_bytes());
+                Flow::Continue
+            })
+            .unwrap();
+        let snap =
+            wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == ((1 << 2) | (1 << 4))))
+                .unwrap();
+        assert_eq!(words(&snap, 29)[0], (1 << 2) | (1 << 4));
+
+        extra_bits.store(1 << 5, Ordering::Release);
+        io4.refresh().unwrap();
+        let snap =
+            wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == ((1 << 2) | (1 << 5))))
+                .unwrap();
+        assert_eq!(words(&snap, 29)[0], (1 << 2) | (1 << 5));
+
+        // While snapshots are disabled by `mux`, the per-read path still runs `io4.frame`.
+        let (p_done, ctx_done) = t.external_plugin_with("ext.done", &[], &["mux.io4"]);
+        Mux::<Io4>::new(ctx_done.service("mux.io4").unwrap()).unwrap().on_done(|_| {}).unwrap();
         wait_snapshot(&sink, |s| s.is_none());
-        assert!(t.bus.remove_plugin(&p_poll));
-        wait_snapshot(&sink, |s| s.is_some());
+        let mut report = [0u8; 64];
+        assert_eq!(raw.on_read(&mut report), Ok(64));
+        assert_eq!(words(&report, 29)[0], (1 << 2) | (1 << 5));
+        assert!(t.bus.remove_plugin(&p_done));
+        wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == ((1 << 2) | (1 << 5))));
+
+        assert!(t.bus.remove_plugin(&p_frame));
+        let snap =
+            wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == (1 << 2))).unwrap();
+        assert_eq!(words(&snap, 29)[0], 1 << 2);
 
         // 3. External `mux.io4.on_done` subscriber disables snapshots; unloading restores them.
         let (p_done, ctx_done) = t.external_plugin_with("ext.done", &[], &["mux.io4"]);
