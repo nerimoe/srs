@@ -50,8 +50,10 @@
 pub mod abi;
 pub mod builtin;
 pub mod command;
+pub mod control;
 pub mod device;
 pub mod games;
+pub mod graph;
 mod mux;
 pub mod plugin;
 pub mod settings;
@@ -976,21 +978,86 @@ uses_tuple!(A, B);
 uses_tuple!(A, B, C);
 uses_tuple!(A, B, C, D);
 
+/// Target of a reference (`Export::reference`, `Export::control`, ...), constructed from
+/// `(iface, "member")` or `iface.target("member")`.
+#[derive(Clone, Copy)]
+pub struct MemberRef<'a> {
+    service: H,
+    member: &'a str,
+}
+
+pub trait IntoMemberRef<'a> {
+    fn into_member_ref(self) -> MemberRef<'a>;
+}
+
+impl<'a> IntoMemberRef<'a> for MemberRef<'a> {
+    fn into_member_ref(self) -> MemberRef<'a> {
+        self
+    }
+}
+
+impl<'a> IntoMemberRef<'a> for (Interface, &'a str) {
+    fn into_member_ref(self) -> MemberRef<'a> {
+        MemberRef { service: self.0 .0, member: self.1 }
+    }
+}
+
+impl<'a> IntoMemberRef<'a> for (&Interface, &'a str) {
+    fn into_member_ref(self) -> MemberRef<'a> {
+        MemberRef { service: self.0 .0, member: self.1 }
+    }
+}
+
+impl<'a> IntoMemberRef<'a> for (Export, &'a str) {
+    fn into_member_ref(self) -> MemberRef<'a> {
+        MemberRef { service: self.0 .0, member: self.1 }
+    }
+}
+
+impl<'a> IntoMemberRef<'a> for (&Export, &'a str) {
+    fn into_member_ref(self) -> MemberRef<'a> {
+        MemberRef { service: self.0 .0, member: self.1 }
+    }
+}
+
 /// A service or interface offered by a plugin.
 #[derive(Clone, Copy)]
 pub struct Interface(H);
 
 impl Interface {
+    /// Reference target pointing to `member` on this service.
+    pub fn target<'a>(&self, member: &'a str) -> MemberRef<'a> {
+        MemberRef { service: self.0, member }
+    }
+
     /// Whether the service has a state, input, event, hook or command channel of that name.
     pub fn has(&self, name: &str) -> bool {
         let c_name = c_str(name);
         unsafe { (self.0.api().has_member)(self.0 .0, c_name.as_ptr()) != 0 }
     }
 
-    pub fn state(&self, name: &str) -> Result<State> {
+    /// Opens a labelled writer connection onto state `name`. Dropping the returned [`State`]
+    /// closes the connection and removes its row.
+    pub fn writer(&self, name: &str, label: &str) -> Result<State> {
         let c_name = c_str(name);
-        let handle = unsafe { (self.0.api().get_state)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("state '{name}'")).map(State)
+        let c_label = c_str(label);
+        let handle =
+            unsafe { (self.0.api().open_writer)(self.0 .0, c_name.as_ptr(), c_label.as_ptr()) };
+        H::check(handle, format!("state '{name}'")).map(State::from_raw)
+    }
+
+    /// Opens an unlabelled writer connection onto state `name` (`writer(name, "")`).
+    pub fn state(&self, name: &str) -> Result<State> {
+        self.writer(name, "")
+    }
+
+    /// Opens a labelled sender connection onto input `name`.
+    pub fn sender(&self, name: &str, label: &str) -> Result<Input> {
+        let c_name = c_str(name);
+        let c_label = c_str(label);
+        let handle =
+            unsafe { (self.0.api().open_sender)(self.0 .0, c_name.as_ptr(), c_label.as_ptr()) };
+        H::check(handle, format!("input '{name}'")).map(Input::from_raw)
     }
 
     /// Gets a consumer reference to a named hook defined by this service for attaching handlers or
@@ -1043,72 +1110,185 @@ impl Interface {
 pub struct Export(H);
 
 impl Export {
+    /// Reference target pointing to `member` on this exported service.
+    pub fn target<'a>(&self, member: &'a str) -> MemberRef<'a> {
+        MemberRef { service: self.0, member }
+    }
+
     /// Something others set and this plugin reads.
     pub fn state(&self, name: &str) -> Result<State> {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().add_state)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("state '{name}'")).map(State)
+        H::check(handle, format!("state '{name}'")).map(State::from_raw)
     }
 
-    /// Exports a direct alias onto `target`. Writes and releases apply on `target` under the
-    /// calling plugin's own ID.
-    pub fn alias_state(&self, name: &str, target: State) -> Result<State> {
+    fn add_ref_raw<'a>(
+        &self,
+        name: &str,
+        target: impl IntoMemberRef<'a>,
+        encode: Option<abi::CodecFn>,
+        decode: Option<abi::CodecFn>,
+        user_data: *mut c_void,
+        descriptor: Option<&[u8]>,
+    ) -> Result<()> {
+        let target = target.into_member_ref();
         let c_name = c_str(name);
-        let handle = unsafe {
-            (self.0.api().add_mapped_state)(
+        let c_target = c_str(target.member);
+        let (desc_ptr, desc_len) =
+            descriptor.map_or((std::ptr::null(), 0), |d| (d.as_ptr(), d.len()));
+        let hr = unsafe {
+            (self.0.api().add_ref)(
                 self.0 .0,
                 c_name.as_ptr(),
-                target.0 .0,
-                None,
-                std::ptr::null_mut(),
+                target.service.0,
+                c_target.as_ptr(),
+                encode,
+                decode,
+                user_data,
+                desc_ptr,
+                desc_len,
             )
         };
-        H::check(handle, format!("state '{name}'")).map(State)
-    }
-
-    /// Exports a transformed view onto `target`. Writes and releases apply on `target` under the
-    /// calling plugin's own ID.
-    pub fn map_state<F>(&self, name: &str, target: State, f: F) -> Result<State>
-    where
-        F: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-    {
-        unsafe extern "C" fn call<F: Fn(&[u8]) -> Option<Vec<u8>>>(
-            user_data: *mut c_void,
-            data: *const u8,
-            len: usize,
-            out: *mut u8,
-            out_cap: usize,
-            out_len: *mut usize,
-        ) -> i32 {
-            match guard(user_data, None, |f: &F| f(slice(data, len))) {
-                Some(mapped) => {
-                    let n = mapped.len().min(out_cap);
-                    std::ptr::copy_nonoverlapping(mapped.as_ptr(), out, n);
-                    *out_len = n;
-                    1
-                }
-                None => 0,
-            }
+        if hr < 0 {
+            err(format!("reference '{name}' could not be created"))
+        } else {
+            Ok(())
         }
+    }
+
+    /// Exports a transparent reference onto another service's `State` or `Input`.
+    pub fn reference<'a>(&self, name: &str, target: impl IntoMemberRef<'a>) -> Result<()> {
+        self.add_ref_raw(name, target, None, None, std::ptr::null_mut(), None)
+    }
+
+    /// Exports a bidirectional transformed reference onto `target`.
+    pub fn reference_with<'a, E, D>(
+        &self,
+        name: &str,
+        target: impl IntoMemberRef<'a>,
+        encode: E,
+        decode: D,
+    ) -> Result<()>
+    where
+        E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+        D: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    {
+        let (enc_fn, dec_fn, data) = codec_pair(self.0, encode, decode);
+        self.add_ref_raw(name, target, Some(enc_fn), Some(dec_fn), data, None)
+    }
+
+    /// Exports a write-only transformed reference onto `target` (reading through it yields no
+    /// values and `MemberInfo::readable` is `false`).
+    pub fn reference_write_only<'a, E>(
+        &self,
+        name: &str,
+        target: impl IntoMemberRef<'a>,
+        encode: E,
+    ) -> Result<()>
+    where
+        E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    {
+        let (enc_fn, data) = codec_single(self.0, encode);
+        self.add_ref_raw(name, target, Some(enc_fn), None, data, None)
+    }
+
+    /// Exports a transparent reference onto another service's `Input`.
+    pub fn input_ref<'a>(&self, name: &str, target: impl IntoMemberRef<'a>) -> Result<()> {
+        self.reference(name, target)
+    }
+
+    /// Exports a payload-transforming reference onto another service's `Input`.
+    pub fn input_ref_with<'a, E>(
+        &self,
+        name: &str,
+        target: impl IntoMemberRef<'a>,
+        encode: E,
+    ) -> Result<()>
+    where
+        E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    {
+        self.reference_write_only(name, target, encode)
+    }
+
+    /// Exports a transparent reference with a [`control::Control`] descriptor in one call.
+    pub fn control<'a>(
+        &self,
+        name: &str,
+        target: impl IntoMemberRef<'a>,
+        control: control::Control,
+    ) -> Result<()> {
+        let bytes = control.encode();
+        self.add_ref_raw(name, target, None, None, std::ptr::null_mut(), Some(&bytes))
+    }
+
+    /// Exports a bidirectional transformed reference with a [`control::Control`] descriptor in one call.
+    pub fn control_with<'a, E, D>(
+        &self,
+        name: &str,
+        target: impl IntoMemberRef<'a>,
+        control: control::Control,
+        encode: E,
+        decode: D,
+    ) -> Result<()>
+    where
+        E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+        D: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    {
+        let bytes = control.encode();
+        let (enc_fn, dec_fn, data) = codec_pair(self.0, encode, decode);
+        self.add_ref_raw(name, target, Some(enc_fn), Some(dec_fn), data, Some(&bytes))
+    }
+
+    /// Attaches opaque descriptor bytes to an already-registered member of this service.
+    pub fn set_descriptor(&self, name: &str, descriptor: &[u8]) -> Result<()> {
         let c_name = c_str(name);
-        let handle = unsafe {
-            (self.0.api().add_mapped_state)(
+        let hr = unsafe {
+            (self.0.api().set_descriptor)(
                 self.0 .0,
                 c_name.as_ptr(),
-                target.0 .0,
-                Some(call::<F>),
-                leak(self.0, f),
+                descriptor.as_ptr(),
+                descriptor.len(),
             )
         };
-        H::check(handle, format!("state '{name}'")).map(State)
+        if hr < 0 {
+            err(format!("member '{name}' is not on this service"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Attaches a [`control::Control`] descriptor to an already-registered member of this service.
+    pub fn describe(&self, name: &str, control: &control::Control) -> Result<()> {
+        self.set_descriptor(name, &control.encode())
     }
 
     /// Messages others send to this plugin.
     pub fn input<F: Fn(&[u8]) + Send + Sync + 'static>(&self, name: &str, f: F) -> Result<()> {
+        self.input_sourced(name, move |_, _, data| f(data))
+    }
+
+    /// Messages others send to this plugin, receiving the sender plugin ID and connection label.
+    pub fn input_sourced<F: Fn(u32, &str, &[u8]) + Send + Sync + 'static>(
+        &self,
+        name: &str,
+        f: F,
+    ) -> Result<()> {
+        unsafe extern "C" fn call<F: Fn(u32, &str, &[u8])>(
+            user_data: *mut c_void,
+            sender: u32,
+            label: abi::Str,
+            data: *const u8,
+            len: usize,
+        ) {
+            let label = match label.is_null() {
+                true => "",
+                false => CStr::from_ptr(label).to_str().unwrap_or_default(),
+            };
+            guard(user_data, (), |f: &F| f(sender, label, slice(data, len)));
+        }
         let c_name = c_str(name);
         let on_input = self.0.api().on_input;
-        match unsafe { on_input(self.0 .0, c_name.as_ptr(), Some(call_data::<F>), leak(self.0, f)) }
-        {
+        match unsafe { on_input(self.0 .0, c_name.as_ptr(), Some(call::<F>), leak(self.0, f)) } {
             hr if hr < 0 => err(format!("input '{name}' is already taken")),
             _ => Ok(()),
         }
@@ -1158,22 +1338,96 @@ impl Export {
     }
 }
 
-/// A value each plugin can set. It stays until changed or released.
-#[derive(Clone, Copy)]
-pub struct State(H);
+fn run_codec<F: Fn(&[u8]) -> Option<Vec<u8>>>(
+    f: &F,
+    data: &[u8],
+    write_out: abi::WriteBytesFn,
+    write_data: *mut c_void,
+) -> i32 {
+    match f(data) {
+        Some(mapped) => {
+            unsafe { write_out(write_data, mapped.as_ptr(), mapped.len()) };
+            1
+        }
+        None => 0,
+    }
+}
+
+fn codec_single<E>(owner: H, encode: E) -> (abi::CodecFn, *mut c_void)
+where
+    E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+{
+    unsafe extern "C" fn call<E: Fn(&[u8]) -> Option<Vec<u8>>>(
+        user_data: *mut c_void,
+        data: *const u8,
+        len: usize,
+        write_out: abi::WriteBytesFn,
+        write_data: *mut c_void,
+    ) -> i32 {
+        guard(user_data, 0, |f: &E| run_codec(f, slice(data, len), write_out, write_data))
+    }
+    (call::<E>, leak(owner, encode))
+}
+
+fn codec_pair<E, D>(owner: H, encode: E, decode: D) -> (abi::CodecFn, abi::CodecFn, *mut c_void)
+where
+    E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    D: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+{
+    unsafe extern "C" fn call_enc<E: Fn(&[u8]) -> Option<Vec<u8>>, D>(
+        user_data: *mut c_void,
+        data: *const u8,
+        len: usize,
+        write_out: abi::WriteBytesFn,
+        write_data: *mut c_void,
+    ) -> i32 {
+        guard(user_data, 0, |(enc, _): &(E, D)| {
+            run_codec(enc, slice(data, len), write_out, write_data)
+        })
+    }
+    unsafe extern "C" fn call_dec<E, D: Fn(&[u8]) -> Option<Vec<u8>>>(
+        user_data: *mut c_void,
+        data: *const u8,
+        len: usize,
+        write_out: abi::WriteBytesFn,
+        write_data: *mut c_void,
+    ) -> i32 {
+        guard(user_data, 0, |(_, dec): &(E, D)| {
+            run_codec(dec, slice(data, len), write_out, write_data)
+        })
+    }
+    (call_enc::<E, D>, call_dec::<E, D>, leak(owner, (encode, decode)))
+}
+
+struct StateInner(H);
+
+impl Drop for StateInner {
+    fn drop(&mut self) {
+        unsafe { (self.0.api().state_close)(self.0 .0) }
+    }
+}
+
+/// A value written on a connection. Stays until changed, [`Self::release`]d, or dropped.
+#[must_use]
+#[derive(Clone)]
+pub struct State(Arc<StateInner>);
 
 impl State {
-    /// Sets this plugin's value and returns a monotonic revision (> 0).
+    fn from_raw(h: H) -> Self {
+        Self(Arc::new(StateInner(h)))
+    }
+
+    /// Sets this connection's value and returns a monotonic revision (> 0).
     pub fn set(&self, data: &[u8]) -> u64 {
-        unsafe { (self.0.api().state_set_rev)(self.0 .0, data.as_ptr(), data.len()) }
+        unsafe { (self.0 .0.api().state_set)(self.0 .0 .0, data.as_ptr(), data.len()) }
     }
 
-    /// Withdraws this plugin's value so lower-priority plugins or fallbacks can take over.
+    /// Withdraws this connection's value so lower-priority connections can take over.
     pub fn release(&self) {
-        unsafe { (self.0.api().state_release)(self.0 .0) }
+        unsafe { (self.0 .0.api().state_release)(self.0 .0 .0) }
     }
 
-    /// What all plugins have set, the one loaded last first.
+    /// What all connections have set, highest-priority connection first.
     pub fn for_each(&self, f: impl FnMut(&[u8])) {
         unsafe extern "C" fn call<F: FnMut(&[u8])>(
             user_data: *mut c_void,
@@ -1188,29 +1442,60 @@ impl State {
         let mut visitor = Visitor::new(f);
         let cb = thunk(&visitor);
         let user_data = &mut visitor as *mut _ as *mut c_void;
-        unsafe { (self.0.api().state_for_each)(self.0 .0, Some(cb), user_data) }
+        unsafe { (self.0 .0.api().state_for_each)(self.0 .0 .0, Some(cb), user_data) }
         visitor.finish();
     }
 
-    /// What all plugins have set, with `(plugin_id, rev, data)`, the one loaded last first.
-    pub fn for_each_source(&self, f: impl FnMut(u32, u64, &[u8])) {
-        unsafe extern "C" fn call<F: FnMut(u32, u64, &[u8])>(
+    /// What all connections have set, with `(plugin_id, conn_id, label, rev, data)`, highest first.
+    pub fn for_each_connection(&self, f: impl FnMut(u32, u64, &str, u64, &[u8])) {
+        unsafe extern "C" fn call<F: FnMut(u32, u64, &str, u64, &[u8])>(
             user_data: *mut c_void,
             source: u32,
+            conn: u64,
+            label: abi::Str,
             rev: u64,
             data: *const u8,
             len: usize,
         ) {
-            (*(user_data as *mut Visitor<F>)).visit(|f| f(source, rev, slice(data, len)))
+            let label = match label.is_null() {
+                true => "",
+                false => CStr::from_ptr(label).to_str().unwrap_or_default(),
+            };
+            (*(user_data as *mut Visitor<F>))
+                .visit(|f| f(source, conn, label, rev, slice(data, len)))
         }
-        fn thunk<F: FnMut(u32, u64, &[u8])>(_: &Visitor<F>) -> abi::SourceDataFn {
+        fn thunk<F: FnMut(u32, u64, &str, u64, &[u8])>(_: &Visitor<F>) -> abi::SourceDataFn {
             call::<F>
         }
         let mut visitor = Visitor::new(f);
         let cb = thunk(&visitor);
         let user_data = &mut visitor as *mut _ as *mut c_void;
-        unsafe { (self.0.api().state_for_each_source)(self.0 .0, Some(cb), user_data) }
+        unsafe { (self.0 .0.api().state_for_each_source)(self.0 .0 .0, Some(cb), user_data) }
         visitor.finish();
+    }
+}
+
+struct InputInner(H);
+
+impl Drop for InputInner {
+    fn drop(&mut self) {
+        unsafe { (self.0.api().input_close)(self.0 .0) }
+    }
+}
+
+/// A labelled sender handle to an [`Interface`] input. Dropping it closes the connection.
+#[must_use]
+#[derive(Clone)]
+pub struct Input(Arc<InputInner>);
+
+impl Input {
+    fn from_raw(h: H) -> Self {
+        Self(Arc::new(InputInner(h)))
+    }
+
+    /// Sends a message asynchronously through this connection.
+    pub fn send(&self, data: &[u8]) -> bool {
+        unsafe { (self.0 .0.api().input_send)(self.0 .0 .0, data.as_ptr(), data.len()) != 0 }
     }
 }
 

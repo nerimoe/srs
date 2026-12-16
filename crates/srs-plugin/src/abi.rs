@@ -1,14 +1,13 @@
 //! The C interface between srs and plugins. Keep in sync with `include/srs_plugin.h`.
 //!
 //! Plugins export their [`ABI_VERSION`] as `srs_plugin_abi`, and srs only loads those that match its
-//! own. Once srs has been released, any change to a `#[repr(C)]` type or to a callback signature in
-//! here needs a new version. Until then it stays at 1.
+//! own. Any change to a `#[repr(C)]` type or to a callback signature in here needs a new version.
 
 use std::ffi::{c_char, c_void};
 
 pub type HResult = i32;
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 pub const S_OK: HResult = 0;
 pub const S_FALSE: HResult = 1;
@@ -25,6 +24,12 @@ pub const HOOK_OUT_MODIFIED: i32 = 2;
 
 /// No plugin has this ID.
 pub const NOBODY: u32 = u32::MAX;
+
+/// Member kinds returned by `enum_members`.
+pub const MEMBER_STATE: u32 = 0;
+pub const MEMBER_INPUT: u32 = 1;
+pub const MEMBER_EVENT: u32 = 2;
+pub const MEMBER_HOOK: u32 = 3;
 
 /// Transport kinds for `register_transport`.
 pub const TRANSPORT_VIRTUAL: u32 = 0;
@@ -50,7 +55,7 @@ pub const SETTING_ADVANCED: u32 = 1 << 1;
 /// Flags for `register_transport`.
 pub const TRANSPORT_FLAG_THROTTLE_ASYNC_READ: u32 = 1 << 0;
 
-/// Everything srs hands out (ctx, interface, export, state, event, hook, device) starts
+/// Everything srs hands out (ctx, interface, export, state, input, event, hook, device) starts
 /// like this. They stay valid for the life of the process and may be used from any thread.
 #[repr(C)]
 pub struct Handle {
@@ -106,34 +111,70 @@ pub struct CRawDevice {
     >,
 }
 
+pub type Str = *const c_char;
+
+/// Caller-owned sink callback for returning arbitrary-length byte buffers across DLL boundaries
+/// without sharing allocators or truncating at a fixed stack size.
+pub type WriteBytesFn = unsafe extern "C" fn(user_data: *mut c_void, data: *const u8, len: usize);
+
 pub type DataFn = unsafe extern "C" fn(user_data: *mut c_void, data: *const u8, len: usize);
 pub type SourcedDataFn =
     unsafe extern "C" fn(user_data: *mut c_void, sender: u32, data: *const u8, len: usize);
 pub type SourceDataFn = unsafe extern "C" fn(
     user_data: *mut c_void,
     source: u32,
+    conn: u64,
+    label: Str,
     rev: u64,
     data: *const u8,
     len: usize,
 );
-pub type MapStateFn = unsafe extern "C" fn(
+pub type InputFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    sender: u32,
+    label: Str,
+    data: *const u8,
+    len: usize,
+);
+pub type CodecFn = unsafe extern "C" fn(
     user_data: *mut c_void,
     data: *const u8,
     len: usize,
-    out: *mut u8,
-    out_cap: usize,
-    out_len: *mut usize,
+    write_out: WriteBytesFn,
+    write_data: *mut c_void,
 ) -> i32;
+
+pub type ServiceEnumFn =
+    unsafe extern "C" fn(user_data: *mut c_void, name: Str, provider_id: u32, provider_name: Str);
+#[allow(clippy::too_many_arguments)]
+pub type MemberEnumFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    service: Str,
+    name: Str,
+    kind: u32,
+    ref_service: Str,
+    ref_member: Str,
+    codec_owner_id: u32,
+    codec_owner_name: Str,
+    readable: i32,
+    descriptor: *const u8,
+    descriptor_len: usize,
+);
+pub type ConnectionEnumFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    id: u64,
+    plugin_id: u32,
+    plugin_name: Str,
+    via_service: Str,
+    via_member: Str,
+    label: Str,
+);
 
 /// Cleans up. Returns a failure if parts of the plugin are still running.
 pub type StopFn = unsafe extern "C" fn(user_data: *mut c_void) -> HResult;
 
 /// The settings have changed. `S_OK` if the plugin has applied them, `S_FALSE` to start it again.
 pub type UpdateFn = unsafe extern "C" fn(user_data: *mut c_void) -> HResult;
-
-/// Caller-owned sink callback for returning arbitrary-length byte buffers across DLL boundaries
-/// without sharing allocators or truncating at a fixed stack size.
-pub type WriteBytesFn = unsafe extern "C" fn(user_data: *mut c_void, data: *const u8, len: usize);
 
 /// Hook handler callback. Returns `HOOK_CONTINUE` or `HOOK_STOP`.
 /// To replace the flowing payload, call `write_out(write_ctx, ptr, len)` before returning.
@@ -145,7 +186,6 @@ pub type HookFn = unsafe extern "C" fn(
     write_data: *mut c_void,
 ) -> i32;
 
-pub type Str = *const c_char;
 type H = *mut Handle;
 
 #[repr(C)]
@@ -159,58 +199,71 @@ pub struct Api {
     pub log: unsafe extern "C" fn(handle: H, message: Str),
     pub game_id: unsafe extern "C" fn(ctx: H) -> Str,
     pub plugin_name: unsafe extern "C" fn(ctx: H) -> Str,
-
-    pub get_state: unsafe extern "C" fn(interface: H, name: Str) -> H,
-    pub send:
-        unsafe extern "C" fn(interface: H, input: Str, data: *const u8, len: usize) -> HResult,
-    pub subscribe: unsafe extern "C" fn(
-        interface: H,
-        event: Str,
-        cb: Option<DataFn>,
-        user_data: *mut c_void,
-    ) -> HResult,
-
-    pub add_state: unsafe extern "C" fn(export: H, name: Str) -> H,
-    pub on_input: unsafe extern "C" fn(
-        export: H,
-        name: Str,
-        cb: Option<DataFn>,
-        user_data: *mut c_void,
-    ) -> HResult,
-    pub add_event: unsafe extern "C" fn(export: H, name: Str) -> H,
-
-    pub state_set: unsafe extern "C" fn(state: H, data: *const u8, len: usize),
-    pub state_release: unsafe extern "C" fn(state: H),
-    pub state_for_each: unsafe extern "C" fn(state: H, cb: Option<DataFn>, user_data: *mut c_void),
-    pub publish: unsafe extern "C" fn(event: H, data: *const u8, len: usize),
-
-    /// `devices` is the interface of the `devices` service. Runs its `resolve` hook first.
-    pub get_device: unsafe extern "C" fn(devices: H, name: Str) -> H,
-    pub claim_device: unsafe extern "C" fn(device: H, raw: *const CRawDevice) -> HResult,
-    pub release_device: unsafe extern "C" fn(device: H),
-
-    pub add_loader:
-        unsafe extern "C" fn(ctx: H, cb: Option<LoaderFn>, user_data: *mut c_void) -> HResult,
-
     pub plugin_id: unsafe extern "C" fn(ctx: H) -> u32,
-    pub state_set_rev: unsafe extern "C" fn(state: H, data: *const u8, len: usize) -> u64,
-    pub state_for_each_source:
-        unsafe extern "C" fn(state: H, cb: Option<SourceDataFn>, user_data: *mut c_void),
-    pub add_mapped_state: unsafe extern "C" fn(
-        export: H,
-        name: Str,
-        target: H,
-        cb: Option<MapStateFn>,
-        user_data: *mut c_void,
-    ) -> H,
 
-    // ---- Global Services, Single-Chain Hooks, Device Replies, Open Events ----
     /// Opens a service declared via `CRegistrar::provide_service`.
     pub open_service: unsafe extern "C" fn(ctx: H, name: Str) -> H,
     /// Resolves a service declared via `CRegistrar::use_service` or given to `when`.
     pub resolve_service: unsafe extern "C" fn(ctx: H, name: Str) -> H,
     pub service_provider:
         unsafe extern "C" fn(ctx: H, name: Str, out: *mut c_char, cap: usize) -> usize,
+    /// Whether a service has a state, input, event or hook of that name.
+    pub has_member: unsafe extern "C" fn(interface: H, name: Str) -> i32,
+
+    pub add_state: unsafe extern "C" fn(export: H, name: Str) -> H,
+    pub open_writer: unsafe extern "C" fn(interface: H, name: Str, label: Str) -> H,
+    pub state_close: unsafe extern "C" fn(state: H),
+    pub state_set: unsafe extern "C" fn(state: H, data: *const u8, len: usize) -> u64,
+    pub state_release: unsafe extern "C" fn(state: H),
+    pub state_for_each: unsafe extern "C" fn(state: H, cb: Option<DataFn>, user_data: *mut c_void),
+    pub state_for_each_source:
+        unsafe extern "C" fn(state: H, cb: Option<SourceDataFn>, user_data: *mut c_void),
+
+    pub on_input: unsafe extern "C" fn(
+        export: H,
+        name: Str,
+        cb: Option<InputFn>,
+        user_data: *mut c_void,
+    ) -> HResult,
+    pub open_sender: unsafe extern "C" fn(interface: H, name: Str, label: Str) -> H,
+    pub input_close: unsafe extern "C" fn(input: H),
+    pub input_send: unsafe extern "C" fn(input: H, data: *const u8, len: usize) -> i32,
+    pub send:
+        unsafe extern "C" fn(interface: H, input: Str, data: *const u8, len: usize) -> HResult,
+
+    pub add_ref: unsafe extern "C" fn(
+        export: H,
+        name: Str,
+        target_service: H,
+        target_member: Str,
+        encode: Option<CodecFn>,
+        decode: Option<CodecFn>,
+        user_data: *mut c_void,
+        descriptor: *const u8,
+        descriptor_len: usize,
+    ) -> HResult,
+    pub set_descriptor: unsafe extern "C" fn(
+        export: H,
+        name: Str,
+        descriptor: *const u8,
+        descriptor_len: usize,
+    ) -> HResult,
+
+    pub add_event: unsafe extern "C" fn(export: H, name: Str) -> H,
+    pub get_event: unsafe extern "C" fn(interface: H, name: Str) -> H,
+    pub publish: unsafe extern "C" fn(event: H, data: *const u8, len: usize),
+    pub subscribe: unsafe extern "C" fn(
+        interface: H,
+        event: Str,
+        cb: Option<DataFn>,
+        user_data: *mut c_void,
+    ) -> HResult,
+    pub event_subscribe_sourced: unsafe extern "C" fn(
+        event: H,
+        cb: Option<SourcedDataFn>,
+        user_data: *mut c_void,
+    ) -> HResult,
+    pub event_has_subscribers: unsafe extern "C" fn(event: H) -> i32,
 
     pub add_hook: unsafe extern "C" fn(export: H, name: Str) -> H,
     /// Only its first handler is ever called.
@@ -219,6 +272,8 @@ pub struct Api {
     pub hook_attach:
         unsafe extern "C" fn(hook: H, cb: Option<HookFn>, user_data: *mut c_void) -> HResult,
     pub hook_is_empty: unsafe extern "C" fn(hook: H) -> i32,
+    /// Returns the number of handlers currently attached to `hook`.
+    pub hook_count: unsafe extern "C" fn(hook: H) -> usize,
     /// `first` is the ID of the plugin whose handlers come before all others, or `NOBODY`.
     pub hook_run: unsafe extern "C" fn(
         hook: H,
@@ -229,14 +284,9 @@ pub struct Api {
         write_out: WriteBytesFn,
         write_data: *mut c_void,
     ) -> i32,
-
-    pub get_event: unsafe extern "C" fn(interface: H, name: Str) -> H,
-    pub event_subscribe_sourced: unsafe extern "C" fn(
-        event: H,
-        cb: Option<SourcedDataFn>,
-        user_data: *mut c_void,
-    ) -> HResult,
-    pub event_has_subscribers: unsafe extern "C" fn(event: H) -> i32,
+    /// If a handler on `hook` has been running for at least `min_age_ms`, detaches and quarantines
+    /// its plugin and returns its ID (`NOBODY` if none).
+    pub hook_detach_stuck: unsafe extern "C" fn(hook: H, min_age_ms: u32) -> u32,
 
     pub register_transport: unsafe extern "C" fn(
         ctx: H,
@@ -247,10 +297,15 @@ pub struct Api {
         baud: u32,
         flags: u32,
     ) -> H,
+    /// `devices` is the interface of the `devices` service. Runs its `resolve` hook first.
+    pub get_device: unsafe extern "C" fn(devices: H, name: Str) -> H,
+    pub claim_device: unsafe extern "C" fn(device: H, raw: *const CRawDevice) -> HResult,
+    pub release_device: unsafe extern "C" fn(device: H),
+    /// Publishes (`data != null`) or clears (`data == null`) a fast byte snapshot for a claimed device.
+    pub device_set_snapshot: unsafe extern "C" fn(device: H, data: *const u8, len: usize),
 
-    /// Whether a service has a state, input, event or hook of that name.
-    pub has_member: unsafe extern "C" fn(interface: H, name: Str) -> i32,
-
+    pub add_loader:
+        unsafe extern "C" fn(ctx: H, cb: Option<LoaderFn>, user_data: *mut c_void) -> HResult,
     /// Takes any handle. Runs `cb` when the plugin stops, once nothing calls into it any more. The
     /// last one added runs first.
     pub on_stop:
@@ -283,16 +338,21 @@ pub struct Api {
         unsafe extern "C" fn(ctx: H, cb: Option<UpdateFn>, user_data: *mut c_void) -> HResult,
     /// If plugins are starting or stopping, waits until that is done and returns 1.
     pub wait_for_changes: unsafe extern "C" fn(ctx: H, timeout_ms: u32) -> i32,
-    /// If a handler on `hook` has been running for at least `min_age_ms`, detaches and quarantines
-    /// its plugin and returns its ID (`NOBODY` if none).
-    pub hook_detach_stuck: unsafe extern "C" fn(hook: H, min_age_ms: u32) -> u32,
-    /// Publishes (`data != null`) or clears (`data == null`) a fast byte snapshot for a claimed device.
-    pub device_set_snapshot: unsafe extern "C" fn(device: H, data: *const u8, len: usize),
     /// Waits up to `timeout_ms` until the service's change counter differs from `seen`, returning
     /// the current sequence (`timeout_ms == 0` reads the current sequence without waiting).
     pub export_wait_changed: unsafe extern "C" fn(export: H, seen: u64, timeout_ms: u32) -> u64,
-    /// Returns the number of handlers currently attached to `hook`.
-    pub hook_count: unsafe extern "C" fn(hook: H) -> usize,
+
+    pub enum_services:
+        unsafe extern "C" fn(ctx: H, cb: Option<ServiceEnumFn>, user_data: *mut c_void),
+    pub enum_members: unsafe extern "C" fn(
+        ctx: H,
+        service: Str,
+        cb: Option<MemberEnumFn>,
+        user_data: *mut c_void,
+    ),
+    pub enum_connections:
+        unsafe extern "C" fn(ctx: H, cb: Option<ConnectionEnumFn>, user_data: *mut c_void),
+    pub topology_wait_changed: unsafe extern "C" fn(ctx: H, seen: u64, timeout_ms: u32) -> u64,
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -423,6 +483,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [384, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (2, [448, 88, 56, 96, 32, 56]));
     }
 }

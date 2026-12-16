@@ -1,4 +1,4 @@
-/* srs plugin API, version 1.
+/* srs plugin API, version 2.
 
    A plugin is a 64-bit DLL in the `srs_plugins` folder next to srs.exe. It exports one function:
 
@@ -49,7 +49,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SRS_ABI_VERSION 1
+#define SRS_ABI_VERSION 2
+
+/* Member kinds for srs_enum_members */
+#define SRS_MEMBER_STATE 0
+#define SRS_MEMBER_INPUT 1
+#define SRS_MEMBER_EVENT 2
+#define SRS_MEMBER_HOOK  3
 
 /* Single-chain hook flow & outcome flags */
 #define SRS_HOOK_CONTINUE 0
@@ -91,6 +97,7 @@ typedef struct srs_ctx { const srs_api *api; } srs_ctx;
 typedef struct srs_interface { const srs_api *api; } srs_interface;
 typedef struct srs_exported { const srs_api *api; } srs_exported;
 typedef struct srs_state { const srs_api *api; } srs_state;
+typedef struct srs_input { const srs_api *api; } srs_input;
 typedef struct srs_event { const srs_api *api; } srs_event;
 typedef struct srs_device { const srs_api *api; } srs_device;
 typedef struct srs_hook { const srs_api *api; } srs_hook;
@@ -133,16 +140,29 @@ typedef struct srs_raw_device {
                         uint8_t *out, size_t out_cap, size_t *out_len);
 } srs_raw_device;
 
+typedef void (*srs_write_bytes_fn)(void *user_data, const uint8_t *data, size_t len);
 /* `data` is only valid during the call. */
 typedef void (*srs_data_fn)(void *user_data, const uint8_t *data, size_t len);
-typedef void (*srs_source_data_fn)(
-        void *user_data, uint32_t source, uint64_t rev, const uint8_t *data, size_t len);
-/* Transforms a write on a mapped state. Return nonzero if accepted, 0 to ignore. */
-typedef int32_t (*srs_map_state_fn)(
-        void *user_data, const uint8_t *data, size_t len, uint8_t *out, size_t out_cap, size_t *out_len);
-typedef int32_t (*srs_command_fn)(void *user_data, srs_command *cmd);
 typedef void (*srs_sourced_data_fn)(void *user_data, uint32_t sender, const uint8_t *data, size_t len);
-typedef void (*srs_write_bytes_fn)(void *user_data, const uint8_t *data, size_t len);
+typedef void (*srs_source_data_fn)(
+        void *user_data, uint32_t source, uint64_t conn, const char *label, uint64_t rev,
+        const uint8_t *data, size_t len);
+typedef void (*srs_input_fn)(
+        void *user_data, uint32_t sender, const char *label, const uint8_t *data, size_t len);
+/* Transforms a write/read/send on a ref. Call write_out and return nonzero if accepted, 0 to ignore. */
+typedef int32_t (*srs_codec_fn)(
+        void *user_data, const uint8_t *data, size_t len, srs_write_bytes_fn write_out, void *write_data);
+typedef void (*srs_service_enum_fn)(
+        void *user_data, const char *name, uint32_t provider_id, const char *provider_name);
+typedef void (*srs_member_enum_fn)(
+        void *user_data, const char *service, const char *name, uint32_t kind,
+        const char *ref_service, const char *ref_member, uint32_t codec_owner_id,
+        const char *codec_owner_name, int32_t readable, const uint8_t *descriptor,
+        size_t descriptor_len);
+typedef void (*srs_connection_enum_fn)(
+        void *user_data, uint64_t id, uint32_t plugin_id, const char *plugin_name,
+        const char *via_service, const char *via_member, const char *label);
+typedef int32_t (*srs_command_fn)(void *user_data, srs_command *cmd);
 typedef int32_t (*srs_hook_fn)(void *user_data, const uint8_t *input, size_t input_len, srs_write_bytes_fn write_out, void *write_data);
 
 /* Cleans up. Returns a failure if parts of the plugin are still running. */
@@ -204,56 +224,61 @@ struct srs_api {
     void (*log)(void *handle, const char *message); /* Any handle */
     const char *(*game_id)(srs_ctx *);
     const char *(*plugin_name)(srs_ctx *);
-
-    srs_state *(*get_state)(srs_interface *, const char *name);
-    HRESULT (*send)(srs_interface *, const char *input, const uint8_t *data, size_t len);
-    HRESULT (*subscribe)(srs_interface *, const char *event, srs_data_fn, void *user_data);
-
-    srs_state *(*add_state)(srs_exported *, const char *name);
-    HRESULT (*on_input)(srs_exported *, const char *name, srs_data_fn, void *user_data);
-    srs_event *(*add_event)(srs_exported *, const char *name);
-
-    void (*state_set)(srs_state *, const uint8_t *data, size_t len);
-    void (*state_release)(srs_state *);
-    void (*state_for_each)(srs_state *, srs_data_fn, void *user_data);
-    void (*publish)(srs_event *, const uint8_t *data, size_t len);
-
-    srs_device *(*get_device)(srs_interface *, const char *name);
-    HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
-    void (*release_device)(srs_device *);
-
-    HRESULT (*add_loader)(srs_ctx *, srs_loader_fn, void *user_data);
-
     uint32_t (*plugin_id)(srs_ctx *);
-    uint64_t (*state_set_rev)(srs_state *, const uint8_t *data, size_t len);
-    void (*state_for_each_source)(srs_state *, srs_source_data_fn, void *user_data);
-    srs_state *(*add_mapped_state)(
-            srs_exported *, const char *name, srs_state *target, srs_map_state_fn, void *user_data);
 
-    /* Global Services, Single-Chain Hooks, Device Replies, and Open Events */
     srs_exported *(*open_service)(srs_ctx *, const char *name);
     srs_interface *(*resolve_service)(srs_ctx *, const char *name);
     size_t (*service_provider)(srs_ctx *, const char *name, char *out, size_t cap);
+    int32_t (*has_member)(srs_interface *, const char *name);
+
+    srs_state *(*add_state)(srs_exported *, const char *name);
+    srs_state *(*open_writer)(srs_interface *, const char *name, const char *label);
+    void (*state_close)(srs_state *);
+    uint64_t (*state_set)(srs_state *, const uint8_t *data, size_t len);
+    void (*state_release)(srs_state *);
+    void (*state_for_each)(srs_state *, srs_data_fn, void *user_data);
+    void (*state_for_each_source)(srs_state *, srs_source_data_fn, void *user_data);
+
+    HRESULT (*on_input)(srs_exported *, const char *name, srs_input_fn, void *user_data);
+    srs_input *(*open_sender)(srs_interface *, const char *name, const char *label);
+    void (*input_close)(srs_input *);
+    int32_t (*input_send)(srs_input *, const uint8_t *data, size_t len);
+    HRESULT (*send)(srs_interface *, const char *input, const uint8_t *data, size_t len);
+
+    HRESULT (*add_ref)(
+            srs_exported *, const char *name, void *target_service, const char *target_member,
+            srs_codec_fn encode, srs_codec_fn decode, void *user_data,
+            const uint8_t *descriptor, size_t descriptor_len);
+    HRESULT (*set_descriptor)(
+            srs_exported *, const char *name, const uint8_t *descriptor, size_t descriptor_len);
+
+    srs_event *(*add_event)(srs_exported *, const char *name);
+    srs_event *(*get_event)(srs_interface *, const char *name);
+    void (*publish)(srs_event *, const uint8_t *data, size_t len);
+    HRESULT (*subscribe)(srs_interface *, const char *event, srs_data_fn, void *user_data);
+    HRESULT (*event_subscribe_sourced)(srs_event *, srs_sourced_data_fn, void *user_data);
+    int32_t (*event_has_subscribers)(srs_event *);
 
     srs_hook *(*add_hook)(srs_exported *, const char *name);
     srs_hook *(*add_exclusive_hook)(srs_exported *, const char *name);
     srs_hook_ref *(*get_hook)(srs_interface *, const char *name);
     HRESULT (*hook_attach)(srs_hook_ref *, srs_hook_fn, void *user_data);
     int32_t (*hook_is_empty)(srs_hook_ref *);
+    size_t (*hook_count)(srs_hook_ref *);
     int32_t (*hook_run)(
             srs_hook *, uint32_t first, const uint8_t *input, size_t input_len,
             uint32_t *out_provider, srs_write_bytes_fn write_out, void *write_data);
-
-    srs_event *(*get_event)(srs_interface *, const char *name);
-    HRESULT (*event_subscribe_sourced)(srs_event *, srs_sourced_data_fn, void *user_data);
-    int32_t (*event_has_subscribers)(srs_event *);
+    uint32_t (*hook_detach_stuck)(srs_hook *, uint32_t min_age_ms);
 
     srs_device *(*register_transport)(
             srs_ctx *, const char *id, uint32_t kind, const char *path,
             uint32_t port, uint32_t baud, uint32_t flags);
+    srs_device *(*get_device)(srs_interface *, const char *name);
+    HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
+    void (*release_device)(srs_device *);
+    void (*device_set_snapshot)(srs_device *, const uint8_t *data, size_t len);
 
-    int32_t (*has_member)(srs_interface *, const char *name);
-
+    HRESULT (*add_loader)(srs_ctx *, srs_loader_fn, void *user_data);
     HRESULT (*on_stop)(void *handle, srs_stop_fn, void *user_data); /* Any handle */
     int32_t (*is_stopping)(void *handle);                     /* Any handle */
     HRESULT (*when)(
@@ -264,10 +289,12 @@ struct srs_api {
     void (*setting_keys)(srs_ctx *, srs_write_bytes_fn write_out, void *write_data);
     HRESULT (*on_update)(srs_ctx *, srs_update_fn, void *user_data);
     int32_t (*wait_for_changes)(srs_ctx *, uint32_t timeout_ms);
-    uint32_t (*hook_detach_stuck)(srs_hook *, uint32_t min_age_ms);
-    void (*device_set_snapshot)(srs_device *, const uint8_t *data, size_t len);
     uint64_t (*export_wait_changed)(srs_exported *, uint64_t seen, uint32_t timeout_ms);
-    size_t (*hook_count)(srs_hook_ref *);
+
+    void (*enum_services)(srs_ctx *, srs_service_enum_fn, void *user_data);
+    void (*enum_members)(srs_ctx *, const char *service, srs_member_enum_fn, void *user_data);
+    void (*enum_connections)(srs_ctx *, srs_connection_enum_fn, void *user_data);
+    uint64_t (*topology_wait_changed)(srs_ctx *, uint64_t seen, uint32_t timeout_ms);
 };
 
 /* ---- Basics ---- */
@@ -334,26 +361,53 @@ static inline int srs_has_member(srs_interface *from, const char *name)
     return from->api->has_member(from, name) != 0;
 }
 
-/* NULL if there is no such state. */
+/* Opens an unlabelled state writer connection; each call is a distinct connection. NULL if missing. */
 static inline srs_state *srs_get_state(srs_interface *from, const char *name)
 {
-    return from->api->get_state(from, name);
+    return from->api->open_writer(from, name, "");
 }
 
-/* Sets this plugin's value and returns a monotonic revision (> 0). It stays until changed or
-   released. */
+/* Opens a labelled state writer connection. Close with srs_state_close when done. */
+static inline srs_state *srs_open_writer(srs_interface *from, const char *name, const char *label)
+{
+    return from->api->open_writer(from, name, label);
+}
+
+/* Closes a state writer connection, removing its row and connection registration. */
+static inline void srs_state_close(srs_state *state)
+{
+    state->api->state_close(state);
+}
+
+/* Sets this connection's value and returns a monotonic revision (> 0). */
 static inline uint64_t srs_state_set(srs_state *state, const void *data, size_t len)
 {
-    return state->api->state_set_rev(state, (const uint8_t *) data, len);
+    return state->api->state_set(state, (const uint8_t *) data, len);
 }
 
-/* Withdraws this plugin's value so lower-priority plugins or fallbacks can take over. */
+/* Withdraws this connection's row while keeping the handle open. */
 static inline void srs_state_release(srs_state *state)
 {
     state->api->state_release(state);
 }
 
-/* Sends a message to an input, without waiting for it to arrive. */
+/* Opens a labelled input sender connection. Close with srs_input_close when done. */
+static inline srs_input *srs_open_sender(srs_interface *to, const char *name, const char *label)
+{
+    return to->api->open_sender(to, name, label);
+}
+
+static inline int srs_input_send(srs_input *input, const void *data, size_t len)
+{
+    return input->api->input_send(input, (const uint8_t *) data, len) != 0;
+}
+
+static inline void srs_input_close(srs_input *input)
+{
+    input->api->input_close(input);
+}
+
+/* Sends a one-shot message to an input, without waiting for it to arrive. */
 static inline HRESULT srs_send(srs_interface *to, const char *input, const void *data, size_t len)
 {
     return to->api->send(to, input, (const uint8_t *) data, len);
@@ -375,25 +429,38 @@ static inline srs_state *srs_add_state(srs_exported *exported, const char *name)
     return exported->api->add_state(exported, name);
 }
 
-/* Exports a mapped view onto `target`. Writes and releases apply directly on `target` under the
-   calling plugin's own ID. Pass NULL for `map` to create a direct alias. */
-static inline srs_state *srs_add_mapped_state(
+/* Exports a reference onto `target_service.target_member` (State or Input) with optional codecs
+   and descriptor. `target_service` may be an `srs_interface *` or `srs_exported *`. */
+static inline HRESULT srs_add_ref(
         srs_exported *exported,
         const char *name,
-        srs_state *target,
-        srs_map_state_fn map,
-        void *user_data)
+        void *target_service,
+        const char *target_member,
+        srs_codec_fn encode,
+        srs_codec_fn decode,
+        void *user_data,
+        const void *descriptor,
+        size_t descriptor_len)
 {
-    return exported->api->add_mapped_state(exported, name, target, map, user_data);
+    return exported->api->add_ref(
+            exported, name, target_service, target_member, encode, decode, user_data,
+            (const uint8_t *) descriptor, descriptor_len);
 }
 
-/* Calls back with what each plugin has set, the one loaded last first, before it returns. */
+static inline HRESULT srs_set_descriptor(
+        srs_exported *exported, const char *name, const void *descriptor, size_t descriptor_len)
+{
+    return exported->api->set_descriptor(
+            exported, name, (const uint8_t *) descriptor, descriptor_len);
+}
+
+/* Calls back with what each connection has set, highest priority first, before it returns. */
 static inline void srs_state_for_each(srs_state *state, srs_data_fn callback, void *user_data)
 {
     state->api->state_for_each(state, callback, user_data);
 }
 
-/* Same as srs_state_for_each, also passing the writing plugin's ID and revision. */
+/* Same as srs_state_for_each, also passing source plugin ID, connection ID, label and revision. */
 static inline void srs_state_for_each_source(
         srs_state *state, srs_source_data_fn callback, void *user_data)
 {
@@ -402,9 +469,37 @@ static inline void srs_state_for_each_source(
 
 /* Messages others send to this plugin. */
 static inline HRESULT srs_on_input(
-        srs_exported *exported, const char *name, srs_data_fn callback, void *user_data)
+        srs_exported *exported, const char *name, srs_input_fn callback, void *user_data)
 {
     return exported->api->on_input(exported, name, callback, user_data);
+}
+
+/* Enumerates services, members (`service == NULL` for all), and connections; watches topology. */
+static inline void srs_enum_services(srs_ctx *ctx, srs_service_enum_fn callback, void *user_data)
+{
+    ctx->api->enum_services(ctx, callback, user_data);
+}
+
+static inline void srs_enum_members(
+        srs_ctx *ctx, const char *service, srs_member_enum_fn callback, void *user_data)
+{
+    ctx->api->enum_members(ctx, service, callback, user_data);
+}
+
+static inline void srs_enum_connections(
+        srs_ctx *ctx, srs_connection_enum_fn callback, void *user_data)
+{
+    ctx->api->enum_connections(ctx, callback, user_data);
+}
+
+static inline uint64_t srs_topology_seq(srs_ctx *ctx)
+{
+    return ctx->api->topology_wait_changed(ctx, 0, 0);
+}
+
+static inline uint64_t srs_topology_wait_changed(srs_ctx *ctx, uint64_t seen, uint32_t timeout_ms)
+{
+    return ctx->api->topology_wait_changed(ctx, seen, timeout_ms);
 }
 
 /* Messages this plugin sends to whoever subscribes, with srs_publish. */

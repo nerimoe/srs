@@ -7,7 +7,8 @@ use crate::builtin::Button;
 use crate::{Import, Interface, Result, State};
 
 /// Atomic bitmask of all buttons/IR sensors of a cabinet, ordered by its button table.
-#[derive(Clone, Copy)]
+#[must_use]
+#[derive(Clone)]
 pub struct ButtonMask(pub State);
 
 impl ButtonMask {
@@ -36,34 +37,12 @@ impl Import for Mai2 {
 }
 
 impl Mai2 {
-    /// Names of all buttons
-    pub const BUTTONS: &'static [&'static str] = &[
-        "p1_button1",
-        "p1_button2",
-        "p1_button3",
-        "p1_button4",
-        "p1_button5",
-        "p1_button6",
-        "p1_button7",
-        "p1_button8",
-        "p1_select",
-        "p2_button1",
-        "p2_button2",
-        "p2_button3",
-        "p2_button4",
-        "p2_button5",
-        "p2_button6",
-        "p2_button7",
-        "p2_button8",
-        "p2_select",
-    ];
-
-    /// One of [`Self::BUTTONS`]
+    /// Reads or writes a button control by member name.
     pub fn button(&self, name: &str) -> Result<Button> {
         self.interface.state(name).map(Button)
     }
 
-    /// Atomic bitmask of all [`Self::BUTTONS`], ordered by its button table.
+    /// Atomic bitmask of all buttons, ordered by its button table.
     pub fn buttons(&self) -> Result<ButtonMask> {
         self.interface.state("buttons").map(ButtonMask)
     }
@@ -86,7 +65,8 @@ impl Mai2 {
 }
 
 /// O.N.G.E.K.I. lever handle (`i16::MIN` left to `i16::MAX` right), mapped onto `io4.adc.0`.
-#[derive(Clone, Copy)]
+#[must_use]
+#[derive(Clone)]
 pub struct Lever(pub State);
 
 impl Lever {
@@ -115,26 +95,12 @@ impl Import for Mu3 {
 }
 
 impl Mu3 {
-    /// Names of all buttons
-    pub const BUTTONS: &'static [&'static str] = &[
-        "left1",
-        "left2",
-        "left3",
-        "right1",
-        "right2",
-        "right3",
-        "left_side",
-        "right_side",
-        "left_menu",
-        "right_menu",
-    ];
-
-    /// One of [`Self::BUTTONS`]
+    /// Reads or writes a button control by member name.
     pub fn button(&self, name: &str) -> Result<Button> {
         self.interface.state(name).map(Button)
     }
 
-    /// Atomic bitmask of all [`Self::BUTTONS`], ordered by its button table.
+    /// Atomic bitmask of all buttons, ordered by its button table.
     pub fn buttons(&self) -> Result<ButtonMask> {
         self.interface.state("buttons").map(ButtonMask)
     }

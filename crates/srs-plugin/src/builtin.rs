@@ -1,6 +1,7 @@
 //! Typed wrappers and wire types for built-in services (`nfc`, `io4`, `vfd`).
 
 use std::ops::Deref;
+use std::sync::{Arc, Mutex};
 
 use crate::{Flow, Import, Interface, Result, State};
 
@@ -165,10 +166,10 @@ impl CardEvent {
 }
 
 /// The card reader service (`"nfc"`).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Nfc {
     pub interface: Interface,
-    card: State,
+    card: Arc<Mutex<Option<State>>>,
 }
 
 impl Deref for Nfc {
@@ -181,8 +182,7 @@ impl Deref for Nfc {
 impl Import for Nfc {
     const INTERFACE: &'static str = "nfc";
     fn new(interface: Interface) -> Result<Self> {
-        let card = interface.state("card")?;
-        Ok(Self { interface, card })
+        Ok(Self { interface, card: Arc::new(Mutex::new(None)) })
     }
 }
 
@@ -206,10 +206,19 @@ impl Nfc {
     /// Puts a card on the reader until changed or released. Returns the monotonic state revision
     /// (> 0) for `Some`, or `0` after releasing for `None`.
     pub fn set_card(&self, card: Option<Card>) -> u64 {
+        let mut guard = self.card.lock().unwrap();
         match card {
-            Some(card) => self.card.set(&card.to_bytes()),
+            Some(card) => {
+                if guard.is_none() {
+                    let Ok(state) = self.interface.state("card") else {
+                        return 0;
+                    };
+                    *guard = Some(state);
+                }
+                guard.as_ref().unwrap().set(&card.to_bytes())
+            }
             None => {
-                self.card.release();
+                guard.take();
                 0
             }
         }
@@ -217,7 +226,12 @@ impl Nfc {
 
     /// Withdraws this plugin's card from the reader.
     pub fn release_card(&self) {
-        self.card.release();
+        self.card.lock().unwrap().take();
+    }
+
+    /// Hold-to-scan control (`nfc.scan`), used by `emulate.nfc.card_file`.
+    pub fn scan(&self) -> Result<Button> {
+        self.interface.state("scan").map(Button)
     }
 
     /// Fired on `START_POLLING` (`true`) and `STOP_POLLING` (`false`).
@@ -282,7 +296,8 @@ impl Import for Io4 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[must_use]
+#[derive(Clone)]
 pub struct Button(pub State);
 
 impl Button {
@@ -295,7 +310,8 @@ impl Button {
     }
 }
 
-#[derive(Clone, Copy)]
+#[must_use]
+#[derive(Clone)]
 pub struct Adc(pub State);
 
 impl Adc {
@@ -351,23 +367,23 @@ impl Io4 {
     }
 
     /// The board's two groups of switches as bits, 1 = pressed (merged by bitwise OR).
-    pub fn set_switches(&self, groups: [u16; 2]) -> Result<()> {
+    /// Keep the returned [`State`] alive as long as the switches should remain asserted.
+    pub fn set_switches(&self, groups: [u16; 2]) -> Result<State> {
         let [a, b] = groups[0].to_le_bytes();
         let [c, d] = groups[1].to_le_bytes();
-        let bytes = [a, b, c, d];
-        self.interface.state("switches").map(|state| {
-            state.set(&bytes);
-        })
+        let state = self.interface.state("switches")?;
+        state.set(&[a, b, c, d]);
+        Ok(state)
     }
 
     /// Declares which switch bits are active-low on this cabinet (merged by bitwise OR).
-    pub fn set_active_low(&self, masks: [u16; 2]) -> Result<()> {
+    /// Keep the returned [`State`] alive for the cabinet's lifetime.
+    pub fn set_active_low(&self, masks: [u16; 2]) -> Result<State> {
         let [a, b] = masks[0].to_le_bytes();
         let [c, d] = masks[1].to_le_bytes();
-        let bytes = [a, b, c, d];
-        self.interface.state("active_low").map(|state| {
-            state.set(&bytes);
-        })
+        let state = self.interface.state("active_low")?;
+        state.set(&[a, b, c, d]);
+        Ok(state)
     }
 
     pub fn on_gpio_changed(&self, f: impl Fn(&[u8]) + Send + Sync + 'static) -> Result<()> {
@@ -705,7 +721,8 @@ impl Srs {
 }
 
 /// A DIP switch of the cabinet, see [`Srs::dipsw`].
-#[derive(Clone, Copy)]
+#[must_use]
+#[derive(Clone)]
 pub struct DipSwitch(pub State);
 
 impl DipSwitch {

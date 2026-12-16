@@ -8,7 +8,7 @@
 use std::ffi::c_void;
 
 use crate::abi::{self, CRawDevice, HResult};
-use crate::{c_str, err, guard, leak, slice, Flow, HookCtx, Import, Interface, Result, H};
+use crate::{c_str, err, guard, leak, slice, Flow, HookCtx, Import, Interface, Result, State, H};
 
 /// Replaces a device, including its command parser.
 pub trait RawDevice: Send + Sync + 'static {
@@ -74,11 +74,12 @@ impl Devices {
     /// have. Each plugin says it in its own name, and of what several say about one device, that of
     /// the plugin loaded last counts; when it stops, the others count again. The game learns them
     /// when it starts.
-    pub fn declare(&self, devices: &[(&str, Option<Transport>)]) -> Result<()> {
+    pub fn declare(&self, devices: &[(&str, Option<Transport>)]) -> Result<State> {
         let lines: Vec<String> =
             devices.iter().map(|(id, t)| Declared::line(id, t.as_ref())).collect();
-        self.iface.state("declare")?.set(lines.join("\n").as_bytes());
-        Ok(())
+        let state = self.iface.state("declare")?;
+        state.set(lines.join("\n").as_bytes());
+        Ok(state)
     }
 }
 
