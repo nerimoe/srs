@@ -2,7 +2,7 @@
 
 use std::ops::Deref;
 
-use crate::{Error, Flow, Import, Interface, Result, State, Subscription};
+use crate::{Flow, Import, Interface, Result, State, Subscription};
 
 /// What srs itself offers (`"srs"`): what it was started with, and a way to end it.
 #[derive(Clone, Copy)]
@@ -83,13 +83,8 @@ impl Srs {
 
     /// Ends srs, with `code` for whoever started it.
     pub fn exit(&self, code: u32) -> Result<()> {
-        let state = self.interface.state("exit")?;
-        if state.has_subscribers() {
-            state.set(&code.to_le_bytes());
-            Ok(())
-        } else {
-            Err(Error("no subscriber for 'exit'".into()))
-        }
+        self.interface.state("exit")?.set(&code.to_le_bytes());
+        Ok(())
     }
 
     /// Fired when a process with the hook has read its settings.

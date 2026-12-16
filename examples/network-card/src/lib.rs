@@ -9,8 +9,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use srs_sega::{Card, Nfc};
 use srs_plugin::{config, export, Ctx, MergeMode, Plugin, Result, State, Stop};
+use srs_sega::{Card, Nfc};
 
 config! {
     #[name(en = "Cards over the network", zh = "网络刷卡", ja = "ネットワーク経由のカード")]

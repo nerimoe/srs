@@ -514,8 +514,7 @@ impl Host {
     /// Reads the settings. Plugins wait for [`Self::start`].
     pub fn new(bus: &'static Bus, core: Core) -> Self {
         let config: &'static Path = Box::leak(core.config.clone().into_boxed_path());
-        let bridge: &'static Arc<CoreBridge> =
-            Box::leak(Box::new(Arc::new(CoreBridge::new(core))));
+        let bridge: &'static Arc<CoreBridge> = Box::leak(Box::new(Arc::new(CoreBridge::new(core))));
         let context: &'static Context =
             Box::leak(Box::new(Context::new(bus, Arc::new(TomlDoc::default()), "")));
         let settled_bridge = Arc::clone(bridge);
@@ -530,7 +529,7 @@ impl Host {
 
     fn read(&self) {
         let doc = config::load(self.config).unwrap_or_default();
-        self.context.set_game_id(&doc.get_str("srs.platform.game_id", "SDEZ"));
+        self.context.set_game_id(&doc.get_str("srs.platform.game_id", ""));
         self.context.set_doc(Arc::new(doc));
     }
 

@@ -12,10 +12,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use srs_sega::games::{Lever, Mai2, Mu3};
-use srs_sega::Button;
 use srs_plugin::settings::{Config, Setting, Settings};
 use srs_plugin::{export, Ctx, Interface, Plugin, Result, State};
+use srs_sega::games::{Lever, Mai2, Mu3};
+use srs_sega::Button;
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
 };

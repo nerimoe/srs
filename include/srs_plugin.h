@@ -368,7 +368,7 @@ struct srs_api {
     srs_device *(*register_transport)(
             srs_ctx *, const char *id, uint32_t kind, const char *path,
             uint32_t param0, uint32_t param1, uint32_t flags);
-    srs_device *(*get_device)(srs_interface *, const char *name);
+    srs_device *(*get_device)(srs_interface *, const char *resolver, const char *name);
     HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
     void (*release_device)(srs_device *);
     HRESULT (*device_mirror)(
@@ -597,10 +597,11 @@ static inline HRESULT srs_add_loader(srs_ctx *ctx, srs_loader_fn callback, void 
 /* ---- Be the hardware ---- */
 
 /* `devices` is the service of that name. Devices are those in [devices.*], such as "nfc",
-   "io4" or "led15070.0", or an unused port like "com5". NULL if there is no such device. */
+   "io4" or "led15070.0", or an unused port like "com5". NULL if there is no such device.
+   The hook "resolve" of the service runs first and may change the name. */
 static inline srs_device *srs_get_device(srs_interface *devices, const char *name)
 {
-    return devices->api->get_device(devices, name);
+    return devices->api->get_device(devices, "resolve", name);
 }
 
 static inline srs_device *srs_register_transport(

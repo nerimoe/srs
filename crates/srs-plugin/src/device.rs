@@ -69,12 +69,17 @@ impl Import for Devices {
     }
 }
 
+/// The hook of `devices` that gets a name resolved before it is looked up.
+const RESOLVE: &str = "resolve";
+
 impl Devices {
     /// Looks up a cabinet device (e.g. `"nfc"`, `"io4"`, `"nusec"`, or an unused `"com7"`).
     /// This runs `devices`'s `Hook("resolve")` first, so plugins can alias names or create ports on demand.
     pub fn get(&self, name: &str) -> Result<Device> {
-        let c_name = c_str(name);
-        let handle = unsafe { (self.iface.0.api().get_device)(self.iface.0 .0, c_name.as_ptr()) };
+        let (c_resolver, c_name) = (c_str(RESOLVE), c_str(name));
+        let handle = unsafe {
+            (self.iface.0.api().get_device)(self.iface.0 .0, c_resolver.as_ptr(), c_name.as_ptr())
+        };
         H::check(handle, format!("device '{name}'")).map(Device)
     }
 
@@ -83,7 +88,7 @@ impl Devices {
     where
         F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
     {
-        self.iface.hook("resolve")?.attach(f)
+        self.iface.hook(RESOLVE)?.attach(f)
     }
 
     /// Raw [`Interface`] handle for the `devices` service.

@@ -18,8 +18,8 @@ use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use srs_sega::Led15070;
 use srs_plugin::{config, export, Ctx, Error, Plugin, Result, Update};
+use srs_sega::Led15070;
 
 /// WLED goes back to its own effects if it does not hear from us for this many seconds.
 const TIMEOUT: u8 = 2;

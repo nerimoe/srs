@@ -10,12 +10,12 @@
 //!
 //! CHUNITHM comes in two kinds of cabinet, `[game.chusan] cabinet`, which tell all of that apart.
 
-use srs_plugin::srs::{DipSwitch, Srs};
-use srs_sega::{Adc, Io4, Slider, SLIDER_COLUMNS};
 use srs_plugin::control::Control;
 use srs_plugin::device::{Devices, Transport};
 use srs_plugin::plugin::register;
+use srs_plugin::srs::{DipSwitch, Srs};
 use srs_plugin::{config, BitMap, Ctx, Plugin, RefTransform, Registrar, Result, State};
+use srs_sega::{Adc, Io4, Slider, SLIDER_COLUMNS};
 
 pub const ALL: [fn(&mut Registrar<'_>); 4] =
     [register::<Mai2Game>, register::<Mu3Game>, register::<ChusanGame>, register::<ChuniGame>];

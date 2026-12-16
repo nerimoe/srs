@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dllhost::Arg;
-use srs_sega::{Card, Nfc, VfdState};
 use srs_plugin::{Ctx, Result};
+use srs_sega::{Card, Nfc, VfdState};
 
 use super::Io;
 

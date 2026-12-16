@@ -123,11 +123,9 @@ impl Plugin for Auto {
             let lang = crate::config::language(&srs.language().unwrap_or_default());
             warn_if_icf_missing(&cwd, &config_path, found.is_some(), lang);
         }
-        let seen = std::sync::Mutex::new(None::<(
-            BTreeMap<String, (TomlValue, String)>,
-            BTreeMap<String, String>,
-            String,
-        )>);
+        let seen = std::sync::Mutex::new(
+            None::<(BTreeMap<String, (TomlValue, String)>, BTreeMap<String, String>, String)>,
+        );
         srs.state("srs.settings.declared")?.subscribe(true, move |u| {
             let Some(data) = u.data else { return };
             let declared = Declared::decode(data);
@@ -252,12 +250,10 @@ fn may_change(doc: &TomlDoc) -> bool {
 
 fn write(path: &Path, text: &str, what: &str) -> bool {
     let tmp = path.with_extension("toml.tmp");
-    let res = std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .or_else(|_| {
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::write(path, text)
-        });
+    let res = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).or_else(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(path, text)
+    });
     match res {
         Ok(()) => {
             dprintf!("Auto: {what} {}\n", path.display());
@@ -1298,9 +1294,11 @@ mod tests {
                 && en_missing.contains("No ICF1 / ICF2 found")
         );
         let en_invalid = icf_hint(&abs_amfs, crate::icf::IcfStatus::Invalid, "en").unwrap();
-        assert!(en_invalid.contains(&dir_str)
+        assert!(
+            en_invalid.contains(&dir_str)
                 && en_invalid.contains("4105")
-                && en_invalid.contains("corrupted"));
+                && en_invalid.contains("corrupted")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

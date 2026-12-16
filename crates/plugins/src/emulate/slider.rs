@@ -1,9 +1,9 @@
 //! The ground slider of CHUNITHM: its touch cells and its lights.
 
-use srs_sega::{self as builtin, SLIDER_CELLS, SLIDER_COLUMNS};
 use srs_plugin::command::Handlers;
 use srs_plugin::control::Control;
 use srs_plugin::{Ctx, Export, Flow, MergeMode, Result};
+use srs_sega::{self as builtin, SLIDER_CELLS, SLIDER_COLUMNS};
 
 use super::Emulator;
 

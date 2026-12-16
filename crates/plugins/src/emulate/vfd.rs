@@ -1,6 +1,6 @@
-use srs_sega::{self as builtin, VfdState};
 use srs_plugin::command::{Handlers, Request, OP_OPEN};
 use srs_plugin::{Ctx, Export, Flow, MergeMode, Result, State};
+use srs_sega::{self as builtin, VfdState};
 
 use super::{handle_state, Emulator};
 

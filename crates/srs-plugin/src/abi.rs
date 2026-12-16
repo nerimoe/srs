@@ -400,8 +400,9 @@ pub struct Api {
         param1: u32,
         flags: u32,
     ) -> H,
-    /// `devices` is the interface of the `devices` service. Runs its `resolve` hook first.
-    pub get_device: unsafe extern "C" fn(devices: H, name: Str) -> H,
+    /// `devices` is the interface of the `devices` service. Looks up the device `name`, after the
+    /// `Hook` of `devices` called `resolver` (if not empty) has run on it, which may change it.
+    pub get_device: unsafe extern "C" fn(devices: H, resolver: Str, name: Str) -> H,
     pub claim_device: unsafe extern "C" fn(device: H, raw: *const CRawDevice) -> HResult,
     pub release_device: unsafe extern "C" fn(device: H),
     /// Mirrors (`state != null`) or clears (`state == null`) a response state on a claimed device.

@@ -55,7 +55,10 @@ extern "system" fn pre_startup() -> u32 {
         Ok(None) => fatal("srs.exe sent malformed settings"),
         Err(err) => fatal(&err),
     };
-    let game_id = doc.get_str("platform.game_id", "SDEZ");
+    let game_id = doc.get_str("platform.game_id", "");
+    if game_id.is_empty() {
+        fatal("platform.game_id is not set");
+    }
     let platform_id = doc.get_str("platform.platform_id", "ACA1");
 
     let check = |what: &str, hr: i32| {

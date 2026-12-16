@@ -218,7 +218,7 @@ config! {
             ja = "4 文字のコード。例えば maimai DX は SDEZ。ゲームと合わないとエラーになります。",
         )]
         #[advanced]
-        game_id: String = "SDEZ",
+        game_id: String = "",
         #[name(en = "Platform ID", zh = "平台 ID", ja = "プラットフォーム ID")]
         #[doc(
             en = "The kind of cabinet, e.g. ACA1 for ALLS HX.",
@@ -661,11 +661,7 @@ impl Drop for Srs {
 }
 
 impl Srs {
-    fn start_with(
-        ctx: Ctx,
-        settings: Settings,
-        bridge: Option<Arc<CoreBridge>>,
-    ) -> Result<Self> {
+    fn start_with(ctx: Ctx, settings: Settings, bridge: Option<Arc<CoreBridge>>) -> Result<Self> {
         let core = bridge.as_ref().map(|b| b.core.clone()).unwrap_or_default();
         let svc = ctx.provide("srs")?;
         let language = svc.state("language", MergeMode::Highest)?;

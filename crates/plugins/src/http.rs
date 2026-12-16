@@ -475,7 +475,7 @@ impl Engine {
                         continue;
                     }
                     let id = m.id();
-                    if client_matches_member(client, m, &id) {
+                    if client_matches_member(client, &id) {
                         want_all.insert(id);
                     }
                 }
@@ -494,7 +494,7 @@ impl Engine {
                 let mut next = BTreeSet::new();
                 for m in &state_members {
                     let id = m.id();
-                    if subs.contains_key(&id) && client_matches_member(client, m, &id) {
+                    if subs.contains_key(&id) && client_matches_member(client, &id) {
                         next.insert(id);
                     }
                 }
@@ -553,7 +553,7 @@ impl Engine {
                 .filter(|m| live_services.contains(&m.service))
                 .filter_map(|m| {
                     let id = m.id();
-                    client_matches_member(client, m, &id).then_some(id)
+                    client_matches_member(client, &id).then_some(id)
                 })
                 .collect()
         };
@@ -774,17 +774,11 @@ impl Engine {
     }
 }
 
-/// High-rate internal command logs (`mux.*.commands`) are excluded from prefix subscriptions
-/// so generic mirrors do not disable `mux`'s shared-memory snapshot fast path unless asked by ID.
-fn is_high_rate_internal_log(m: &MemberInfo) -> bool {
-    m.service.starts_with("mux.") && m.name == "commands"
-}
-
-fn client_matches_member(client: &WsClient, m: &MemberInfo, id: &str) -> bool {
+fn client_matches_member(client: &WsClient, id: &str) -> bool {
     if client.sub_ids.contains(id) {
         return true;
     }
-    if client.suppressed_ids.contains(id) || is_high_rate_internal_log(m) {
+    if client.suppressed_ids.contains(id) {
         return false;
     }
     client.sub_prefixes.iter().any(|p| id.starts_with(p))
@@ -2554,7 +2548,7 @@ mod tests {
         assert_eq!(snap_state["value"]["bytes"].as_array().unwrap().len(), 64);
 
         // 2. Connect WS client viewing Game View (subscribing to game controls + ref roots, plus a
-        //    broad `mux.` prefix that must NOT touch `mux.io4.commands`).
+        //    broad `mux.` prefix that includes `mux.io4.commands`: observing is not a signal).
         let mut ws = TestWs::connect(addr, &[]).unwrap();
         let _ = ws.read_json();
         ws.send_json(&json!({
@@ -2568,6 +2562,11 @@ mod tests {
 
         let (_, snap_state) = http_request(addr, "GET", "/api/states/frame.io4/snapshot", None);
         assert_eq!(snap_state["value"]["bytes"], json!([1]), "snapshot must remain enabled");
+        let commands = match bus.service("mux.io4").unwrap().member("commands").unwrap() {
+            bus::Member::State(s) => s,
+            bus::Member::Hook(_) => panic!("not state"),
+        };
+        assert!(commands.has_subscribers(), "the prefix reaches the command log, too");
 
         // Pressing button via WS updates the shared-memory snapshot live!
         ws.send_json(&json!({ "op": "set", "id": "mai2.p1_button1", "value": 1, "req": 2 }));

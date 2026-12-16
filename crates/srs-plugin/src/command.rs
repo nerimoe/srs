@@ -640,23 +640,21 @@ impl Dispatcher {
         out: &[u8],
         status: u32,
     ) {
-        if self.mirrored.has_subscribers() {
-            let record = CommandRecord {
-                opcode,
-                unit,
-                addr,
-                status,
-                answered: true,
-                mirrored: true,
-                request: data,
-                reply: out,
-            };
-            let mut buf = [0u8; 544];
-            if let Some(need) = record.encode_into_slice(&mut buf) {
-                self.mirrored.set(&buf[..need]);
-            } else {
-                self.mirrored.set(&record.to_bytes());
-            }
+        let record = CommandRecord {
+            opcode,
+            unit,
+            addr,
+            status,
+            answered: true,
+            mirrored: true,
+            request: data,
+            reply: out,
+        };
+        let mut buf = [0u8; 544];
+        if let Some(need) = record.encode_into_slice(&mut buf) {
+            self.mirrored.set(&buf[..need]);
+        } else {
+            self.mirrored.set(&record.to_bytes());
         }
         if log_commands() {
             self.log_command(unit, addr, opcode, data, out, status, true, true);

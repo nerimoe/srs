@@ -4,8 +4,8 @@
 //!   built-in `net`.
 //! - Subscribes to `State("net.dns.resolved")` to log DNS decisions.
 
-use srs_sega::Net;
 use srs_plugin::{config, export, Ctx, Flow, Plugin, Result};
+use srs_sega::Net;
 
 const STATUS_OK: u8 = 0;
 

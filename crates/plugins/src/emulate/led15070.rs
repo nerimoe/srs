@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use srs_sega as builtin;
 use srs_plugin::command::{Handlers, Request};
 use srs_plugin::{config, Ctx, Export, Flow, MergeMode, Result, State};
+use srs_sega as builtin;
 
 use super::{handle_state, Emulator};
 

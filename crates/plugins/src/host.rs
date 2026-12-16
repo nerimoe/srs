@@ -17,10 +17,10 @@ use bus::{
 use srs_plugin::abi::{
     Api, CBitMap, CMirrorEvent, CMirrorSpec, CRawDevice, CTransform, CWireFraming,
     ConnectionEnumFn, DropFn, Handle, HookFn, InitFn, LoaderFn, MemberEnumFn, ServiceEnumFn,
-    SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION, CHECKSUM_NEG_SUM,
-    CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR, ESCAPE_ADD, ESCAPE_NONE, ESCAPE_SUB, ESCAPE_XOR,
-    FRAMING_DELIMITED, FRAMING_RAW, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP,
-    MIRROR_EVENT_FLAG_WRITE_BEHIND, MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE,
+    SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION,
+    CHECKSUM_NEG_SUM, CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR, ESCAPE_ADD, ESCAPE_NONE,
+    ESCAPE_SUB, ESCAPE_XOR, FRAMING_DELIMITED, FRAMING_RAW, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
+    HOOK_STOP, MIRROR_EVENT_FLAG_WRITE_BEHIND, MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE,
     MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM, MIRROR_WRITE_BEHIND, NOBODY,
     TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
     TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_NET,
@@ -926,13 +926,19 @@ unsafe extern "C" fn state_unsubscribe(sub: *mut Handle) {
     drop(take_closable::<SubscriptionObject>(sub, |_| true));
 }
 
-unsafe extern "C" fn get_device(iface: *mut Handle, name: *const c_char) -> *mut Handle {
+unsafe extern "C" fn get_device(
+    iface: *mut Handle,
+    resolver: *const c_char,
+    name: *const c_char,
+) -> *mut Handle {
     let (iface, mut name) = (live!(InterfaceObject, iface), text(name).to_string());
-    // Plugins may alias names here, and `com<N>` ports only exist once somebody asks for them.
-    if let Some(Member::Hook(resolve)) = iface.inner.member("resolve") {
-        let (_, resolved) = resolve.run(name.as_bytes());
-        if let Some(resolved) = String::from_utf8(resolved).ok().filter(|r| !r.is_empty()) {
-            name = resolved;
+    // The service may alias names or make devices on demand, as its own hook says.
+    if !resolver.is_null() {
+        if let Some(Member::Hook(resolve)) = iface.inner.member(text(resolver)) {
+            let (_, resolved) = resolve.run(name.as_bytes());
+            if let Some(resolved) = String::from_utf8(resolved).ok().filter(|r| !r.is_empty()) {
+                name = resolved;
+            }
         }
     }
     match iface.inner.context.bus.device(iface.plugin, &name) {
@@ -962,11 +968,9 @@ unsafe extern "C" fn register_transport(
             baud_rate: param1,
             throttle_async_read: flags & TRANSPORT_FLAG_THROTTLE_ASYNC_READ != 0,
         },
-        TRANSPORT_HID => Transport::Hid {
-            path: text(path).to_string(),
-            report_len: param0,
-            period_us: param1,
-        },
+        TRANSPORT_HID => {
+            Transport::Hid { path: text(path).to_string(), report_len: param0, period_us: param1 }
+        }
         TRANSPORT_IOCTL => Transport::Ioctl { path: text(path).to_string() },
         TRANSPORT_NET => Transport::Net,
         _ => return std::ptr::null_mut(),
@@ -1213,7 +1217,9 @@ unsafe extern "C" fn export_wait_changed(export: *mut Handle, seen: u64, timeout
     if timeout_ms == 0 || !export.plugin.alive() {
         return watch.seq();
     }
-    watch.wait_changed_while(seen, Duration::from_millis(timeout_ms as u64), || export.plugin.alive())
+    watch.wait_changed_while(seen, Duration::from_millis(timeout_ms as u64), || {
+        export.plugin.alive()
+    })
 }
 
 unsafe extern "C" fn enum_services(

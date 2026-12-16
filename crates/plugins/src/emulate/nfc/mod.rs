@@ -1,11 +1,11 @@
 mod card;
 mod card_file;
 
-use srs_sega::{Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFARE};
 use srs_plugin::command::{Handlers, Request};
 use srs_plugin::control::Control;
 use srs_plugin::settings::Section;
 use srs_plugin::{config, Ctx, Export, Flow, Hook, MergeMode, Result, State};
+use srs_sega::{Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFARE};
 use winhook::iobuf::{failed, ConstIoBuf, IoBuf};
 
 use super::{handle_state, Emulator};
@@ -767,7 +767,11 @@ mod tests {
         nfc.set_card(Some(Card::aime([1; 10])));
         wait_idle(false);
         assert!(
-            sink.0.lock().unwrap().iter().any(|s| s.as_ref().is_some_and(|(k, _)| *k == MirrorKind::WriteBehind as u8)),
+            sink.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_ref().is_some_and(|(k, _)| *k == MirrorKind::WriteBehind as u8)),
             "LED write-behind mirrors must stay active while a card is present"
         );
         nfc.set_card(None);

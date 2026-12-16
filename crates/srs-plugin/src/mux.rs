@@ -88,7 +88,7 @@ pub fn serve_mux_waiting(
     })?;
     let mirror_cmds = mux.clone();
     commands.iface().state("mirror.commands")?.subscribe(false, move |u| {
-        if let Some(bytes) = u.data.filter(|_| mirror_cmds.log.has_subscribers()) {
+        if let Some(bytes) = u.data {
             mirror_cmds.log.set(bytes);
         }
     })?;
@@ -564,7 +564,7 @@ impl Multiplexer {
         if raw.handled != 0 && !self.reply.is_empty() {
             run(&self.reply, NOBODY, raw);
         }
-        if !prebuild && self.log.has_subscribers() {
+        if !prebuild {
             let record = CommandRecord {
                 opcode: raw.opcode,
                 unit: raw.unit,

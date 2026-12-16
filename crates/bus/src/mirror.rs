@@ -387,7 +387,8 @@ impl WireFraming {
                         if start > body_len {
                             return Err(consumed);
                         }
-                        let expected = self.checksum.compute(&out[start..body_len]).ok_or(consumed)?;
+                        let expected =
+                            self.checksum.compute(&out[start..body_len]).ok_or(consumed)?;
                         if expected != out[body_len] {
                             return Err(consumed);
                         }
@@ -730,10 +731,12 @@ mod tests {
 
         // Byte 0xE0 requires escaping both body and checksum on the wire.
         let mut req_wire = [0u8; 32];
-        let req_len = FRAMING_LENGTH_BODY_SUM.encode(&[5, 0x00, 0xE0, 0x42, 0x00], &mut req_wire).unwrap();
+        let req_len =
+            FRAMING_LENGTH_BODY_SUM.encode(&[5, 0x00, 0xE0, 0x42, 0x00], &mut req_wire).unwrap();
 
         let mut unframed = [0u8; MIRROR_MAX_LEN];
-        let ulen = decode_request(FRAMING_LENGTH_BODY_SUM, &req_wire[..req_len], &mut unframed).unwrap();
+        let ulen =
+            decode_request(FRAMING_LENGTH_BODY_SUM, &req_wire[..req_len], &mut unframed).unwrap();
         assert!(matches_key(&shm, &unframed[..ulen]));
 
         let mut out_wire = [0u8; 64];
@@ -741,9 +744,8 @@ mod tests {
             format_reply(&shm, &unframed[..ulen], &template_reply, &mut out_wire).unwrap();
 
         let mut decoded_reply = [0u8; MIRROR_MAX_LEN];
-        let dlen = FRAMING_LENGTH_BODY_SUM
-            .decode_exact(&out_wire[..out_len], &mut decoded_reply)
-            .unwrap();
+        let dlen =
+            FRAMING_LENGTH_BODY_SUM.decode_exact(&out_wire[..out_len], &mut decoded_reply).unwrap();
         assert_eq!(&decoded_reply[..dlen], &[7u8, 0x00, 0xE0, 0x42, 0x00, 0x01, 0x00]);
     }
 

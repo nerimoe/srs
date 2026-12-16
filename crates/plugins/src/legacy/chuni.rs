@@ -3,9 +3,9 @@
 use std::sync::{Arc, Mutex};
 
 use dllhost::Arg;
+use srs_plugin::{Ctx, Result};
 use srs_sega::games::{ButtonMask, Chuni, Chusan};
 use srs_sega::{Button, Io4, Led15093, Slider, SLIDER_CELLS};
-use srs_plugin::{Ctx, Result};
 
 use super::Io;
 
