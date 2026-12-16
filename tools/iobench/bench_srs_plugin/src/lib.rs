@@ -82,13 +82,15 @@ impl Plugin for BenchPlugin {
         ctx.when_service("led15070", move |_, boards| {
             st.shm.get().led_active.store(1, Ordering::Release);
             let st = st.clone();
-            boards.subscribe("led15070.fet.updated", move |data| {
+            boards.state("led15070.fet.updated")?.subscribe(false, move |u| {
+                let Some(data) = u.data else { return };
                 if data.len() >= 4 && data[0] == 0 && data[3] == LED_MAGIC_BYTE {
                     let slot = (data[1] as usize) % LED_SLOTS;
                     st.shm.get().led_recv_qpc[slot].store(qpc_now(), Ordering::Release);
                     st.shm.get().led_recv_count.fetch_add(1, Ordering::Release);
                 }
-            })
+            })?;
+            Ok(())
         })?;
 
         // NFC reader (SDEZ)
