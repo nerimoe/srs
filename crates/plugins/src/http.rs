@@ -1,7 +1,7 @@
-//! Built-in `http` plugin (off by default): exposes a std-only HTTP + SSE API on top of the
-//! public [`srs_plugin`] SDK for inspecting the live bus graph, streaming state and topology
-//! changes, sending bounded/leased inputs to described controls, and delegating custom HTTP routes
-//! via `Hook("request")`.
+//! Built-in `http` plugin (off by default): exposes a std-only HTTP + RFC 6455 WebSocket API on
+//! top of the public [`srs_plugin`] SDK for inspecting the live bus graph, subscribing on demand
+//! to state and topology changes, driving described controls for the lifetime of a socket, and
+//! delegating custom HTTP routes via `Hook("request")`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,25 +16,25 @@ use srs_plugin::graph::{Graph, MemberInfo, MemberKind};
 use srs_plugin::plugin::register;
 use srs_plugin::{
     config, Ctx, Error, Hook, Interface, MergeMode, Plugin, RefTransform, Registrar, Result, State,
-    Stop, Update,
+    Stop, Subscription, Update,
 };
 
 pub const ALL: [fn(&mut Registrar<'_>); 1] = [register::<Http>];
 
-/// Default lease TTL applied when control input is sent without a live SSE stream.
-const DEFAULT_LEASE_MS: u64 = 5_000;
-const MAX_LEASE_MS: u64 = 60_000;
-const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
-const REAP_INTERVAL: Duration = Duration::from_millis(25);
+const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
+const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(15);
+const DEFAULT_PING_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CLIENT_QUEUE: usize = 1024;
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 config! {
     #[name(en = "HTTP API", zh = "HTTP 接口", ja = "HTTP API")]
     #[doc(
-        en = "Exposes a local HTTP and Server-Sent Events API for inspecting the bus and driving described controls.",
-        zh = "提供本地 HTTP 与 SSE 接口，用于查看总线拓扑并向已描述控件发送输入。",
-        ja = "バスの確認と定義済みコントロールへの入力用のローカル HTTP / SSE API を公開します。",
+        en = "Exposes a local HTTP and WebSocket API for inspecting the bus and driving described controls.",
+        zh = "提供本地 HTTP 与 WebSocket 接口，用于查看总线拓扑并向已描述控件发送输入。",
+        ja = "バスの確認と定義済みコントロールへの入力用のローカル HTTP / WebSocket API を公開します。",
     )]
     pub struct Settings {
         #[name(en = "On", zh = "启用", ja = "有効")]
@@ -96,15 +96,16 @@ impl Plugin for Http {
         let engine = Arc::new(Engine::new(ctx, bound_addr, settings.allow_remote, request_hook));
         engine.sync_topology();
 
-        let stop_engine = Arc::clone(&engine);
-        ctx.on_stop(move || stop_engine.shutdown());
-
         let topo_engine = Arc::clone(&engine);
         let topo_ctx = ctx;
         ctx.spawn("http-topology", move |stop| run_topology_loop(topo_ctx, stop, topo_engine))?;
 
         let accept_engine = Arc::clone(&engine);
         ctx.spawn("http-accept", move |stop| run_accept_loop(stop, accept_engine, listener))?;
+
+        // Register shutdown last so LIFO `on_stop` wakes `accept` and sockets before thread joins.
+        let stop_engine = Arc::clone(&engine);
+        ctx.on_stop(move || stop_engine.shutdown());
 
         Ok(Self { settings, _listen_state: listen_state })
     }
@@ -122,28 +123,44 @@ impl Plugin for Http {
 struct LiveService {
     generation: u64,
     iface: Interface,
-    states: HashMap<String, State>,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct HeldKey {
-    session: String,
+    client_id: u64,
     service: String,
     member: String,
     label: String,
 }
 
-struct HeldEntry {
-    state: State,
-    expires_at: Option<Instant>,
+enum WsOut {
+    Text(String),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(u16),
 }
 
-struct SseClient {
-    id: u64,
-    session: String,
-    filters: Vec<String>,
-    tx: mpsc::SyncSender<String>,
+struct WsClient {
+    sub_ids: BTreeSet<String>,
+    sub_prefixes: BTreeSet<String>,
+    suppressed_ids: BTreeSet<String>,
+    resolved_ids: BTreeSet<String>,
+    tx: mpsc::SyncSender<WsOut>,
     stream: TcpStream,
+}
+
+struct BusSubscription {
+    service: String,
+    generation: u64,
+    _sub: Subscription,
+    clients: BTreeSet<u64>,
+}
+
+#[derive(Default)]
+struct WsState {
+    clients: HashMap<u64, WsClient>,
+    subs: HashMap<String, BusSubscription>,
+    held: HashMap<HeldKey, State>,
 }
 
 struct Engine {
@@ -155,10 +172,11 @@ struct Engine {
     stopping: AtomicBool,
     next_id: AtomicU64,
     service_gen: AtomicU64,
+    ping_interval: Duration,
+    ping_timeout: Duration,
     watched_services: Mutex<BTreeSet<String>>,
     services: Mutex<HashMap<String, LiveService>>,
-    sse_clients: Mutex<Vec<SseClient>>,
-    held: Mutex<HashMap<HeldKey, HeldEntry>>,
+    ws: Mutex<WsState>,
 }
 
 impl Engine {
@@ -171,25 +189,33 @@ impl Engine {
             stopping: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             service_gen: AtomicU64::new(1),
+            ping_interval: DEFAULT_PING_INTERVAL,
+            ping_timeout: DEFAULT_PING_TIMEOUT,
             watched_services: Mutex::default(),
             services: Mutex::default(),
-            sse_clients: Mutex::default(),
-            held: Mutex::default(),
+            ws: Mutex::default(),
         }
     }
 
     fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
-        // Release all held control connections first so physical devices return to idle promptly.
-        for (_, entry) in std::mem::take(&mut *self.held.lock().unwrap()) {
-            entry.state.release();
-            drop(entry.state);
+        let (held, subs, streams) = {
+            let mut ws = self.ws.lock().unwrap();
+            let held: Vec<State> = ws.held.drain().map(|(_, s)| s).collect();
+            let subs: Vec<BusSubscription> = ws.subs.drain().map(|(_, s)| s).collect();
+            let streams: Vec<TcpStream> = ws.clients.drain().map(|(_, c)| c.stream).collect();
+            (held, subs, streams)
+        };
+        // Release held controls and shut down streams before dropping bus subscriptions.
+        for state in held {
+            state.release();
+            drop(state);
         }
-        // Wake every active SSE socket reader and writer thread.
-        for client in self.sse_clients.lock().unwrap().drain(..) {
-            let _ = client.stream.shutdown(Shutdown::Both);
+        for stream in streams {
+            let _ = stream.shutdown(Shutdown::Both);
         }
-        // Wake blocking `TcpListener::accept` cleanly.
+        drop(subs);
+
         let wake_addr = match self.bound_addr {
             SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
                 SocketAddr::from(([127, 0, 0, 1], v4.port()))
@@ -207,24 +233,10 @@ impl Engine {
             return;
         }
         let graph = self.ctx.graph();
-        let services = graph.services();
-        for svc in &services {
+        for svc in graph.services() {
             self.watch_service(&svc.name);
         }
-        let members = graph.members(None);
-        let mut live = self.services.lock().unwrap();
-        for (svc_name, entry) in live.iter_mut() {
-            for m in
-                members.iter().filter(|m| &m.service == svc_name && m.kind == MemberKind::State)
-            {
-                if !entry.states.contains_key(&m.name) {
-                    if let Ok(state) = entry.iface.state(&m.name) {
-                        subscribe_state(self, svc_name, &m.name, &state);
-                        entry.states.insert(m.name.clone(), state);
-                    }
-                }
-            }
-        }
+        self.refresh_subscriptions(&graph);
     }
 
     fn watch_service(self: &Arc<Self>, service: &str) {
@@ -235,133 +247,60 @@ impl Engine {
         let svc_name = service.to_string();
         let _ = self.ctx.when_service(service, move |scope_ctx, iface| {
             let gen = engine.service_gen.fetch_add(1, Ordering::Relaxed);
-            let mut states = HashMap::new();
-            for m in scope_ctx.graph().members(Some(&svc_name)) {
-                if m.kind != MemberKind::State {
-                    continue;
-                }
-                if let Ok(state) = iface.state(&m.name) {
-                    subscribe_state(&engine, &svc_name, &m.name, &state);
-                    states.insert(m.name, state);
-                }
-            }
             engine
                 .services
                 .lock()
                 .unwrap()
-                .insert(svc_name.clone(), LiveService { generation: gen, iface, states });
+                .insert(svc_name.clone(), LiveService { generation: gen, iface });
+            engine.refresh_subscriptions(&scope_ctx.graph());
 
             let stop_engine = Arc::clone(&engine);
             let stop_name = svc_name.clone();
             scope_ctx.on_stop(move || {
                 let mut services = stop_engine.services.lock().unwrap();
-                if services.get(&stop_name).is_some_and(|s| s.generation == gen) {
-                    services.remove(&stop_name);
-                }
-                drop(services);
-                // Held labelled connections for this service are also torn down.
-                let mut held = stop_engine.held.lock().unwrap();
-                held.retain(|k, entry| {
-                    if k.service == stop_name {
-                        entry.state.release();
-                        false
-                    } else {
+                let removed_service =
+                    if services.get(&stop_name).is_some_and(|s| s.generation == gen) {
+                        services.remove(&stop_name);
                         true
+                    } else {
+                        false
+                    };
+                drop(services);
+
+                let (dropped_subs, released_held) = {
+                    let mut ws = stop_engine.ws.lock().unwrap();
+                    let WsState { clients, subs, held } = &mut *ws;
+                    let sub_keys: Vec<String> = subs
+                        .iter()
+                        .filter(|(_, s)| s.service == stop_name && s.generation == gen)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let dropped_subs: Vec<BusSubscription> =
+                        sub_keys.into_iter().filter_map(|k| subs.remove(&k)).collect();
+                    if removed_service {
+                        for client in clients.values_mut() {
+                            client.resolved_ids.retain(|id| subs.contains_key(id));
+                        }
                     }
-                });
+                    let held_keys: Vec<HeldKey> =
+                        held.keys().filter(|k| k.service == stop_name).cloned().collect();
+                    let released_held: Vec<State> =
+                        held_keys.into_iter().filter_map(|k| held.remove(&k)).collect();
+                    (dropped_subs, released_held)
+                };
+                for state in released_held {
+                    state.release();
+                    drop(state);
+                }
+                drop(dropped_subs);
             });
             Ok(())
         });
     }
 
-    fn broadcast_sse(&self, event: &str, data: &str, target_id: Option<&str>) {
-        let frame = format!("event: {event}\ndata: {data}\n\n");
-        let mut clients = self.sse_clients.lock().unwrap();
-        let mut dead_sessions = Vec::new();
-        clients.retain(|c| {
-            if let Some(id) = target_id {
-                if !matches_filter(&c.filters, id) {
-                    return true;
-                }
-            }
-            match c.tx.try_send(frame.clone()) {
-                Ok(()) => true,
-                Err(mpsc::TrySendError::Full(_)) => true,
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    dead_sessions.push(c.session.clone());
-                    false
-                }
-            }
-        });
-        drop(clients);
-        for session in dead_sessions {
-            self.release_session(&session);
-        }
-    }
-
-    fn register_sse(
-        &self,
-        session: String,
-        filters: Vec<String>,
-        tx: mpsc::SyncSender<String>,
-        stream: TcpStream,
-    ) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.sse_clients.lock().unwrap().push(SseClient { id, session, filters, tx, stream });
-        id
-    }
-
-    fn unregister_sse(&self, id: u64, session: &str) {
-        let still_has_session = {
-            let mut clients = self.sse_clients.lock().unwrap();
-            clients.retain(|c| c.id != id);
-            clients.iter().any(|c| c.session == session)
-        };
-        if !still_has_session {
-            self.release_session(session);
-        }
-    }
-
-    fn has_live_sse(&self, session: &str) -> bool {
-        self.sse_clients.lock().unwrap().iter().any(|c| c.session == session)
-    }
-
-    fn release_session(&self, session: &str) {
-        let removed: Vec<HeldEntry> = {
-            let mut held = self.held.lock().unwrap();
-            let keys: Vec<HeldKey> =
-                held.keys().filter(|k| k.session == session).cloned().collect();
-            keys.into_iter().filter_map(|k| held.remove(&k)).collect()
-        };
-        for entry in removed {
-            entry.state.release();
-            drop(entry.state);
-        }
-    }
-
-    fn reap_expired_leases(&self) {
-        let now = Instant::now();
-        let expired: Vec<HeldEntry> = {
-            let mut held = self.held.lock().unwrap();
-            let keys: Vec<HeldKey> = held
-                .iter()
-                .filter_map(|(k, v)| v.expires_at.filter(|exp| *exp <= now).map(|_| k.clone()))
-                .collect();
-            keys.into_iter().filter_map(|k| held.remove(&k)).collect()
-        };
-        for entry in expired {
-            entry.state.release();
-            drop(entry.state);
-        }
-    }
-
     fn state_handle(&self, service: &str, member: &str) -> Option<State> {
-        let services = self.services.lock().unwrap();
-        let svc = services.get(service)?;
-        if let Some(st) = svc.states.get(member) {
-            return Some(st.clone());
-        }
-        svc.iface.state(member).ok()
+        let iface = self.services.lock().unwrap().get(service).map(|s| s.iface)?;
+        iface.state(member).ok()
     }
 
     fn read_state_json(&self, info: &MemberInfo) -> Value {
@@ -393,187 +332,492 @@ impl Engine {
         member_json_with_state(info, control.as_ref(), value, sources)
     }
 
-    fn write_control(
-        &self,
-        service: &str,
-        member: &str,
-        body: &Value,
-    ) -> std::result::Result<(u16, Value), (u16, String)> {
-        let graph = self.ctx.graph();
-        let info = graph
-            .members(Some(service))
-            .into_iter()
-            .find(|m| m.name == member)
-            .ok_or((404, format!("member '{service}.{member}' not found")))?;
-        if info.kind != MemberKind::State {
-            return Err((403, format!("member '{service}.{member}' is not a state")));
-        }
-        let control = info
-            .control()
-            .ok_or((403, format!("member '{service}.{member}' is not a described control")))?;
-
-        let session = body
-            .get("session")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "rest".to_string());
-        let label = body
-            .get("label")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("http:{session}"));
-
-        if body.get("release").and_then(Value::as_bool) == Some(true) {
-            let released = self.release_control(Some(&session), Some(&label), service, member);
-            return Ok((200, json!({ "released": released })));
-        }
-
-        let payload = decode_control_input(&control, body).map_err(|msg| (400, msg))?;
-
-        let iface = {
-            let services = self.services.lock().unwrap();
-            services
-                .get(service)
-                .map(|s| s.iface)
-                .ok_or((503, format!("service '{service}' is not yet mirrored; try again")))?
-        };
-
-        if control.kind == ControlKind::Pulse {
-            let state = iface
-                .state_as(member, &label)
-                .map_err(|e| (500, format!("failed to open control '{service}.{member}': {e}")))?;
-            let rev = state.set(&payload);
-            state.release();
-            drop(state);
-            return Ok((
-                200,
-                json!({ "service": service, "member": member, "label": label, "rev": rev, "pulsed": true }),
-            ));
-        }
-
-        let lease_ms = body.get("lease_ms").and_then(Value::as_u64);
-        let expires_at = if self.has_live_sse(&session) && lease_ms.is_none() {
-            None
-        } else {
-            let ttl = lease_ms.unwrap_or(DEFAULT_LEASE_MS).clamp(10, MAX_LEASE_MS);
-            Some(Instant::now() + Duration::from_millis(ttl))
-        };
-
-        let key = HeldKey {
-            session: session.clone(),
-            service: service.to_string(),
-            member: member.to_string(),
-            label: label.clone(),
-        };
-        let mut held = self.held.lock().unwrap();
-        let rev = if let Some(existing) = held.get_mut(&key) {
-            existing.expires_at = expires_at;
-            existing.state.set(&payload)
-        } else {
-            let state = iface
-                .state_as(member, &label)
-                .map_err(|e| (500, format!("failed to open control '{service}.{member}': {e}")))?;
-            let rev = state.set(&payload);
-            held.insert(key, HeldEntry { state, expires_at });
-            rev
-        };
-        Ok((
-            200,
-            json!({
-                "service": service,
-                "member": member,
-                "session": session,
-                "label": label,
-                "rev": rev,
-                "leased": expires_at.is_some(),
-            }),
-        ))
+    fn register_ws(&self, tx: mpsc::SyncSender<WsOut>, stream: TcpStream) -> (u64, String) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let default_label = format!("ws:{id}");
+        self.ws.lock().unwrap().clients.insert(
+            id,
+            WsClient {
+                sub_ids: BTreeSet::new(),
+                sub_prefixes: BTreeSet::new(),
+                suppressed_ids: BTreeSet::new(),
+                resolved_ids: BTreeSet::new(),
+                tx,
+                stream,
+            },
+        );
+        (id, default_label)
     }
 
-    fn release_control(
-        &self,
-        session: Option<&str>,
-        label: Option<&str>,
-        service: &str,
-        member: &str,
-    ) -> usize {
-        let removed: Vec<HeldEntry> = {
-            let mut held = self.held.lock().unwrap();
-            let keys: Vec<HeldKey> = held
-                .keys()
-                .filter(|k| {
-                    k.service == service
-                        && k.member == member
-                        && session.is_none_or(|s| k.session == s)
-                        && label.is_none_or(|l| k.label == l)
+    fn unregister_ws(&self, client_id: u64) {
+        let (dropped_subs, released_held) = {
+            let mut ws = self.ws.lock().unwrap();
+            let Some(client) = ws.clients.remove(&client_id) else { return };
+            let mut dropped_subs = Vec::new();
+            for id in client.resolved_ids {
+                if let Some(sub) = ws.subs.get_mut(&id) {
+                    sub.clients.remove(&client_id);
+                    if sub.clients.is_empty() {
+                        if let Some(removed) = ws.subs.remove(&id) {
+                            dropped_subs.push(removed);
+                        }
+                    }
+                }
+            }
+            let held_keys: Vec<HeldKey> =
+                ws.held.keys().filter(|k| k.client_id == client_id).cloned().collect();
+            let released_held: Vec<State> =
+                held_keys.into_iter().filter_map(|k| ws.held.remove(&k)).collect();
+            (dropped_subs, released_held)
+        };
+        for state in released_held {
+            state.release();
+            drop(state);
+        }
+        drop(dropped_subs);
+    }
+
+    fn broadcast_topology(&self, seq: u64) {
+        let text = json!({ "type": "topology", "seq": seq }).to_string();
+        let ws = self.ws.lock().unwrap();
+        for client in ws.clients.values() {
+            let _ = client.tx.try_send(WsOut::Text(text.clone()));
+        }
+    }
+
+    fn broadcast_state(&self, id: &str, text: String) {
+        let ws = self.ws.lock().unwrap();
+        let Some(sub) = ws.subs.get(id) else { return };
+        for client_id in &sub.clients {
+            if let Some(client) = ws.clients.get(client_id) {
+                let _ = client.tx.try_send(WsOut::Text(text.clone()));
+            }
+        }
+    }
+
+    /// Ensures every member ID in `want_ids` has a live bus subscription if its service is active.
+    fn ensure_bus_subs(self: &Arc<Self>, graph: &Graph, want_ids: &BTreeSet<String>) {
+        if want_ids.is_empty() || self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let missing: Vec<String> = {
+            let ws = self.ws.lock().unwrap();
+            want_ids.iter().filter(|id| !ws.subs.contains_key(*id)).cloned().collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        let members = graph.members(None);
+        let mut created = Vec::new();
+        for id in missing {
+            let Some(info) = members.iter().find(|m| m.kind == MemberKind::State && m.id() == id)
+            else {
+                continue;
+            };
+            let svc_info =
+                self.services.lock().unwrap().get(&info.service).map(|s| (s.generation, s.iface));
+            let Some((generation, iface)) = svc_info else { continue };
+            let Ok(state) = iface.state(&info.name) else { continue };
+            let Some(sub) = subscribe_state(self, info, &state) else { continue };
+            created.push((id, info.service.clone(), generation, sub));
+        }
+        if created.is_empty() {
+            return;
+        }
+        let mut extras = Vec::new();
+        {
+            let mut ws = self.ws.lock().unwrap();
+            for (id, service, generation, sub) in created {
+                if ws.subs.contains_key(&id) || self.stopping.load(Ordering::Acquire) {
+                    extras.push(sub);
+                } else {
+                    ws.subs.insert(
+                        id,
+                        BusSubscription {
+                            service,
+                            generation,
+                            _sub: sub,
+                            clients: BTreeSet::new(),
+                        },
+                    );
+                }
+            }
+        }
+        drop(extras);
+    }
+
+    /// Reconciles active client subscriptions whenever services or members change.
+    fn refresh_subscriptions(self: &Arc<Self>, graph: &Graph) {
+        let state_members: Vec<MemberInfo> =
+            graph.members(None).into_iter().filter(|m| m.kind == MemberKind::State).collect();
+        let live_services: HashMap<String, u64> =
+            self.services.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.generation)).collect();
+
+        let mut want_all = BTreeSet::new();
+        {
+            let ws = self.ws.lock().unwrap();
+            if ws.clients.is_empty() {
+                return;
+            }
+            for client in ws.clients.values() {
+                for m in &state_members {
+                    if !live_services.contains_key(&m.service) {
+                        continue;
+                    }
+                    let id = m.id();
+                    if client_matches_member(client, m, &id) {
+                        want_all.insert(id);
+                    }
+                }
+            }
+        }
+
+        self.ensure_bus_subs(graph, &want_all);
+
+        let dropped_subs = {
+            let mut ws = self.ws.lock().unwrap();
+            let WsState { clients, subs, .. } = &mut *ws;
+            let mut dropped_subs = Vec::new();
+            let client_ids: Vec<u64> = clients.keys().copied().collect();
+            for cid in client_ids {
+                let Some(client) = clients.get_mut(&cid) else { continue };
+                let mut next = BTreeSet::new();
+                for m in &state_members {
+                    let id = m.id();
+                    if subs.contains_key(&id) && client_matches_member(client, m, &id) {
+                        next.insert(id);
+                    }
+                }
+                let added: Vec<String> = next.difference(&client.resolved_ids).cloned().collect();
+                let removed: Vec<String> = client.resolved_ids.difference(&next).cloned().collect();
+                client.resolved_ids = next;
+                for id in added {
+                    if let Some(sub) = subs.get_mut(&id) {
+                        sub.clients.insert(cid);
+                    }
+                }
+                for id in removed {
+                    if let Some(sub) = subs.get_mut(&id) {
+                        sub.clients.remove(&cid);
+                        if sub.clients.is_empty() {
+                            if let Some(s) = subs.remove(&id) {
+                                dropped_subs.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            dropped_subs
+        };
+        drop(dropped_subs);
+    }
+
+    fn ws_subscribe(
+        self: &Arc<Self>,
+        client_id: u64,
+        ids: &[String],
+        prefixes: &[String],
+        replay: bool,
+    ) {
+        let graph = self.ctx.graph();
+        let state_members: Vec<MemberInfo> =
+            graph.members(None).into_iter().filter(|m| m.kind == MemberKind::State).collect();
+        let live_services: BTreeSet<String> =
+            self.services.lock().unwrap().keys().cloned().collect();
+
+        let want: BTreeSet<String> = {
+            let mut ws = self.ws.lock().unwrap();
+            let Some(client) = ws.clients.get_mut(&client_id) else { return };
+            for id in ids {
+                if !id.is_empty() {
+                    client.suppressed_ids.remove(id);
+                    client.sub_ids.insert(id.clone());
+                }
+            }
+            for prefix in prefixes {
+                client.sub_prefixes.insert(prefix.clone());
+                client.suppressed_ids.retain(|id| !id.starts_with(prefix));
+            }
+            state_members
+                .iter()
+                .filter(|m| live_services.contains(&m.service))
+                .filter_map(|m| {
+                    let id = m.id();
+                    client_matches_member(client, m, &id).then_some(id)
+                })
+                .collect()
+        };
+
+        self.ensure_bus_subs(&graph, &want);
+
+        let (newly_added, tx) = {
+            let mut ws = self.ws.lock().unwrap();
+            let mut next = BTreeSet::new();
+            for id in &want {
+                if ws.subs.contains_key(id) {
+                    next.insert(id.clone());
+                }
+            }
+            let Some(client) = ws.clients.get_mut(&client_id) else { return };
+            let newly_added: Vec<String> = next.difference(&client.resolved_ids).cloned().collect();
+            let tx = client.tx.clone();
+            client.resolved_ids.extend(newly_added.iter().cloned());
+            for id in &newly_added {
+                if let Some(sub) = ws.subs.get_mut(id) {
+                    sub.clients.insert(client_id);
+                }
+            }
+            (newly_added, tx)
+        };
+
+        if replay {
+            for id in newly_added {
+                let Some(info) = state_members.iter().find(|m| m.id() == id) else { continue };
+                let Some(state) = self.state_handle(&info.service, &info.name) else { continue };
+                let control = info.control();
+                let value = state.value(|v| v.map(|b| encode_payload(b, control.as_ref())));
+                let mut frames = Vec::new();
+                state.sources(|src| {
+                    let changed = frames.is_empty();
+                    frames.push(
+                        json!({
+                            "type": "state",
+                            "id": id,
+                            "service": info.service,
+                            "member": info.name,
+                            "source": {
+                                "plugin_id": src.plugin_id,
+                                "plugin_name": src.plugin_name,
+                                "label": src.label,
+                            },
+                            "data": encode_payload(src.data, control.as_ref()),
+                            "value": value,
+                            "changed": changed,
+                        })
+                        .to_string(),
+                    );
+                });
+                for frame in frames {
+                    let _ = tx.try_send(WsOut::Text(frame));
+                }
+            }
+        }
+    }
+
+    fn ws_unsubscribe(&self, client_id: u64, ids: &[String], prefixes: &[String]) {
+        let dropped_subs = {
+            let mut ws = self.ws.lock().unwrap();
+            let Some(client) = ws.clients.get_mut(&client_id) else { return };
+            for id in ids {
+                client.sub_ids.remove(id);
+                if client.sub_prefixes.iter().any(|p| id.starts_with(p)) {
+                    client.suppressed_ids.insert(id.clone());
+                }
+            }
+            for prefix in prefixes {
+                client.sub_prefixes.remove(prefix);
+                client.suppressed_ids.retain(|id| !id.starts_with(prefix));
+            }
+            let removed: Vec<String> = client
+                .resolved_ids
+                .iter()
+                .filter(|id| {
+                    ids.iter().any(|x| x == *id)
+                        || prefixes.iter().any(|p| {
+                            id.starts_with(p)
+                                && !client.sub_ids.contains(*id)
+                                && !client.sub_prefixes.iter().any(|sp| id.starts_with(sp))
+                        })
                 })
                 .cloned()
                 .collect();
-            keys.into_iter().filter_map(|k| held.remove(&k)).collect()
+            for id in &removed {
+                client.resolved_ids.remove(id);
+            }
+            let mut dropped = Vec::new();
+            for id in removed {
+                if let Some(sub) = ws.subs.get_mut(&id) {
+                    sub.clients.remove(&client_id);
+                    if sub.clients.is_empty() {
+                        if let Some(s) = ws.subs.remove(&id) {
+                            dropped.push(s);
+                        }
+                    }
+                }
+            }
+            dropped
+        };
+        drop(dropped_subs);
+    }
+
+    fn ws_set(
+        &self,
+        client_id: u64,
+        default_label: &str,
+        msg: &Value,
+    ) -> std::result::Result<u64, String> {
+        let id = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing or empty 'id'".to_string())?;
+        let graph = self.ctx.graph();
+        let info = graph
+            .members(None)
+            .into_iter()
+            .find(|m| m.id() == id)
+            .ok_or_else(|| format!("member '{id}' not found"))?;
+        if info.kind != MemberKind::State {
+            return Err(format!("member '{id}' is not a state"));
+        }
+        let control =
+            info.control().ok_or_else(|| format!("member '{id}' is not a described control"))?;
+        let label = msg
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_label);
+        let payload = decode_control_input(&control, msg)?;
+
+        let iface = self
+            .services
+            .lock()
+            .unwrap()
+            .get(&info.service)
+            .map(|s| s.iface)
+            .ok_or_else(|| format!("service '{}' is not available", info.service))?;
+
+        if control.kind == ControlKind::Pulse {
+            let state = iface
+                .state_as(&info.name, label)
+                .map_err(|e| format!("failed to open control '{id}': {e}"))?;
+            let rev = state.set(&payload);
+            state.release();
+            drop(state);
+            return Ok(rev);
+        }
+
+        let key = HeldKey {
+            client_id,
+            service: info.service.clone(),
+            member: info.name.clone(),
+            label: label.to_string(),
+        };
+        let mut ws = self.ws.lock().unwrap();
+        let rev = if let Some(existing) = ws.held.get(&key) {
+            existing.set(&payload)
+        } else {
+            let state = iface
+                .state_as(&info.name, label)
+                .map_err(|e| format!("failed to open control '{id}': {e}"))?;
+            let rev = state.set(&payload);
+            ws.held.insert(key, state);
+            rev
+        };
+        Ok(rev)
+    }
+
+    fn ws_release(
+        &self,
+        client_id: u64,
+        default_label: &str,
+        msg: &Value,
+    ) -> std::result::Result<usize, String> {
+        let id = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing or empty 'id'".to_string())?;
+        let label = msg
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_label);
+
+        let graph = self.ctx.graph();
+        let matched_member =
+            graph.members(None).into_iter().find(|m| m.id() == id).map(|m| (m.service, m.name));
+
+        let removed: Vec<State> = {
+            let mut ws = self.ws.lock().unwrap();
+            let keys: Vec<HeldKey> = ws
+                .held
+                .keys()
+                .filter(|k| {
+                    k.client_id == client_id
+                        && k.label == label
+                        && match &matched_member {
+                            Some((svc, mem)) => k.service == *svc && k.member == *mem,
+                            None => format!("{}.{}", k.service, k.member) == id,
+                        }
+                })
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| ws.held.remove(&k)).collect()
         };
         let count = removed.len();
-        for entry in removed {
-            entry.state.release();
-            drop(entry.state);
+        for state in removed {
+            state.release();
+            drop(state);
         }
-        count
+        Ok(count)
     }
 }
 
-fn subscribe_state(engine: &Arc<Engine>, service: &str, member: &str, state: &State) {
+/// High-rate internal command logs (`mux.*.commands`) are excluded from prefix subscriptions
+/// so generic mirrors do not disable `mux`'s shared-memory snapshot fast path unless asked by ID.
+fn is_high_rate_internal_log(m: &MemberInfo) -> bool {
+    m.service.starts_with("mux.") && m.name == "commands"
+}
+
+fn client_matches_member(client: &WsClient, m: &MemberInfo, id: &str) -> bool {
+    if client.sub_ids.contains(id) {
+        return true;
+    }
+    if client.suppressed_ids.contains(id) || is_high_rate_internal_log(m) {
+        return false;
+    }
+    client.sub_prefixes.iter().any(|p| id.starts_with(p))
+}
+
+fn subscribe_state(engine: &Arc<Engine>, info: &MemberInfo, state: &State) -> Option<Subscription> {
     let eng = Arc::clone(engine);
-    let svc = service.to_string();
-    let mem = member.to_string();
-    let id = format!("{svc}.{mem}");
-    let control = engine
-        .ctx
-        .graph()
-        .members(Some(service))
-        .into_iter()
-        .find(|m| m.name == member)
-        .and_then(|m| m.control());
-    let _ = state.subscribe(false, move |u| {
-        if eng.stopping.load(Ordering::Acquire) {
-            return;
-        }
-        let payload = json!({
-            "service": svc,
-            "member": mem,
-            "id": id,
-            "source": {
-                "plugin_id": u.source.0,
-                "plugin_name": u.source.1,
-                "label": u.source.2,
-            },
-            "data": u.data.map(|b| encode_payload(b, control.as_ref())),
-            "value": u.value.map(|b| encode_payload(b, control.as_ref())),
-            "changed": u.changed,
-        });
-        eng.broadcast_sse("state", &payload.to_string(), Some(&id));
-    });
+    let svc = info.service.clone();
+    let mem = info.name.clone();
+    let id = info.id();
+    let control = info.control();
+    state
+        .subscribe_scoped(false, move |u| {
+            if eng.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let payload = json!({
+                "type": "state",
+                "id": id,
+                "service": svc,
+                "member": mem,
+                "source": {
+                    "plugin_id": u.source.0,
+                    "plugin_name": u.source.1,
+                    "label": u.source.2,
+                },
+                "data": u.data.map(|b| encode_payload(b, control.as_ref())),
+                "value": u.value.map(|b| encode_payload(b, control.as_ref())),
+                "changed": u.changed,
+            });
+            eng.broadcast_state(&id, payload.to_string());
+        })
+        .ok()
 }
 
 fn run_topology_loop(ctx: Ctx, stop: Stop, engine: Arc<Engine>) {
     let mut seen = ctx.graph().topology_seq();
-    let mut next_reap = Instant::now() + REAP_INTERVAL;
     while !stop.is_set() && !engine.stopping.load(Ordering::Acquire) {
-        let now = Instant::now();
-        if now >= next_reap {
-            engine.reap_expired_leases();
-            next_reap = now + REAP_INTERVAL;
-        }
-        let has_leases = !engine.held.lock().unwrap().is_empty();
-        let wait = if has_leases { REAP_INTERVAL } else { Duration::from_millis(250) };
-        let next = ctx.graph().wait_changed(seen, wait);
+        let next = ctx.graph().wait_changed(seen, Duration::from_millis(250));
         if next != seen && !stop.is_set() && !engine.stopping.load(Ordering::Acquire) {
             seen = next;
             engine.sync_topology();
-            if !engine.sse_clients.lock().unwrap().is_empty() {
-                let payload = json!({ "seq": seen });
-                engine.broadcast_sse("topology", &payload.to_string(), None);
-            }
+            engine.broadcast_topology(seen);
         }
     }
 }
@@ -598,10 +842,16 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
 fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let Some(req) = read_http_request(&stream) else {
+    let Some((req, reader)) = read_http_request(&stream) else {
         let _ = stream.shutdown(Shutdown::Both);
         return;
     };
@@ -611,8 +861,8 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
         return;
     }
 
-    if req.path == "/api/events" && req.method == "GET" {
-        serve_sse(engine, stream, &req.query);
+    if req.path == "/api/ws" && req.method == "GET" {
+        serve_ws(engine, stream, reader, &req);
         return;
     }
 
@@ -659,49 +909,9 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
         }
     }
 
-    if let Some(rest) = req.path.strip_prefix("/api/controls/") {
-        if let Some((service, member)) = split_two(rest) {
-            match req.method.as_str() {
-                "POST" | "PUT" => {
-                    let body: Value = if req.body.is_empty() {
-                        json!({})
-                    } else {
-                        match serde_json::from_slice(&req.body) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                write_json(
-                                    &mut stream,
-                                    400,
-                                    &json!({ "error": format!("invalid JSON body: {e}") }),
-                                );
-                                return;
-                            }
-                        }
-                    };
-                    match engine.write_control(&service, &member, &body) {
-                        Ok((code, payload)) => write_json(&mut stream, code, &payload),
-                        Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })),
-                    }
-                    return;
-                }
-                "DELETE" => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-                    let session = query_param(&req.query, "session")
-                        .or_else(|| body.get("session").and_then(Value::as_str).map(String::from));
-                    let label = query_param(&req.query, "label")
-                        .or_else(|| body.get("label").and_then(Value::as_str).map(String::from));
-                    let released = engine.release_control(
-                        session.as_deref(),
-                        label.as_deref(),
-                        &service,
-                        &member,
-                    );
-                    write_json(&mut stream, 200, &json!({ "released": released }));
-                    return;
-                }
-                _ => {}
-            }
-        }
+    if req.path.starts_with("/api/") {
+        write_json(&mut stream, 404, &json!({ "error": format!("not found: {}", req.path) }));
+        return;
     }
 
     // Dispatch non-/api/* routes (such as webui) through `Hook("request")`.
@@ -722,17 +932,16 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
 /// CORS at all, browsers may only call it from its own pages, and unless other hosts are allowed,
 /// requests must be addressed to this PC by name. Clients that are not browsers send no `Origin`.
 fn check_origin(req: &HttpRequest, allow_remote: bool) -> std::result::Result<(), &'static str> {
-    let header = |name: &str| req.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
-    let host = header("host").unwrap_or("");
+    let host = req.header("host").unwrap_or("");
     if !allow_remote && !is_local_host(host) {
         return Err("requests must be addressed to localhost");
     }
-    if let Some(site) = header("sec-fetch-site") {
+    if let Some(site) = req.header("sec-fetch-site") {
         if site != "same-origin" && site != "none" {
             return Err("cross-site requests are not allowed");
         }
     }
-    if let Some(origin) = header("origin") {
+    if let Some(origin) = req.header("origin") {
         let same = origin
             .strip_prefix("http://")
             .is_some_and(|authority| authority.eq_ignore_ascii_case(host));
@@ -753,93 +962,459 @@ fn is_local_host(host: &str) -> bool {
         || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn serve_sse(engine: Arc<Engine>, mut stream: TcpStream, query: &str) {
-    let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-    let session = query_param(query, "session")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("s-{}", engine.next_id.fetch_add(1, Ordering::Relaxed)));
-    let filters = parse_filters(query);
-    let replay = query_param(query, "replay").as_deref() != Some("0");
-
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-    if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
+fn serve_ws(
+    engine: Arc<Engine>,
+    mut stream: TcpStream,
+    mut reader: BufReader<TcpStream>,
+    req: &HttpRequest,
+) {
+    let has_upgrade =
+        req.header("upgrade").is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
+    let has_conn_upgrade = req
+        .header("connection")
+        .is_some_and(|v| v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")));
+    let version_ok = req.header("sec-websocket-version").is_some_and(|v| v.trim() == "13");
+    let Some(ws_key) = req.header("sec-websocket-key").map(str::trim).filter(|k| !k.is_empty())
+    else {
+        write_json(&mut stream, 400, &json!({ "error": "missing Sec-WebSocket-Key" }));
+        return;
+    };
+    if !has_upgrade || !has_conn_upgrade || !version_ok {
+        write_json(&mut stream, 400, &json!({ "error": "invalid WebSocket upgrade headers" }));
         return;
     }
 
-    let Ok(reader_stream) = stream.try_clone() else { return };
+    let accept = ws_accept(ws_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+
+    engine.sync_topology();
+    let seq = engine.ctx.graph().topology_seq();
+    let Ok(mut write_stream) = stream.try_clone() else { return };
     let Ok(stored_stream) = stream.try_clone() else { return };
-    let (tx, rx) = mpsc::sync_channel::<String>(256);
-    let client_id =
-        engine.register_sse(session.clone(), filters.clone(), tx.clone(), stored_stream);
+    let (tx, rx) = mpsc::sync_channel::<WsOut>(WS_CLIENT_QUEUE);
+    let (client_id, default_label) = engine.register_ws(tx.clone(), stored_stream);
 
-    // Send initial `session` and `snapshot` frames before live events start flowing.
-    let session_msg = json!({ "session": session, "default_label": format!("http:{session}") });
-    if write_sse_frame(&mut stream, "session", &session_msg.to_string()).is_err() {
-        engine.unregister_sse(client_id, &session);
+    let hello = json!({ "type": "hello", "label": default_label, "seq": seq }).to_string();
+    if tx.try_send(WsOut::Text(hello)).is_err() {
+        engine.unregister_ws(client_id);
         return;
     }
 
-    if replay {
-        engine.sync_topology();
-        let graph = engine.ctx.graph();
-        let g = graph_json(&graph);
-        let states: Vec<Value> = graph
-            .members(None)
-            .into_iter()
-            .filter(|m| m.kind == MemberKind::State && matches_filter(&filters, &m.id()))
-            .map(|m| engine.read_state_json(&m))
-            .collect();
-        let snap = json!({ "graph": g, "states": states });
-        if write_sse_frame(&mut stream, "snapshot", &snap.to_string()).is_err() {
-            engine.unregister_sse(client_id, &session);
-            return;
-        }
-    }
-
-    // Blocking FIN/RST detector: wakes immediately when client closes the socket even if idle.
-    let reader_engine = Arc::clone(&engine);
-    let reader_session = session.clone();
-    std::thread::spawn(move || {
-        let mut s = reader_stream;
-        let mut buf = [0u8; 64];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+    let writer_handle = std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            let res = match msg {
+                WsOut::Text(text) => write_ws_frame(&mut write_stream, 0x1, text.as_bytes()),
+                WsOut::Ping(data) => write_ws_frame(&mut write_stream, 0x9, &data),
+                WsOut::Pong(data) => write_ws_frame(&mut write_stream, 0xA, &data),
+                WsOut::Close(code) => {
+                    let _ = write_ws_frame(&mut write_stream, 0x8, &code.to_be_bytes());
+                    break;
+                }
+            };
+            if res.is_err() {
+                break;
             }
         }
-        reader_engine.unregister_sse(client_id, &reader_session);
-        drop(tx);
+        let _ = write_stream.shutdown(Shutdown::Both);
     });
 
+    let _ = reader.get_ref().set_read_timeout(Some(engine.ping_interval));
+    let mut awaiting_pong: Option<Instant> = None;
+    let mut frag_buf: Option<Vec<u8>> = None;
+
     while !engine.stopping.load(Ordering::Acquire) {
-        match rx.recv_timeout(SSE_KEEPALIVE) {
-            Ok(frame) => {
-                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+        let frame = match read_ws_frame(&mut reader, MAX_WS_MESSAGE_BYTES) {
+            Ok(frame) => frame,
+            Err(WsReadError::Timeout) => {
+                if let Some(sent_at) = awaiting_pong {
+                    if sent_at.elapsed() >= engine.ping_timeout {
+                        let _ = tx.try_send(WsOut::Close(1001));
+                        break;
+                    }
+                    continue;
+                }
+                awaiting_pong = Some(Instant::now());
+                let _ = reader.get_ref().set_read_timeout(Some(engine.ping_timeout));
+                if tx.try_send(WsOut::Ping(Vec::new())).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Err(WsReadError::Protocol(code)) => {
+                let _ = tx.try_send(WsOut::Close(code));
+                break;
+            }
+            Err(WsReadError::Io) => break,
+        };
+
+        match frame.opcode {
+            0x8 => {
+                let code = if frame.payload.len() >= 2 {
+                    u16::from_be_bytes([frame.payload[0], frame.payload[1]])
+                } else {
+                    1000
+                };
+                let _ = tx.try_send(WsOut::Close(code));
+                break;
+            }
+            0x9 => {
+                if tx.try_send(WsOut::Pong(frame.payload)).is_err() {
                     break;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+            0xA => {
+                awaiting_pong = None;
+                let _ = reader.get_ref().set_read_timeout(Some(engine.ping_interval));
+            }
+            0x1 => {
+                if frag_buf.is_some() {
+                    let _ = tx.try_send(WsOut::Close(1002));
                     break;
                 }
+                if frame.fin {
+                    match String::from_utf8(frame.payload) {
+                        Ok(text) => handle_ws_text(&engine, client_id, &default_label, &tx, &text),
+                        Err(_) => {
+                            let _ = tx.try_send(WsOut::Close(1007));
+                            break;
+                        }
+                    }
+                } else {
+                    frag_buf = Some(frame.payload);
+                }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            0x0 => {
+                let Some(buf) = frag_buf.as_mut() else {
+                    let _ = tx.try_send(WsOut::Close(1002));
+                    break;
+                };
+                if buf.len() + frame.payload.len() > MAX_WS_MESSAGE_BYTES {
+                    let _ = tx.try_send(WsOut::Close(1009));
+                    break;
+                }
+                buf.extend_from_slice(&frame.payload);
+                if frame.fin {
+                    let complete = frag_buf.take().unwrap();
+                    match String::from_utf8(complete) {
+                        Ok(text) => handle_ws_text(&engine, client_id, &default_label, &tx, &text),
+                        Err(_) => {
+                            let _ = tx.try_send(WsOut::Close(1007));
+                            break;
+                        }
+                    }
+                }
+            }
+            0x2 => {
+                let _ = tx.try_send(WsOut::Close(1003));
+                break;
+            }
+            _ => {
+                let _ = tx.try_send(WsOut::Close(1002));
+                break;
+            }
         }
     }
 
-    engine.unregister_sse(client_id, &session);
+    engine.unregister_ws(client_id);
+    drop(tx);
+    let _ = writer_handle.join();
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-fn write_sse_frame(stream: &mut TcpStream, event: &str, data: &str) -> std::io::Result<()> {
-    write!(stream, "event: {event}\ndata: {data}\n\n")?;
+fn handle_ws_text(
+    engine: &Arc<Engine>,
+    client_id: u64,
+    default_label: &str,
+    tx: &mpsc::SyncSender<WsOut>,
+    text: &str,
+) {
+    let msg: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            send_ws_error(tx, None, format!("invalid JSON: {e}"));
+            return;
+        }
+    };
+    let req = msg.get("req").cloned();
+    let Some(op) = msg.get("op").and_then(Value::as_str) else {
+        send_ws_error(tx, req.as_ref(), "missing 'op'".to_string());
+        return;
+    };
+
+    match op {
+        "subscribe" => {
+            let ids = match parse_str_list(msg.get("ids"), "ids") {
+                Ok(v) => v,
+                Err(e) => return send_ws_error(tx, req.as_ref(), e),
+            };
+            let prefixes = match parse_str_list(msg.get("prefixes"), "prefixes") {
+                Ok(v) => v,
+                Err(e) => return send_ws_error(tx, req.as_ref(), e),
+            };
+            let replay = match msg.get("replay") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return send_ws_error(tx, req.as_ref(), "'replay' must be boolean".into())
+                }
+            };
+            engine.ws_subscribe(client_id, &ids, &prefixes, replay);
+            send_ws_result(tx, req.as_ref(), None, None);
+        }
+        "unsubscribe" => {
+            let ids = match parse_str_list(msg.get("ids"), "ids") {
+                Ok(v) => v,
+                Err(e) => return send_ws_error(tx, req.as_ref(), e),
+            };
+            let prefixes = match parse_str_list(msg.get("prefixes"), "prefixes") {
+                Ok(v) => v,
+                Err(e) => return send_ws_error(tx, req.as_ref(), e),
+            };
+            engine.ws_unsubscribe(client_id, &ids, &prefixes);
+            send_ws_result(tx, req.as_ref(), None, None);
+        }
+        "set" => match engine.ws_set(client_id, default_label, &msg) {
+            Ok(rev) => send_ws_result(tx, req.as_ref(), Some(rev), None),
+            Err(e) => send_ws_error(tx, req.as_ref(), e),
+        },
+        "release" => match engine.ws_release(client_id, default_label, &msg) {
+            Ok(released) => send_ws_result(tx, req.as_ref(), None, Some(released)),
+            Err(e) => send_ws_error(tx, req.as_ref(), e),
+        },
+        other => send_ws_error(tx, req.as_ref(), format!("unknown op '{other}'")),
+    }
+}
+
+fn parse_str_list(val: Option<&Value>, field: &str) -> std::result::Result<Vec<String>, String> {
+    match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .ok_or_else(|| format!("'{field}' items must be strings"))
+            })
+            .collect(),
+        Some(_) => Err(format!("'{field}' must be an array of strings")),
+    }
+}
+
+fn send_ws_result(
+    tx: &mpsc::SyncSender<WsOut>,
+    req: Option<&Value>,
+    rev: Option<u64>,
+    released: Option<usize>,
+) {
+    let mut map = serde_json::Map::new();
+    map.insert("type".into(), json!("result"));
+    if let Some(r) = req {
+        map.insert("req".into(), r.clone());
+    }
+    map.insert("ok".into(), json!(true));
+    if let Some(r) = rev {
+        map.insert("rev".into(), json!(r));
+    }
+    if let Some(c) = released {
+        map.insert("released".into(), json!(c));
+    }
+    let _ = tx.try_send(WsOut::Text(Value::Object(map).to_string()));
+}
+
+fn send_ws_error(tx: &mpsc::SyncSender<WsOut>, req: Option<&Value>, error: String) {
+    let mut map = serde_json::Map::new();
+    map.insert("type".into(), json!("error"));
+    if let Some(r) = req {
+        map.insert("req".into(), r.clone());
+    }
+    map.insert("error".into(), json!(error));
+    let _ = tx.try_send(WsOut::Text(Value::Object(map).to_string()));
+}
+
+struct WsFrame {
+    fin: bool,
+    opcode: u8,
+    payload: Vec<u8>,
+}
+
+enum WsReadError {
+    Timeout,
+    Protocol(u16),
+    Io,
+}
+
+fn read_ws_exact(
+    reader: &mut BufReader<TcpStream>,
+    buf: &mut [u8],
+) -> std::result::Result<(), WsReadError> {
+    match reader.read_exact(buf) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Err(WsReadError::Timeout)
+        }
+        Err(_) => Err(WsReadError::Io),
+    }
+}
+
+fn read_ws_frame(
+    reader: &mut BufReader<TcpStream>,
+    max_len: usize,
+) -> std::result::Result<WsFrame, WsReadError> {
+    let mut hdr = [0u8; 2];
+    read_ws_exact(reader, &mut hdr)?;
+    let fin = (hdr[0] & 0x80) != 0;
+    let rsv = hdr[0] & 0x70;
+    let opcode = hdr[0] & 0x0F;
+    let masked = (hdr[1] & 0x80) != 0;
+    let len7 = hdr[1] & 0x7F;
+
+    if rsv != 0 || !masked {
+        return Err(WsReadError::Protocol(1002));
+    }
+    let is_control = (opcode & 0x08) != 0;
+    if is_control && (!fin || len7 > 125) {
+        return Err(WsReadError::Protocol(1002));
+    }
+
+    let len: u64 = match len7 {
+        0..=125 => u64::from(len7),
+        126 => {
+            let mut b = [0u8; 2];
+            read_ws_exact(reader, &mut b)?;
+            u64::from(u16::from_be_bytes(b))
+        }
+        _ => {
+            let mut b = [0u8; 8];
+            read_ws_exact(reader, &mut b)?;
+            let n = u64::from_be_bytes(b);
+            if n > i64::MAX as u64 {
+                return Err(WsReadError::Protocol(1002));
+            }
+            n
+        }
+    };
+    if len > max_len as u64 {
+        return Err(WsReadError::Protocol(1009));
+    }
+
+    let mut mask = [0u8; 4];
+    read_ws_exact(reader, &mut mask)?;
+
+    let mut payload = vec![0u8; len as usize];
+    if !payload.is_empty() {
+        read_ws_exact(reader, &mut payload)?;
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i & 3];
+        }
+    }
+
+    Ok(WsFrame { fin, opcode, payload })
+}
+
+fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut header = Vec::with_capacity(10);
+    header.push(0x80 | (opcode & 0x0F));
+    match payload.len() {
+        0..=125 => header.push(payload.len() as u8),
+        126..=65535 => {
+            header.push(126);
+            header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        len => {
+            header.push(127);
+            header.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+    }
+    stream.write_all(&header)?;
+    if !payload.is_empty() {
+        stream.write_all(payload)?;
+    }
     stream.flush()
 }
 
-fn read_http_request(stream: &TcpStream) -> Option<HttpRequest> {
+fn ws_accept(key: &str) -> String {
+    let mut input = Vec::with_capacity(key.len() + WS_GUID.len());
+    input.extend_from_slice(key.as_bytes());
+    input.extend_from_slice(WS_GUID.as_bytes());
+    base64_encode(&sha1(&input))
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp =
+                a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 0x3F] as char);
+        out.push(TABLE[(n >> 12) & 0x3F] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) & 0x3F] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n & 0x3F] as char } else { '=' });
+    }
+    out
+}
+
+fn read_http_request(stream: &TcpStream) -> Option<(HttpRequest, BufReader<TcpStream>)> {
     let cloned = stream.try_clone().ok()?;
     let mut reader = BufReader::new(cloned);
     let mut request_line = String::new();
@@ -889,7 +1464,7 @@ fn read_http_request(stream: &TcpStream) -> Option<HttpRequest> {
     if content_length > 0 && reader.read_exact(&mut body).is_err() {
         return None;
     }
-    Some(HttpRequest { method, target, path, query, headers, body })
+    Some((HttpRequest { method, target, path, query, headers, body }, reader))
 }
 
 fn format_hook_request(req: &HttpRequest) -> Vec<u8> {
@@ -952,38 +1527,6 @@ fn query_param(query: &str, key: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn parse_filters(query: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for pair in query.split('&') {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let k = percent_decode(k);
-        if k == "filter" || k == "member" {
-            for item in percent_decode(v).split(',') {
-                let item = item.trim();
-                if !item.is_empty() {
-                    out.push(item.to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
-fn matches_filter(filters: &[String], id: &str) -> bool {
-    if filters.is_empty() {
-        return true;
-    }
-    filters.iter().any(|f| {
-        if let Some(prefix) = f.strip_suffix('*') {
-            id.starts_with(prefix)
-        } else if f.ends_with('.') {
-            id.starts_with(f.as_str())
-        } else {
-            id == f || id.strip_prefix(f.as_str()).is_some_and(|rest| rest.starts_with('.'))
-        }
-    })
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1225,7 +1768,12 @@ fn decode_control_input(control: &Control, body: &Value) -> std::result::Result<
             Some(n) if n <= u16::MAX as u64 => Ok((n as u16).to_le_bytes().to_vec()),
             _ => Err("analog expects integer 'value' in 0..=65535".into()),
         },
-        ControlKind::Pulse => Ok(Vec::new()),
+        ControlKind::Pulse => {
+            if val.is_some_and(|v| !v.is_null()) {
+                return Err("pulse takes no 'value'".into());
+            }
+            Ok(Vec::new())
+        }
     }
 }
 
@@ -1245,44 +1793,19 @@ fn parse_hex(s: &str) -> std::result::Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufReader, Read, Write};
     use std::net::TcpStream;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use srs_plugin::command::{serve_mux, Commands, Dispatcher};
     use srs_plugin::control::Control;
     use srs_plugin::{BitMap, Flow, MergeMode, RefTransform};
     use winhook::toml::TomlDoc;
 
     use crate::host::Context;
     use crate::loader::{builtin_spec, collect_builtin};
-    use bus::PluginOrder;
-
-    #[test]
-    fn only_its_own_pages_and_local_names_get_through() {
-        let req = |headers: &[(&str, &str)]| super::HttpRequest {
-            method: "POST".into(),
-            target: "/api/controls/io4/coin".into(),
-            path: "/api/controls/io4/coin".into(),
-            query: String::new(),
-            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-            body: Vec::new(),
-        };
-        let ok =
-            |headers: &[(&str, &str)], remote| super::check_origin(&req(headers), remote).is_ok();
-        // Clients that are not browsers, and the API's own pages.
-        assert!(ok(&[("host", "127.0.0.1:48080")], false));
-        assert!(ok(&[("host", "localhost:48080"), ("origin", "http://localhost:48080")], false));
-        assert!(ok(&[("host", "[::1]:48080"), ("sec-fetch-site", "same-origin")], false));
-        // Other sites, directly or by rebinding a name of theirs to this PC.
-        assert!(!ok(&[("host", "127.0.0.1:48080"), ("origin", "https://evil.example")], false));
-        assert!(!ok(&[("host", "127.0.0.1:48080"), ("sec-fetch-site", "cross-site")], false));
-        assert!(!ok(&[("host", "evil.example:48080")], false));
-        assert!(!ok(&[], false));
-        // Opened up to other hosts on purpose: any name, still no other sites.
-        assert!(ok(&[("host", "cabinet.lan:48080")], true));
-        assert!(!ok(&[("host", "cabinet.lan:48080"), ("origin", "http://evil.example")], true));
-    }
+    use bus::{PluginOrder, SnapshotSink};
 
     use super::*;
 
@@ -1312,25 +1835,146 @@ mod tests {
         (code, json)
     }
 
-    fn read_sse_event(reader: &mut BufReader<TcpStream>) -> (String, Value) {
-        let mut event = String::new();
-        let mut data = String::new();
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).unwrap();
-            assert!(n > 0, "unexpected EOF on SSE stream");
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                if !event.is_empty() || !data.is_empty() {
-                    let parsed = serde_json::from_str(&data).unwrap_or(Value::Null);
-                    return (event, parsed);
+    struct TestWs {
+        reader: BufReader<TcpStream>,
+        writer: TcpStream,
+    }
+
+    impl TestWs {
+        fn connect(
+            addr: SocketAddr,
+            extra_headers: &[(&str, &str)],
+        ) -> std::result::Result<Self, (u16, Value)> {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut req =
+                "GET /api/ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n".to_string();
+            let mut has_host = false;
+            for (k, v) in extra_headers {
+                if k.eq_ignore_ascii_case("host") {
+                    has_host = true;
                 }
-                continue;
+                req.push_str(&format!("{k}: {v}\r\n"));
             }
-            if let Some(ev) = trimmed.strip_prefix("event:") {
-                event = ev.trim().to_string();
-            } else if let Some(d) = trimmed.strip_prefix("data:") {
-                data.push_str(d.trim());
+            if !has_host {
+                req.push_str(&format!("Host: {addr}\r\n"));
+            }
+            req.push_str("\r\n");
+            stream.write_all(req.as_bytes()).unwrap();
+            stream.flush().unwrap();
+
+            let writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "EOF during handshake");
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let code: u16 =
+                head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+            if code != 101 {
+                let mut body = String::new();
+                let _ = reader.read_to_string(&mut body);
+                let val: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                return Err((code, val));
+            }
+            assert!(
+                head.lines().any(|l| l
+                    .eq_ignore_ascii_case("sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")),
+                "bad accept header:\n{head}"
+            );
+            Ok(Self { reader, writer })
+        }
+
+        fn send_masked(&mut self, fin: bool, opcode: u8, payload: &[u8]) {
+            let mask = [0x12, 0x34, 0x56, 0x78];
+            let mut frame = Vec::new();
+            frame.push((if fin { 0x80 } else { 0 }) | (opcode & 0x0F));
+            match payload.len() {
+                0..=125 => frame.push(0x80 | payload.len() as u8),
+                126..=65535 => {
+                    frame.push(0x80 | 126);
+                    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                }
+                len => {
+                    frame.push(0x80 | 127);
+                    frame.extend_from_slice(&(len as u64).to_be_bytes());
+                }
+            }
+            frame.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                frame.push(b ^ mask[i & 3]);
+            }
+            self.writer.write_all(&frame).unwrap();
+            self.writer.flush().unwrap();
+        }
+
+        fn send_json(&mut self, val: &Value) {
+            self.send_masked(true, 0x1, val.to_string().as_bytes());
+        }
+
+        fn read_frame(&mut self) -> (bool, u8, Vec<u8>) {
+            let mut hdr = [0u8; 2];
+            self.reader.read_exact(&mut hdr).unwrap();
+            let fin = (hdr[0] & 0x80) != 0;
+            let opcode = hdr[0] & 0x0F;
+            assert_eq!(hdr[1] & 0x80, 0, "server frames must be unmasked");
+            let len: usize = match hdr[1] & 0x7F {
+                n @ 0..=125 => n as usize,
+                126 => {
+                    let mut b = [0u8; 2];
+                    self.reader.read_exact(&mut b).unwrap();
+                    u16::from_be_bytes(b) as usize
+                }
+                _ => {
+                    let mut b = [0u8; 8];
+                    self.reader.read_exact(&mut b).unwrap();
+                    u64::from_be_bytes(b) as usize
+                }
+            };
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                self.reader.read_exact(&mut payload).unwrap();
+            }
+            (fin, opcode, payload)
+        }
+
+        fn read_json(&mut self) -> Value {
+            loop {
+                let (_, opcode, payload) = self.read_frame();
+                if opcode == 0x9 {
+                    self.send_masked(true, 0xA, &payload);
+                    continue;
+                }
+                assert_eq!(opcode, 0x1, "expected text frame, got opcode {opcode}");
+                return serde_json::from_slice(&payload).unwrap();
+            }
+        }
+
+        fn read_until(&mut self, mut pred: impl FnMut(&Value) -> bool) -> Value {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let msg = self.read_json();
+                if pred(&msg) {
+                    return msg;
+                }
+            }
+            panic!("timed out waiting for matching WS message");
+        }
+
+        fn close(mut self) {
+            self.send_masked(true, 0x8, &1000u16.to_be_bytes());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let (_, op, _) = self.read_frame();
+                if op == 0x8 {
+                    break;
+                }
             }
         }
     }
@@ -1417,6 +2061,34 @@ mod tests {
     }
 
     #[test]
+    fn rfc6455_sha1_and_accept_vector() {
+        assert_eq!(ws_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn only_its_own_pages_and_local_names_get_through() {
+        let req = |headers: &[(&str, &str)]| super::HttpRequest {
+            method: "GET".into(),
+            target: "/api/ws".into(),
+            path: "/api/ws".into(),
+            query: String::new(),
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: Vec::new(),
+        };
+        let ok =
+            |headers: &[(&str, &str)], remote| super::check_origin(&req(headers), remote).is_ok();
+        assert!(ok(&[("host", "127.0.0.1:48080")], false));
+        assert!(ok(&[("host", "localhost:48080"), ("origin", "http://localhost:48080")], false));
+        assert!(ok(&[("host", "[::1]:48080"), ("sec-fetch-site", "same-origin")], false));
+        assert!(!ok(&[("host", "127.0.0.1:48080"), ("origin", "https://evil.example")], false));
+        assert!(!ok(&[("host", "127.0.0.1:48080"), ("sec-fetch-site", "cross-site")], false));
+        assert!(!ok(&[("host", "evil.example:48080")], false));
+        assert!(!ok(&[], false));
+        assert!(ok(&[("host", "cabinet.lan:48080")], true));
+        assert!(!ok(&[("host", "cabinet.lan:48080"), ("origin", "http://evil.example")], true));
+    }
+
+    #[test]
     fn non_loopback_bind_requires_explicit_opt_in() {
         let bus: &'static bus::Bus = Box::leak(Box::default());
         let doc = TomlDoc::parse("[http]\nenable = true\nlisten = \"0.0.0.0:48080\"\n");
@@ -1430,124 +2102,475 @@ mod tests {
     }
 
     #[test]
-    fn graph_states_sse_disconnect_leases_and_non_control_refusal() {
+    fn ws_handshake_security_and_frame_parsing() {
+        let (_bus, context, addr, _pulses) = setup("");
+
+        // Cross-origin and non-local Host handshakes are refused with 403.
+        let (code, _) = TestWs::connect(addr, &[("Origin", "https://evil.example")]).err().unwrap();
+        assert_eq!(code, 403);
+        let (code, _) = TestWs::connect(addr, &[("Sec-Fetch-Site", "cross-site")]).err().unwrap();
+        assert_eq!(code, 403);
+        let (code, _) = TestWs::connect(addr, &[("Host", "evil.example:48080")]).err().unwrap();
+        assert_eq!(code, 403);
+
+        // Non-browser client without Origin is accepted; same-origin is accepted.
+        let mut ws = TestWs::connect(addr, &[]).unwrap();
+        let hello = ws.read_json();
+        assert_eq!(hello["type"], "hello");
+        assert!(hello["label"].as_str().unwrap().starts_with("ws:"));
+        assert!(hello["seq"].as_u64().is_some());
+
+        // Ping -> Pong echo with identical payload.
+        ws.send_masked(true, 0x9, b"hi-ping");
+        let (fin, op, payload) = ws.read_frame();
+        assert_eq!((fin, op, payload.as_slice()), (true, 0xA, b"hi-ping".as_slice()));
+
+        // Fragmented continuation text frame (>125 bytes exercises 16-bit length too).
+        let big_id = format!("game.{}", "x".repeat(160));
+        let full = json!({ "op": "set", "id": big_id, "value": 1, "req": 11 }).to_string();
+        let mid = full.len() / 2;
+        ws.send_masked(false, 0x1, &full.as_bytes()[..mid]);
+        ws.send_masked(true, 0x0, &full.as_bytes()[mid..]);
+        let err = ws.read_json();
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["req"], 11);
+
+        // 64-bit length frame parsing (using opcode 0x1 with 127 length tag).
+        let msg = json!({ "op": "unsubscribe", "req": 12 }).to_string();
+        let bytes = msg.as_bytes();
+        let mask = [1, 2, 3, 4];
+        let mut raw_64 = vec![0x81, 0x80 | 127];
+        raw_64.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        raw_64.extend_from_slice(&mask);
+        for (i, &b) in bytes.iter().enumerate() {
+            raw_64.push(b ^ mask[i & 3]);
+        }
+        ws.writer.write_all(&raw_64).unwrap();
+        ws.writer.flush().unwrap();
+        let res = ws.read_json();
+        assert_eq!(res, json!({ "type": "result", "req": 12, "ok": true }));
+        ws.close();
+
+        // Unmasked frame is rejected with Close(1002).
+        let mut ws2 = TestWs::connect(addr, &[("Origin", &format!("http://{addr}"))]).unwrap();
+        let _ = ws2.read_json();
+        ws2.writer.write_all(&[0x81, 0x02, b'{', b'}']).unwrap();
+        ws2.writer.flush().unwrap();
+        let (_, op, payload) = ws2.read_frame();
+        assert_eq!(op, 0x8);
+        assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 1002);
+
+        // Oversize frame (> MAX_WS_MESSAGE_BYTES) is rejected with Close(1009).
+        let mut ws3 = TestWs::connect(addr, &[]).unwrap();
+        let _ = ws3.read_json();
+        let mut hdr = vec![0x81, 0x80 | 127];
+        hdr.extend_from_slice(&((MAX_WS_MESSAGE_BYTES as u64) + 1).to_be_bytes());
+        hdr.extend_from_slice(&[0, 0, 0, 0]);
+        ws3.writer.write_all(&hdr).unwrap();
+        ws3.writer.flush().unwrap();
+        let (_, op, payload) = ws3.read_frame();
+        assert_eq!(op, 0x8);
+        assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 1009);
+
+        context.instances.stop_all(context);
+    }
+
+    #[test]
+    fn no_clients_means_zero_subscriptions_and_refcount_tracks_clients() {
+        let (bus, context, addr, _pulses) = setup("");
+
+        let state_of = |svc: &str, mem: &str| -> Arc<bus::State> {
+            match bus.service(svc).unwrap().member(mem).unwrap() {
+                bus::Member::State(s) => s,
+                bus::Member::Hook(_) => panic!("not state"),
+            }
+        };
+        let io4_switches = state_of("io4", "switches");
+        let io4_secret = state_of("io4", "secret");
+        let io4_adc = state_of("io4", "adc.0");
+
+        // No client connected => zero subscriptions on every bus state.
+        assert!(!io4_switches.has_subscribers());
+        assert!(!io4_secret.has_subscribers());
+        assert!(!io4_adc.has_subscribers());
+
+        // REST stays read-only; old write/SSE endpoints are gone.
+        assert_eq!(http_request(addr, "GET", "/api/events", None).0, 404);
+        assert_eq!(http_request(addr, "POST", "/api/controls/game/btn", Some(&json!({}))).0, 404);
+
+        // Client 1 subscribes to `game.btn` (ref -> io4.switches) with replay=false.
+        let mut ws1 = TestWs::connect(addr, &[]).unwrap();
+        let _ = ws1.read_json();
+        ws1.send_json(&json!({ "op": "subscribe", "ids": ["game.btn"], "req": 1 }));
+        assert_eq!(ws1.read_json(), json!({ "type": "result", "req": 1, "ok": true }));
+        assert!(io4_switches.has_subscribers());
+        assert!(!io4_secret.has_subscribers());
+        assert!(!io4_adc.has_subscribers());
+
+        // Client 2 also subscribes to `game.btn` and `game.lever`.
+        let mut ws2 = TestWs::connect(addr, &[]).unwrap();
+        let _ = ws2.read_json();
+        ws2.send_json(&json!({ "op": "subscribe", "ids": ["game.btn", "game.lever"], "req": 2 }));
+        assert_eq!(ws2.read_json(), json!({ "type": "result", "req": 2, "ok": true }));
+        assert!(io4_switches.has_subscribers());
+        assert!(io4_adc.has_subscribers());
+
+        // Client 1 unsubscribes `game.btn`; `io4.switches` stays subscribed for Client 2.
+        ws1.send_json(&json!({ "op": "unsubscribe", "ids": ["game.btn"], "req": 3 }));
+        assert_eq!(ws1.read_json(), json!({ "type": "result", "req": 3, "ok": true }));
+        assert!(io4_switches.has_subscribers());
+
+        // Client 2 drops TCP connection => refcount hits 0 and bus unsubscribes both!
+        drop(ws2);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (io4_switches.has_subscribers() || io4_adc.has_subscribers())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!io4_switches.has_subscribers());
+        assert!(!io4_adc.has_subscribers());
+        ws1.close();
+
+        context.instances.stop_all(context);
+    }
+
+    #[test]
+    fn ws_replay_set_release_pulse_disconnect_and_non_control_refusal() {
         let (bus, context, addr, pulses) = setup("");
 
-        // 1. Graph endpoint decodes services, members, refs, transforms, and controls.
-        let (code, graph) = http_request(addr, "GET", "/api/graph", None);
-        assert_eq!(code, 200);
-        let members = graph["members"].as_array().unwrap();
-        let btn = members.iter().find(|m| m["id"] == "game.btn").unwrap();
-        assert_eq!(btn["control"]["kind"], "button");
-        assert_eq!(btn["control"]["group"], "1P");
-        assert_eq!(btn["control"]["group_texts"]["zh"]["name"], "1P 玩家");
-        assert_eq!(btn["control"]["texts"]["en"]["name"], "Button");
-        assert_eq!(btn["ref_target"]["service"], "io4");
-        assert_eq!(btn["ref_target"]["member"], "switches");
-        assert_eq!(btn["transform"]["kind"], "bit_remap");
-        assert!(graph["seq"].as_u64().is_some());
+        let mut ws = TestWs::connect(addr, &[]).unwrap();
+        let hello = ws.read_json();
+        let default_label = hello["label"].as_str().unwrap().to_string();
 
-        // 2. Non-control state and hook are refused with 403 Forbidden.
-        let (code, _) =
-            http_request(addr, "POST", "/api/controls/io4/secret", Some(&json!({ "value": 1 })));
-        assert_eq!(code, 403);
-        let (code, _) =
-            http_request(addr, "POST", "/api/controls/http/request", Some(&json!({ "value": 1 })));
-        assert_eq!(code, 403);
-        let (code, _) =
-            http_request(addr, "POST", "/api/controls/io4/missing", Some(&json!({ "value": 1 })));
-        assert_eq!(code, 404);
+        // Refuses non-control state, hook, and missing member.
+        ws.send_json(&json!({ "op": "set", "id": "io4.secret", "value": 1, "req": 1 }));
+        assert_eq!(ws.read_json()["type"], "error");
+        ws.send_json(&json!({ "op": "set", "id": "http.request", "value": 1, "req": 2 }));
+        assert_eq!(ws.read_json()["type"], "error");
+        ws.send_json(&json!({ "op": "set", "id": "io4.missing", "value": 1, "req": 3 }));
+        assert_eq!(ws.read_json()["type"], "error");
 
-        // 3. Connect SSE stream, read session + initial snapshot, then drive a button through ref.
-        let sse = TcpStream::connect(addr).unwrap();
-        sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut sse_w = sse.try_clone().unwrap();
-        sse_w
-            .write_all(b"GET /api/events?session=client1&filter=game.,io4. HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .unwrap();
-        let mut sse_r = BufReader::new(sse);
-        let (ev1, session_msg) = read_sse_event(&mut sse_r);
-        assert_eq!(ev1, "session");
-        assert_eq!(session_msg["session"], "client1");
-        let (ev2, snap_msg) = read_sse_event(&mut sse_r);
-        assert_eq!(ev2, "snapshot");
-        assert!(snap_msg["states"].as_array().unwrap().iter().any(|s| s["id"] == "game.btn"));
+        // Set `game.lever` with default socket label first, then subscribe with replay=true.
+        ws.send_json(&json!({ "op": "set", "id": "game.lever", "value": -1000, "req": 4 }));
+        let res = ws.read_json();
+        assert_eq!(res["type"], "result");
+        assert_eq!(res["req"], 4);
+        assert_eq!(res["ok"], true);
+        assert!(res["rev"].as_u64().unwrap() >= 1);
 
-        // Press button via SSE-linked session with explicit label; check encoded ref & SSE event.
-        let (code, post_res) = http_request(
-            addr,
-            "POST",
-            "/api/controls/game/btn",
-            Some(&json!({ "session": "client1", "label": "pad-A", "value": 1 })),
+        ws.send_json(&json!({ "op": "subscribe", "ids": ["game.lever", "game.btn"], "replay": true, "req": 5 }));
+        let replayed = ws.read_until(|v| v["type"] == "state" && v["id"] == "game.lever");
+        assert_eq!(replayed["source"]["label"], default_label);
+        assert_eq!(replayed["value"]["control_value"], -1000);
+        assert_eq!(
+            ws.read_until(|v| v["type"] == "result" && v["req"] == 5),
+            json!({ "type": "result", "req": 5, "ok": true })
         );
-        assert_eq!(code, 200);
-        assert_eq!(post_res["leased"], false);
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut saw_btn_update = false;
-        while Instant::now() < deadline {
-            let (ev, payload) = read_sse_event(&mut sse_r);
-            if ev == "state" && payload["id"] == "game.btn" && payload["source"]["label"] == "pad-A"
-            {
-                assert_eq!(payload["value"]["control_value"], 1);
-                assert_eq!(payload["changed"], true);
-                saw_btn_update = true;
-                break;
-            }
-        }
-        assert!(saw_btn_update);
+        // Set `game.btn` with explicit label; observe state event and encoded `io4.switches`.
+        ws.send_json(
+            &json!({ "op": "set", "id": "game.btn", "value": 1, "label": "my-pad", "req": 6 }),
+        );
+        let ev = ws.read_until(|v| v["type"] == "state" && v["id"] == "game.btn");
+        assert_eq!(ev["source"]["label"], "my-pad");
+        assert_eq!(ev["value"]["control_value"], 1);
+        assert_eq!(ev["changed"], true);
 
-        // `io4.switches` received encoded bit 2 (= 0x04) under `http [pad-A]`.
         let (code, sw_state) = http_request(addr, "GET", "/api/states/io4/switches", None);
         assert_eq!(code, 200);
         assert_eq!(sw_state["value"]["bytes"], json!([4, 0]));
-        assert_eq!(sw_state["sources"][0]["label"], "pad-A");
-        assert_eq!(sw_state["sources"][0]["plugin_name"], "http");
 
-        // Closing the SSE TCP stream immediately releases held controls!
-        drop(sse_r);
-        drop(sse_w);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            let (_, btn_state) = http_request(addr, "GET", "/api/states/game/btn", None);
-            if btn_state["value"].is_null() && btn_state["sources"].as_array().unwrap().is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let (_, btn_state) = http_request(addr, "GET", "/api/states/game/btn", None);
-        assert!(btn_state["value"].is_null(), "held input leaked after SSE disconnect");
+        // Explicit release removes `my-pad` while `game.lever` remains held.
+        ws.send_json(&json!({ "op": "release", "id": "game.btn", "label": "my-pad", "req": 7 }));
+        let rel_res = ws.read_until(|v| v["type"] == "result" && v["req"] == 7);
+        assert_eq!(rel_res["released"], 1);
+        let (_, btn_after) = http_request(addr, "GET", "/api/states/game/btn", None);
+        assert!(btn_after["value"].is_null());
 
-        // 4. Short-leased REST input expires cleanly without SSE.
-        let (code, lease_res) = http_request(
-            addr,
-            "POST",
-            "/api/controls/game/lever",
-            Some(&json!({ "session": "oneoff", "label": "curl", "value": -1000, "lease_ms": 60 })),
-        );
-        assert_eq!(code, 200);
-        assert_eq!(lease_res["leased"], true);
-        let (_, lever_now) = http_request(addr, "GET", "/api/states/game/lever", None);
-        assert_eq!(lever_now["value"]["control_value"], -1000);
-        std::thread::sleep(Duration::from_millis(140));
-        let (_, lever_after) = http_request(addr, "GET", "/api/states/game/lever", None);
-        assert!(lever_after["value"].is_null(), "leased control did not auto-release");
-
-        // 5. Pulse input triggers subscriber once and leaves zero held connection.
-        let (code, pulse_res) = http_request(
-            addr,
-            "POST",
-            "/api/controls/game/coin",
-            Some(&json!({ "label": "touch" })),
-        );
-        assert_eq!(code, 200);
-        assert_eq!(pulse_res["pulsed"], true);
+        // Pulse (`set` with no value) triggers subscriber once and leaves zero connections.
+        ws.send_json(&json!({ "op": "set", "id": "game.coin", "label": "touch", "req": 8 }));
+        let pulse_res = ws.read_until(|v| v["type"] == "result" && v["req"] == 8);
+        assert_eq!(pulse_res["ok"], true);
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && pulses.lock().unwrap().is_empty() {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(*pulses.lock().unwrap(), vec![0]);
         assert!(bus.connections().iter().all(|c| c.via_member != "coin"));
+
+        // Closing the WS releases all remaining held inputs (`game.lever`).
+        ws.close();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let (_, lever_after) = http_request(addr, "GET", "/api/states/game/lever", None);
+            if lever_after["value"].is_null() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (_, lever_after) = http_request(addr, "GET", "/api/states/game/lever", None);
+        assert!(lever_after["value"].is_null(), "lever leaked after close");
+
+        context.instances.stop_all(context);
+    }
+
+    #[test]
+    fn ws_ping_timeout_releases_held_inputs() {
+        let bus: &'static bus::Bus = Box::leak(Box::default());
+        let doc = TomlDoc::parse("");
+        let context: &'static Context =
+            Box::leak(Box::new(Context::new(bus, Arc::new(doc), "SDEZ")));
+        let io4 = builtin_spec(|reg| {
+            reg.name("mock.io4").provides("io4").on_init(|ctx| {
+                let exp = ctx.provide("io4")?;
+                let sw = exp.state("btn", MergeMode::Or)?;
+                exp.describe("btn", &Control::button().text("en", "Btn", ""))?;
+                ctx.on_stop(move || drop(sw));
+                Ok(())
+            });
+        });
+        let http_test = builtin_spec(|reg| {
+            reg.name("http.pingtest").provides("http").on_init(|ctx| {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let exp = ctx.provide("http")?;
+                let listen = exp.state("listen", MergeMode::Highest)?;
+                listen.set(addr.to_string().as_bytes());
+                let hook = exp.hook("request")?;
+                let mut eng = Engine::new(ctx, addr, false, hook);
+                eng.ping_interval = Duration::from_millis(40);
+                eng.ping_timeout = Duration::from_millis(40);
+                let engine = Arc::new(eng);
+                engine.sync_topology();
+                let accept_eng = Arc::clone(&engine);
+                ctx.spawn("ping-accept", move |stop| {
+                    run_accept_loop(stop, accept_eng, listener);
+                })?;
+                let stop_eng = Arc::clone(&engine);
+                ctx.on_stop(move || {
+                    stop_eng.shutdown();
+                    drop(listen);
+                });
+                Ok(())
+            });
+        });
+        context.instances.add([io4, http_test]);
+        context.instances.configure_quietly(context);
+
+        let listen_bytes = bus
+            .service("http")
+            .unwrap()
+            .member("listen")
+            .and_then(|m| match m {
+                bus::Member::State(s) => s.value_bytes(),
+                _ => None,
+            })
+            .unwrap();
+        let addr: SocketAddr = String::from_utf8(listen_bytes).unwrap().parse().unwrap();
+
+        let mut ws = TestWs::connect(addr, &[]).unwrap();
+        let _ = ws.read_json();
+        ws.send_json(&json!({ "op": "set", "id": "io4.btn", "value": 1, "req": 1 }));
+        assert_eq!(ws.read_json()["ok"], true);
+        assert_eq!(
+            bus.service("io4").unwrap().member("btn").and_then(|m| match m {
+                bus::Member::State(s) => s.value_bytes(),
+                _ => None,
+            }),
+            Some(vec![1])
+        );
+
+        // Expect server Ping, then intentionally never send Pong.
+        let (_, op, _) = ws.read_frame();
+        assert_eq!(op, 0x9);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let val = bus.service("io4").unwrap().member("btn").and_then(|m| match m {
+                bus::Member::State(s) => s.value_bytes(),
+                _ => None,
+            });
+            if val.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "input still held after ping timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        context.instances.stop_all(context);
+    }
+
+    #[test]
+    fn ws_receives_topology_changes_and_late_prefix_subscriptions() {
+        let (_bus, context, addr, _pulses) = setup("");
+        let mut ws = TestWs::connect(addr, &[]).unwrap();
+        let _ = ws.read_json();
+        ws.send_json(&json!({ "op": "subscribe", "prefixes": ["late."], "req": 1 }));
+        assert_eq!(ws.read_json()["ok"], true);
+
+        let late = builtin_spec(|reg| {
+            reg.name("late.svc").provides("late").on_init(|ctx| {
+                let exp = ctx.provide("late")?;
+                let btn = exp.state("go", MergeMode::Or)?;
+                exp.describe("go", &Control::button().text("en", "Go", ""))?;
+                ctx.on_stop(move || drop(btn));
+                Ok(())
+            });
+        });
+        context.instances.add([late]);
+        context.instances.settle(context);
+
+        let topo = ws.read_until(|v| v["type"] == "topology");
+        let seq = topo["seq"].as_u64().unwrap();
+        // Settle the `when_service("late")` scope queued by `run_topology_loop`.
+        context.instances.settle(context);
+        let (code, graph) = http_request(addr, "GET", "/api/graph", None);
+        assert_eq!(code, 200);
+        assert!(graph["seq"].as_u64().unwrap() >= seq);
+        assert!(graph["services"].as_array().unwrap().iter().any(|s| s["name"] == "late"));
+
+        ws.send_json(&json!({ "op": "set", "id": "late.go", "value": 1, "req": 2 }));
+        let ev = ws.read_until(|v| v["type"] == "state" && v["id"] == "late.go");
+        assert_eq!(ev["value"]["control_value"], 1);
+
+        ws.close();
+        context.instances.stop_all(context);
+    }
+
+    #[test]
+    fn io4_snapshot_stays_enabled_with_http_webui_and_game_view_client() {
+        #[derive(Default)]
+        struct TestSink(Mutex<(bool, Option<Vec<u8>>)>);
+        impl SnapshotSink for TestSink {
+            fn set_active(&self, active: bool) {
+                self.0.lock().unwrap().0 = active;
+            }
+            fn set_snapshot(&self, data: Option<&[u8]>) {
+                self.0.lock().unwrap().1 = data.map(<[u8]>::to_vec);
+            }
+        }
+
+        fn wait_snapshot(sink: &TestSink, pred: impl Fn(Option<&[u8]>) -> bool) -> Option<Vec<u8>> {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let cur = sink.0.lock().unwrap().1.clone();
+                if pred(cur.as_deref()) {
+                    return cur;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for snapshot, last={cur:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let bus: &'static bus::Bus = Box::leak(Box::default());
+        let doc = TomlDoc::parse(
+            "[http]\nenable = true\nlisten = \"127.0.0.1:0\"\n[webui]\nenable = true\n",
+        );
+        let context: &'static Context =
+            Box::leak(Box::new(Context::new(bus, Arc::new(doc), "SDEZ")));
+        let sink = Arc::new(TestSink::default());
+        let sink_attach = Arc::clone(&sink);
+
+        let frame_spec = builtin_spec(move |reg| {
+            let sink_attach = Arc::clone(&sink_attach);
+            reg.name("frame.io4").provides("frame.io4").on_init(move |ctx| {
+                let sdk_dev = ctx
+                    .register_transport(
+                        "io4",
+                        &srs_plugin::device::Transport::Hid { path: r"\\?\hid#io4".into() },
+                    )
+                    .unwrap();
+                let bus_dev = bus.find_device("io4").unwrap();
+                bus_dev.attach_snapshot_sink(
+                    Arc::downgrade(&sink_attach) as std::sync::Weak<dyn SnapshotSink>
+                );
+                let disp = Dispatcher::provide(ctx, "frame.io4", &[])?;
+                let raw_board = crate::frame::Io4Board::attach(disp, sdk_dev)?;
+                sdk_dev.claim(raw_board)?;
+                Ok(())
+            });
+        });
+        let mux_spec = builtin_spec(|reg| {
+            reg.name("mux.io4").provides("mux.io4").uses("frame.io4").on_init(|ctx| {
+                serve_mux(ctx, "mux.io4", Commands::new(ctx.service("frame.io4")?)?)
+            });
+        });
+        let emu_spec = collect_builtin(PluginOrder::builtin(0, 2), crate::emulate::ALL[1]);
+        let game_spec = builtin_spec(|reg| {
+            reg.name("game.mai2").provides("mai2").uses("io4").on_init(|ctx| {
+                let io4 = ctx.service("io4")?;
+                let exp = ctx.provide("mai2")?;
+                exp.control(
+                    "p1_button1",
+                    io4.target("switch.0.2"),
+                    RefTransform::Identity,
+                    Control::button().group("1P").order(1).text("en", "1P Button 1", ""),
+                )?;
+                Ok(())
+            });
+        });
+        let http_spec = collect_builtin(PluginOrder::builtin(0, 10), register::<Http>);
+        let webui_spec =
+            collect_builtin(PluginOrder::builtin(0, 11), register::<crate::webui::WebUi>);
+
+        context.instances.add([frame_spec, mux_spec, emu_spec, game_spec, http_spec, webui_spec]);
+        context.instances.configure_quietly(context);
+
+        let listen_bytes = bus
+            .service("http")
+            .unwrap()
+            .member("listen")
+            .and_then(|m| match m {
+                bus::Member::State(s) => s.value_bytes(),
+                _ => None,
+            })
+            .unwrap();
+        let addr: SocketAddr = String::from_utf8(listen_bytes).unwrap().parse().unwrap();
+
+        // 1. With no client connected, snapshot is active and `mux.io4.commands` has 0 subscribers.
+        let snap = wait_snapshot(&sink, |s| s.is_some()).unwrap();
+        assert_eq!((snap.len(), snap[0]), (64, 1));
+        let (_, snap_state) = http_request(addr, "GET", "/api/states/frame.io4/snapshot", None);
+        assert_eq!(snap_state["value"]["bytes"], json!([1]));
+
+        // 2. Connect WS client viewing Game View (subscribing to game controls + ref roots, plus a
+        //    broad `mux.` prefix that must NOT touch `mux.io4.commands`).
+        let mut ws = TestWs::connect(addr, &[]).unwrap();
+        let _ = ws.read_json();
+        ws.send_json(&json!({
+            "op": "subscribe",
+            "ids": ["mai2.p1_button1", "io4.switch.0.2"],
+            "prefixes": ["mux."],
+            "replay": true,
+            "req": 1
+        }));
+        assert_eq!(ws.read_until(|v| v["type"] == "result" && v["req"] == 1)["ok"], true);
+
+        let (_, snap_state) = http_request(addr, "GET", "/api/states/frame.io4/snapshot", None);
+        assert_eq!(snap_state["value"]["bytes"], json!([1]), "snapshot must remain enabled");
+
+        // Pressing button via WS updates the shared-memory snapshot live!
+        ws.send_json(&json!({ "op": "set", "id": "mai2.p1_button1", "value": 1, "req": 2 }));
+        let _ = ws.read_until(|v| v["type"] == "result" && v["req"] == 2);
+        let snap = wait_snapshot(&sink, |s| {
+            s.is_some_and(|b| u16::from_le_bytes([b[29], b[30]]) == (1 << 2))
+        })
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([snap[29], snap[30]]), 1 << 2);
+
+        // 3. Explicitly naming `mux.io4.commands` disables snapshots; closing WS restores them.
+        ws.send_json(&json!({ "op": "subscribe", "ids": ["mux.io4.commands"], "req": 3 }));
+        let _ = ws.read_until(|v| v["type"] == "result" && v["req"] == 3);
+        wait_snapshot(&sink, |s| s.is_none());
+
+        ws.close();
+        let snap =
+            wait_snapshot(&sink, |s| s.is_some_and(|b| u16::from_le_bytes([b[29], b[30]]) == 0))
+                .unwrap();
+        assert_eq!(u16::from_le_bytes([snap[29], snap[30]]), 0);
+        let (_, snap_state) = http_request(addr, "GET", "/api/states/frame.io4/snapshot", None);
+        assert_eq!(snap_state["value"]["bytes"], json!([1]));
 
         context.instances.stop_all(context);
     }
@@ -1600,63 +2623,8 @@ mod tests {
     }
 
     #[test]
-    fn sse_receives_topology_changes() {
-        let (_bus, context, addr, _pulses) = setup("");
-        let sse = TcpStream::connect(addr).unwrap();
-        sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut sse_w = sse.try_clone().unwrap();
-        sse_w
-            .write_all(b"GET /api/events?session=topo HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .unwrap();
-        let mut sse_r = BufReader::new(sse);
-        assert_eq!(read_sse_event(&mut sse_r).0, "session");
-        assert_eq!(read_sse_event(&mut sse_r).0, "snapshot");
-
-        let late = builtin_spec(|reg| {
-            reg.name("late.svc").provides("late").on_init(|ctx| {
-                let exp = ctx.provide("late")?;
-                let btn = exp.state("go", MergeMode::Or)?;
-                exp.describe("go", &Control::button().text("en", "Go", ""))?;
-                ctx.on_stop(move || drop(btn));
-                Ok(())
-            });
-        });
-        context.instances.add([late]);
-        context.instances.settle(context);
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut saw_seq = None;
-        while Instant::now() < deadline {
-            let (ev, payload) = read_sse_event(&mut sse_r);
-            if ev == "topology" {
-                assert!(
-                    payload.get("connections").is_none(),
-                    "topology event must be lean: {payload}"
-                );
-                assert!(
-                    payload.get("services").is_none(),
-                    "topology event must be lean: {payload}"
-                );
-                let seq = payload["seq"].as_u64().expect("topology event must carry seq");
-                let (code, graph) = http_request(addr, "GET", "/api/graph", None);
-                assert_eq!(code, 200);
-                if graph["services"].as_array().unwrap().iter().any(|s| s["name"] == "late") {
-                    assert!(graph["seq"].as_u64().unwrap() >= seq);
-                    saw_seq = Some(seq);
-                    break;
-                }
-            }
-        }
-        assert!(saw_seq.is_some());
-        drop(sse_r);
-        drop(sse_w);
-        context.instances.stop_all(context);
-    }
-
-    #[test]
     fn graph_exposes_idle_connections_through_refs_to_root() {
         let (_bus, context, addr, _pulses) = setup("");
-        // Open an idle labelled connection on `game.btn` (which refs `io4.switches`).
         let binder = builtin_spec(|reg| {
             reg.name("binder").uses("game").on_init(|ctx| {
                 let conn = ctx.service("game")?.state_as("btn", "KeyW")?;
@@ -1677,7 +2645,6 @@ mod tests {
                 && c["label"] == "KeyW"
         }));
 
-        // No value has been set yet, so live sources remain empty.
         let (code, st) = http_request(addr, "GET", "/api/states/io4/switches", None);
         assert_eq!(code, 200);
         assert!(st["sources"].as_array().unwrap().is_empty());

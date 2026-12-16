@@ -1,6 +1,6 @@
 //! Built-in `webui` plugin (off by default): attaches to `http`'s `request` hook to serve a
-//! cabinet-agnostic web UI driven completely by `/api/graph`, `/api/states`, `/api/events`, and
-//! `/api/controls`. Uses only the public [`srs_plugin`] SDK.
+//! cabinet-agnostic web UI driven completely by `/api/graph`, `/api/states`, and `/api/ws`.
+//! Uses only the public [`srs_plugin`] SDK.
 
 use srs_plugin::plugin::register;
 use srs_plugin::{config, service, Ctx, Flow, Plugin, Registrar, Result, Update};
@@ -78,6 +78,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use serde_json::{json, Value};
     use srs_plugin::control::Control;
@@ -163,9 +164,10 @@ mod tests {
         // Served cleanly on `/` via http Hook("request").
         let (code, html) = http_raw(addr, "GET", "/", None);
         assert_eq!(code, 200);
-        assert!(html.contains("/api/events"));
+        assert!(html.contains("/api/ws"));
+        assert!(!html.contains("/api/events"));
+        assert!(!html.contains("/api/controls"));
         assert!(html.contains("/api/graph"));
-        assert!(html.contains("/api/controls/"));
         assert!(html.contains("Game View"));
         assert!(html.contains("Hardware View"));
         assert!(html.contains("group_texts"));
@@ -173,19 +175,52 @@ mod tests {
         assert!(html.contains("Internal / Undescribed States"));
         assert!(html.contains("no connections"));
 
-        // Simulating a `webui` labelled button input through `/api/controls`.
-        let (code, _) = http_raw(
-            addr,
-            "POST",
-            "/api/controls/mai2/p1_button1",
-            Some(&json!({ "label": "webui", "value": 1, "lease_ms": 500 })),
+        // Simulating a `webui` labelled button input over `/api/ws`.
+        let mut ws = TcpStream::connect(addr).unwrap();
+        ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "GET /api/ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
-        assert_eq!(code, 200);
-        let (code, body) = http_raw(addr, "GET", "/api/states/io4/switch.0.2", None);
-        assert_eq!(code, 200);
-        let parsed: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed["value"]["bytes"], json!([1]));
-        assert_eq!(parsed["sources"][0]["label"], "webui");
+        ws.write_all(req.as_bytes()).unwrap();
+        ws.flush().unwrap();
+        let mut buf = [0u8; 512];
+        let mut head = Vec::new();
+        loop {
+            let n = ws.read(&mut buf).unwrap();
+            assert!(n > 0);
+            head.extend_from_slice(&buf[..n]);
+            if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101 "));
+
+        let msg =
+            json!({ "op": "set", "id": "mai2.p1_button1", "label": "webui", "value": 1, "req": 1 })
+                .to_string();
+        let bytes = msg.as_bytes();
+        let mask = [0x11, 0x22, 0x33, 0x44];
+        let mut frame = vec![0x81, 0x80 | (bytes.len() as u8)];
+        frame.extend_from_slice(&mask);
+        for (i, &b) in bytes.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        ws.write_all(&frame).unwrap();
+        ws.flush().unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let (code, body) = http_raw(addr, "GET", "/api/states/io4/switch.0.2", None);
+            assert_eq!(code, 200);
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            if parsed["value"]["bytes"] == json!([1]) {
+                assert_eq!(parsed["sources"][0]["label"], "webui");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for WS set");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(ws);
 
         context.instances.stop_all(context);
     }

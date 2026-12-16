@@ -252,7 +252,7 @@
   </div>
 </header>
 <main id="app">
-  <div class="empty">Connecting to /api/events...</div>
+  <div class="empty">Connecting to /api/ws...</div>
 </main>
 <script>
 (() => {
@@ -266,7 +266,13 @@
   let graphFetchInFlight = false;
   let graphFetchPending = false;
 
-  let sessionId = null;
+  let ws = null;
+  let wsLabel = null;
+  let wsConnected = false;
+  let reconnectTimer = null;
+  let reconnectDelayMs = 250;
+  let nextReq = 1;
+  const subscribedIds = new Set();
   let activeView = "game";
   let lang = detectLang();
   let showAdvanced = false;
@@ -505,46 +511,37 @@
     }
   }
 
-  async function sendControl(service, member, payload) {
-    const body = Object.assign({ session: sessionId, label: UI_LABEL }, payload);
-    try {
-      await fetch(`/api/controls/${encodeURIComponent(service)}/${encodeURIComponent(member)}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-    } catch (_) {}
+  function wsSend(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
   }
 
-  async function releaseControl(service, member) {
-    const q = new URLSearchParams({ session: sessionId || "", label: UI_LABEL });
-    try {
-      await fetch(`/api/controls/${encodeURIComponent(service)}/${encodeURIComponent(member)}?${q}`, {
-        method: "DELETE",
-      });
-    } catch (_) {}
+  function sendControl(id, payload) {
+    wsSend(Object.assign({ op: "set", id, label: UI_LABEL, req: nextReq++ }, payload));
   }
 
-  function scheduleRangeSend(id, svc, mem, value) {
+  function releaseControl(id) {
+    wsSend({ op: "release", id, label: UI_LABEL, req: nextReq++ });
+  }
+
+  function scheduleRangeSend(id, value) {
     let st = rangeSendState.get(id);
     if (!st) {
-      st = { svc, mem, inFlight: false, queued: null };
+      st = { scheduled: false, queued: null };
       rangeSendState.set(id, st);
     }
     st.queued = value;
-    if (st.inFlight) return;
-    (async () => {
-      st.inFlight = true;
-      try {
-        while (st.queued !== null) {
-          const next = st.queued;
-          st.queued = null;
-          await sendControl(st.svc, st.mem, { value: next });
-        }
-      } finally {
-        st.inFlight = false;
+    if (st.scheduled) return;
+    st.scheduled = true;
+    requestAnimationFrame(() => {
+      st.scheduled = false;
+      if (st.queued !== null) {
+        const next = st.queued;
+        st.queued = null;
+        sendControl(id, { value: next });
       }
-    })();
+    });
   }
 
   function cancelRangeSend(id) {
@@ -552,10 +549,10 @@
     if (st) st.queued = null;
   }
 
-  function startButtonHold(id, svc, mem, btn, pointerId) {
+  function startButtonHold(id, btn, pointerId) {
     let info = activeButtonHolds.get(id);
     if (!info) {
-      info = { svc, mem, btn, pointers: new Set() };
+      info = { btn, pointers: new Set() };
       activeButtonHolds.set(id, info);
     }
     info.btn = btn;
@@ -563,7 +560,7 @@
     info.pointers.add(pointerId);
     btn.classList.add("pressed");
     if (wasEmpty) {
-      sendControl(svc, mem, { value: 1 });
+      sendControl(id, { value: 1 });
     }
   }
 
@@ -575,26 +572,34 @@
       activeButtonHolds.delete(id);
       info.btn.classList.remove("pressed");
       if (!latchMode.has(id)) {
-        releaseControl(info.svc, info.mem);
+        releaseControl(id);
       }
     }
   }
 
-  function releaseAllActiveHolds() {
+  function clearLocalHeldState(sendRelease) {
     for (const [id, info] of Array.from(activeButtonHolds.entries())) {
       info.pointers.clear();
       activeButtonHolds.delete(id);
       info.btn.classList.remove("pressed");
-      if (!latchMode.has(id)) {
-        releaseControl(info.svc, info.mem);
+      if (sendRelease && !latchMode.has(id)) {
+        releaseControl(id);
+      }
+    }
+    if (!sendRelease) {
+      for (const id of Array.from(latchMode)) {
+        latchMode.delete(id);
+      }
+      for (const st of rangeSendState.values()) {
+        st.queued = null;
       }
     }
     draggingRanges.clear();
   }
 
-  window.addEventListener("blur", releaseAllActiveHolds);
+  window.addEventListener("blur", () => clearLocalHeldState(true));
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) releaseAllActiveHolds();
+    if (document.hidden) clearLocalHeldState(true);
   });
   window.addEventListener("pointerup", (e) => {
     for (const id of Array.from(activeButtonHolds.keys())) {
@@ -609,17 +614,7 @@
     draggingRanges.clear();
   });
 
-  function applySnapshot(snap) {
-    if (snap.graph) {
-      graph = snap.graph;
-      if (typeof graph.seq === "number") knownSeq = Math.max(knownSeq, graph.seq);
-      graphIndex = buildGraphIndex(graph);
-    }
-    stateMap.clear();
-    for (const s of (snap.states || [])) {
-      stateMap.set(s.id, s);
-    }
-    const langState = stateMap.get("srs.language");
+  function applyBusLanguage(langState) {
     if (langState && langState.value && langState.value.text && $lang.dataset.userSet !== "1") {
       const busLang = langState.value.text;
       if (["en", "zh", "ja"].includes(busLang)) {
@@ -627,7 +622,6 @@
         $lang.value = lang;
       }
     }
-    syncUI();
   }
 
   function applyStateEvent(ev) {
@@ -661,6 +655,58 @@
     updateLiveMember(ev.id);
   }
 
+  function desiredSubscriptionIds() {
+    const want = new Set();
+    const members = graph.members || [];
+    if (activeView === "game") {
+      for (const m of members) {
+        if (m.kind !== "state" || !m.control) continue;
+        if (m.control.level === "hidden") continue;
+        if (m.control.level === "advanced" && !showAdvanced) continue;
+        want.add(m.id);
+        const root = graphIndex.rootByKey.get(mKey(m.service, m.name));
+        if (root && root.kind === "state") {
+          want.add(root.id);
+        }
+      }
+    } else {
+      for (const m of members) {
+        if (m.kind !== "state" || m.ref_target !== null) continue;
+        const isDescribed = Boolean(m.control && m.control.level !== "hidden");
+        if (isDescribed || showAdvanced) {
+          want.add(m.id);
+        }
+      }
+    }
+    return want;
+  }
+
+  function syncSubscriptions() {
+    if (!wsConnected || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const want = desiredSubscriptionIds();
+    const toUnsub = [];
+    for (const id of subscribedIds) {
+      if (!want.has(id)) toUnsub.push(id);
+    }
+    const toSub = [];
+    for (const id of want) {
+      if (!subscribedIds.has(id)) toSub.push(id);
+    }
+    if (toUnsub.length > 0) {
+      wsSend({ op: "unsubscribe", ids: toUnsub, req: nextReq++ });
+      for (const id of toUnsub) {
+        subscribedIds.delete(id);
+        stateMap.delete(id);
+      }
+    }
+    if (toSub.length > 0) {
+      wsSend({ op: "subscribe", ids: toSub, replay: true, req: nextReq++ });
+      for (const id of toSub) {
+        subscribedIds.add(id);
+      }
+    }
+  }
+
   function scheduleGraphRefresh() {
     if (graphFetchInFlight) {
       graphFetchPending = true;
@@ -669,31 +715,12 @@
     graphFetchInFlight = true;
     (async () => {
       try {
-        const prevStateIds = new Set(
-          (graph.members || []).filter(m => m.kind === "state").map(m => m.id)
-        );
         const res = await fetch("/api/graph");
         if (!res.ok) return;
         const nextGraph = await res.json();
         if (typeof nextGraph.seq === "number") knownSeq = Math.max(knownSeq, nextGraph.seq);
-        const hasNewMembers = (nextGraph.members || []).some(
-          m => m.kind === "state" && !prevStateIds.has(m.id)
-        );
         graph = nextGraph;
         graphIndex = buildGraphIndex(graph);
-        if (hasNewMembers) {
-          try {
-            const stRes = await fetch("/api/states");
-            if (stRes.ok) {
-              const stJson = await stRes.json();
-              for (const s of (stJson.states || [])) {
-                if (!prevStateIds.has(s.id) || !stateMap.has(s.id)) {
-                  stateMap.set(s.id, s);
-                }
-              }
-            }
-          } catch (_) {}
-        }
         syncUI();
       } catch (_) {
       } finally {
@@ -822,12 +849,12 @@
         e.preventDefault();
         if (latchMode.has(m.id)) {
           latchMode.delete(m.id);
-          releaseControl(m.service, m.name);
+          releaseControl(m.id);
           updateGameCardLive(obj, m);
           return;
         }
         try { holdBtn.setPointerCapture(e.pointerId); } catch (_) {}
-        startButtonHold(m.id, m.service, m.name, holdBtn, e.pointerId);
+        startButtonHold(m.id, holdBtn, e.pointerId);
       });
       const onEnd = (e) => {
         try {
@@ -847,10 +874,10 @@
       toggleBtn.addEventListener("click", () => {
         if (latchMode.has(m.id)) {
           latchMode.delete(m.id);
-          releaseControl(m.service, m.name);
+          releaseControl(m.id);
         } else {
           latchMode.add(m.id);
-          sendControl(m.service, m.name, { value: 1 });
+          sendControl(m.id, { value: 1 });
         }
         updateGameCardLive(obj, m);
       });
@@ -862,7 +889,7 @@
       pulseBtn.type = "button";
       pulseBtn.dataset.action = "pulse";
       pulseBtn.textContent = "Trigger Pulse";
-      pulseBtn.addEventListener("click", () => sendControl(m.service, m.name, { pulse: true }));
+      pulseBtn.addEventListener("click", () => sendControl(m.id, {}));
       widget.appendChild(pulseBtn);
     } else if (kind === "pressure" || kind === "axis" || kind === "analog") {
       const row = document.createElement("div");
@@ -890,7 +917,7 @@
       rangeEl.addEventListener("lostpointercapture", endDrag);
       rangeEl.addEventListener("change", () => draggingRanges.delete(m.id));
       rangeEl.addEventListener("input", () => {
-        scheduleRangeSend(m.id, m.service, m.name, Number(rangeEl.value));
+        scheduleRangeSend(m.id, Number(rangeEl.value));
       });
 
       relBtn = document.createElement("button");
@@ -901,7 +928,7 @@
       relBtn.addEventListener("click", () => {
         cancelRangeSend(m.id);
         draggingRanges.delete(m.id);
-        releaseControl(m.service, m.name);
+        releaseControl(m.id);
       });
       row.append(rangeEl, relBtn);
       widget.appendChild(row);
@@ -1261,31 +1288,70 @@
   function syncUI() {
     if (activeView === "game") reconcileGameView();
     else reconcileHardwareView();
+    syncSubscriptions();
+  }
+
+  function scheduleReconnect() {
+    if (reconnectTimer !== null) return;
+    const delay = reconnectDelayMs;
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, 5000);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
   }
 
   function connect() {
-    const es = new EventSource("/api/events");
-    es.addEventListener("session", (e) => {
-      const info = JSON.parse(e.data);
-      if (sessionId !== null && sessionId !== info.session) {
-        latchMode.clear();
-        syncUI();
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const sock = new WebSocket(`${proto}//${location.host}/api/ws`);
+    ws = sock;
+
+    sock.onmessage = (e) => {
+      if (ws !== sock) return;
+      const msg = JSON.parse(e.data);
+      if (msg.type === "hello") {
+        wsConnected = true;
+        reconnectDelayMs = 250;
+        wsLabel = msg.label;
+        $dot.classList.add("live");
+        $session.textContent = `${wsLabel} (${UI_LABEL})`;
+        clearLocalHeldState(false);
+        subscribedIds.clear();
+        stateMap.clear();
+        knownSeq = 0;
+        if ($lang.dataset.userSet !== "1") {
+          fetch("/api/states/srs/language")
+            .then(r => (r.ok ? r.json() : null))
+            .then(s => { if (s) applyBusLanguage(s); })
+            .catch(() => {});
+        }
+        scheduleGraphRefresh();
+      } else if (msg.type === "topology") {
+        if (typeof msg.seq === "number" && msg.seq <= knownSeq) return;
+        scheduleGraphRefresh();
+      } else if (msg.type === "state") {
+        applyStateEvent(msg);
       }
-      sessionId = info.session;
-      $dot.classList.add("live");
-      $session.textContent = `session: ${sessionId} (${UI_LABEL})`;
-    });
-    es.addEventListener("snapshot", (e) => applySnapshot(JSON.parse(e.data)));
-    es.addEventListener("topology", (e) => {
-      const ev = JSON.parse(e.data);
-      if (typeof ev.seq === "number" && ev.seq <= knownSeq) return;
-      scheduleGraphRefresh();
-    });
-    es.addEventListener("state", (e) => applyStateEvent(JSON.parse(e.data)));
-    es.onerror = () => {
+    };
+
+    const onDisconnect = () => {
+      if (ws !== sock) return;
+      ws = null;
+      wsConnected = false;
+      subscribedIds.clear();
       $dot.classList.remove("live");
       $session.textContent = "reconnecting...";
-      releaseAllActiveHolds();
+      clearLocalHeldState(false);
+      scheduleReconnect();
+    };
+    sock.onclose = onDisconnect;
+    sock.onerror = () => {
+      try { sock.close(); } catch (_) {}
+      onDisconnect();
     };
   }
 
