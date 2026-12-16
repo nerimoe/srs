@@ -256,6 +256,13 @@ pub struct Api {
         user_data: *mut c_void,
     ) -> HResult,
     pub state_has_subscribers: unsafe extern "C" fn(state: H) -> i32,
+    pub state_subscribe_scoped: unsafe extern "C" fn(
+        state: H,
+        replay: i32,
+        cb: Option<StateUpdateFn>,
+        user_data: *mut c_void,
+    ) -> H,
+    pub state_unsubscribe: unsafe extern "C" fn(sub: H),
 
     pub add_ref: unsafe extern "C" fn(
         export: H,
@@ -494,6 +501,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [376, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [392, 88, 56, 96, 32, 56]));
     }
 }

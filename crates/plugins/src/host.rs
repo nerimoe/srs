@@ -143,6 +143,8 @@ static API: Api = Api {
     state_sources,
     state_subscribe,
     state_has_subscribers,
+    state_subscribe_scoped,
+    state_unsubscribe,
     add_ref,
     set_descriptor,
     add_hook,
@@ -343,6 +345,19 @@ struct StateObject {
     conn: Arc<Mutex<Option<Arc<Connection>>>>,
     closable: bool,
 }
+
+/// Owns a bus child scope for one cancellable subscription; dropping it unsubscribes on the bus.
+struct SubscriptionInner {
+    scope: Arc<Plugin>,
+}
+
+impl Drop for SubscriptionInner {
+    fn drop(&mut self) {
+        self.scope.stop();
+    }
+}
+
+type SubscriptionObject = Arc<SubscriptionInner>;
 
 /// The plugin's own, unlabelled handle on `state` (see [`StateObject`]).
 fn own_state(
@@ -868,6 +883,28 @@ unsafe extern "C" fn state_subscribe(
 
 unsafe extern "C" fn state_has_subscribers(state: *mut Handle) -> i32 {
     live!(StateObject, state).inner.state.has_subscribers() as i32
+}
+
+unsafe extern "C" fn state_subscribe_scoped(
+    state: *mut Handle,
+    replay: i32,
+    cb: Option<StateUpdateFn>,
+    user_data: *mut c_void,
+) -> *mut Handle {
+    let Some(cb) = cb else {
+        return std::ptr::null_mut();
+    };
+    let state = live!(StateObject, state);
+    let scope = state.inner.bus.add_scope(state.plugin);
+    if !state.inner.state.subscribe(&scope, replay != 0, state_update_callback(cb, user_data)) {
+        scope.stop();
+        return std::ptr::null_mut();
+    }
+    make(state.plugin, Arc::new(SubscriptionInner { scope }))
+}
+
+unsafe extern "C" fn state_unsubscribe(sub: *mut Handle) {
+    drop(take_closable::<SubscriptionObject>(sub, |_| true));
 }
 
 unsafe extern "C" fn get_device(iface: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -2224,5 +2261,46 @@ mod tests {
             (API.state_sources)(w_raw, None, std::ptr::null_mut());
             assert_eq!((API.state_has_subscribers)(w_raw), 0);
         }
+    }
+
+    #[test]
+    fn scoped_subscription_unsubscribes_and_drops_handle_bookkeeping() {
+        use srs_plugin::MergeMode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let t = TestBus::new("", "");
+        let (_owner, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
+        let exp = owner_ctx.provide("svc").unwrap();
+        let slot = exp.state("slot", MergeMode::Latest).unwrap();
+
+        let (user, user_ctx) = t.plugin_with("user", &[], &["svc"]);
+        let svc = user_ctx.service("svc").unwrap();
+        let st = svc.state("slot").unwrap();
+        let baseline = user.owned_handle_count();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let sub = st
+            .subscribe_scoped(false, move |_| {
+                hits_cb.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+        assert!(slot.has_subscribers());
+        assert_eq!(user.owned_handle_count(), baseline + 1);
+
+        slot.set(&[1]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        drop(sub);
+        assert!(!slot.has_subscribers());
+        assert_eq!(user.owned_handle_count(), baseline);
+
+        slot.set(&[2]);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }

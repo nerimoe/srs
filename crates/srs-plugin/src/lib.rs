@@ -1480,6 +1480,95 @@ impl State {
             _ => Ok(()),
         }
     }
+
+    /// Subscribes to asynchronous updates and returns an RAII guard that unsubscribes on drop.
+    /// Do not drop the returned [`Subscription`] from inside its own callback.
+    pub fn subscribe_scoped<F>(&self, replay: bool, f: F) -> Result<Subscription>
+    where
+        F: Fn(StateUpdate<'_>) + Send + Sync + 'static,
+    {
+        unsafe extern "C" fn call<F: Fn(StateUpdate<'_>)>(
+            user_data: *mut c_void,
+            source_id: u32,
+            source_name: abi::Str,
+            label: abi::Str,
+            data: *const u8,
+            data_len: usize,
+            value: *const u8,
+            value_len: usize,
+            changed: i32,
+        ) {
+            let source_name = match source_name.is_null() {
+                true => "",
+                false => CStr::from_ptr(source_name).to_str().unwrap_or_default(),
+            };
+            let label = match label.is_null() {
+                true => "",
+                false => CStr::from_ptr(label).to_str().unwrap_or_default(),
+            };
+            let data = if data.is_null() { None } else { Some(slice(data, data_len)) };
+            let value = if value.is_null() { None } else { Some(slice(value, value_len)) };
+            guard(user_data, (), |f: &F| {
+                f(StateUpdate {
+                    source: (source_id, source_name, label),
+                    data,
+                    value,
+                    changed: changed != 0,
+                })
+            });
+        }
+        unsafe fn drop_cb<F>(user_data: *mut c_void) {
+            let callback = Box::from_raw(user_data as *mut Callback<F>);
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(callback)));
+        }
+        let callback = Box::new(Callback { f, owner: self.0 .0, panicked: AtomicBool::new(false) });
+        let user_data = Box::into_raw(callback).cast::<c_void>();
+        let sub = unsafe {
+            (self.0 .0.api().state_subscribe_scoped)(
+                self.0 .0 .0,
+                i32::from(replay),
+                Some(call::<F>),
+                user_data,
+            )
+        };
+        if sub.is_null() {
+            unsafe { drop_cb::<F>(user_data) };
+            return err("failed to subscribe to state");
+        }
+        Ok(Subscription {
+            _inner: Arc::new(SubscriptionInner {
+                handle: H(sub),
+                user_data,
+                drop_fn: drop_cb::<F>,
+            }),
+        })
+    }
+}
+
+/// RAII handle for a state subscription created by [`State::subscribe_scoped`].
+/// Dropping the last clone immediately unsubscribes on the bus.
+#[must_use]
+#[derive(Clone)]
+pub struct Subscription {
+    _inner: Arc<SubscriptionInner>,
+}
+
+struct SubscriptionInner {
+    handle: H,
+    user_data: *mut c_void,
+    drop_fn: unsafe fn(*mut c_void),
+}
+
+unsafe impl Send for SubscriptionInner {}
+unsafe impl Sync for SubscriptionInner {}
+
+impl Drop for SubscriptionInner {
+    fn drop(&mut self) {
+        unsafe {
+            (self.handle.api().state_unsubscribe)(self.handle.0);
+            (self.drop_fn)(self.user_data);
+        }
+    }
 }
 
 /// Control flow returned by a single-chain hook handler.

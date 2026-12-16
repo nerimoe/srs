@@ -106,6 +106,7 @@ typedef struct srs_ctx { const srs_api *api; } srs_ctx;
 typedef struct srs_interface { const srs_api *api; } srs_interface;
 typedef struct srs_exported { const srs_api *api; } srs_exported;
 typedef struct srs_state { const srs_api *api; } srs_state;
+typedef struct srs_subscription { const srs_api *api; } srs_subscription;
 typedef struct srs_device { const srs_api *api; } srs_device;
 typedef struct srs_hook { const srs_api *api; } srs_hook;
 typedef struct srs_hook_ref { const srs_api *api; } srs_hook_ref;
@@ -260,6 +261,9 @@ struct srs_api {
     void (*state_sources)(srs_state *, srs_source_fn, void *user_data);
     HRESULT (*state_subscribe)(srs_state *, int32_t replay, srs_state_update_fn, void *user_data);
     int32_t (*state_has_subscribers)(srs_state *);
+    srs_subscription *(*state_subscribe_scoped)(
+            srs_state *, int32_t replay, srs_state_update_fn, void *user_data);
+    void (*state_unsubscribe)(srs_subscription *);
 
     HRESULT (*add_ref)(
             srs_exported *, const char *name, void *target_service, const char *target_member,
@@ -424,6 +428,21 @@ static inline HRESULT srs_state_subscribe(
 static inline int srs_state_has_subscribers(srs_state *state)
 {
     return state->api->state_has_subscribers(state) != 0;
+}
+
+/* Subscribes to asynchronous updates and returns a handle that stops delivering when unsubscribed. */
+static inline srs_subscription *srs_state_subscribe_scoped(
+        srs_state *state, int replay, srs_state_update_fn callback, void *user_data)
+{
+    return state->api->state_subscribe_scoped(state, replay != 0, callback, user_data);
+}
+
+/* Stops and frees a scoped state subscription created by `srs_state_subscribe_scoped`. */
+static inline void srs_state_unsubscribe(srs_subscription *sub)
+{
+    if (sub) {
+        sub->api->state_unsubscribe(sub);
+    }
 }
 
 /* ---- Offer something to other plugins ---- */
