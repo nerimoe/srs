@@ -1,6 +1,6 @@
 # srs 架构说明
 
-本文档描述 `segatools-rs` (`srs`) 当前的运行时架构、总线原语（ABI 2）、插件生命周期与配置模型。关于设计动机与历次重构脉络，见 [docs/HISTORY.md](./HISTORY.md)；插件开发接口见 [docs/plugins.md](./plugins.md)。
+本文档描述 `segatools-rs` (`srs`) 当前的运行时架构、总线原语、插件生命周期（ABI 1）与配置模型。关于设计动机与历次重构脉络，见 [docs/HISTORY.md](./HISTORY.md)；插件开发接口见 [docs/plugins.md](./plugins.md)。
 
 ## 1. 进程模型与分层边界
 

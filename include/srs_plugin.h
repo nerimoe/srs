@@ -49,7 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SRS_ABI_VERSION 2
+#define SRS_ABI_VERSION 1
 
 /* Member kinds for srs_enum_members */
 #define SRS_MEMBER_STATE 0

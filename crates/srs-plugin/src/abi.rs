@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_void};
 
 pub type HResult = i32;
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 1;
 
 pub const S_OK: HResult = 0;
 pub const S_FALSE: HResult = 1;
@@ -470,8 +470,9 @@ mod tests {
         }
     }
 
-    /// If this fails, the layout has changed: increase `ABI_VERSION` (here and in the header), then
-    /// update the numbers.
+    /// If this fails, the layout has changed: update the numbers. Until srs is released,
+    /// `ABI_VERSION` stays 1 and plugins are simply rebuilt; after that, increase it (here and in
+    /// the header) as well.
     #[test]
     fn layout_changes_need_a_new_version() {
         use std::mem::size_of;
@@ -483,6 +484,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (2, [448, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [448, 88, 56, 96, 32, 56]));
     }
 }
