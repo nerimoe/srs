@@ -6,17 +6,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bus::{ChecksumKind, EscapeMode, FramingMode, WireFraming};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
 use srs_plugin::builtin;
 use srs_plugin::command::Dispatcher;
-use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice, WireCodec};
+use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice};
 use srs_plugin::{Result as PluginResult, State};
 use winhook::dprintf;
 
 const FRAME_SYNC: u8 = 0xFF;
-const FRAME_ESC: u8 = 0xFD;
+
+const FRAMING: WireFraming = WireFraming {
+    mode: FramingMode::Delimited,
+    sync: FRAME_SYNC,
+    escape: EscapeMode::Sub,
+    esc: 0xFD,
+    esc_arg: 1,
+    include_sync: true,
+    len_offset: 2,
+    len_bias: 3,
+    min_body_len: 3,
+    checksum: ChecksumKind::NegSum,
+    checksum_start: 0,
+};
 const MAX_REPLY: usize = 255;
 
 /// See [`builtin::Slider::REPORT`].
@@ -44,53 +58,21 @@ const REPORT_EVERY: Duration = Duration::from_millis(1);
 /// there is none yet, and nothing for frames that are broken.
 fn decode_frame(src: &mut Vec<u8>) -> Option<Vec<u8>> {
     loop {
-        let start = src.iter().position(|&b| b == FRAME_SYNC)?;
-        src.drain(..start);
-        let mut out = vec![FRAME_SYNC];
-        let mut escape = false;
-        let mut end = None;
-        for (idx, &byte) in src.iter().enumerate().skip(1) {
-            if byte == FRAME_SYNC {
-                end = Some((idx, false));
-                break;
-            } else if byte == FRAME_ESC {
-                escape = true;
-                continue;
-            }
-            out.push(if escape { byte.wrapping_add(1) } else { byte });
-            escape = false;
-            if out.len() >= 3 && out.len() == out[2] as usize + 4 {
-                end = Some((idx + 1, true));
-                break;
-            }
+        match FRAMING.take_frame(src) {
+            Ok(frame) => return frame,
+            Err(()) => dprintf!("Slider: dropped a broken frame\n"),
         }
-        let (consumed, complete) = end?;
-        src.drain(..consumed);
-        if complete && out.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)) == 0 {
-            out.pop();
-            return Some(out);
-        }
-        dprintf!("Slider: dropped a broken frame\n");
     }
 }
 
 fn encode_frame(dest: &mut Vec<u8>, cmd: u8, payload: &[u8]) {
-    dest.push(FRAME_SYNC);
-    let mut sum = FRAME_SYNC;
-    for &byte in [cmd, payload.len() as u8].iter().chain(payload) {
-        sum = sum.wrapping_add(byte);
-        push_escaped(dest, byte);
-    }
-    push_escaped(dest, sum.wrapping_neg());
-}
-
-fn push_escaped(dest: &mut Vec<u8>, byte: u8) {
-    if byte == FRAME_SYNC || byte == FRAME_ESC {
-        dest.push(FRAME_ESC);
-        dest.push(byte.wrapping_sub(1));
-    } else {
-        dest.push(byte);
-    }
+    let mut body = [0u8; 259];
+    let n = 3 + payload.len();
+    body[0] = FRAME_SYNC;
+    body[1] = cmd;
+    body[2] = payload.len() as u8;
+    body[3..n].copy_from_slice(payload);
+    let _ = FRAMING.encode_vec(&body[..n], dest);
 }
 
 /// What the slider does when nobody says otherwise: these are not answered.
@@ -161,14 +143,15 @@ impl Slider {
     pub fn attach(commands: Dispatcher, device: Device) -> PluginResult<RawSlider> {
         let scan = commands.answer_state("scan")?;
         let set_led = commands.answer_state("set_led")?;
+        let framing = super::sdk_framing(FRAMING);
         device.mirror(
             "scan",
-            &MirrorSpec::serial_stream(WireCodec::Slider, REPORT_EVERY.as_micros() as u32),
+            &MirrorSpec::serial_stream(framing, REPORT_EVERY.as_micros() as u32),
             &scan,
         )?;
         device.mirror(
             "set_led",
-            &MirrorSpec::write_behind(WireCodec::Slider, &[FRAME_SYNC, OP_SET_LED], &[0xFF, 0xFF]),
+            &MirrorSpec::write_behind(framing, &[FRAME_SYNC, OP_SET_LED], &[0xFF, 0xFF]),
             &set_led,
         )?;
         let link = Link { received: Vec::new(), readable: VecDeque::new(), scanning: None };

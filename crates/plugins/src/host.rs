@@ -9,19 +9,22 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
-    Bus, Connection, CopyPatch, DeviceRef, HandleToken, Hook, HookBuf, HookFlow, HookOutcome,
-    Interface, Member, MergeMode, MirrorEvent, MirrorKind, MirrorSpec, Plugin, RawDevice,
-    RefTransform, State, StateSource, StateUpdate, Transport, WireCodec,
+    Bus, ChecksumKind, Connection, CopyPatch, DeviceRef, EscapeMode, FramingMode, HandleToken,
+    Hook, HookBuf, HookFlow, HookOutcome, Interface, Member, MergeMode, MirrorEvent, MirrorKind,
+    MirrorSpec, Plugin, RawDevice, RefTransform, State, StateSource, StateUpdate, Transport,
+    WireFraming,
 };
 use srs_plugin::abi::{
-    Api, CBitMap, CMirrorEvent, CMirrorSpec, CRawDevice, CTransform, ConnectionEnumFn, DropFn,
-    Handle, HookFn, InitFn, LoaderFn, MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn,
-    UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP,
+    Api, CBitMap, CMirrorEvent, CMirrorSpec, CRawDevice, CTransform, CWireFraming,
+    ConnectionEnumFn, DropFn, Handle, HookFn, InitFn, LoaderFn, MemberEnumFn, ServiceEnumFn,
+    SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION, CHECKSUM_NEG_SUM,
+    CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR, ESCAPE_ADD, ESCAPE_NONE, ESCAPE_SUB, ESCAPE_XOR,
+    FRAMING_DELIMITED, FRAMING_RAW, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP,
     MIRROR_EVENT_FLAG_WRITE_BEHIND, MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE,
     MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM, MIRROR_WRITE_BEHIND, NOBODY,
     TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
     TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_NET,
-    TRANSPORT_SERIAL, TRANSPORT_VIRTUAL, WIRE_LED15070, WIRE_RAW, WIRE_SG, WIRE_SLIDER,
+    TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -1005,12 +1008,42 @@ unsafe extern "C" fn device_mirror(
         MIRROR_WRITE_BEHIND => MirrorKind::WriteBehind,
         _ => return E_INVALIDARG,
     };
-    let codec = match s.codec {
-        WIRE_RAW => WireCodec::Raw,
-        WIRE_SG => WireCodec::Sg,
-        WIRE_LED15070 => WireCodec::Led15070,
-        WIRE_SLIDER => WireCodec::Slider,
+    let mode = match s.framing.mode {
+        FRAMING_RAW => FramingMode::Raw,
+        FRAMING_DELIMITED => FramingMode::Delimited,
         _ => return E_INVALIDARG,
+    };
+    let escape = match s.framing.escape {
+        ESCAPE_NONE => EscapeMode::None,
+        ESCAPE_ADD => EscapeMode::Add,
+        ESCAPE_SUB => EscapeMode::Sub,
+        ESCAPE_XOR => EscapeMode::Xor,
+        _ => return E_INVALIDARG,
+    };
+    let checksum = match s.framing.checksum {
+        CHECKSUM_NONE => ChecksumKind::None,
+        CHECKSUM_SUM => ChecksumKind::Sum,
+        CHECKSUM_NEG_SUM => ChecksumKind::NegSum,
+        CHECKSUM_XOR => ChecksumKind::Xor,
+        _ => return E_INVALIDARG,
+    };
+    if s.framing.struct_size != 0
+        && (s.framing.struct_size as usize) < std::mem::size_of::<CWireFraming>()
+    {
+        return E_INVALIDARG;
+    }
+    let framing = WireFraming {
+        mode,
+        sync: s.framing.sync,
+        escape,
+        esc: s.framing.esc,
+        esc_arg: s.framing.esc_arg,
+        include_sync: s.framing.include_sync != 0,
+        len_offset: s.framing.len_offset,
+        len_bias: s.framing.len_bias,
+        min_body_len: s.framing.min_body_len,
+        checksum,
+        checksum_start: s.framing.checksum_start,
     };
     let key_bytes = bytes(s.key_bytes, s.key_len).to_vec();
     let key_mask =
@@ -1025,7 +1058,7 @@ unsafe extern "C" fn device_mirror(
     };
     let mirror_spec = MirrorSpec {
         kind,
-        codec,
+        framing,
         code: s.code,
         exact_len: s.exact_len as u8,
         key_bytes,

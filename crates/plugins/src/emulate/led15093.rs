@@ -199,7 +199,7 @@ mod tests {
     fn tells_what_it_is_like_segatools_does() {
         let rig = Rig::new("led15093", "", "SDHD", |ch| Board::new(ch, 0));
         let reply = answer(&mut rig.device.process(&mut request(2, 0xF0, &[])));
-        let info = &reply[7..reply.len() - 1];
+        let info = &reply[7..];
         assert_eq!(info, b"15093-06\n6710 \xFF\x90\xCC\x00");
         let reply = answer(&mut rig.device.process(&mut request(2, 0xF2, &[])));
         assert_eq!(reply[7..9], [0xAD, 0xF7]);

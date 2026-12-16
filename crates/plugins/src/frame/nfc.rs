@@ -6,7 +6,7 @@ use windows_sys::Win32::Foundation::S_OK;
 
 use srs_plugin::builtin;
 use srs_plugin::command::Dispatcher;
-use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice, WireCodec};
+use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice};
 use srs_plugin::{Result as PluginResult, State};
 use winhook::dprintf;
 
@@ -111,10 +111,11 @@ impl Reader {
         let led_rgb = commands.answer_state("led_rgb")?;
         let led_thinca = commands.answer_state("led_thinca")?;
 
+        let framing = super::sdk_framing(sg::FRAMING);
         device.mirror(
             "card_detect",
             &MirrorSpec::serial_req(
-                WireCodec::Sg,
+                framing,
                 &[5, ADDR_NFC, 0, OP_CARD_DETECT as u8, 0],
                 &[0xFF, 0xFF, 0x00, 0xFF, 0xFF],
             )
@@ -125,7 +126,7 @@ impl Reader {
         device.mirror(
             "led_set",
             &MirrorSpec::write_behind(
-                WireCodec::Sg,
+                framing,
                 &[0, ADDR_LED, 0, OP_LED_SET as u8],
                 &[0x00, 0xFF, 0x00, 0xFF],
             )
@@ -135,7 +136,7 @@ impl Reader {
         device.mirror(
             "led_rgb",
             &MirrorSpec::write_behind(
-                WireCodec::Sg,
+                framing,
                 &[0, ADDR_LED, 0, OP_LED_RGB as u8],
                 &[0x00, 0xFF, 0x00, 0xFF],
             ),
@@ -144,7 +145,7 @@ impl Reader {
         device.mirror(
             "led_thinca",
             &MirrorSpec::write_behind(
-                WireCodec::Sg,
+                framing,
                 &[0, ADDR_LED, 0, OP_LED_THINCA as u8],
                 &[0x00, 0xFF, 0x00, 0xFF],
             ),

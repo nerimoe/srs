@@ -1,4 +1,4 @@
-/* srs plugin API, version 2.
+/* srs plugin API, version 1.
 
    A plugin is a 64-bit DLL in the `srs_plugins` folder next to srs.exe. It exports one function:
 
@@ -94,11 +94,21 @@
 #define SRS_MIRROR_SERIAL_STREAM    4
 #define SRS_MIRROR_WRITE_BEHIND     5
 
-/* Wire framing codecs (srs_mirror_spec::codec) */
-#define SRS_WIRE_RAW      0
-#define SRS_WIRE_SG       1
-#define SRS_WIRE_LED15070 2
-#define SRS_WIRE_SLIDER   3
+/* Wire framing modes (srs_wire_framing::mode) */
+#define SRS_FRAMING_RAW       0
+#define SRS_FRAMING_DELIMITED 1
+
+/* Byte-stuffing escape modes (srs_wire_framing::escape) */
+#define SRS_ESCAPE_NONE 0
+#define SRS_ESCAPE_ADD  1
+#define SRS_ESCAPE_SUB  2
+#define SRS_ESCAPE_XOR  3
+
+/* Single-byte checksum algorithms (srs_wire_framing::checksum) */
+#define SRS_CHECKSUM_NONE    0
+#define SRS_CHECKSUM_SUM     1
+#define SRS_CHECKSUM_NEG_SUM 2
+#define SRS_CHECKSUM_XOR     3
 
 #define SRS_MIRROR_EVENT_FLAG_WRITE_BEHIND (1u << 0)
 
@@ -150,13 +160,28 @@ typedef struct srs_mirror_patch {
     uint8_t _pad;
 } srs_mirror_patch;
 
+typedef struct srs_wire_framing {
+    uint32_t struct_size;
+    uint8_t mode;           /* SRS_FRAMING_* */
+    uint8_t sync;
+    uint8_t escape;         /* SRS_ESCAPE_* */
+    uint8_t esc;
+    uint8_t esc_arg;
+    uint8_t include_sync;
+    uint8_t len_offset;
+    uint8_t len_bias;
+    uint8_t min_body_len;
+    uint8_t checksum;       /* SRS_CHECKSUM_* */
+    uint8_t checksum_start;
+    uint8_t _pad;
+} srs_wire_framing;
+
 typedef struct srs_mirror_spec {
     uint32_t struct_size;
     uint32_t kind;      /* SRS_MIRROR_* */
-    uint32_t codec;     /* SRS_WIRE_* */
     uint32_t code;      /* IOCTL code or SerialStream period (us) */
     uint32_t exact_len; /* Exact unframed request length, or 0 for prefix match */
-    uint32_t _pad;
+    srs_wire_framing framing;
     const uint8_t *key_bytes;
     const uint8_t *key_mask;
     size_t key_len;

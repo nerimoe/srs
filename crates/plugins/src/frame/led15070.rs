@@ -2,16 +2,30 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bus::{ChecksumKind, EscapeMode, FramingMode, WireFraming};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{ERROR_CRC, S_OK};
 
 use srs_plugin::command::Dispatcher;
-use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice, WireCodec};
+use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice};
 use srs_plugin::{Result as PluginResult, State};
 use winhook::{dprintf, hr_from_win32};
 
 pub(super) const FRAME_SYNC: u8 = 0xE0;
-const FRAME_ESC: u8 = 0xD0;
+
+pub(super) const FRAMING: WireFraming = WireFraming {
+    mode: FramingMode::Delimited,
+    sync: FRAME_SYNC,
+    escape: EscapeMode::Sub,
+    esc: 0xD0,
+    esc_arg: 1,
+    include_sync: true,
+    len_offset: 3,
+    len_bias: 4,
+    min_body_len: 4,
+    checksum: ChecksumKind::Sum,
+    checksum_start: 1,
+};
 const HOST_ADDR: u8 = 0x01;
 const BOARD_ADDR: u8 = 0x11;
 const STATUS_OK: u8 = 0x01;
@@ -53,73 +67,14 @@ pub const COMMANDS: &[(u32, &str)] = &[
     (0xFE, "fw_update"),
 ];
 
-/// Takes the next complete frame off `src`, unescaped. After an error, try again. The boards of
-/// 837-15093 frame the same way.
+/// Takes the next complete frame off `src`, unescaped and without checksum. After an error,
+/// try again. The boards of 837-15093 frame the same way.
 pub(super) fn decode_frame(src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, HRESULT> {
-    if let Some(pos) = src.iter().position(|&b| b == FRAME_SYNC) {
-        if pos > 0 {
-            src.drain(..pos);
-        }
-    } else {
-        src.clear();
-        return Ok(None);
-    }
-
-    let mut out = Vec::with_capacity(64);
-    let mut escape = false;
-
-    for (idx, &byte) in src.iter().enumerate() {
-        let consumed = idx + 1;
-        if idx == 0 {
-            out.push(byte);
-        } else if byte == FRAME_SYNC {
-            src.drain(..idx);
-            return Err(hr_from_win32(ERROR_CRC));
-        } else if byte == FRAME_ESC {
-            escape = true;
-            continue;
-        } else if escape {
-            out.push(byte.wrapping_add(1));
-            escape = false;
-        } else {
-            out.push(byte);
-        }
-
-        if out.len() >= 4 {
-            let payload_len = out[3] as usize;
-            let expected_total = payload_len + 5;
-            if out.len() == expected_total {
-                let sum: u8 = out[1..out.len() - 1].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-                src.drain(..consumed);
-                if sum != *out.last().unwrap() {
-                    return Err(hr_from_win32(ERROR_CRC));
-                }
-                return Ok(Some(out));
-            }
-        }
-    }
-
-    Ok(None)
+    FRAMING.take_frame(src).map_err(|()| hr_from_win32(ERROR_CRC))
 }
 
 pub(super) fn encode_frame(dest: &mut Vec<u8>, body: &[u8]) {
-    debug_assert!(body.len() >= 4 && body[0] == FRAME_SYNC);
-    dest.push(FRAME_SYNC);
-    let mut checksum = 0u8;
-    for &b in &body[1..] {
-        checksum = checksum.wrapping_add(b);
-        push_escaped(dest, b);
-    }
-    push_escaped(dest, checksum);
-}
-
-fn push_escaped(dest: &mut Vec<u8>, byte: u8) {
-    if byte == FRAME_SYNC || byte == FRAME_ESC {
-        dest.push(FRAME_ESC);
-        dest.push(byte.wrapping_sub(1));
-    } else {
-        dest.push(byte);
-    }
+    let _ = FRAMING.encode_vec(body, dest);
 }
 
 /// Commands the board only acknowledges after a reset or `ack_on`.
@@ -187,10 +142,11 @@ impl Board {
             ("led_3e_3f", 0x3E, 0xFE),
         ];
         let mut states = Vec::with_capacity(ranges.len());
+        let framing = super::sdk_framing(FRAMING);
         for (name, op, op_mask) in ranges {
             let state = commands.answer_state(&format!("u{unit}.{name}"))?;
             let spec = MirrorSpec::write_behind(
-                WireCodec::Led15070,
+                framing,
                 &[FRAME_SYNC, 0, 0, 0, op],
                 &[0xFF, 0, 0, 0, op_mask],
             )
@@ -256,7 +212,7 @@ impl Board {
     }
 
     fn run(&self, frame: &[u8], tx: &mut Vec<u8>) {
-        let [_, _, _, _, opcode, payload @ .., _] = frame else {
+        let [_, _, _, _, opcode, payload @ ..] = frame else {
             return;
         };
         let preset_reply = !ack_is_optional(*opcode) || self.acks.load(Ordering::Relaxed);
@@ -297,7 +253,7 @@ impl Board {
         loop {
             match decode_frame(&mut received) {
                 Ok(Some(frame)) => {
-                    let [_, _, _, _, opcode, payload @ .., _] = &frame[..] else {
+                    let [_, _, _, _, opcode, payload @ ..] = &frame[..] else {
                         continue;
                     };
                     let preset_reply =

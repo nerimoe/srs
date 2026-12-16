@@ -46,7 +46,8 @@ use winhook::dprintf;
 use crate::device::{Claimed, Device, MirrorSink, RawDevice, Transport};
 use crate::mirror::{
     decode_request, format_reply_into, matches_key, MirrorKind, MirrorQuery, ShmMirrorSpec,
-    WireCodec, MAX_MIRROR_SLOTS, MIRROR_MAX_LEN, MIRROR_RING_CAP, MIRROR_SPEC_WORDS, MIRROR_WORDS,
+    WireFraming, MAX_MIRROR_SLOTS, MIRROR_MAX_LEN, MIRROR_RING_CAP, MIRROR_SPEC_WORDS,
+    MIRROR_WORDS,
 };
 use crate::Bus;
 
@@ -112,7 +113,7 @@ struct MirrorSlotShm {
     data: [AtomicU64; MIRROR_WORDS],
 }
 
-const _: () = assert!(std::mem::size_of::<MirrorSlotShm>() == 384);
+const _: () = assert!(std::mem::size_of::<MirrorSlotShm>() == 392);
 
 #[repr(C)]
 struct MirrorShm {
@@ -126,7 +127,7 @@ struct MirrorShm {
 }
 
 const _: () = assert!(
-    std::mem::size_of::<MirrorShm>() == 16 + 384 * MAX_MIRROR_SLOTS + 24 + 528 * MIRROR_RING_CAP
+    std::mem::size_of::<MirrorShm>() == 16 + 392 * MAX_MIRROR_SLOTS + 24 + 528 * MIRROR_RING_CAP
 );
 
 impl MirrorSlotShm {
@@ -268,7 +269,7 @@ impl MirrorShm {
         let mut raw_buf = [0u8; MIRROR_MAX_LEN];
         let mut req_buf = [0u8; MIRROR_MAX_LEN];
         let mut unframed_reply = [0u8; MIRROR_MAX_LEN];
-        let mut cached_codec: Option<(WireCodec, Option<usize>)> = None;
+        let mut cached_framing: Option<(WireFraming, Option<usize>)> = None;
 
         for (slot_idx, slot) in self.slots.iter().enumerate() {
             if slot.seq.load(Ordering::Acquire) == 0 || slot.active.load(Ordering::Relaxed) == 0 {
@@ -286,12 +287,12 @@ impl MirrorShm {
                 }
                 (MirrorQuery::SerialReq { raw_write }, MirrorKind::SerialReqReply)
                 | (MirrorQuery::WriteBehind { raw_write }, MirrorKind::WriteBehind) => {
-                    let codec = spec.codec();
-                    let unframed_len = match cached_codec {
-                        Some((c, res)) if c == codec => res,
+                    let framing = spec.framing();
+                    let unframed_len = match cached_framing {
+                        Some((f, res)) if f == framing => res,
                         _ => {
-                            let res = decode_request(codec, raw_write, &mut req_buf);
-                            cached_codec = Some((codec, res));
+                            let res = decode_request(framing, raw_write, &mut req_buf);
+                            cached_framing = Some((framing, res));
                             res
                         }
                     };
@@ -1174,24 +1175,17 @@ impl ClientMirror {
     fn finish_write(
         &self,
         active: bool,
-        updated: bool,
         slots: &[Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS],
     ) {
         let mut st = self.state.lock().unwrap();
         st.in_write = false;
         st.write_gen = st.write_gen.saturating_add(1);
         st.active = active;
-        if updated {
-            for (idx, entry) in slots.iter().enumerate() {
-                match entry {
-                    Some((spec, bytes)) => {
-                        self.apply_slot_locked(&st, idx, Some(spec), Some(bytes));
-                    }
-                    None => self.apply_slot_locked(&st, idx, None, None),
-                }
+        for (idx, entry) in slots.iter().enumerate() {
+            match entry {
+                Some((spec, bytes)) => self.apply_slot_locked(&st, idx, Some(spec), Some(bytes)),
+                None => self.apply_slot_locked(&st, idx, None, None),
             }
-        } else {
-            self.deactivate_all_slots();
         }
     }
 
@@ -1352,17 +1346,12 @@ fn serve_device(
             MSG_RAW_WRITE => {
                 if let Some(cs) = &cs {
                     cs.drain();
+                    device.with_mirrors(|_, _, _| cs.begin_write());
                 }
-                let pre_rev = cs.as_ref().map(|cs| {
-                    device.with_mirrors(|_, rev, _| {
-                        cs.begin_write();
-                        rev
-                    })
-                });
                 let hr = raw.as_ref().map_or(S_OK, |r| r.on_write(&req[1..]));
-                if let (Some(cs), Some(pre_rev)) = (&cs, pre_rev) {
-                    device.with_mirrors(|active, rev, slots| {
-                        cs.finish_write(active, rev != pre_rev, slots);
+                if let Some(cs) = &cs {
+                    device.with_mirrors(|active, _, slots| {
+                        cs.finish_write(active, slots);
                     });
                 }
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
@@ -1931,8 +1920,22 @@ mod tests {
         let freq = qpc_freq();
         let now = qpc_now();
 
+        use crate::mirror::{ChecksumKind, FramingMode};
+        let slider_framing = WireFraming {
+            mode: FramingMode::Delimited,
+            sync: 0xFF,
+            escape: crate::mirror::EscapeMode::Sub,
+            esc: 0xFD,
+            esc_arg: 1,
+            include_sync: true,
+            len_offset: 2,
+            len_bias: 3,
+            min_body_len: 3,
+            checksum: crate::mirror::ChecksumKind::NegSum,
+            checksum_start: 0,
+        };
         let stream_spec =
-            ShmMirrorSpec::compile(&MirrorSpec::serial_stream(WireCodec::Slider, 1000)).unwrap();
+            ShmMirrorSpec::compile(&MirrorSpec::serial_stream(slider_framing, 1000)).unwrap();
         let mut scan_body = [0u8; 35];
         scan_body[0] = 0xFF;
         scan_body[1] = 0x01;
@@ -1971,10 +1974,23 @@ mod tests {
         assert!(n > 35);
         assert_eq!(server_map.shm().ring_tail.load(Ordering::Acquire), 1);
 
-        // Write-behind with patched LED15070 acknowledgement.
+        // Write-behind with patched framed acknowledgement.
+        let led_framing = WireFraming {
+            mode: FramingMode::Delimited,
+            sync: 0xE0,
+            escape: crate::mirror::EscapeMode::Sub,
+            esc: 0xD0,
+            esc_arg: 1,
+            include_sync: true,
+            len_offset: 3,
+            len_bias: 4,
+            min_body_len: 4,
+            checksum: ChecksumKind::Sum,
+            checksum_start: 1,
+        };
         let wb_spec = ShmMirrorSpec::compile(
             &MirrorSpec::write_behind(
-                WireCodec::Led15070,
+                led_framing,
                 &[0xE0, 0x00, 0x00, 0x00, 0x30],
                 &[0xFF, 0x00, 0x00, 0x00, 0xF0],
             )
@@ -2001,5 +2017,35 @@ mod tests {
         assert_ne!(ev.flags & MIRROR_EVENT_FLAG_WRITE_BEHIND, 0);
         assert_eq!(ev.req[4], 0x31);
         assert_eq!(ev.reply[5], 0x31);
+    }
+
+    #[test]
+    fn finish_write_preserves_valid_slots_when_write_does_not_bump_mirror_rev() {
+        let sec = UserSecurity::current_user().unwrap();
+        let (name, server_map) = MappedMirror::create(&sec).unwrap();
+        let client_map = MappedMirror::open(&name).unwrap();
+        let client = ClientMirror::new(server_map, Weak::new());
+
+        let spec = ShmMirrorSpec::compile(&MirrorSpec::hid_read()).unwrap();
+        let data = [0x01u8, 0x02, 0x03];
+        let mut slots: [Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS] = [None; MAX_MIRROR_SLOTS];
+        slots[0] = Some((spec, &data));
+
+        client.set_open(true, true, &slots);
+        assert_eq!(client_map.shm().slots[0].active.load(Ordering::Acquire), 1);
+
+        client.begin_write();
+        assert_eq!(client_map.shm().slots[0].active.load(Ordering::Acquire), 0);
+
+        // Republish currently valid slots after write completes cleanly.
+        client.finish_write(true, &slots);
+        assert_eq!(client_map.shm().slots[0].active.load(Ordering::Acquire), 1);
+
+        let mut out = [0u8; 16];
+        let n = client_map
+            .shm()
+            .read_query(None, MirrorQuery::HidRead, &mut out, 0, Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(&out[..n], &data);
     }
 }

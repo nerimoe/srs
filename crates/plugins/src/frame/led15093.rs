@@ -9,11 +9,11 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
 use srs_plugin::command::Dispatcher;
-use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice, WireCodec};
+use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice};
 use srs_plugin::{Result as PluginResult, State};
 use winhook::dprintf;
 
-use super::led15070::{decode_frame, encode_frame, FRAME_SYNC};
+use super::led15070::{decode_frame, encode_frame, FRAME_SYNC, FRAMING};
 
 const STATUS_OK: u8 = 0x01;
 const REPORT_OK: u8 = 0x01;
@@ -151,10 +151,11 @@ impl Board {
         };
         let addr = self.addr.load(Ordering::Acquire);
         let states = self.wb_states.lock().unwrap();
+        let framing = super::sdk_framing(FRAMING);
         for (name, broadcast, op, op_mask, st) in &*states {
             let dest = if *broadcast { 0 } else { addr };
             let spec = MirrorSpec::write_behind(
-                WireCodec::Led15070,
+                framing,
                 &[FRAME_SYNC, dest, 0, 0, *op],
                 &[0xFF, 0xFF, 0, 0, *op_mask],
             )
@@ -206,7 +207,7 @@ impl Board {
     }
 
     fn run(&self, frame: &[u8], tx: &mut Vec<u8>) {
-        let [_, dest, src, _, opcode, payload @ .., _] = frame else {
+        let [_, dest, src, _, opcode, payload @ ..] = frame else {
             return;
         };
         let preset_reply = !can_be_quiet(*opcode) || self.responds.load(Ordering::Relaxed);
@@ -258,7 +259,7 @@ impl Board {
         loop {
             match decode_frame(&mut received) {
                 Ok(Some(frame)) => {
-                    let [_, _, _, _, opcode, payload @ .., _] = &frame[..] else {
+                    let [_, _, _, _, opcode, payload @ ..] = &frame[..] else {
                         continue;
                     };
                     let preset_reply =

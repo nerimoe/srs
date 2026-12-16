@@ -56,11 +56,21 @@ pub const MIRROR_SERIAL_REQ_REPLY: u32 = 3;
 pub const MIRROR_SERIAL_STREAM: u32 = 4;
 pub const MIRROR_WRITE_BEHIND: u32 = 5;
 
-/// Wire framing codecs (`CMirrorSpec::codec`).
-pub const WIRE_RAW: u32 = 0;
-pub const WIRE_SG: u32 = 1;
-pub const WIRE_LED15070: u32 = 2;
-pub const WIRE_SLIDER: u32 = 3;
+/// Generic wire framing modes (`CWireFraming::mode`).
+pub const FRAMING_RAW: u8 = 0;
+pub const FRAMING_DELIMITED: u8 = 1;
+
+/// Byte-stuffing transforms (`CWireFraming::escape`).
+pub const ESCAPE_NONE: u8 = 0;
+pub const ESCAPE_ADD: u8 = 1;
+pub const ESCAPE_SUB: u8 = 2;
+pub const ESCAPE_XOR: u8 = 3;
+
+/// Checksum algorithms (`CWireFraming::checksum`).
+pub const CHECKSUM_NONE: u8 = 0;
+pub const CHECKSUM_SUM: u8 = 1;
+pub const CHECKSUM_NEG_SUM: u8 = 2;
+pub const CHECKSUM_XOR: u8 = 3;
 
 pub const MIRROR_EVENT_FLAG_WRITE_BEHIND: u32 = 1 << 0;
 
@@ -186,14 +196,31 @@ pub struct CMirrorPatch {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CWireFraming {
+    pub struct_size: u32,
+    pub mode: u8,
+    pub sync: u8,
+    pub escape: u8,
+    pub esc: u8,
+    pub esc_arg: u8,
+    pub include_sync: u8,
+    pub len_offset: u8,
+    pub len_bias: u8,
+    pub min_body_len: u8,
+    pub checksum: u8,
+    pub checksum_start: u8,
+    pub _pad: u8,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CMirrorSpec {
     pub struct_size: u32,
     pub kind: u32,
-    pub codec: u32,
     pub code: u32,
     pub exact_len: u32,
-    pub _pad: u32,
+    pub framing: CWireFraming,
     pub key_bytes: *const u8,
     pub key_mask: *const u8,
     pub key_len: usize,
@@ -542,6 +569,7 @@ mod tests {
             ("pub struct CBitMap {", "typedef struct srs_bit_map {"),
             ("pub struct CTransform {", "typedef struct srs_transform {"),
             ("pub struct CMirrorPatch {", "typedef struct srs_mirror_patch {"),
+            ("pub struct CWireFraming {", "typedef struct srs_wire_framing {"),
             ("pub struct CMirrorSpec {", "typedef struct srs_mirror_spec {"),
             ("pub struct CMirrorEvent {", "typedef struct srs_mirror_event {"),
         ] {

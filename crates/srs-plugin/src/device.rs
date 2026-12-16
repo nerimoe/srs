@@ -7,7 +7,7 @@
 
 use std::ffi::{c_void, CStr};
 
-use crate::abi::{self, CMirrorEvent, CMirrorPatch, CMirrorSpec, CRawDevice, HResult};
+use crate::abi::{self, CMirrorEvent, CMirrorPatch, CMirrorSpec, CRawDevice, CWireFraming, HResult};
 use crate::{c_str, err, guard, leak, slice, Flow, HookCtx, Import, Interface, Result, State, H};
 
 /// One locally-answered mirror read or write-behind event drained from game shared memory.
@@ -167,15 +167,51 @@ pub enum MirrorKind {
     WriteBehind = abi::MIRROR_WRITE_BEHIND,
 }
 
-/// Wire framing & checksum codec applied by the hook when matching requests or formatting replies.
-#[repr(u32)]
+/// Framing mode for [`WireFraming`].
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WireCodec {
+pub enum FramingMode {
     #[default]
-    Raw = abi::WIRE_RAW,
-    Sg = abi::WIRE_SG,
-    Led15070 = abi::WIRE_LED15070,
-    Slider = abi::WIRE_SLIDER,
+    Raw = abi::FRAMING_RAW,
+    Delimited = abi::FRAMING_DELIMITED,
+}
+
+/// Byte-stuffing escape transform for [`WireFraming`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EscapeMode {
+    #[default]
+    None = abi::ESCAPE_NONE,
+    Add = abi::ESCAPE_ADD,
+    Sub = abi::ESCAPE_SUB,
+    Xor = abi::ESCAPE_XOR,
+}
+
+/// Single-byte checksum algorithm for [`WireFraming`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChecksumKind {
+    #[default]
+    None = abi::CHECKSUM_NONE,
+    Sum = abi::CHECKSUM_SUM,
+    NegSum = abi::CHECKSUM_NEG_SUM,
+    Xor = abi::CHECKSUM_XOR,
+}
+
+/// Generic declarative wire framing parameters passed to shared-memory mirror slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WireFraming {
+    pub mode: FramingMode,
+    pub sync: u8,
+    pub escape: EscapeMode,
+    pub esc: u8,
+    pub esc_arg: u8,
+    pub include_sync: bool,
+    pub len_offset: u8,
+    pub len_bias: u8,
+    pub min_body_len: u8,
+    pub checksum: ChecksumKind,
+    pub checksum_start: u8,
 }
 
 /// Copies `len` bytes from the unframed request at `src_offset` to the unframed reply at `dst_offset`.
@@ -190,7 +226,7 @@ pub struct MirrorPatch {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MirrorSpec {
     pub kind: MirrorKind,
-    pub codec: WireCodec,
+    pub framing: WireFraming,
     /// IOCTL code for [`MirrorKind::Ioctl`], or period in microseconds for [`MirrorKind::SerialStream`].
     pub code: u32,
     /// Required unframed request length, or `0` to match any length `>= key_bytes.len()`.
@@ -209,24 +245,24 @@ impl MirrorSpec {
         Self { kind: MirrorKind::Ioctl, code, ..Self::default() }
     }
 
-    pub fn serial_req(codec: WireCodec, key_bytes: &[u8], key_mask: &[u8]) -> Self {
+    pub fn serial_req(framing: WireFraming, key_bytes: &[u8], key_mask: &[u8]) -> Self {
         Self {
             kind: MirrorKind::SerialReqReply,
-            codec,
+            framing,
             key_bytes: key_bytes.to_vec(),
             key_mask: key_mask.to_vec(),
             ..Self::default()
         }
     }
 
-    pub fn serial_stream(codec: WireCodec, period_us: u32) -> Self {
-        Self { kind: MirrorKind::SerialStream, codec, code: period_us, ..Self::default() }
+    pub fn serial_stream(framing: WireFraming, period_us: u32) -> Self {
+        Self { kind: MirrorKind::SerialStream, framing, code: period_us, ..Self::default() }
     }
 
-    pub fn write_behind(codec: WireCodec, key_bytes: &[u8], key_mask: &[u8]) -> Self {
+    pub fn write_behind(framing: WireFraming, key_bytes: &[u8], key_mask: &[u8]) -> Self {
         Self {
             kind: MirrorKind::WriteBehind,
-            codec,
+            framing,
             key_bytes: key_bytes.to_vec(),
             key_mask: key_mask.to_vec(),
             ..Self::default()
@@ -396,10 +432,23 @@ impl Device {
         let c_spec = CMirrorSpec {
             struct_size: std::mem::size_of::<CMirrorSpec>() as u32,
             kind: spec.kind as u32,
-            codec: spec.codec as u32,
             code: spec.code,
             exact_len: spec.exact_len as u32,
-            _pad: 0,
+            framing: CWireFraming {
+                struct_size: std::mem::size_of::<CWireFraming>() as u32,
+                mode: spec.framing.mode as u8,
+                sync: spec.framing.sync,
+                escape: spec.framing.escape as u8,
+                esc: spec.framing.esc,
+                esc_arg: spec.framing.esc_arg,
+                include_sync: u8::from(spec.framing.include_sync),
+                len_offset: spec.framing.len_offset,
+                len_bias: spec.framing.len_bias,
+                min_body_len: spec.framing.min_body_len,
+                checksum: spec.framing.checksum as u8,
+                checksum_start: spec.framing.checksum_start,
+                _pad: 0,
+            },
             key_bytes: if spec.key_bytes.is_empty() {
                 std::ptr::null()
             } else {

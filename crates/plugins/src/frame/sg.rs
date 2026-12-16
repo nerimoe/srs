@@ -1,12 +1,26 @@
 //! Framing of the SG reader protocol (streaming).
 
+use bus::{ChecksumKind, EscapeMode, FramingMode, WireFraming};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::ERROR_CRC;
 
 use winhook::hr_from_win32;
 
 const SG_SYNC: u8 = 0xE0;
-const SG_ESC: u8 = 0xD0;
+
+pub(super) const FRAMING: WireFraming = WireFraming {
+    mode: FramingMode::Delimited,
+    sync: SG_SYNC,
+    escape: EscapeMode::Sub,
+    esc: 0xD0,
+    esc_arg: 1,
+    include_sync: false,
+    len_offset: 0,
+    len_bias: 0,
+    min_body_len: 5,
+    checksum: ChecksumKind::Sum,
+    checksum_start: 0,
+};
 
 /// Takes the next complete frame off `src`, unescaped and without the sync byte or checksum:
 /// `[length, address, sequence, command, payload_len, payload...]`.
@@ -14,75 +28,17 @@ const SG_ESC: u8 = 0xD0;
 /// Leaves incomplete frames in `src` and returns `Ok(None)`. On framing or checksum errors,
 /// advances past the corrupt bytes and returns `Err(ERROR_CRC)` so the caller can continue.
 pub fn decode_frame(src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, HRESULT> {
-    if let Some(pos) = src.iter().position(|&b| b == SG_SYNC) {
-        if pos > 0 {
-            src.drain(..pos);
-        }
-    } else {
-        src.clear();
+    let Some(out) = FRAMING.take_frame(src).map_err(|()| hr_from_win32(ERROR_CRC))? else {
         return Ok(None);
+    };
+    if out[4] as usize > out.len() - 5 {
+        return Err(hr_from_win32(ERROR_CRC));
     }
-
-    let mut out = Vec::with_capacity(64);
-    let mut escape = false;
-
-    for (idx, &byte) in src.iter().enumerate().skip(1) {
-        let consumed = idx + 1;
-        if byte == SG_SYNC {
-            // Unexpected sync before frame finished: drop the broken fragment, keep the new sync.
-            src.drain(..idx);
-            return Err(hr_from_win32(ERROR_CRC));
-        } else if byte == SG_ESC {
-            escape = true;
-            continue;
-        } else if escape {
-            out.push(byte.wrapping_add(1));
-            escape = false;
-        } else {
-            out.push(byte);
-        }
-
-        let frame_len = out[0] as usize;
-        if frame_len < 5 {
-            src.drain(..consumed);
-            return Err(hr_from_win32(ERROR_CRC));
-        }
-
-        if out.len() == frame_len + 1 {
-            let sum: u8 = out[..frame_len].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-            let expected = out.pop().unwrap();
-            src.drain(..consumed);
-            if sum != expected {
-                return Err(hr_from_win32(ERROR_CRC));
-            }
-            // Payload length byte must fit within the frame body (header is 5 bytes).
-            if out[4] as usize > frame_len - 5 {
-                return Err(hr_from_win32(ERROR_CRC));
-            }
-            return Ok(Some(out));
-        }
-    }
-
-    Ok(None)
+    Ok(Some(out))
 }
 
 pub fn encode_frame(dest: &mut Vec<u8>, body: &[u8]) {
-    dest.push(SG_SYNC);
-    let mut sum = 0u8;
-    for &b in body {
-        sum = sum.wrapping_add(b);
-        push_esc(dest, b);
-    }
-    push_esc(dest, sum);
-}
-
-fn push_esc(dest: &mut Vec<u8>, b: u8) {
-    if b == SG_SYNC || b == SG_ESC {
-        dest.push(SG_ESC);
-        dest.push(b.wrapping_sub(1));
-    } else {
-        dest.push(b);
-    }
+    let _ = FRAMING.encode_vec(body, dest);
 }
 
 #[cfg(test)]

@@ -13,9 +13,40 @@ mod vfd;
 use std::marker::PhantomData;
 
 use srs_plugin::command::Dispatcher;
-use srs_plugin::device::{Device, Devices, RawDevice};
+use srs_plugin::device::{
+    ChecksumKind, Device, Devices, EscapeMode, FramingMode, RawDevice, WireFraming,
+};
 use srs_plugin::plugin::register;
 use srs_plugin::{Ctx, Plugin, Registrar, Result};
+
+pub(crate) const fn sdk_framing(f: bus::WireFraming) -> WireFraming {
+    WireFraming {
+        mode: match f.mode {
+            bus::FramingMode::Raw => FramingMode::Raw,
+            bus::FramingMode::Delimited => FramingMode::Delimited,
+        },
+        sync: f.sync,
+        escape: match f.escape {
+            bus::EscapeMode::None => EscapeMode::None,
+            bus::EscapeMode::Add => EscapeMode::Add,
+            bus::EscapeMode::Sub => EscapeMode::Sub,
+            bus::EscapeMode::Xor => EscapeMode::Xor,
+        },
+        esc: f.esc,
+        esc_arg: f.esc_arg,
+        include_sync: f.include_sync,
+        len_offset: f.len_offset,
+        len_bias: f.len_bias,
+        min_body_len: f.min_body_len,
+        checksum: match f.checksum {
+            bus::ChecksumKind::None => ChecksumKind::None,
+            bus::ChecksumKind::Sum => ChecksumKind::Sum,
+            bus::ChecksumKind::NegSum => ChecksumKind::NegSum,
+            bus::ChecksumKind::Xor => ChecksumKind::Xor,
+        },
+        checksum_start: f.checksum_start,
+    }
+}
 
 #[cfg(test)]
 pub(crate) use {io4::Board as Io4Board, nfc::Reader, vfd::Display};

@@ -1,4 +1,4 @@
-//! Declarative request matching, reply patching, and wire framing for device mirrors.
+//! Declarative request matching, reply patching, and generic wire framing for device mirrors.
 //!
 //! Used by `bus::Device` (on `srs.exe`) and `hook` (in the game process) so requests can be
 //! matched and patched from mirrored `State` values in shared memory without running plugin code.
@@ -8,7 +8,7 @@ pub const MIRROR_WORDS: usize = 32;
 pub const MIRROR_MAX_LEN: usize = MIRROR_WORDS * 8;
 pub const MIRROR_KEY_MAX: usize = 32;
 pub const MIRROR_PATCH_MAX: usize = 4;
-pub const MIRROR_SPEC_WORDS: usize = 11;
+pub const MIRROR_SPEC_WORDS: usize = 12;
 
 pub const MIRROR_RING_CAP: usize = 512;
 
@@ -51,29 +51,353 @@ impl MirrorKind {
     }
 }
 
-/// Wire framing & checksum codec applied by the hook when matching requests or formatting replies.
+/// Framing discipline applied to serial mirror and streaming packets.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WireCodec {
+pub enum FramingMode {
+    /// Unframed raw bytes.
     #[default]
     Raw = 0,
-    /// SEGA SG framing (`0xE0` sync, `0xD0` escape, unframed body `[len, ..., sum]`).
-    Sg = 1,
-    /// SEGA 837-15070 / 837-15093 framing (`0xE0` sync, `0xD0` escape, sum over `body[1..]`).
-    Led15070 = 2,
-    /// SEGA 837-15330 slider framing (`0xFF` sync, `0xFD` escape, negated sum over `body`).
-    Slider = 3,
+    /// Synchronized by [`WireFraming::sync`] with optional byte-stuffing, length field, and checksum.
+    Delimited = 1,
 }
 
-impl WireCodec {
+impl FramingMode {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::Raw),
-            1 => Some(Self::Sg),
-            2 => Some(Self::Led15070),
-            3 => Some(Self::Slider),
+            1 => Some(Self::Delimited),
             _ => None,
         }
+    }
+}
+
+/// Byte-stuffing transform applied whenever a payload byte matches `sync` or `esc`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EscapeMode {
+    #[default]
+    None = 0,
+    /// Encoded as `[esc, byte.wrapping_add(esc_arg)]`; decoded by subtracting `esc_arg`.
+    Add = 1,
+    /// Encoded as `[esc, byte.wrapping_sub(esc_arg)]`; decoded by adding `esc_arg`.
+    Sub = 2,
+    /// Encoded and decoded as `[esc, byte ^ esc_arg]`.
+    Xor = 3,
+}
+
+impl EscapeMode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Add),
+            2 => Some(Self::Sub),
+            3 => Some(Self::Xor),
+            _ => None,
+        }
+    }
+
+    fn encode(self, b: u8, arg: u8) -> u8 {
+        match self {
+            Self::None => b,
+            Self::Add => b.wrapping_add(arg),
+            Self::Sub => b.wrapping_sub(arg),
+            Self::Xor => b ^ arg,
+        }
+    }
+
+    fn decode(self, b: u8, arg: u8) -> u8 {
+        match self {
+            Self::None => b,
+            Self::Add => b.wrapping_sub(arg),
+            Self::Sub => b.wrapping_add(arg),
+            Self::Xor => b ^ arg,
+        }
+    }
+}
+
+/// Trailing single-byte checksum algorithm.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChecksumKind {
+    #[default]
+    None = 0,
+    /// Wrapping sum of `body[checksum_start..]`.
+    Sum = 1,
+    /// Two's complement (`wrapping_neg`) of wrapping sum of `body[checksum_start..]`.
+    NegSum = 2,
+    /// Bitwise XOR of `body[checksum_start..]`.
+    Xor = 3,
+}
+
+impl ChecksumKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Sum),
+            2 => Some(Self::NegSum),
+            3 => Some(Self::Xor),
+            _ => None,
+        }
+    }
+
+    fn compute(self, bytes: &[u8]) -> Option<u8> {
+        match self {
+            Self::None => None,
+            Self::Sum => Some(bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b))),
+            Self::NegSum => Some(bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b)).wrapping_neg()),
+            Self::Xor => Some(bytes.iter().fold(0u8, |a, &b| a ^ b)),
+        }
+    }
+}
+
+/// Generic declarative wire framing and checksum specification.
+///
+/// When `mode == FramingMode::Delimited`:
+/// - Frames start on wire with `sync`.
+/// - If `include_sync` is `true`, `body[0]` is `sync`; otherwise `sync` is omitted from `body`.
+/// - Total unframed body length (excluding any trailing checksum) is
+///   `body[len_offset] as usize + len_bias as usize`, and must be `>= min_body_len as usize`.
+/// - When `checksum != ChecksumKind::None`, the checksum covers `body[checksum_start..body_len]`
+///   and is written (escaped if needed) immediately after `body`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WireFraming {
+    pub mode: FramingMode,
+    pub sync: u8,
+    pub escape: EscapeMode,
+    pub esc: u8,
+    pub esc_arg: u8,
+    pub include_sync: bool,
+    pub len_offset: u8,
+    pub len_bias: u8,
+    pub min_body_len: u8,
+    pub checksum: ChecksumKind,
+    pub checksum_start: u8,
+}
+
+impl WireFraming {
+    pub const RAW: Self = Self {
+        mode: FramingMode::Raw,
+        sync: 0,
+        escape: EscapeMode::None,
+        esc: 0,
+        esc_arg: 0,
+        include_sync: false,
+        len_offset: 0,
+        len_bias: 0,
+        min_body_len: 0,
+        checksum: ChecksumKind::None,
+        checksum_start: 0,
+    };
+
+    fn from_bytes(bytes: &[u8; 11]) -> Option<Self> {
+        Some(Self {
+            mode: FramingMode::from_u8(bytes[0])?,
+            sync: bytes[1],
+            escape: EscapeMode::from_u8(bytes[2])?,
+            esc: bytes[3],
+            esc_arg: bytes[4],
+            include_sync: bytes[5] != 0,
+            len_offset: bytes[6],
+            len_bias: bytes[7],
+            min_body_len: bytes[8],
+            checksum: ChecksumKind::from_u8(bytes[9])?,
+            checksum_start: bytes[10],
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 11] {
+        [
+            self.mode as u8,
+            self.sync,
+            self.escape as u8,
+            self.esc,
+            self.esc_arg,
+            u8::from(self.include_sync),
+            self.len_offset,
+            self.len_bias,
+            self.min_body_len,
+            self.checksum as u8,
+            self.checksum_start,
+        ]
+    }
+
+    /// Encodes an unframed `body` into `out`, returning the encoded byte count.
+    pub fn encode(&self, body: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut pos = 0usize;
+        let ok = self.encode_with(body, |b| {
+            let slot = out.get_mut(pos)?;
+            *slot = b;
+            pos += 1;
+            Some(())
+        });
+        ok.map(|()| pos)
+    }
+
+    /// Appends an encoded frame for unframed `body` onto `dest`.
+    pub fn encode_vec(&self, body: &[u8], dest: &mut Vec<u8>) -> bool {
+        self.encode_with(body, |b| {
+            dest.push(b);
+            Some(())
+        })
+        .is_some()
+    }
+
+    fn encode_with(&self, body: &[u8], mut push: impl FnMut(u8) -> Option<()>) -> Option<()> {
+        if self.mode == FramingMode::Raw {
+            for &b in body {
+                push(b)?;
+            }
+            return Some(());
+        }
+        if body.len() < self.min_body_len as usize {
+            return None;
+        }
+        if self.include_sync && body.first().copied() != Some(self.sync) {
+            return None;
+        }
+        push(self.sync)?;
+        let start = usize::from(self.include_sync);
+        let push_escaped = |b: u8, push: &mut dyn FnMut(u8) -> Option<()>| -> Option<()> {
+            if self.escape != EscapeMode::None && (b == self.sync || b == self.esc) {
+                push(self.esc)?;
+                push(self.escape.encode(b, self.esc_arg))
+            } else {
+                push(b)
+            }
+        };
+        for &b in &body[start..] {
+            push_escaped(b, &mut push)?;
+        }
+        if self.checksum != ChecksumKind::None {
+            let range = body.get(self.checksum_start as usize..)?;
+            let chk = self.checksum.compute(range)?;
+            push_escaped(chk, &mut push)?;
+        }
+        Some(())
+    }
+
+    /// Decodes one complete frame matching all bytes of `raw` into `out`, returning body length.
+    pub fn decode_exact(&self, raw: &[u8], out: &mut [u8; MIRROR_MAX_LEN]) -> Option<usize> {
+        if self.mode == FramingMode::Raw {
+            if raw.len() > out.len() {
+                return None;
+            }
+            out[..raw.len()].copy_from_slice(raw);
+            return Some(raw.len());
+        }
+        if raw.first().copied() != Some(self.sync) {
+            return None;
+        }
+        match self.decode_delimited_prefix(raw, out) {
+            Ok(Some((consumed, body_len))) if consumed == raw.len() => Some(body_len),
+            _ => None,
+        }
+    }
+
+    /// Consumes the next complete valid frame from streaming buffer `src`.
+    ///
+    /// Returns `Ok(None)` when more bytes are needed, `Ok(Some(body))` on a valid frame (without
+    /// checksum), or `Err(())` after draining past a malformed fragment.
+    pub fn take_frame(&self, src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
+        if self.mode == FramingMode::Raw {
+            if src.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(std::mem::take(src)));
+        }
+        if let Some(pos) = src.iter().position(|&b| b == self.sync) {
+            if pos > 0 {
+                src.drain(..pos);
+            }
+        } else {
+            src.clear();
+            return Ok(None);
+        }
+
+        let mut buf = [0u8; 4096];
+        match self.decode_delimited_prefix(src, &mut buf) {
+            Ok(Some((consumed, body_len))) => {
+                src.drain(..consumed);
+                Ok(Some(buf[..body_len].to_vec()))
+            }
+            Ok(None) => Ok(None),
+            Err(drop_bytes) => {
+                src.drain(..drop_bytes);
+                Err(())
+            }
+        }
+    }
+
+    /// Decodes a single delimited frame starting at `raw[0] == self.sync` into `out`.
+    ///
+    /// - `Ok(Some((consumed_wire, body_len)))` on complete valid frame.
+    /// - `Ok(None)` if `raw` ends cleanly mid-frame.
+    /// - `Err(drop_wire)` indicating how many prefix bytes of `raw` are invalid and should be discarded.
+    fn decode_delimited_prefix(
+        &self,
+        raw: &[u8],
+        out: &mut [u8],
+    ) -> Result<Option<(usize, usize)>, usize> {
+        let mut len = 0usize;
+        if self.include_sync {
+            if out.is_empty() {
+                return Err(1);
+            }
+            out[0] = self.sync;
+            len = 1;
+        }
+        let mut escape = false;
+        let has_checksum = self.checksum != ChecksumKind::None;
+        let mut last_idx = 0usize;
+        for (idx, &byte) in raw.iter().enumerate().skip(1) {
+            last_idx = idx;
+            let consumed = idx + 1;
+            if byte == self.sync {
+                // Unexpected sync: discard broken fragment while keeping the new sync byte.
+                return Err(idx);
+            }
+            if self.escape != EscapeMode::None && byte == self.esc {
+                if escape {
+                    return Err(consumed);
+                }
+                escape = true;
+                continue;
+            }
+            let val = if escape {
+                escape = false;
+                self.escape.decode(byte, self.esc_arg)
+            } else {
+                byte
+            };
+            if len >= out.len() {
+                return Err(consumed);
+            }
+            out[len] = val;
+            len += 1;
+            if len > self.len_offset as usize {
+                let body_len = out[self.len_offset as usize] as usize + self.len_bias as usize;
+                if body_len < self.min_body_len as usize {
+                    return Err(consumed);
+                }
+                let expected_total = body_len + usize::from(has_checksum);
+                if len == expected_total {
+                    if has_checksum {
+                        let start = self.checksum_start as usize;
+                        if start > body_len {
+                            return Err(consumed);
+                        }
+                        let expected = self.checksum.compute(&out[start..body_len]).ok_or(consumed)?;
+                        if expected != out[body_len] {
+                            return Err(consumed);
+                        }
+                    }
+                    return Ok(Some((consumed, body_len)));
+                }
+            }
+        }
+        let _ = last_idx;
+        Ok(None)
     }
 }
 
@@ -89,7 +413,7 @@ pub struct CopyPatch {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MirrorSpec {
     pub kind: MirrorKind,
-    pub codec: WireCodec,
+    pub framing: WireFraming,
     /// IOCTL code for [`MirrorKind::Ioctl`], or period in microseconds for [`MirrorKind::SerialStream`].
     pub code: u32,
     /// Required unframed request length, or `0` to match any length `>= key_bytes.len()`.
@@ -108,24 +432,24 @@ impl MirrorSpec {
         Self { kind: MirrorKind::Ioctl, code, ..Self::default() }
     }
 
-    pub fn serial_req(codec: WireCodec, key_bytes: &[u8], key_mask: &[u8]) -> Self {
+    pub fn serial_req(framing: WireFraming, key_bytes: &[u8], key_mask: &[u8]) -> Self {
         Self {
             kind: MirrorKind::SerialReqReply,
-            codec,
+            framing,
             key_bytes: key_bytes.to_vec(),
             key_mask: key_mask.to_vec(),
             ..Self::default()
         }
     }
 
-    pub fn serial_stream(codec: WireCodec, period_us: u32) -> Self {
-        Self { kind: MirrorKind::SerialStream, codec, code: period_us, ..Self::default() }
+    pub fn serial_stream(framing: WireFraming, period_us: u32) -> Self {
+        Self { kind: MirrorKind::SerialStream, framing, code: period_us, ..Self::default() }
     }
 
-    pub fn write_behind(codec: WireCodec, key_bytes: &[u8], key_mask: &[u8]) -> Self {
+    pub fn write_behind(framing: WireFraming, key_bytes: &[u8], key_mask: &[u8]) -> Self {
         Self {
             kind: MirrorKind::WriteBehind,
-            codec,
+            framing,
             key_bytes: key_bytes.to_vec(),
             key_mask: key_mask.to_vec(),
             ..Self::default()
@@ -147,12 +471,11 @@ impl MirrorSpec {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShmMirrorSpec {
     pub kind: u8,
-    pub codec: u8,
     pub key_len: u8,
     pub exact_len: u8,
     pub copy_count: u8,
-    pub _pad: [u8; 3],
     pub code: u32,
+    pub framing: WireFraming,
     pub key_bytes: [u8; MIRROR_KEY_MAX],
     pub key_mask: [u8; MIRROR_KEY_MAX],
     pub copy_src: [u8; MIRROR_PATCH_MAX],
@@ -179,12 +502,11 @@ impl ShmMirrorSpec {
         }
         let mut out = Self {
             kind: spec.kind as u8,
-            codec: spec.codec as u8,
             key_len: spec.key_bytes.len() as u8,
             exact_len: spec.exact_len,
             copy_count: spec.patches.len() as u8,
-            _pad: [0; 3],
             code: spec.code,
+            framing: spec.framing,
             ..Self::default()
         };
         out.key_bytes[..spec.key_bytes.len()].copy_from_slice(&spec.key_bytes);
@@ -204,16 +526,16 @@ impl ShmMirrorSpec {
     pub fn to_words(&self) -> [u64; MIRROR_SPEC_WORDS] {
         let mut bytes = [0u8; MIRROR_SPEC_WORDS * 8];
         bytes[0] = self.kind;
-        bytes[1] = self.codec;
-        bytes[2] = self.key_len;
-        bytes[3] = self.exact_len;
-        bytes[4] = self.copy_count;
-        bytes[8..12].copy_from_slice(&self.code.to_le_bytes());
-        bytes[12..44].copy_from_slice(&self.key_bytes);
-        bytes[44..76].copy_from_slice(&self.key_mask);
-        bytes[76..80].copy_from_slice(&self.copy_src);
-        bytes[80..84].copy_from_slice(&self.copy_dst);
-        bytes[84..88].copy_from_slice(&self.copy_len);
+        bytes[1] = self.key_len;
+        bytes[2] = self.exact_len;
+        bytes[3] = self.copy_count;
+        bytes[4..8].copy_from_slice(&self.code.to_le_bytes());
+        bytes[8..19].copy_from_slice(&self.framing.to_bytes());
+        bytes[20..52].copy_from_slice(&self.key_bytes);
+        bytes[52..84].copy_from_slice(&self.key_mask);
+        bytes[84..88].copy_from_slice(&self.copy_src);
+        bytes[88..92].copy_from_slice(&self.copy_dst);
+        bytes[92..96].copy_from_slice(&self.copy_len);
         std::array::from_fn(|i| u64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap()))
     }
 
@@ -222,21 +544,21 @@ impl ShmMirrorSpec {
         for (i, &w) in words.iter().enumerate() {
             bytes[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
         }
+        let framing_bytes: [u8; 11] = bytes[8..19].try_into().unwrap();
         let mut out = Self {
             kind: bytes[0],
-            codec: bytes[1],
-            key_len: bytes[2],
-            exact_len: bytes[3],
-            copy_count: bytes[4],
-            _pad: [0; 3],
-            code: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            key_len: bytes[1],
+            exact_len: bytes[2],
+            copy_count: bytes[3],
+            code: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            framing: WireFraming::from_bytes(&framing_bytes).unwrap_or_default(),
             ..Self::default()
         };
-        out.key_bytes.copy_from_slice(&bytes[12..44]);
-        out.key_mask.copy_from_slice(&bytes[44..76]);
-        out.copy_src.copy_from_slice(&bytes[76..80]);
-        out.copy_dst.copy_from_slice(&bytes[80..84]);
-        out.copy_len.copy_from_slice(&bytes[84..88]);
+        out.key_bytes.copy_from_slice(&bytes[20..52]);
+        out.key_mask.copy_from_slice(&bytes[52..84]);
+        out.copy_src.copy_from_slice(&bytes[84..88]);
+        out.copy_dst.copy_from_slice(&bytes[88..92]);
+        out.copy_len.copy_from_slice(&bytes[92..96]);
         out
     }
 
@@ -244,8 +566,8 @@ impl ShmMirrorSpec {
         MirrorKind::from_u8(self.kind).unwrap_or(MirrorKind::None)
     }
 
-    pub fn codec(&self) -> WireCodec {
-        WireCodec::from_u8(self.codec).unwrap_or(WireCodec::Raw)
+    pub fn framing(&self) -> WireFraming {
+        self.framing
     }
 }
 
@@ -260,24 +582,12 @@ pub enum MirrorQuery<'a> {
 }
 
 /// Decodes a single complete framed request into `out`, returning its unframed body length.
-/// Returns `None` if incomplete, malformed, or containing trailing bytes.
 pub fn decode_request(
-    codec: WireCodec,
+    framing: WireFraming,
     raw: &[u8],
     out: &mut [u8; MIRROR_MAX_LEN],
 ) -> Option<usize> {
-    match codec {
-        WireCodec::Raw => {
-            if raw.len() > out.len() {
-                return None;
-            }
-            out[..raw.len()].copy_from_slice(raw);
-            Some(raw.len())
-        }
-        WireCodec::Sg => decode_sg(raw, out),
-        WireCodec::Led15070 => decode_led15070(raw, out),
-        WireCodec::Slider => decode_slider(raw, out),
-    }
+    framing.decode_exact(raw, out)
 }
 
 /// Checks whether an unframed request matches `spec`'s key/length pattern.
@@ -299,7 +609,7 @@ pub fn matches_key(spec: &ShmMirrorSpec, req: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-/// Applies `spec`'s declarative byte patches from `unframed_req` onto `body` and encodes with `codec`.
+/// Applies `spec`'s declarative byte patches from `unframed_req` onto `raw_value` and encodes.
 pub fn format_reply(
     spec: &ShmMirrorSpec,
     unframed_req: &[u8],
@@ -337,236 +647,64 @@ pub fn format_reply_into(
         }
         unframed_out[dst..dst + len].copy_from_slice(&unframed_req[src..src + len]);
     }
-    let enc_len = encode_reply(spec.codec(), &unframed_out[..body_len], out)?;
+    let enc_len = encode_reply(spec.framing(), &unframed_out[..body_len], out)?;
     Some((enc_len, body_len))
 }
 
-pub fn encode_reply(codec: WireCodec, body: &[u8], out: &mut [u8]) -> Option<usize> {
-    match codec {
-        WireCodec::Raw => {
-            if body.len() > out.len() {
-                return None;
-            }
-            out[..body.len()].copy_from_slice(body);
-            Some(body.len())
-        }
-        WireCodec::Sg => encode_sg(body, out),
-        WireCodec::Led15070 => encode_led15070(body, out),
-        WireCodec::Slider => encode_slider(body, out),
-    }
-}
-
-fn push_byte(out: &mut [u8], pos: &mut usize, b: u8) -> Option<()> {
-    if *pos >= out.len() {
-        return None;
-    }
-    out[*pos] = b;
-    *pos += 1;
-    Some(())
-}
-
-fn push_esc(out: &mut [u8], pos: &mut usize, esc: u8, sync: u8, b: u8) -> Option<()> {
-    if b == sync || b == esc {
-        push_byte(out, pos, esc)?;
-        push_byte(out, pos, b.wrapping_sub(1))
-    } else {
-        push_byte(out, pos, b)
-    }
-}
-
-fn decode_sg(raw: &[u8], out: &mut [u8; MIRROR_MAX_LEN]) -> Option<usize> {
-    const SYNC: u8 = 0xE0;
-    const ESC: u8 = 0xD0;
-    if raw.first().copied() != Some(SYNC) {
-        return None;
-    }
-    let mut len = 0usize;
-    let mut escape = false;
-    for (idx, &byte) in raw.iter().enumerate().skip(1) {
-        if byte == SYNC {
-            return None;
-        } else if byte == ESC {
-            if escape {
-                return None;
-            }
-            escape = true;
-            continue;
-        }
-        let val = if escape {
-            escape = false;
-            byte.wrapping_add(1)
-        } else {
-            byte
-        };
-        if len >= out.len() {
-            return None;
-        }
-        out[len] = val;
-        len += 1;
-        let frame_len = out[0] as usize;
-        if frame_len < 5 {
-            return None;
-        }
-        if len == frame_len + 1 {
-            if idx + 1 != raw.len() {
-                return None;
-            }
-            let sum = out[..frame_len].iter().fold(0u8, |a, &b| a.wrapping_add(b));
-            if sum != out[frame_len] || out[4] as usize > frame_len - 5 {
-                return None;
-            }
-            return Some(frame_len);
-        }
-    }
-    None
-}
-
-fn encode_sg(body: &[u8], out: &mut [u8]) -> Option<usize> {
-    const SYNC: u8 = 0xE0;
-    const ESC: u8 = 0xD0;
-    let mut pos = 0;
-    push_byte(out, &mut pos, SYNC)?;
-    let mut sum = 0u8;
-    for &b in body {
-        sum = sum.wrapping_add(b);
-        push_esc(out, &mut pos, ESC, SYNC, b)?;
-    }
-    push_esc(out, &mut pos, ESC, SYNC, sum)?;
-    Some(pos)
-}
-
-fn decode_led15070(raw: &[u8], out: &mut [u8; MIRROR_MAX_LEN]) -> Option<usize> {
-    const SYNC: u8 = 0xE0;
-    const ESC: u8 = 0xD0;
-    if raw.first().copied() != Some(SYNC) {
-        return None;
-    }
-    out[0] = SYNC;
-    let mut len = 1usize;
-    let mut escape = false;
-    for (idx, &byte) in raw.iter().enumerate().skip(1) {
-        if byte == SYNC {
-            return None;
-        } else if byte == ESC {
-            if escape {
-                return None;
-            }
-            escape = true;
-            continue;
-        }
-        let val = if escape {
-            escape = false;
-            byte.wrapping_add(1)
-        } else {
-            byte
-        };
-        if len >= out.len() {
-            return None;
-        }
-        out[len] = val;
-        len += 1;
-        if len >= 4 {
-            let expected_total = out[3] as usize + 5;
-            if len == expected_total {
-                if idx + 1 != raw.len() {
-                    return None;
-                }
-                let sum = out[1..len - 1].iter().fold(0u8, |a, &b| a.wrapping_add(b));
-                if sum != out[len - 1] {
-                    return None;
-                }
-                return Some(len - 1);
-            }
-        }
-    }
-    None
-}
-
-fn encode_led15070(body: &[u8], out: &mut [u8]) -> Option<usize> {
-    const SYNC: u8 = 0xE0;
-    const ESC: u8 = 0xD0;
-    if body.len() < 4 || body[0] != SYNC {
-        return None;
-    }
-    let mut pos = 0;
-    push_byte(out, &mut pos, SYNC)?;
-    let mut sum = 0u8;
-    for &b in &body[1..] {
-        sum = sum.wrapping_add(b);
-        push_esc(out, &mut pos, ESC, SYNC, b)?;
-    }
-    push_esc(out, &mut pos, ESC, SYNC, sum)?;
-    Some(pos)
-}
-
-fn decode_slider(raw: &[u8], out: &mut [u8; MIRROR_MAX_LEN]) -> Option<usize> {
-    const SYNC: u8 = 0xFF;
-    const ESC: u8 = 0xFD;
-    if raw.first().copied() != Some(SYNC) {
-        return None;
-    }
-    out[0] = SYNC;
-    let mut len = 1usize;
-    let mut escape = false;
-    for (idx, &byte) in raw.iter().enumerate().skip(1) {
-        if byte == SYNC {
-            return None;
-        } else if byte == ESC {
-            if escape {
-                return None;
-            }
-            escape = true;
-            continue;
-        }
-        let val = if escape {
-            escape = false;
-            byte.wrapping_add(1)
-        } else {
-            byte
-        };
-        if len >= out.len() {
-            return None;
-        }
-        out[len] = val;
-        len += 1;
-        if len >= 3 && len == out[2] as usize + 4 {
-            if idx + 1 != raw.len() {
-                return None;
-            }
-            if out[..len].iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0 {
-                return None;
-            }
-            return Some(len - 1);
-        }
-    }
-    None
-}
-
-fn encode_slider(body: &[u8], out: &mut [u8]) -> Option<usize> {
-    const SYNC: u8 = 0xFF;
-    const ESC: u8 = 0xFD;
-    if body.len() < 3 || body[0] != SYNC {
-        return None;
-    }
-    let mut pos = 0;
-    push_byte(out, &mut pos, SYNC)?;
-    let mut sum = SYNC;
-    for &b in &body[1..] {
-        sum = sum.wrapping_add(b);
-        push_esc(out, &mut pos, ESC, SYNC, b)?;
-    }
-    push_esc(out, &mut pos, ESC, SYNC, sum.wrapping_neg())?;
-    Some(pos)
+pub fn encode_reply(framing: WireFraming, body: &[u8], out: &mut [u8]) -> Option<usize> {
+    framing.encode(body, out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const FRAMING_LENGTH_BODY_SUM: WireFraming = WireFraming {
+        mode: FramingMode::Delimited,
+        sync: 0xE0,
+        escape: EscapeMode::Sub,
+        esc: 0xD0,
+        esc_arg: 1,
+        include_sync: false,
+        len_offset: 0,
+        len_bias: 0,
+        min_body_len: 5,
+        checksum: ChecksumKind::Sum,
+        checksum_start: 0,
+    };
+
+    const FRAMING_HEADER_OFFSET_SUM: WireFraming = WireFraming {
+        mode: FramingMode::Delimited,
+        sync: 0xE0,
+        escape: EscapeMode::Sub,
+        esc: 0xD0,
+        esc_arg: 1,
+        include_sync: true,
+        len_offset: 3,
+        len_bias: 4,
+        min_body_len: 4,
+        checksum: ChecksumKind::Sum,
+        checksum_start: 1,
+    };
+
+    const FRAMING_NEGSUM_STREAM: WireFraming = WireFraming {
+        mode: FramingMode::Delimited,
+        sync: 0xFF,
+        escape: EscapeMode::Sub,
+        esc: 0xFD,
+        esc_arg: 1,
+        include_sync: true,
+        len_offset: 2,
+        len_bias: 3,
+        min_body_len: 3,
+        checksum: ChecksumKind::NegSum,
+        checksum_start: 0,
+    };
+
     #[test]
     fn shm_spec_roundtrips_through_words() {
         let spec = MirrorSpec::serial_req(
-            WireCodec::Sg,
+            FRAMING_LENGTH_BODY_SUM,
             &[5, 0x00, 0x00, 0x42, 0x00],
             &[0xFF, 0xFF, 0x00, 0xFF, 0xFF],
         )
@@ -575,13 +713,13 @@ mod tests {
         let shm = ShmMirrorSpec::compile(&spec).unwrap();
         assert_eq!(ShmMirrorSpec::from_words(&shm.to_words()), shm);
         assert_eq!(shm.kind(), MirrorKind::SerialReqReply);
-        assert_eq!(shm.codec(), WireCodec::Sg);
+        assert_eq!(shm.framing(), FRAMING_LENGTH_BODY_SUM);
     }
 
     #[test]
-    fn sg_decode_match_and_seq_patch_handle_escape_bytes() {
+    fn generic_framing_match_and_patch_handle_escape_bytes() {
         let spec = MirrorSpec::serial_req(
-            WireCodec::Sg,
+            FRAMING_LENGTH_BODY_SUM,
             &[5, 0x00, 0x00, 0x42, 0x00],
             &[0xFF, 0xFF, 0x00, 0xFF, 0xFF],
         )
@@ -590,12 +728,12 @@ mod tests {
         let shm = ShmMirrorSpec::compile(&spec).unwrap();
         let template_reply = [7u8, 0x00, 0x00, 0x42, 0x00, 0x01, 0x00];
 
-        // Sequence 0xE0 requires escaping both seq and checksum on the wire.
+        // Byte 0xE0 requires escaping both body and checksum on the wire.
         let mut req_wire = [0u8; 32];
-        let req_len = encode_sg(&[5, 0x00, 0xE0, 0x42, 0x00], &mut req_wire).unwrap();
+        let req_len = FRAMING_LENGTH_BODY_SUM.encode(&[5, 0x00, 0xE0, 0x42, 0x00], &mut req_wire).unwrap();
 
         let mut unframed = [0u8; MIRROR_MAX_LEN];
-        let ulen = decode_request(WireCodec::Sg, &req_wire[..req_len], &mut unframed).unwrap();
+        let ulen = decode_request(FRAMING_LENGTH_BODY_SUM, &req_wire[..req_len], &mut unframed).unwrap();
         assert!(matches_key(&shm, &unframed[..ulen]));
 
         let mut out_wire = [0u8; 64];
@@ -603,22 +741,65 @@ mod tests {
             format_reply(&shm, &unframed[..ulen], &template_reply, &mut out_wire).unwrap();
 
         let mut decoded_reply = [0u8; MIRROR_MAX_LEN];
-        let dlen = decode_sg(&out_wire[..out_len], &mut decoded_reply).unwrap();
+        let dlen = FRAMING_LENGTH_BODY_SUM
+            .decode_exact(&out_wire[..out_len], &mut decoded_reply)
+            .unwrap();
         assert_eq!(&decoded_reply[..dlen], &[7u8, 0x00, 0xE0, 0x42, 0x00, 0x01, 0x00]);
     }
 
     #[test]
-    fn led15070_and_slider_codecs_roundtrip() {
+    fn generic_framing_roundtrips_all_escape_and_checksum_variants() {
         let mut wire = [0u8; 64];
-        let led_body = [0xE0, 0x11, 0x01, 0x02, 0xD0, 0xE0];
-        let n = encode_led15070(&led_body, &mut wire).unwrap();
         let mut dec = [0u8; MIRROR_MAX_LEN];
-        let dn = decode_led15070(&wire[..n], &mut dec).unwrap();
-        assert_eq!(&dec[..dn], &led_body);
 
-        let slider_body = [0xFF, 0x01, 0x02, 0xFD, 0xFF];
-        let n = encode_slider(&slider_body, &mut wire).unwrap();
-        let dn = decode_slider(&wire[..n], &mut dec).unwrap();
-        assert_eq!(&dec[..dn], &slider_body);
+        for framing in [FRAMING_LENGTH_BODY_SUM, FRAMING_HEADER_OFFSET_SUM, FRAMING_NEGSUM_STREAM] {
+            let body: Vec<u8> = match (framing.include_sync, framing.len_offset) {
+                (false, 0) => vec![6, 0x00, 0xE0, 0xD0, 1, 0xE0],
+                (true, 3) => vec![0xE0, 0x11, 0x01, 0x02, 0xD0, 0xE0],
+                (true, 2) => vec![0xFF, 0x01, 0x02, 0xFD, 0xFF],
+                _ => unreachable!(),
+            };
+            let n = framing.encode(&body, &mut wire).unwrap();
+            let dn = framing.decode_exact(&wire[..n], &mut dec).unwrap();
+            assert_eq!(&dec[..dn], body.as_slice());
+
+            // Streaming decode skips junk prefix and stops cleanly on checksum corruption.
+            let mut stream = vec![0x11, 0x22];
+            stream.extend_from_slice(&wire[..n]);
+            assert_eq!(framing.take_frame(&mut stream), Ok(Some(body.clone())));
+            assert!(stream.is_empty());
+
+            stream.extend_from_slice(&wire[..n]);
+            *stream.last_mut().unwrap() ^= 1;
+            assert_eq!(framing.take_frame(&mut stream), Err(()));
+            assert!(stream.is_empty());
+        }
+
+        // Verify Add & Xor escape transforms and Xor checksum generically.
+        let xor_framing = WireFraming {
+            mode: FramingMode::Delimited,
+            sync: 0xAA,
+            escape: EscapeMode::Xor,
+            esc: 0xBB,
+            esc_arg: 0x20,
+            include_sync: true,
+            len_offset: 1,
+            len_bias: 2,
+            min_body_len: 2,
+            checksum: ChecksumKind::Xor,
+            checksum_start: 1,
+        };
+        let add_framing = WireFraming {
+            escape: EscapeMode::Add,
+            esc_arg: 3,
+            checksum: ChecksumKind::Sum,
+            ..xor_framing
+        };
+        let body = [0xAA, 0x03, 0xAA, 0xBB, 0x05];
+        for f in [xor_framing, add_framing] {
+            let n = f.encode(&body, &mut wire).unwrap();
+            let dn = f.decode_exact(&wire[..n], &mut dec).unwrap();
+            assert_eq!(&dec[..dn], &body);
+        }
     }
 }
