@@ -178,6 +178,7 @@ struct srs_command {
     uint32_t default_status; /* What status and reply are unless somebody says otherwise */
     uint32_t default_reply;
     uint32_t keep;       /* See srs_keep */
+    uint32_t prebuild;   /* Nonzero during speculative mirror prebuild, see srs_command_is_prebuild */
     const uint8_t *data; /* Request payload */
     size_t len;
     uint8_t *out;        /* Reply payload, see srs_reply */
@@ -745,6 +746,12 @@ static inline void srs_release(srs_ctx *ctx, srs_command *cmd)
 static inline void srs_keep(srs_command *cmd)
 {
     cmd->keep = 1;
+}
+
+/* Nonzero during speculative mirror prebuild rather than a live game request. */
+static inline int srs_command_is_prebuild(const srs_command *cmd)
+{
+    return cmd->prebuild != 0;
 }
 
 /* Answers the command, if there is nothing else to say. */

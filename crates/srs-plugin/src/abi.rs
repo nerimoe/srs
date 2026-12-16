@@ -108,6 +108,8 @@ pub struct CCommand {
     pub default_reply: u32,
     /// Whether the answer may be repeated while nobody is there to give one
     pub keep: u32,
+    /// Nonzero when this command is a speculative mirror prebuild rather than a live game request
+    pub prebuild: u32,
     pub data: *const u8,
     pub len: usize,
     pub out: *mut u8,

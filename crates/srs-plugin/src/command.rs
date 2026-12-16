@@ -47,7 +47,6 @@ pub const OP_CLOSE: u32 = 0xFFFF_FF02;
 pub(crate) const OP_MIRROR_DROPPED: u32 = 0xFFFF_FF03;
 pub(crate) const CMD_HANDLED_MIRRORED: u32 = 2;
 pub(crate) const CMD_HANDLED_PREBUILD: u32 = 3;
-pub(crate) const CMD_KEEP_PREBUILD: u32 = 1 << 31;
 
 /// A device with commands. Its name is that of the service of its built-in emulation.
 pub trait HasCommands: 'static {
@@ -292,9 +291,8 @@ where
         let me = (owner.api().plugin_id)(owner.0);
         // Somebody before us may have an answer, which stays unless we have one.
         let before = (raw.status, raw.reply, raw.out_len, raw.handled, raw.keep);
-        let prebuild_bit = raw.keep & CMD_KEEP_PREBUILD;
         (raw.status, raw.reply) = (raw.default_status, raw.default_reply);
-        (raw.out_len, raw.handled, raw.keep) = (0, 0, prebuild_bit);
+        (raw.out_len, raw.handled, raw.keep) = (0, 0, 0);
         let flow = guard(user_data, None, |f: &F| Some(f(&mut Request::new(raw, me))));
         match flow {
             Some(Flow::Stop) => raw.handled = 1,
@@ -409,14 +407,14 @@ impl<'a> Request<'a> {
     /// Returns `true` when this invocation is a speculative mirror prebuild rather than a live game
     /// request. Handlers with event-consuming side effects should stay read-only during prebuild.
     pub fn is_prebuild(&self) -> bool {
-        (self.raw.keep & CMD_KEEP_PREBUILD) != 0
+        self.raw.prebuild != 0
     }
 
     /// This answer is also what the game gets while nobody is there to give one, e.g. because you have
     /// stopped, until you give another one to the same command. Meant for what a device says that has
     /// nothing to do: games don't forgive it if a device is gone for a while.
     pub fn keep(&mut self) {
-        self.raw.keep |= 1;
+        self.raw.keep = 1;
     }
 
     /// From now on you are asked first, for this unit: when a command starts something that only you can
@@ -662,6 +660,7 @@ impl Dispatcher {
     ) -> Answer {
         let mut raw = raw_command(unit, addr, opcode, data, out, status, reply);
         raw.handled = CMD_HANDLED_PREBUILD;
+        raw.prebuild = 1;
         run(&self.commands, NOBODY, &mut raw);
         let mut answer = Answer {
             answered: raw.handled != 0,
@@ -672,6 +671,7 @@ impl Dispatcher {
         if !answer.answered && self.ctx.wait_for_changes(TIMEOUT) {
             raw = raw_command(unit, addr, opcode, data, out, status, reply);
             raw.handled = CMD_HANDLED_PREBUILD;
+            raw.prebuild = 1;
             run(&self.commands, NOBODY, &mut raw);
             answer = Answer {
                 answered: raw.handled != 0,
@@ -772,6 +772,7 @@ pub(crate) fn raw_command(
         default_status: status,
         default_reply: reply as u32,
         keep: 0,
+        prebuild: 0,
         data: data.as_ptr(),
         len: data.len(),
         out: out.as_mut_ptr(),

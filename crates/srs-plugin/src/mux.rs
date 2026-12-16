@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::abi::{CCommand, NOBODY};
 use crate::command::{
     raw_command, run, CommandRecord, Commands, Wait, CMD_HANDLED_MIRRORED, CMD_HANDLED_PREBUILD,
-    CMD_KEEP_PREBUILD, OP_CLOSE, OP_MIRROR_DROPPED, OP_OPEN,
+    OP_CLOSE, OP_MIRROR_DROPPED, OP_OPEN,
 };
 use crate::{
     panic_message, slice, Ctx, Export, Flow, Hook, MergeMode, Result, State, THREAD_TIMEOUT,
@@ -330,7 +330,7 @@ impl Multiplexer {
     fn remember(&self, raw: &CCommand) {
         let key = (raw.unit, raw.addr, raw.opcode);
         let mut all = self.kept.lock().unwrap();
-        if (raw.keep & !CMD_KEEP_PREBUILD) != 0 {
+        if raw.keep != 0 {
             let kept = all.entry(key).or_default();
             (kept.status, kept.reply) = (raw.status, raw.reply);
             kept.out.clear();
@@ -480,6 +480,7 @@ impl Multiplexer {
             let asked = job.asked.unwrap_or_else(Instant::now);
             drop(job);
             let mut raw = raw_command(unit, addr, opcode, &data, &mut out, status, reply);
+            raw.prebuild = u32::from(prebuild);
             self.run(&worker, &mut raw, prebuild);
             // Whoever is going to answer it may just be starting.
             let special = matches!(raw.opcode, OP_OPEN | OP_CLOSE);
@@ -512,7 +513,7 @@ impl Multiplexer {
             }
             if job.phase != Phase::Abandoned {
                 (job.status, job.reply, job.handled) = (raw.status, raw.reply, raw.handled != 0);
-                (job.keep, job.out_len) = ((raw.keep & !CMD_KEEP_PREBUILD) != 0, raw.out_len);
+                (job.keep, job.out_len) = (raw.keep != 0, raw.out_len);
                 (job.data, job.out) = (data, out);
                 job.phase = Phase::Done;
             } else {
@@ -531,11 +532,8 @@ impl Multiplexer {
             _ => self.holders.lock().unwrap().get(&key).copied().unwrap_or(NOBODY),
         };
         raw.holder = holder;
-        if prebuild {
-            raw.keep |= CMD_KEEP_PREBUILD;
-        }
+        raw.prebuild = u32::from(prebuild);
         run(&self.command, holder, raw);
-        raw.keep &= !CMD_KEEP_PREBUILD;
         {
             let job = worker.job.lock().unwrap();
             if job.phase == Phase::Abandoned || job.closed {

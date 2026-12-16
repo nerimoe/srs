@@ -2558,4 +2558,47 @@ mod tests {
         assert_eq!(fail_counter.load(Ordering::SeqCst), 0);
         unsafe { drop(Box::from_raw(fail_ud as *mut RawDropCheck)) };
     }
+
+    #[test]
+    fn command_prebuild_flag_reaches_command_and_reply_handlers_without_packing_keep() {
+        let t = TestBus::new("", "");
+        let disp = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[])
+            .unwrap();
+        let (_mux_plugin, mux) = t.plugin_with("mux", &["mux.x"], &["frame.x"]);
+        serve_mux(mux, "mux.x", Commands::new(mux.service("frame.x").unwrap()).unwrap()).unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<(&'static str, bool)>::new()));
+        let seen_cmd = Arc::clone(&seen);
+        let seen_rep = Arc::clone(&seen);
+        let (_handler, hctx) = t.plugin_with("handler", &[], &["mux.x"]);
+        let handlers = Handlers::new(hctx.service("mux.x").unwrap()).unwrap();
+        handlers
+            .on_command(move |cmd| {
+                seen_cmd.lock().unwrap().push(("cmd", cmd.is_prebuild()));
+                cmd.reply(&[if cmd.is_prebuild() { 0xAA } else { 0xBB }]);
+                cmd.keep();
+                SdkFlow::Stop
+            })
+            .unwrap();
+        handlers
+            .on_reply(move |cmd| {
+                seen_rep.lock().unwrap().push(("rep", cmd.is_prebuild()));
+                SdkFlow::Continue
+            })
+            .unwrap();
+
+        let mut out = [0u8; 4];
+        let pre = disp.dispatch_mirror_build(0, 0, 1, &[], &mut out, 0, true);
+        assert!(pre.answered);
+        assert_eq!(&out[..pre.len], &[0xAA]);
+
+        let live = disp.dispatch(0, 1, &[], &mut out, 0, true);
+        assert!(live.answered);
+        assert_eq!(&out[..live.len], &[0xBB]);
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("cmd", true), ("rep", true), ("cmd", false), ("rep", false)]
+        );
+    }
 }
