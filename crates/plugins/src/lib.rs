@@ -13,6 +13,7 @@ mod exports;
 mod frame;
 mod games;
 mod host;
+mod http;
 mod icf;
 mod instances;
 mod keyboard;
@@ -23,6 +24,7 @@ mod loader;
 mod mux;
 mod segatools;
 mod update;
+mod webui;
 
 pub use core::Core;
 pub use host::test::TestBus;

@@ -1101,6 +1101,10 @@ mod tests {
                 assert!(owners.all(|owner| left.contains(&owner)), "{name}");
                 context.instances.switch(context, name, true);
                 assert_eq!(context.instances.running(), names, "{name}");
+                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                while std::time::Instant::now() < deadline && registrations(context) != before {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 assert_eq!(registrations(context), before, "{name}");
             }
             context.instances.stop_all(context);
