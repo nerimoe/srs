@@ -9,8 +9,8 @@ mod interface;
 pub mod ipc;
 mod plugin;
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,9 @@ use winhook::dprintf;
 
 pub use device::{Claimed, Device, RawDevice, SnapshotSink, Transport};
 pub use interface::{
-    ChangeWatch, DataFn, Event, Hook, HookBuf, HookFlow, HookFn, HookOutcome, Interface, MapFn,
-    Member, SourcedDataFn, State,
+    ChangeWatch, CodecFn, Connection, ConnectionInfo, DataFn, Event, Hook, HookBuf, HookFlow,
+    HookFn, HookOutcome, Input, InputFn, Interface, Member, MemberInfo, MemberKind, RefCodec,
+    ServiceInfo, SourcedDataFn, State,
 };
 pub use plugin::{Entered, Plugin, PluginOrder};
 
@@ -29,6 +30,9 @@ pub struct Bus {
     next_plugin: AtomicUsize,
     services: Arc<RwLock<BTreeMap<String, Arc<Interface>>>>,
     devices: Arc<RwLock<BTreeMap<String, Arc<Device>>>>,
+    connections: Arc<RwLock<Vec<Arc<Connection>>>>,
+    next_connection: AtomicU64,
+    topology: Arc<ChangeWatch>,
     /// What running games were told they have. They cannot get more devices later.
     announced: RwLock<Option<BTreeMap<String, Transport>>>,
     /// How many are starting and stopping plugins right now
@@ -295,13 +299,15 @@ impl Bus {
                 return None;
             }
         }
-        let iface = Arc::new(Interface::new(plugin, name));
+        let iface = Arc::new(Interface::new(plugin, name, Some(self.topology.clone())));
         services.insert(name.to_string(), iface.clone());
         drop(services);
-        let (services, ours) = (self.services.clone(), iface.clone());
+        self.topology.notify();
+        let (services, ours, topo) = (self.services.clone(), iface.clone(), self.topology.clone());
         plugin.own(move || {
             services.write().unwrap().retain(|_, iface| !Arc::ptr_eq(iface, &ours));
             ours.watch().notify();
+            topo.notify();
         });
         Some(iface)
     }
@@ -315,27 +321,212 @@ impl Bus {
         self.service(name).map(|i| i.owner.name.clone())
     }
 
-    /// What plugins say on the bus now: by service, every state with each value and the plugin
-    /// that set it, the one that counts first, and who is on each hook, in the order they run.
-    pub fn describe(&self) -> String {
-        let mut out = String::new();
-        for (name, svc) in self.services.read().unwrap().iter() {
-            if !svc.owner.alive() {
-                continue;
+    // ---- Connections & Topology Enumeration ----
+
+    fn ensure_connection_cleanup(&self, plugin: &Arc<Plugin>) {
+        if !plugin.conn_cleanup.swap(true, Ordering::AcqRel) {
+            let connections = self.connections.clone();
+            let owner = plugin.clone();
+            plugin.own(move || {
+                let matching: Vec<Arc<Connection>> = connections
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| Arc::ptr_eq(&c.plugin, &owner))
+                    .cloned()
+                    .collect();
+                for conn in matching {
+                    conn.close();
+                }
+            });
+        }
+    }
+
+    fn register_connection(
+        &self,
+        plugin: &Arc<Plugin>,
+        via_service: &str,
+        via_member: &str,
+        label: &str,
+        state_root: Option<Arc<State>>,
+    ) -> Option<Arc<Connection>> {
+        if !plugin.alive() {
+            return None;
+        }
+        self.ensure_connection_cleanup(plugin);
+        let id = self.next_connection.fetch_add(1, Ordering::Relaxed) + 1;
+        let conn = Arc::new(Connection::new(
+            id,
+            plugin.clone(),
+            via_service.to_string(),
+            via_member.to_string(),
+            label.to_string(),
+            state_root,
+            Arc::downgrade(&self.connections),
+            Arc::downgrade(&self.topology),
+        ));
+        {
+            let mut conns = self.connections.write().unwrap();
+            if !plugin.alive() {
+                return None;
             }
+            conns.push(conn.clone());
+        }
+        self.topology.notify();
+        Some(conn)
+    }
+
+    /// Opens a writer connection on `interface`'s state `name`. Every call creates a distinct
+    /// connection whose row and registration vanish when closed/dropped or when `plugin` stops.
+    pub fn connect_state(
+        &self,
+        plugin: &Arc<Plugin>,
+        interface: &Interface,
+        name: &str,
+        label: &str,
+    ) -> Option<(Arc<State>, Arc<Connection>)> {
+        let Some(Member::State(state)) = interface.member(name) else {
+            return None;
+        };
+        let conn =
+            self.register_connection(plugin, &interface.name, name, label, Some(state.root()))?;
+        Some((state, conn))
+    }
+
+    /// Opens a sender connection on `interface`'s input `name`.
+    pub fn connect_input(
+        &self,
+        plugin: &Arc<Plugin>,
+        interface: &Interface,
+        name: &str,
+        label: &str,
+    ) -> Option<(Arc<Input>, Arc<Connection>)> {
+        let Some(Member::Input(input)) = interface.member(name) else {
+            return None;
+        };
+        let conn = self.register_connection(plugin, &interface.name, name, label, None)?;
+        Some((input, conn))
+    }
+
+    pub fn topology_seq(&self) -> u64 {
+        self.topology.seq()
+    }
+
+    /// Waits up to `timeout` until the bus topology changes from `seen`, or `plugin` starts
+    /// stopping. Returns the current topology sequence.
+    pub fn wait_topology_changed(&self, plugin: &Plugin, seen: u64, timeout: Duration) -> u64 {
+        if timeout.is_zero() || !plugin.alive() {
+            return self.topology.seq();
+        }
+        if !plugin.topo_wakeup.swap(true, Ordering::AcqRel) {
+            let topo = self.topology.clone();
+            plugin.own(move || topo.notify());
+        }
+        self.topology.wait_changed_while(seen, timeout, || plugin.alive())
+    }
+
+    /// Lists all live services on the bus.
+    pub fn services(&self) -> Vec<ServiceInfo> {
+        self.services
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, iface)| iface.owner.alive())
+            .map(|(name, iface)| ServiceInfo {
+                name: name.clone(),
+                provider_id: iface.owner.id as u32,
+                provider_name: iface.owner.name.clone(),
+            })
+            .collect()
+    }
+
+    /// Lists members of `service`, or across all live services when `service` is `None`.
+    pub fn members(&self, service: Option<&str>) -> Vec<MemberInfo> {
+        let services = self.services.read().unwrap();
+        match service {
+            Some(name) => services
+                .get(name)
+                .filter(|iface| iface.owner.alive())
+                .map(|iface| iface.members())
+                .unwrap_or_default(),
+            None => services
+                .values()
+                .filter(|iface| iface.owner.alive())
+                .flat_map(|iface| iface.members())
+                .collect(),
+        }
+    }
+
+    /// Lists all active writer/sender connections on the bus.
+    pub fn connections(&self) -> Vec<ConnectionInfo> {
+        self.connections.read().unwrap().iter().filter(|c| c.is_alive()).map(|c| c.info()).collect()
+    }
+
+    /// What plugins say on the bus now: by service, every state value, ref, active connection,
+    /// and hook handler.
+    pub fn describe(&self) -> String {
+        let services: Vec<(String, Arc<Interface>)> = self
+            .services
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, svc)| svc.owner.alive())
+            .map(|(n, s)| (n.clone(), s.clone()))
+            .collect();
+        let connections = self.connections();
+        let mut out = String::new();
+        for (name, svc) in services {
             let mut lines = String::new();
-            for (state, values) in svc.states() {
-                for (plugin, data) in values.sources() {
+            let mut printed_conns = HashSet::new();
+            for (state_name, state) in svc.states() {
+                if let Some((target_svc, target_member)) = state.ref_target() {
+                    let codec = match state.codec_owner() {
+                        Some((_, owner)) if !state.is_readable() => {
+                            format!(" (write-only, codec: {owner})")
+                        }
+                        Some((_, owner)) => format!(" (codec: {owner})"),
+                        None => String::new(),
+                    };
+                    lines.push_str(&format!(
+                        "  {state_name} -> {target_svc}.{target_member}{codec}\n"
+                    ));
+                    continue;
+                }
+                for (conn_id, plugin, label, data) in state.describe_rows() {
+                    printed_conns.insert(conn_id);
+                    let who = if label.is_empty() { plugin } else { format!("{plugin} [{label}]") };
                     let shown = shown(&data);
                     if let [line] = shown.as_slice() {
-                        lines.push_str(&format!("  {state} = {line}  <- {plugin}\n"));
+                        lines.push_str(&format!("  {state_name} = {line}  <- {who}\n"));
                         continue;
                     }
-                    lines.push_str(&format!("  {state}  <- {plugin}\n"));
+                    lines.push_str(&format!("  {state_name}  <- {who}\n"));
                     for line in shown {
                         lines.push_str(&format!("    {line}\n"));
                     }
                 }
+            }
+            for (input_name, input) in svc.inputs() {
+                if let Some((target_svc, target_member)) = input.ref_target() {
+                    let codec = match input.codec_owner() {
+                        Some((_, owner)) => format!(" (codec: {owner})"),
+                        None => String::new(),
+                    };
+                    lines.push_str(&format!(
+                        "  input {input_name} -> {target_svc}.{target_member}{codec}\n"
+                    ));
+                }
+            }
+            for conn in connections.iter().filter(|c| c.via_service == name) {
+                if printed_conns.contains(&conn.id) {
+                    continue;
+                }
+                let who = if conn.label.is_empty() {
+                    conn.plugin_name.clone()
+                } else {
+                    format!("{} [{}]", conn.plugin_name, conn.label)
+                };
+                lines.push_str(&format!("  conn {} <- {who}\n", conn.via_member));
             }
             for (hook, handlers) in svc.hooks() {
                 let handlers: Vec<String> = handlers
@@ -540,8 +731,10 @@ mod tests {
         let state = Arc::new(State::default());
         svc.add("lines", Member::State(state.clone()));
         svc.add("empty", Member::State(Arc::default()));
-        state.set(&a, b"x\ny");
-        state.set(&b, &[1]);
+        let (sa, ca) = bus.connect_state(&a, &svc, "lines", "").unwrap();
+        let (sb, cb) = bus.connect_state(&b, &svc, "lines", "").unwrap();
+        sa.set_with(&ca, b"x\ny");
+        sb.set_with(&cb, &[1]);
         assert_eq!(bus.describe(), "[svc]  (a)\n  lines = 01  <- b\n  lines  <- a\n    x\n    y\n");
     }
 
@@ -549,40 +742,178 @@ mod tests {
     fn state_prefers_the_plugin_loaded_last() {
         let bus = Bus::default();
         let [a, b] = ["a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
-        let state = State::default();
+        let svc = bus.provide_service(&a, "svc").unwrap();
+        let state = Arc::new(State::default());
+        svc.add("slot", Member::State(state.clone()));
         let values = || state.values().iter().map(|v| v[0]).collect::<Vec<_>>();
-        let rev_b = state.set(&b, &[2]);
-        let rev_a = state.set(&a, &[1]);
+        let (_, ca) = bus.connect_state(&a, &svc, "slot", "").unwrap();
+        let (_, cb) = bus.connect_state(&b, &svc, "slot", "").unwrap();
+        let rev_b = state.set_with(&cb, &[2]);
+        let rev_a = state.set_with(&ca, &[1]);
         assert!(rev_b > 0 && rev_a > rev_b);
         assert_eq!(values(), [2, 1]);
         let entries: Vec<_> =
             state.entries().into_iter().map(|(src, rev, d)| (src, rev, d[0])).collect();
         assert_eq!(entries, [(b.id as u32, rev_b, 2), (a.id as u32, rev_a, 1)]);
-        state.release(&b);
+        cb.close();
         assert_eq!(values(), [1]);
         bus.remove_plugin(&a);
         assert!(values().is_empty());
     }
 
     #[test]
-    fn mapped_state_preserves_caller_priority() {
+    fn two_connections_of_one_plugin_do_not_clobber_each_other() {
         let bus = Bus::default();
-        let [_base, _game, raw_plug, high_plug] =
-            ["builtin", "game", "raw", "high"].map(|n| bus.add_plugin(n, n).unwrap());
-        let target = Arc::new(State::default());
-        let mapped = State::mapped(
-            target.clone(),
-            Some((_game.clone(), Arc::new(|d| Some(vec![d[0] + 10])))),
+        let [owner, writer] = ["owner", "writer"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&owner, "svc").unwrap();
+        let state = Arc::new(State::default());
+        svc.add("slot", Member::State(state.clone()));
+
+        let (_, c1) = bus.connect_state(&writer, &svc, "slot", "W").unwrap();
+        let (_, c2) = bus.connect_state(&writer, &svc, "slot", "Up").unwrap();
+        state.set_with(&c1, &[1]);
+        state.set_with(&c2, &[2]);
+
+        let mut rows = Vec::new();
+        state.for_each_connection(|pid, cid, label, _, data| {
+            rows.push((pid, cid, label.to_string(), data[0]));
+        });
+        assert_eq!(
+            rows,
+            [
+                (writer.id as u32, c2.id, "Up".to_string(), 2),
+                (writer.id as u32, c1.id, "W".to_string(), 1),
+            ]
         );
+        assert_eq!(bus.connections().len(), 2);
 
-        target.set(&raw_plug, &[5]);
-        mapped.set(&high_plug, &[7]);
-        let entries: Vec<_> = target.entries().into_iter().map(|(src, _, d)| (src, d[0])).collect();
-        assert_eq!(entries, [(high_plug.id as u32, 17), (raw_plug.id as u32, 5)]);
+        // Closing one connection removes only its row and connection.
+        c2.close();
+        assert_eq!(state.values().iter().map(|v| v[0]).collect::<Vec<_>>(), [1]);
+        assert_eq!(bus.connections().len(), 1);
+        assert_eq!(bus.connections()[0].label, "W");
 
-        mapped.release(&high_plug);
+        c1.close();
+        assert!(state.values().is_empty());
+        assert!(bus.connections().is_empty());
+    }
+
+    #[test]
+    fn ref_state_preserves_caller_priority_and_bidirectional_codec() {
+        let bus = Bus::default();
+        let [_base, game, raw_plug, high_plug] =
+            ["builtin", "game", "raw", "high"].map(|n| bus.add_plugin(n, n).unwrap());
+        let raw_svc = bus.provide_service(&raw_plug, "raw_svc").unwrap();
+        let target = Arc::new(State::default());
+        raw_svc.add("slot", Member::State(target.clone()));
+
+        let game_svc = bus.provide_service(&game, "game_svc").unwrap();
+        let bidir = Arc::new(State::reference(
+            target.clone(),
+            Some(RefCodec {
+                owner: game.clone(),
+                encode: Some(Arc::new(|d| Some(vec![d[0].wrapping_add(10)]))),
+                decode: Some(Arc::new(|d| Some(vec![d[0].wrapping_sub(10)]))),
+            }),
+        ));
+        let write_only = Arc::new(State::reference(
+            target.clone(),
+            Some(RefCodec {
+                owner: game.clone(),
+                encode: Some(Arc::new(|d| Some(vec![d[0].wrapping_add(100)]))),
+                decode: None,
+            }),
+        ));
+        game_svc.add("bidir", Member::State(bidir.clone()));
+        game_svc.add("wo", Member::State(write_only.clone()));
+
+        let (_, c_raw) = bus.connect_state(&raw_plug, &raw_svc, "slot", "raw").unwrap();
+        let (_, c_high) = bus.connect_state(&high_plug, &game_svc, "bidir", "B").unwrap();
+        target.set_with(&c_raw, &[15]);
+        bidir.set_with(&c_high, &[7]);
+
         let entries: Vec<_> = target.entries().into_iter().map(|(src, _, d)| (src, d[0])).collect();
-        assert_eq!(entries, [(raw_plug.id as u32, 5)]);
+        assert_eq!(entries, [(high_plug.id as u32, 17), (raw_plug.id as u32, 15)]);
+        // Reading through bidirectional ref decodes both rows.
+        let decoded: Vec<_> = bidir.entries().into_iter().map(|(src, _, d)| (src, d[0])).collect();
+        assert_eq!(decoded, [(high_plug.id as u32, 7), (raw_plug.id as u32, 5)]);
+        // Write-only ref yields no values and reports readable=false.
+        assert!(!write_only.is_readable());
+        assert!(write_only.entries().is_empty());
+
+        let members = bus.members(Some("game_svc"));
+        assert_eq!(members[0].ref_target, Some(("raw_svc".to_string(), "slot".to_string())));
+        assert!(members[0].readable);
+        assert!(!members[1].readable);
+
+        c_high.close();
+        let entries: Vec<_> = target.entries().into_iter().map(|(src, _, d)| (src, d[0])).collect();
+        assert_eq!(entries, [(raw_plug.id as u32, 15)]);
+    }
+
+    #[test]
+    fn input_ref_preserves_caller_identity_and_label() {
+        let bus = Bus::default();
+        let [base, game, caller] =
+            ["base", "game", "caller"].map(|n| bus.add_plugin(n, n).unwrap());
+        let io4 = bus.provide_service(&base, "io4").unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = received.clone();
+        let root_input = Arc::new(Input::new(
+            base.clone(),
+            Arc::new(move |sender, label, data| {
+                log.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
+            }),
+        ));
+        io4.add("coin", Member::Input(root_input.clone()));
+
+        let mai2 = bus.provide_service(&game, "mai2").unwrap();
+        let ref_input = Arc::new(Input::reference(
+            root_input,
+            Some(RefCodec {
+                owner: game.clone(),
+                encode: Some(Arc::new(|d| {
+                    Some(if d.is_empty() { vec![0, 1, 0] } else { d.to_vec() })
+                })),
+                decode: None,
+            }),
+        ));
+        mai2.add("coin", Member::Input(ref_input));
+
+        let (handle, conn) = bus.connect_input(&caller, &mai2, "coin", "F3").unwrap();
+        assert!(handle.send_as(&conn.plugin, &conn.label, &[]));
+        base.flush();
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![(caller.id as u32, "F3".to_string(), vec![0, 1, 0])]
+        );
+        assert!(bus.describe().contains("input coin -> io4.coin (codec: game)"));
+        assert!(bus.describe().contains("conn coin <- caller [F3]"));
+        conn.close();
+    }
+
+    #[test]
+    fn topology_watch_notifies_and_unblocks_on_stop() {
+        let bus = Bus::default();
+        let [owner, watcher] = ["owner", "watcher"].map(|n| bus.add_plugin(n, n).unwrap());
+        let seq0 = bus.topology_seq();
+        let svc = bus.provide_service(&owner, "svc").unwrap();
+        let seq1 = bus.topology_seq();
+        assert!(seq1 > seq0);
+
+        svc.add_described("btn", Member::State(Arc::default()), Some(b"desc"));
+        let seq2 = bus.topology_seq();
+        assert!(seq2 > seq1);
+        assert_eq!(&*bus.members(Some("svc"))[0].descriptor, b"desc");
+
+        std::thread::scope(|s| {
+            let b = &bus;
+            let w = &watcher;
+            let t = s.spawn(move || b.wait_topology_changed(w, seq2, Duration::from_secs(5)));
+            std::thread::sleep(Duration::from_millis(20));
+            bus.remove_plugin(&watcher);
+            t.join().unwrap();
+        });
     }
 
     #[test]
@@ -744,7 +1075,7 @@ mod tests {
         // Too late for all of this.
         hook.attach(&a, Arc::new(|_| HookFlow::Stop));
         event.subscribe(&a, Arc::new(|_| {}));
-        assert_eq!(State::default().set(&a, &[1]), 0);
+        assert!(bus.connect_state(&a, &svc, "lines", "").is_none());
         assert!(hook.is_empty() && !event.has_subscribers() && !a.on_stop(|| true));
         assert!(bus.add_plugin("a", "a").is_some());
     }
@@ -790,10 +1121,16 @@ mod tests {
         assert!(ext_high.id < ext_low.id && ext_low.id < builtin_late.id);
 
         // State ordering: ext_high > ext_low > builtin_late
-        let state = State::default();
-        state.set(&builtin_late, &[1]);
-        state.set(&ext_low, &[2]);
-        state.set(&ext_high, &[3]);
+        let owner = bus.add_plugin("owner", "owner").unwrap();
+        let svc = bus.provide_service(&owner, "svc").unwrap();
+        let state = Arc::new(State::default());
+        svc.add("s", Member::State(state.clone()));
+        let (_, c_b) = bus.connect_state(&builtin_late, &svc, "s", "").unwrap();
+        let (_, c_l) = bus.connect_state(&ext_low, &svc, "s", "").unwrap();
+        let (_, c_h) = bus.connect_state(&ext_high, &svc, "s", "").unwrap();
+        state.set_with(&c_b, &[1]);
+        state.set_with(&c_l, &[2]);
+        state.set_with(&c_h, &[3]);
         let vals: Vec<u8> = state.values().iter().map(|v| v[0]).collect();
         assert_eq!(vals, [3, 2, 1]);
 

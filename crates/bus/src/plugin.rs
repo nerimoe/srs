@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::ffi::CString;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,8 @@ pub struct Plugin {
     /// What the user knows it as: the DLL.
     pub file: String,
     gate: AtomicUsize,
+    pub(crate) conn_cleanup: AtomicBool,
+    pub(crate) topo_wakeup: AtomicBool,
     idle: (Mutex<()>, Condvar),
     owned: Mutex<Owned>,
     queue: Mutex<Queue>,
@@ -101,6 +103,8 @@ impl Plugin {
             c_name: CString::new(name).unwrap_or_default(),
             file: file.to_string(),
             gate: AtomicUsize::new(0),
+            conn_cleanup: AtomicBool::new(false),
+            topo_wakeup: AtomicBool::new(false),
             idle: Default::default(),
             owned: Mutex::default(),
             queue: Mutex::default(),
