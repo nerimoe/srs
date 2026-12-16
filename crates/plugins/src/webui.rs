@@ -164,9 +164,14 @@ mod tests {
         let (code, html) = http_raw(addr, "GET", "/", None);
         assert_eq!(code, 200);
         assert!(html.contains("/api/events"));
+        assert!(html.contains("/api/graph"));
         assert!(html.contains("/api/controls/"));
         assert!(html.contains("Game View"));
         assert!(html.contains("Hardware View"));
+        assert!(html.contains("group_texts"));
+        assert!(html.contains("setPointerCapture"));
+        assert!(html.contains("Internal / Undescribed States"));
+        assert!(html.contains("no connections"));
 
         // Simulating a `webui` labelled button input through `/api/controls`.
         let (code, _) = http_raw(

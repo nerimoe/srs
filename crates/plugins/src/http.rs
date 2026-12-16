@@ -571,8 +571,8 @@ fn run_topology_loop(ctx: Ctx, stop: Stop, engine: Arc<Engine>) {
             seen = next;
             engine.sync_topology();
             if !engine.sse_clients.lock().unwrap().is_empty() {
-                let g = graph_json(&ctx.graph());
-                engine.broadcast_sse("topology", &g.to_string(), None);
+                let payload = json!({ "seq": seen });
+                engine.broadcast_sse("topology", &payload.to_string(), None);
             }
         }
     }
@@ -1061,17 +1061,22 @@ fn transform_json(t: &RefTransform) -> Value {
     }
 }
 
-fn control_json(ctrl: &Control) -> Value {
-    let mut texts = serde_json::Map::new();
-    for t in &ctrl.texts {
-        texts.insert(t.lang.clone(), json!({ "name": t.name, "doc": t.doc }));
+fn texts_json(texts: &[srs_plugin::settings::Text]) -> Value {
+    let mut map = serde_json::Map::new();
+    for t in texts {
+        map.insert(t.lang.clone(), json!({ "name": t.name, "doc": t.doc }));
     }
+    Value::Object(map)
+}
+
+fn control_json(ctrl: &Control) -> Value {
     json!({
         "kind": control_kind_str(ctrl.kind),
         "level": level_str(ctrl.level),
         "group": ctrl.group,
+        "group_texts": texts_json(&ctrl.group_texts),
         "order": ctrl.order,
-        "texts": Value::Object(texts),
+        "texts": texts_json(&ctrl.texts),
     })
 }
 
@@ -1141,6 +1146,7 @@ fn graph_json(graph: &Graph) -> Value {
         })
         .collect();
     json!({
+        "seq": graph.topology_seq(),
         "services": services,
         "members": members,
         "connections": connections,
@@ -1365,7 +1371,12 @@ mod tests {
                         dst_len: 2,
                         pairs: vec![BitMap { src_bit: 0, dst_bit: 2 }],
                     },
-                    Control::button().group("1P").order(1).text("en", "Button", "Main button"),
+                    Control::button()
+                        .group("1P")
+                        .group_text("en", "Player 1")
+                        .group_text("zh", "1P 玩家")
+                        .order(1)
+                        .text("en", "Button", "Main button"),
                 )?;
                 exp.control(
                     "lever",
@@ -1429,10 +1440,12 @@ mod tests {
         let btn = members.iter().find(|m| m["id"] == "game.btn").unwrap();
         assert_eq!(btn["control"]["kind"], "button");
         assert_eq!(btn["control"]["group"], "1P");
+        assert_eq!(btn["control"]["group_texts"]["zh"]["name"], "1P 玩家");
         assert_eq!(btn["control"]["texts"]["en"]["name"], "Button");
         assert_eq!(btn["ref_target"]["service"], "io4");
         assert_eq!(btn["ref_target"]["member"], "switches");
         assert_eq!(btn["transform"]["kind"], "bit_remap");
+        assert!(graph["seq"].as_u64().is_some());
 
         // 2. Non-control state and hook are refused with 403 Forbidden.
         let (code, _) =
@@ -1612,19 +1625,63 @@ mod tests {
         context.instances.settle(context);
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut saw_topo = false;
+        let mut saw_seq = None;
         while Instant::now() < deadline {
             let (ev, payload) = read_sse_event(&mut sse_r);
-            if ev == "topology"
-                && payload["services"].as_array().unwrap().iter().any(|s| s["name"] == "late")
-            {
-                saw_topo = true;
-                break;
+            if ev == "topology" {
+                assert!(
+                    payload.get("connections").is_none(),
+                    "topology event must be lean: {payload}"
+                );
+                assert!(
+                    payload.get("services").is_none(),
+                    "topology event must be lean: {payload}"
+                );
+                let seq = payload["seq"].as_u64().expect("topology event must carry seq");
+                let (code, graph) = http_request(addr, "GET", "/api/graph", None);
+                assert_eq!(code, 200);
+                if graph["services"].as_array().unwrap().iter().any(|s| s["name"] == "late") {
+                    assert!(graph["seq"].as_u64().unwrap() >= seq);
+                    saw_seq = Some(seq);
+                    break;
+                }
             }
         }
-        assert!(saw_topo);
+        assert!(saw_seq.is_some());
         drop(sse_r);
         drop(sse_w);
+        context.instances.stop_all(context);
+    }
+
+    #[test]
+    fn graph_exposes_idle_connections_through_refs_to_root() {
+        let (_bus, context, addr, _pulses) = setup("");
+        // Open an idle labelled connection on `game.btn` (which refs `io4.switches`).
+        let binder = builtin_spec(|reg| {
+            reg.name("binder").uses("game").on_init(|ctx| {
+                let conn = ctx.service("game")?.state_as("btn", "KeyW")?;
+                ctx.on_stop(move || drop(conn));
+                Ok(())
+            });
+        });
+        context.instances.add([binder]);
+        context.instances.settle(context);
+
+        let (code, graph) = http_request(addr, "GET", "/api/graph", None);
+        assert_eq!(code, 200);
+        let conns = graph["connections"].as_array().unwrap();
+        assert!(conns.iter().any(|c| {
+            c["plugin_name"] == "binder"
+                && c["via_service"] == "game"
+                && c["via_member"] == "btn"
+                && c["label"] == "KeyW"
+        }));
+
+        // No value has been set yet, so live sources remain empty.
+        let (code, st) = http_request(addr, "GET", "/api/states/io4/switches", None);
+        assert_eq!(code, 200);
+        assert!(st["sources"].as_array().unwrap().is_empty());
+
         context.instances.stop_all(context);
     }
 }

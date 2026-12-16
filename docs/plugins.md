@@ -15,7 +15,7 @@ The bus exposes **two primitives** — **State** and **Hook** (`Event` was unifi
 
 | Concept | Semantics |
 |---|---|
-| **Member (`State`, `Hook`)** | What a service provides, optionally carrying opaque descriptor bytes (`srs_plugin::control::Control`, encoded as `SRSC\x01`, describes `ControlKind`, `Level`, `group`, `order`, and i18n `Text`). |
+| **Member (`State`, `Hook`)** | What a service provides, optionally carrying opaque descriptor bytes (`srs_plugin::control::Control`, encoded as `SRSC\x01` or `SRSC\x02` with localized `group_texts`, describes `ControlKind`, `Level`, `group`, `order`, and i18n `Text`). |
 | **Ref & `RefTransform`** | A `State` whose backing storage and subscribers belong to another service's `State`, with a declarative core-executed transform (`RefTransform::Identity`, `BitRemap`, or `IntConvert` — no plugin callbacks). Encodes on `set`, decodes on `value`/`sources`/`subscribe`, and preserves caller identity, priority, and connection label. |
 | **Connection & Handles** | `Interface::state(name)` returns the plugin's shared unlabelled handle (connected lazily on first `set`, never closed by drop); `Interface::state_as(name, label)` opens a separate labelled connection `(plugin, via service.member, label)`, visible immediately and closed when all clones drop. |
 | **Sources, Merge Modes & `Value`** | Each connected source stores `(plugin_id, plugin_name, label, data, rev, changed_rev)`. The provider selects a fixed `MergeMode` when creating the state (`Highest` [default], `Or`, `Max`, `Latest`, `Keyed`), and the core recomputes `value` synchronously on `set`/`release`/close so reads allocate nothing. |
@@ -268,6 +268,21 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `mux.<device>` | `Hook`: `command`, `reply`; `State`: `snapshot` (`MergeMode::Latest`). Use `command::Mux` or `srs_on_command` | `commands` |
 | *(commands)* | Some commands are asked by the frame parser, not by the game: `io4` `0x100` for each report (`Io4::POLL`), `slider` `0x01` for each report while the scan runs (`Slider::REPORT`) | — |
 | `frame.<device>` | `Hook`: `commands`, for one plugin alone; `State`: `snapshot` (`MergeMode::Latest`). Use `command::Frame` or `srs_claim_commands` | — |
+
+## HTTP & SSE API (`http`)
+
+When `[http] enable = true`, the built-in `http` plugin exposes a local JSON + Server-Sent Events API on top of `Ctx::graph()` and `State`:
+
+| Endpoint | Response / Behavior |
+|---|---|
+| `GET /api/graph` | `{ seq, services, members, connections }`. `seq` is `Graph::topology_seq()`. Each member includes `ref_target`, `transform`, and decoded `control` (`kind`, `level`, `group`, `group_texts`, `order`, `texts`). Each connection includes `id`, `plugin_id`, `plugin_name`, `via_service`, `via_member`, `label`, allowing clients to resolve every connection that reaches a control or root member through any `ref_target` chain. |
+| `GET /api/states` (`?service=...`) | `{ states: [...] }` with each `State` member's merged `value` and active `sources` (`plugin_id`, `plugin_name`, `conn`, `label`, `rev`, `changed_rev`, `data`). |
+| `GET /api/states/<service>/<member>` | Single `State` object with `value` and `sources`. |
+| `POST` / `PUT /api/controls/<service>/<member>` | Writes a described `Control` (`403` for undescribed states or hooks). Accepts `{ value | pressed | hex, session?, label?, lease_ms?, release? }`. Holds are tied to the SSE `session` (released immediately on disconnect) or expire after `lease_ms` (default 5000 ms, max 60000 ms). `Pulse` controls set `&[]` and release immediately. |
+| `DELETE /api/controls/<service>/<member>` | Releases held control connections matching optional `session` and `label`. |
+| `GET /api/events` (`?session=...&filter=...&replay=0\|1`) | SSE stream emitting `session` (`{ session, default_label }`), initial `snapshot` (`{ graph, states }` when `replay != 0`), live `state` updates (`{ service, member, id, source: { plugin_id, plugin_name, label }, data, value, changed }`), and lean `topology` notifications (`{ seq }`). On `topology`, clients re-fetch `GET /api/graph` when needed instead of receiving the full graph and connection list on every change. |
+
+Browser cross-origin access is disabled (no CORS headers, `Origin` and `Sec-Fetch-Site` checked, and `Host` must be `localhost` or loopback unless `[http] allow_remote = true`). Other plugins can serve custom routes outside `/api/*` by attaching to `http.hook("request")`.
 
 ## Payloads
 

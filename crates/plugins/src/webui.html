@@ -19,6 +19,7 @@
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
+  html, body { max-width: 100%; overflow-x: hidden; }
   body {
     margin: 0;
     font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
@@ -84,12 +85,12 @@
     border-radius: 10px;
     padding: 14px;
     margin-bottom: 14px;
+    max-width: 100%;
   }
   .group-title {
     margin: 0 0 10px;
     font-size: 13px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.03em;
     color: var(--muted);
   }
   .grid {
@@ -105,6 +106,7 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    min-width: 0;
     transition: border-color 0.08s, box-shadow 0.08s;
   }
   .card.active {
@@ -112,8 +114,8 @@
     box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.35);
   }
   .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-  .ctrl-name { font-weight: 600; font-size: 14px; }
-  .ctrl-id { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .ctrl-name { font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+  .ctrl-id { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
   .badge {
     font-family: var(--mono);
     font-size: 11px;
@@ -122,6 +124,7 @@
     background: rgba(59, 130, 246, 0.16);
     color: var(--accent-hi);
     white-space: nowrap;
+    flex-shrink: 0;
   }
   .value-row {
     display: flex;
@@ -133,6 +136,13 @@
     background: rgba(0, 0, 0, 0.22);
     padding: 6px 8px;
     border-radius: 6px;
+    min-width: 0;
+  }
+  .value-row strong {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    text-align: right;
+    max-width: 74%;
   }
   .btn-pad {
     width: 100%;
@@ -142,31 +152,69 @@
     touch-action: none;
     background: #253042;
   }
-  .card.active .btn-pad { background: #166534; border-color: var(--ok); color: #fff; }
+  .card.active .btn-pad,
+  .btn-pad.pressed { background: #166534; border-color: var(--ok); color: #fff; }
   .input-row { display: flex; align-items: center; gap: 6px; }
-  .input-row input[type="range"] { flex: 1; accent-color: var(--accent-hi); }
-  .meta-list { display: flex; flex-direction: column; gap: 3px; font-size: 11px; }
-  .chain { font-family: var(--mono); color: #93c5fd; word-break: break-all; }
-  .sources { display: flex; flex-wrap: wrap; gap: 4px; }
+  .input-row input[type="range"] { flex: 1; min-width: 0; accent-color: var(--accent-hi); touch-action: none; }
+  .meta-list { display: flex; flex-direction: column; gap: 4px; font-size: 11px; min-width: 0; }
+  .chain { font-family: var(--mono); color: #93c5fd; overflow-wrap: anywhere; word-break: break-word; }
+  .sources { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
   .src-pill {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px;
+    max-width: 100%;
     font-family: var(--mono);
     font-size: 11px;
     padding: 2px 6px;
     border-radius: 4px;
     background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
-  .hw-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .src-pill.idle {
+    color: var(--muted);
+    border-style: dashed;
+    background: rgba(255, 255, 255, 0.02);
+  }
+  .src-pill.live {
+    border-color: rgba(34, 197, 94, 0.38);
+    background: rgba(34, 197, 94, 0.1);
+  }
+  .src-via { color: #93c5fd; font-size: 10px; }
+  .hw-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
   .hw-table th, .hw-table td {
     text-align: left;
     padding: 8px 10px;
     border-bottom: 1px solid var(--border);
     vertical-align: top;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .hw-table th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
   .hw-table td.mono { font-family: var(--mono); font-size: 12px; }
+  .val-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; max-width: 100%; }
+  .val-preview {
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    max-width: 100%;
+  }
+  .val-preview.clamped {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    max-height: 4.4em;
+  }
   .ref-pill {
     display: inline-block;
+    max-width: 100%;
     font-family: var(--mono);
     font-size: 11px;
     padding: 2px 6px;
@@ -174,8 +222,12 @@
     border-radius: 4px;
     background: rgba(59, 130, 246, 0.14);
     border: 1px solid rgba(59, 130, 246, 0.25);
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
-  .small-btn { padding: 3px 7px; font-size: 11px; }
+  .small-btn { padding: 3px 7px; font-size: 11px; flex-shrink: 0; }
+  .val-toggle { padding: 1px 6px; font-size: 10px; color: var(--accent-hi); }
+  .muted { color: var(--muted); }
 </style>
 </head>
 <body>
@@ -205,15 +257,39 @@
 <script>
 (() => {
   const UI_LABEL = "webui";
+  const LONG_VALUE_CHARS = 120;
+
   const stateMap = new Map();
-  let graph = { services: [], members: [], connections: [] };
+  let graph = { seq: 0, services: [], members: [], connections: [] };
+  let graphIndex = buildGraphIndex(graph);
+  let knownSeq = 0;
+  let graphFetchInFlight = false;
+  let graphFetchPending = false;
+
   let sessionId = null;
   let activeView = "game";
   let lang = detectLang();
   let showAdvanced = false;
   let searchTerm = "";
-  let pulseCounts = new Map();
-  let latchMode = new Set();
+  const pulseCounts = new Map();
+  const latchMode = new Set();
+  const expandedHwValues = new Set();
+
+  // Active pointer tracking so holds and drags survive DOM/state updates and release cleanly.
+  const activeButtonHolds = new Map(); // id -> { svc, mem, btn, pointers: Set<number> }
+  const draggingRanges = new Set();    // id
+  const rangeSendState = new Map();    // id -> { svc, mem, inFlight, queued: number | null }
+
+  // Keyed DOM pools so existing buttons/inputs are never recreated across updates.
+  let mountedMode = null; // "game" | "hw" | "empty" | null
+  const gameServicePool = new Map(); // svcName -> { el, titleNameEl, metaEl, groupsWrap }
+  const gameGroupPool = new Map();   // `${svcName}\0${groupId}` -> { el, titleEl, gridEl }
+  const gameCardPool = new Map();    // `${m.id}\0${kind}` -> cardObj
+  const activeGameCardsById = new Map(); // m.id -> cardObj
+
+  const hwSectionPool = new Map();   // "hw" | "internal" -> { el, titleEl, tbody }
+  const hwRowPool = new Map();       // m.id -> rowObj
+  const activeHwRowsById = new Map(); // m.id -> rowObj
 
   const $app = document.getElementById("app");
   const $dot = document.getElementById("status-dot");
@@ -232,37 +308,93 @@
     return "en";
   }
 
-  $tabGame.onclick = () => { activeView = "game"; updateTabs(); render(); };
-  $tabHw.onclick = () => { activeView = "hw"; updateTabs(); render(); };
-  $lang.onchange = () => { lang = $lang.value; render(); };
-  $adv.onchange = () => { showAdvanced = $adv.checked; render(); };
-  $search.oninput = () => { searchTerm = $search.value.trim().toLowerCase(); render(); };
+  $tabGame.onclick = () => { activeView = "game"; updateTabs(); syncUI(); };
+  $tabHw.onclick = () => { activeView = "hw"; updateTabs(); syncUI(); };
+  $lang.onchange = () => { $lang.dataset.userSet = "1"; lang = $lang.value; syncUI(); };
+  $adv.onchange = () => { showAdvanced = $adv.checked; syncUI(); };
+  $search.oninput = () => { searchTerm = $search.value.trim().toLowerCase(); syncUI(); };
 
   function updateTabs() {
     $tabGame.classList.toggle("active", activeView === "game");
     $tabHw.classList.toggle("active", activeView === "hw");
   }
 
-  function localizedText(ctrl, fallback) {
-    if (!ctrl || !ctrl.texts) return { name: fallback, doc: "" };
-    if (ctrl.texts[lang] && ctrl.texts[lang].name) return ctrl.texts[lang];
-    if (ctrl.texts.en && ctrl.texts.en.name) return ctrl.texts.en;
-    for (const k of Object.keys(ctrl.texts)) {
-      if (ctrl.texts[k] && ctrl.texts[k].name) return ctrl.texts[k];
-    }
-    return { name: fallback, doc: "" };
+  function mKey(service, member) {
+    return `${service}\0${member}`;
   }
 
-  function refChain(member, memberById) {
+  function pickTextMap(texts, fallbackName) {
+    if (!texts) return { name: fallbackName, doc: "" };
+    if (texts[lang] && texts[lang].name) return texts[lang];
+    if (texts.en && texts.en.name) return texts.en;
+    for (const k of Object.keys(texts)) {
+      if (texts[k] && texts[k].name) return texts[k];
+    }
+    return { name: fallbackName, doc: "" };
+  }
+
+  function localizedText(ctrl, fallback) {
+    return pickTextMap(ctrl && ctrl.texts, fallback);
+  }
+
+  function localizedGroupName(items, groupId) {
+    for (const m of items) {
+      if (m.control && m.control.group_texts && Object.keys(m.control.group_texts).length > 0) {
+        return pickTextMap(m.control.group_texts, groupId).name;
+      }
+    }
+    return groupId;
+  }
+
+  function buildGraphIndex(g) {
+    const members = g.members || [];
+    const memberByKey = new Map();
+    const referrersByKey = new Map();
+    for (const m of members) {
+      memberByKey.set(mKey(m.service, m.name), m);
+      if (m.ref_target) {
+        const tk = mKey(m.ref_target.service, m.ref_target.member);
+        if (!referrersByKey.has(tk)) referrersByKey.set(tk, []);
+        referrersByKey.get(tk).push(m);
+      }
+    }
+    const rootByKey = new Map();
+    for (const m of members) {
+      const startKey = mKey(m.service, m.name);
+      const seen = new Set([startKey]);
+      let cur = m;
+      while (cur && cur.ref_target) {
+        const nextKey = mKey(cur.ref_target.service, cur.ref_target.member);
+        if (seen.has(nextKey)) break;
+        seen.add(nextKey);
+        const next = memberByKey.get(nextKey);
+        if (!next) break;
+        cur = next;
+      }
+      rootByKey.set(startKey, cur);
+    }
+    const connectionsByRootKey = new Map();
+    for (const c of (g.connections || [])) {
+      const viaKey = mKey(c.via_service, c.via_member);
+      const root = rootByKey.get(viaKey);
+      const rk = root ? mKey(root.service, root.name) : viaKey;
+      if (!connectionsByRootKey.has(rk)) connectionsByRootKey.set(rk, []);
+      connectionsByRootKey.get(rk).push(c);
+    }
+    return { memberByKey, rootByKey, referrersByKey, connectionsByRootKey };
+  }
+
+  function refChain(member, memberByKey) {
     const chain = [member.id];
-    const seen = new Set([member.id]);
+    const seen = new Set([mKey(member.service, member.name)]);
     let cur = member;
     while (cur && cur.ref_target) {
+      const nextKey = mKey(cur.ref_target.service, cur.ref_target.member);
       const targetId = `${cur.ref_target.service}.${cur.ref_target.member}`;
       chain.push(targetId);
-      if (seen.has(targetId)) break;
-      seen.add(targetId);
-      cur = memberById.get(targetId);
+      if (seen.has(nextKey)) break;
+      seen.add(nextKey);
+      cur = memberByKey.get(nextKey);
     }
     return chain;
   }
@@ -270,14 +402,14 @@
   function formatPayload(p) {
     if (p === null || p === undefined) return "—";
     if (p.control_value !== undefined && p.control_value !== null) return String(p.control_value);
-    if (p.text !== undefined) return JSON.stringify(p.text);
+    if (p.text !== undefined) return p.text;
     if (p.hex !== undefined) return p.hex === "" ? "[]" : p.hex;
     return JSON.stringify(p);
   }
 
   function isActiveValue(ctrl, val) {
     if (!val) return false;
-    if (!ctrl) return val.hex && val.hex !== "00";
+    if (!ctrl) return Boolean(val.hex && val.hex !== "00");
     if (ctrl.kind === "button") return Number(val.control_value || 0) !== 0;
     if (ctrl.kind === "pressure") return Number(val.control_value || 0) > 0;
     if (ctrl.kind === "analog") return Number(val.control_value || 0) > 0;
@@ -287,6 +419,90 @@
 
   function formatSourceName(src) {
     return src.label ? `${src.plugin_name} [${src.label}]` : src.plugin_name;
+  }
+
+  function mergedConnectionsAndSources(m, idx) {
+    const mk = mKey(m.service, m.name);
+    const root = idx.rootByKey.get(mk) || m;
+    const rk = mKey(root.service, root.name);
+    const conns = idx.connectionsByRootKey.get(rk) || [];
+    const st = stateMap.get(m.id);
+    const liveSources = st ? (st.sources || []) : [];
+
+    const usedSourceIdx = new Set();
+    const entries = [];
+    for (const c of conns) {
+      let matchIdx = liveSources.findIndex((s, i) => !usedSourceIdx.has(i) && s.conn != null && s.conn === c.id);
+      if (matchIdx < 0) {
+        matchIdx = liveSources.findIndex(
+          (s, i) => !usedSourceIdx.has(i) && s.plugin_id === c.plugin_id && s.label === c.label
+        );
+      }
+      if (matchIdx >= 0) {
+        usedSourceIdx.add(matchIdx);
+        entries.push({ conn: c, source: liveSources[matchIdx], active: true });
+      } else {
+        entries.push({ conn: c, source: null, active: false });
+      }
+    }
+    for (let i = 0; i < liveSources.length; i++) {
+      if (!usedSourceIdx.has(i)) {
+        entries.push({ conn: null, source: liveSources[i], active: true });
+      }
+    }
+    entries.sort((a, b) => {
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      const na = formatSourceName(a.conn || a.source);
+      const nb = formatSourceName(b.conn || b.source);
+      return na.localeCompare(nb);
+    });
+    return entries;
+  }
+
+  function renderSourcePills(container, m, idx) {
+    const entries = mergedConnectionsAndSources(m, idx);
+    container.textContent = "";
+    if (entries.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "src-pill idle";
+      empty.textContent = "no connections";
+      container.appendChild(empty);
+      return;
+    }
+    for (const item of entries) {
+      const who = formatSourceName(item.conn || item.source);
+      const viaOther = item.conn && (item.conn.via_service !== m.service || item.conn.via_member !== m.name);
+      const viaId = viaOther ? `${item.conn.via_service}.${item.conn.via_member}` : "";
+
+      const pill = document.createElement("span");
+      pill.className = `src-pill ${item.active ? "live" : "idle"}`;
+
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = who;
+      pill.appendChild(nameSpan);
+
+      if (viaId) {
+        const viaSpan = document.createElement("span");
+        viaSpan.className = "src-via";
+        viaSpan.textContent = `via ${viaId}`;
+        pill.appendChild(viaSpan);
+      }
+
+      if (item.active) {
+        const fullVal = formatPayload(item.source.data);
+        const shownVal = fullVal.length > 96 ? `${fullVal.slice(0, 93)}...` : fullVal;
+        const valSpan = document.createElement("span");
+        valSpan.textContent = `: ${shownVal}`;
+        pill.appendChild(valSpan);
+        pill.title = `${who}${viaId ? ` (via ${viaId})` : ""}: ${fullVal}`;
+      } else {
+        const idleSpan = document.createElement("span");
+        idleSpan.textContent = "· idle";
+        pill.appendChild(idleSpan);
+        pill.title = `${who}${viaId ? ` (via ${viaId})` : ""} (connected, idle)`;
+      }
+      container.appendChild(pill);
+    }
   }
 
   async function sendControl(service, member, payload) {
@@ -309,8 +525,96 @@
     } catch (_) {}
   }
 
+  function scheduleRangeSend(id, svc, mem, value) {
+    let st = rangeSendState.get(id);
+    if (!st) {
+      st = { svc, mem, inFlight: false, queued: null };
+      rangeSendState.set(id, st);
+    }
+    st.queued = value;
+    if (st.inFlight) return;
+    (async () => {
+      st.inFlight = true;
+      try {
+        while (st.queued !== null) {
+          const next = st.queued;
+          st.queued = null;
+          await sendControl(st.svc, st.mem, { value: next });
+        }
+      } finally {
+        st.inFlight = false;
+      }
+    })();
+  }
+
+  function cancelRangeSend(id) {
+    const st = rangeSendState.get(id);
+    if (st) st.queued = null;
+  }
+
+  function startButtonHold(id, svc, mem, btn, pointerId) {
+    let info = activeButtonHolds.get(id);
+    if (!info) {
+      info = { svc, mem, btn, pointers: new Set() };
+      activeButtonHolds.set(id, info);
+    }
+    info.btn = btn;
+    const wasEmpty = info.pointers.size === 0;
+    info.pointers.add(pointerId);
+    btn.classList.add("pressed");
+    if (wasEmpty) {
+      sendControl(svc, mem, { value: 1 });
+    }
+  }
+
+  function endButtonHold(id, pointerId) {
+    const info = activeButtonHolds.get(id);
+    if (!info || !info.pointers.has(pointerId)) return;
+    info.pointers.delete(pointerId);
+    if (info.pointers.size === 0) {
+      activeButtonHolds.delete(id);
+      info.btn.classList.remove("pressed");
+      if (!latchMode.has(id)) {
+        releaseControl(info.svc, info.mem);
+      }
+    }
+  }
+
+  function releaseAllActiveHolds() {
+    for (const [id, info] of Array.from(activeButtonHolds.entries())) {
+      info.pointers.clear();
+      activeButtonHolds.delete(id);
+      info.btn.classList.remove("pressed");
+      if (!latchMode.has(id)) {
+        releaseControl(info.svc, info.mem);
+      }
+    }
+    draggingRanges.clear();
+  }
+
+  window.addEventListener("blur", releaseAllActiveHolds);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) releaseAllActiveHolds();
+  });
+  window.addEventListener("pointerup", (e) => {
+    for (const id of Array.from(activeButtonHolds.keys())) {
+      endButtonHold(id, e.pointerId);
+    }
+    draggingRanges.clear();
+  });
+  window.addEventListener("pointercancel", (e) => {
+    for (const id of Array.from(activeButtonHolds.keys())) {
+      endButtonHold(id, e.pointerId);
+    }
+    draggingRanges.clear();
+  });
+
   function applySnapshot(snap) {
-    if (snap.graph) graph = snap.graph;
+    if (snap.graph) {
+      graph = snap.graph;
+      if (typeof graph.seq === "number") knownSeq = Math.max(knownSeq, graph.seq);
+      graphIndex = buildGraphIndex(graph);
+    }
     stateMap.clear();
     for (const s of (snap.states || [])) {
       stateMap.set(s.id, s);
@@ -323,10 +627,8 @@
         $lang.value = lang;
       }
     }
-    render();
+    syncUI();
   }
-
-  $lang.addEventListener("change", () => { $lang.dataset.userSet = "1"; });
 
   function applyStateEvent(ev) {
     let entry = stateMap.get(ev.id);
@@ -335,10 +637,6 @@
       stateMap.set(ev.id, entry);
     }
     entry.value = ev.value;
-    if (ev.data === null && ev.source && ev.source.plugin_name === UI_LABEL) {
-      // Refresh authoritative sources after release if needed.
-    }
-    // Keep source list live per plugin + label tuple.
     const idx = (entry.sources || []).findIndex(
       s => s.plugin_id === ev.source.plugin_id && s.label === ev.source.label
     );
@@ -355,21 +653,325 @@
       else entry.sources.push(row);
     }
     if (ev.data !== null) {
-      const m = graph.members.find(x => x.id === ev.id);
+      const m = (graph.members || []).find(x => x.id === ev.id);
       if (m && m.control && m.control.kind === "pulse") {
         pulseCounts.set(ev.id, (pulseCounts.get(ev.id) || 0) + 1);
       }
     }
-    render();
+    updateLiveMember(ev.id);
   }
 
-  function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, c => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
-    }[c]));
+  function scheduleGraphRefresh() {
+    if (graphFetchInFlight) {
+      graphFetchPending = true;
+      return;
+    }
+    graphFetchInFlight = true;
+    (async () => {
+      try {
+        const prevStateIds = new Set(
+          (graph.members || []).filter(m => m.kind === "state").map(m => m.id)
+        );
+        const res = await fetch("/api/graph");
+        if (!res.ok) return;
+        const nextGraph = await res.json();
+        if (typeof nextGraph.seq === "number") knownSeq = Math.max(knownSeq, nextGraph.seq);
+        const hasNewMembers = (nextGraph.members || []).some(
+          m => m.kind === "state" && !prevStateIds.has(m.id)
+        );
+        graph = nextGraph;
+        graphIndex = buildGraphIndex(graph);
+        if (hasNewMembers) {
+          try {
+            const stRes = await fetch("/api/states");
+            if (stRes.ok) {
+              const stJson = await stRes.json();
+              for (const s of (stJson.states || [])) {
+                if (!prevStateIds.has(s.id) || !stateMap.has(s.id)) {
+                  stateMap.set(s.id, s);
+                }
+              }
+            }
+          } catch (_) {}
+        }
+        syncUI();
+      } catch (_) {
+      } finally {
+        graphFetchInFlight = false;
+        if (graphFetchPending) {
+          graphFetchPending = false;
+          scheduleGraphRefresh();
+        }
+      }
+    })();
   }
 
-  function renderGameView(memberById) {
+  function syncChildren(parent, expected) {
+    const keep = new Set(expected);
+    for (const child of Array.from(parent.children)) {
+      if (!keep.has(child)) child.remove();
+    }
+    for (let i = 0; i < expected.length; i++) {
+      const el = expected[i];
+      if (parent.children[i] !== el) {
+        parent.insertBefore(el, parent.children[i] || null);
+      }
+    }
+  }
+
+  function showEmpty(message) {
+    if (mountedMode !== "empty") {
+      $app.textContent = "";
+      const div = document.createElement("div");
+      div.className = "empty";
+      $app.appendChild(div);
+      mountedMode = "empty";
+    }
+    $app.firstElementChild.textContent = message;
+  }
+
+  function getOrCreateServiceBlock(svcName) {
+    let obj = gameServicePool.get(svcName);
+    if (!obj) {
+      const el = document.createElement("section");
+      el.className = "service-block";
+      const h2 = document.createElement("h2");
+      h2.className = "service-title";
+      const titleNameEl = document.createElement("span");
+      const metaEl = document.createElement("span");
+      metaEl.className = "meta";
+      h2.append(titleNameEl, metaEl);
+      const groupsWrap = document.createElement("div");
+      el.append(h2, groupsWrap);
+      obj = { el, titleNameEl, metaEl, groupsWrap };
+      gameServicePool.set(svcName, obj);
+    }
+    return obj;
+  }
+
+  function getOrCreateGroupBlock(svcName, groupId) {
+    const key = mKey(svcName, groupId);
+    let obj = gameGroupPool.get(key);
+    if (!obj) {
+      const el = document.createElement("div");
+      el.className = "group-block";
+      const titleEl = document.createElement("h3");
+      titleEl.className = "group-title";
+      const gridEl = document.createElement("div");
+      gridEl.className = "grid";
+      el.append(titleEl, gridEl);
+      obj = { el, titleEl, gridEl };
+      gameGroupPool.set(key, obj);
+    }
+    return obj;
+  }
+
+  function getOrCreateGameCard(m) {
+    const kind = m.control.kind;
+    const key = `${m.id}\0${kind}`;
+    let obj = gameCardPool.get(key);
+    if (obj) return obj;
+
+    const el = document.createElement("div");
+    el.className = "card";
+    el.dataset.id = m.id;
+
+    const head = document.createElement("div");
+    head.className = "card-head";
+    const headLeft = document.createElement("div");
+    const nameEl = document.createElement("div");
+    nameEl.className = "ctrl-name";
+    const idEl = document.createElement("div");
+    idEl.className = "ctrl-id";
+    idEl.textContent = m.id;
+    headLeft.append(nameEl, idEl);
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "badge";
+    badgeEl.textContent = kind;
+    head.append(headLeft, badgeEl);
+
+    const valueRow = document.createElement("div");
+    valueRow.className = "value-row";
+    const valueLabel = document.createElement("span");
+    valueLabel.textContent = "value";
+    const valueStrongEl = document.createElement("strong");
+    valueRow.append(valueLabel, valueStrongEl);
+
+    const widget = document.createElement("div");
+    widget.className = "ctrl-widget";
+    widget.dataset.service = m.service;
+    widget.dataset.member = m.name;
+    widget.dataset.kind = kind;
+
+    let holdBtn = null;
+    let toggleBtn = null;
+    let pulseBtn = null;
+    let rangeEl = null;
+    let relBtn = null;
+
+    if (kind === "button") {
+      const row = document.createElement("div");
+      row.className = "input-row";
+      holdBtn = document.createElement("button");
+      holdBtn.className = "btn-pad";
+      holdBtn.type = "button";
+      holdBtn.dataset.action = "hold";
+
+      holdBtn.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        e.preventDefault();
+        if (latchMode.has(m.id)) {
+          latchMode.delete(m.id);
+          releaseControl(m.service, m.name);
+          updateGameCardLive(obj, m);
+          return;
+        }
+        try { holdBtn.setPointerCapture(e.pointerId); } catch (_) {}
+        startButtonHold(m.id, m.service, m.name, holdBtn, e.pointerId);
+      });
+      const onEnd = (e) => {
+        try {
+          if (holdBtn.hasPointerCapture(e.pointerId)) holdBtn.releasePointerCapture(e.pointerId);
+        } catch (_) {}
+        endButtonHold(m.id, e.pointerId);
+      };
+      holdBtn.addEventListener("pointerup", onEnd);
+      holdBtn.addEventListener("pointercancel", onEnd);
+      holdBtn.addEventListener("lostpointercapture", (e) => endButtonHold(m.id, e.pointerId));
+
+      toggleBtn = document.createElement("button");
+      toggleBtn.className = "small-btn";
+      toggleBtn.type = "button";
+      toggleBtn.dataset.action = "toggle";
+      toggleBtn.title = "Toggle hold";
+      toggleBtn.addEventListener("click", () => {
+        if (latchMode.has(m.id)) {
+          latchMode.delete(m.id);
+          releaseControl(m.service, m.name);
+        } else {
+          latchMode.add(m.id);
+          sendControl(m.service, m.name, { value: 1 });
+        }
+        updateGameCardLive(obj, m);
+      });
+      row.append(holdBtn, toggleBtn);
+      widget.appendChild(row);
+    } else if (kind === "pulse") {
+      pulseBtn = document.createElement("button");
+      pulseBtn.className = "btn-pad";
+      pulseBtn.type = "button";
+      pulseBtn.dataset.action = "pulse";
+      pulseBtn.textContent = "Trigger Pulse";
+      pulseBtn.addEventListener("click", () => sendControl(m.service, m.name, { pulse: true }));
+      widget.appendChild(pulseBtn);
+    } else if (kind === "pressure" || kind === "axis" || kind === "analog") {
+      const row = document.createElement("div");
+      row.className = "input-row";
+      rangeEl = document.createElement("input");
+      rangeEl.type = "range";
+      rangeEl.min = String(kind === "axis" ? -32768 : 0);
+      rangeEl.max = String(kind === "pressure" ? 255 : kind === "axis" ? 32767 : 65535);
+      rangeEl.value = "0";
+      rangeEl.dataset.action = "range";
+      rangeEl.addEventListener("pointerdown", (e) => {
+        draggingRanges.add(m.id);
+        try { rangeEl.setPointerCapture(e.pointerId); } catch (_) {}
+      });
+      const endDrag = (e) => {
+        draggingRanges.delete(m.id);
+        try {
+          if (e.pointerId !== undefined && rangeEl.hasPointerCapture(e.pointerId)) {
+            rangeEl.releasePointerCapture(e.pointerId);
+          }
+        } catch (_) {}
+      };
+      rangeEl.addEventListener("pointerup", endDrag);
+      rangeEl.addEventListener("pointercancel", endDrag);
+      rangeEl.addEventListener("lostpointercapture", endDrag);
+      rangeEl.addEventListener("change", () => draggingRanges.delete(m.id));
+      rangeEl.addEventListener("input", () => {
+        scheduleRangeSend(m.id, m.service, m.name, Number(rangeEl.value));
+      });
+
+      relBtn = document.createElement("button");
+      relBtn.className = "small-btn";
+      relBtn.type = "button";
+      relBtn.dataset.action = "release";
+      relBtn.textContent = "Rel";
+      relBtn.addEventListener("click", () => {
+        cancelRangeSend(m.id);
+        draggingRanges.delete(m.id);
+        releaseControl(m.service, m.name);
+      });
+      row.append(rangeEl, relBtn);
+      widget.appendChild(row);
+    }
+
+    const metaList = document.createElement("div");
+    metaList.className = "meta-list";
+    const chainEl = document.createElement("div");
+    chainEl.className = "chain";
+    const sourcesEl = document.createElement("div");
+    sourcesEl.className = "sources";
+    metaList.append(chainEl, sourcesEl);
+
+    el.append(head, valueRow, widget, metaList);
+    obj = {
+      el,
+      member: m,
+      nameEl,
+      valueStrongEl,
+      holdBtn,
+      toggleBtn,
+      rangeEl,
+      chainEl,
+      sourcesEl,
+    };
+    gameCardPool.set(key, obj);
+    return obj;
+  }
+
+  function updateGameCardStatic(obj, m) {
+    obj.member = m;
+    const txt = localizedText(m.control, m.name);
+    obj.nameEl.textContent = txt.name;
+    obj.nameEl.title = txt.doc || "";
+    const chain = refChain(m, graphIndex.memberByKey);
+    if (chain.length > 1) {
+      obj.chainEl.style.display = "";
+      obj.chainEl.textContent = chain.join(" → ");
+    } else {
+      obj.chainEl.style.display = "none";
+      obj.chainEl.textContent = "";
+    }
+  }
+
+  function updateGameCardLive(obj, m) {
+    const st = stateMap.get(m.id);
+    const val = st ? st.value : null;
+    const ctrl = m.control;
+    const active = isActiveValue(ctrl, val);
+    obj.el.classList.toggle("active", active);
+
+    const valStr = ctrl.kind === "pulse"
+      ? `pulses: ${pulseCounts.get(m.id) || 0}`
+      : formatPayload(val);
+    obj.valueStrongEl.textContent = valStr;
+    obj.valueStrongEl.title = valStr;
+
+    if (obj.holdBtn && obj.toggleBtn) {
+      const latched = latchMode.has(m.id);
+      obj.holdBtn.textContent = latched ? "Latched (click release)" : "Hold / Click";
+      obj.toggleBtn.textContent = latched ? "Unlatch" : "Latch";
+    }
+    if (obj.rangeEl && !draggingRanges.has(m.id)) {
+      const cur = val && typeof val.control_value === "number" ? val.control_value : 0;
+      obj.rangeEl.value = String(cur);
+    }
+    renderSourcePills(obj.sourcesEl, m, graphIndex);
+  }
+
+  function reconcileGameView() {
     const svcProviders = new Map((graph.services || []).map(s => [s.name, s.provider_name]));
     const described = (graph.members || []).filter(m => {
       if (!m.control) return false;
@@ -377,18 +979,25 @@
       if (m.control.level === "advanced" && !showAdvanced) return false;
       if (searchTerm) {
         const t = localizedText(m.control, m.name);
-        const hay = `${m.id} ${m.control.group} ${t.name}`.toLowerCase();
+        const gText = m.control.group_texts ? pickTextMap(m.control.group_texts, m.control.group).name : "";
+        const hay = `${m.id} ${m.control.group} ${gText} ${t.name}`.toLowerCase();
         if (!hay.includes(searchTerm)) return false;
       }
       return true;
     });
 
+    activeGameCardsById.clear();
+    activeHwRowsById.clear();
     if (described.length === 0) {
-      $app.innerHTML = `<div class="empty">No described controls match the current filter. Enable a game plugin or check Advanced.</div>`;
+      showEmpty("No described controls match the current filter. Enable a game plugin or check Advanced.");
       return;
     }
 
-    // Group by service, putting services that define refs (logical cabinets) first.
+    if (mountedMode !== "game") {
+      $app.textContent = "";
+      mountedMode = "game";
+    }
+
     const byService = new Map();
     for (const m of described) {
       if (!byService.has(m.service)) byService.set(m.service, []);
@@ -401,10 +1010,13 @@
       return a.localeCompare(b);
     });
 
-    let html = "";
+    const serviceEls = [];
     for (const svcName of serviceOrder) {
       const list = byService.get(svcName);
-      const provider = svcProviders.get(svcName) || svcName;
+      const svcObj = getOrCreateServiceBlock(svcName);
+      svcObj.titleNameEl.textContent = svcName;
+      svcObj.metaEl.textContent = `provider: ${svcProviders.get(svcName) || svcName}`;
+
       const groups = new Map();
       for (const m of list) {
         const g = m.control.group || "default";
@@ -417,232 +1029,263 @@
         return minA - minB || a[0].localeCompare(b[0]);
       });
 
-      html += `<section class="service-block">`;
-      html += `<h2 class="service-title"><span>${escapeHtml(svcName)}</span><span class="meta">provider: ${escapeHtml(provider)}</span></h2>`;
-
-      for (const [groupName, items] of groupEntries) {
+      const groupEls = [];
+      for (const [groupId, items] of groupEntries) {
         items.sort((a, b) => a.control.order - b.control.order || a.name.localeCompare(b.name));
-        html += `<div class="group-block"><h3 class="group-title">${escapeHtml(groupName)}</h3><div class="grid">`;
+        const grpObj = getOrCreateGroupBlock(svcName, groupId);
+        grpObj.titleEl.textContent = localizedGroupName(items, groupId);
+
+        const cardEls = [];
         for (const m of items) {
-          const st = stateMap.get(m.id);
-          const val = st ? st.value : null;
-          const srcs = st ? (st.sources || []) : [];
-          const active = isActiveValue(m.control, val);
-          const txt = localizedText(m.control, m.name);
-          const chain = refChain(m, memberById);
-          const ctrl = m.control;
-
-          html += `<div class="card ${active ? "active" : ""}" data-id="${escapeHtml(m.id)}">`;
-          html += `<div class="card-head"><div><div class="ctrl-name">${escapeHtml(txt.name)}</div><div class="ctrl-id">${escapeHtml(m.id)}</div></div><span class="badge">${escapeHtml(ctrl.kind)}</span></div>`;
-
-          const valStr = ctrl.kind === "pulse"
-            ? `pulses: ${pulseCounts.get(m.id) || 0}`
-            : formatPayload(val);
-          html += `<div class="value-row"><span>value</span><strong>${escapeHtml(valStr)}</strong></div>`;
-
-          html += `<div class="ctrl-widget" data-service="${escapeHtml(m.service)}" data-member="${escapeHtml(m.name)}" data-kind="${escapeHtml(ctrl.kind)}">`;
-          if (ctrl.kind === "button") {
-            const latched = latchMode.has(m.id);
-            html += `<div class="input-row">`;
-            html += `<button class="btn-pad" type="button" data-action="hold">${latched ? "Latched (click release)" : "Hold / Click"}</button>`;
-            html += `<button class="small-btn" type="button" data-action="toggle" title="Toggle hold">${latched ? "Unlatch" : "Latch"}</button>`;
-            html += `</div>`;
-          } else if (ctrl.kind === "pulse") {
-            html += `<button class="btn-pad" type="button" data-action="pulse">Trigger Pulse</button>`;
-          } else if (ctrl.kind === "pressure" || ctrl.kind === "axis" || ctrl.kind === "analog") {
-            const min = ctrl.kind === "axis" ? -32768 : 0;
-            const max = ctrl.kind === "pressure" ? 255 : ctrl.kind === "axis" ? 32767 : 65535;
-            const cur = val && typeof val.control_value === "number" ? val.control_value : 0;
-            html += `<div class="input-row">`;
-            html += `<input type="range" min="${min}" max="${max}" value="${cur}" data-action="range" />`;
-            html += `<button class="small-btn" type="button" data-action="release">Rel</button>`;
-            html += `</div>`;
-          }
-          html += `</div>`;
-
-          html += `<div class="meta-list">`;
-          if (chain.length > 1) {
-            html += `<div class="chain">${escapeHtml(chain.join(" → "))}</div>`;
-          }
-          html += `<div class="sources">`;
-          if (srcs.length === 0) {
-            html += `<span class="src-pill" style="color:var(--muted)">no sources</span>`;
-          } else {
-            for (const s of srcs) {
-              html += `<span class="src-pill">${escapeHtml(formatSourceName(s))}: ${escapeHtml(formatPayload(s.data))}</span>`;
-            }
-          }
-          html += `</div></div></div>`;
+          const cardObj = getOrCreateGameCard(m);
+          updateGameCardStatic(cardObj, m);
+          updateGameCardLive(cardObj, m);
+          activeGameCardsById.set(m.id, cardObj);
+          cardEls.push(cardObj.el);
         }
-        html += `</div></div>`;
+        syncChildren(grpObj.gridEl, cardEls);
+        groupEls.push(grpObj.el);
       }
-      html += `</section>`;
+      syncChildren(svcObj.groupsWrap, groupEls);
+      serviceEls.push(svcObj.el);
     }
-    $app.innerHTML = html;
-    bindWidgetEvents();
+    syncChildren($app, serviceEls);
   }
 
-  function renderHardwareView(memberById) {
-    // Build reverse referrer index from every member with ref_target.
-    const referrers = new Map();
-    for (const m of (graph.members || [])) {
-      if (!m.ref_target) continue;
-      const targetId = `${m.ref_target.service}.${m.ref_target.member}`;
-      if (!referrers.has(targetId)) referrers.set(targetId, []);
-      referrers.get(targetId).push(m);
+  function getOrCreateHwSection(bucketKey, titleText) {
+    let obj = hwSectionPool.get(bucketKey);
+    if (!obj) {
+      const el = document.createElement("div");
+      el.className = "group-block";
+      const titleEl = document.createElement("h3");
+      titleEl.className = "group-title";
+      const table = document.createElement("table");
+      table.className = "hw-table";
+
+      const colgroup = document.createElement("colgroup");
+      for (const w of ["19%", "8%", "25%", "21%", "27%"]) {
+        const col = document.createElement("col");
+        col.style.width = w;
+        colgroup.appendChild(col);
+      }
+
+      const thead = document.createElement("thead");
+      const hr = document.createElement("tr");
+      for (const label of ["Root Member", "Merge", "Merged Value", "Referrers", "Connections & Sources"]) {
+        const th = document.createElement("th");
+        th.textContent = label;
+        hr.appendChild(th);
+      }
+      thead.appendChild(hr);
+      const tbody = document.createElement("tbody");
+      table.append(colgroup, thead, tbody);
+      el.append(titleEl, table);
+      obj = { el, titleEl, tbody };
+      hwSectionPool.set(bucketKey, obj);
+    }
+    obj.titleEl.textContent = titleText;
+    return obj;
+  }
+
+  function getOrCreateHwRow(m) {
+    let obj = hwRowPool.get(m.id);
+    if (obj) return obj;
+
+    const tr = document.createElement("tr");
+    const idTd = document.createElement("td");
+    idTd.className = "mono";
+    const idStrong = document.createElement("strong");
+    idStrong.textContent = m.id;
+    const subEl = document.createElement("div");
+    subEl.className = "ctrl-id";
+    idTd.append(idStrong, subEl);
+
+    const mergeTd = document.createElement("td");
+    mergeTd.className = "mono";
+
+    const valTd = document.createElement("td");
+    const valWrap = document.createElement("div");
+    valWrap.className = "val-wrap";
+    const valPreview = document.createElement("div");
+    valPreview.className = "val-preview";
+    const valToggle = document.createElement("button");
+    valToggle.type = "button";
+    valToggle.className = "small-btn val-toggle";
+    valToggle.style.display = "none";
+    valToggle.addEventListener("click", () => {
+      if (expandedHwValues.has(m.id)) expandedHwValues.delete(m.id);
+      else expandedHwValues.add(m.id);
+      updateHwRowLive(obj, obj.member);
+    });
+    valWrap.append(valPreview, valToggle);
+    valTd.appendChild(valWrap);
+
+    const refsTd = document.createElement("td");
+    const srcsTd = document.createElement("td");
+    const sourcesEl = document.createElement("div");
+    sourcesEl.className = "sources";
+    srcsTd.appendChild(sourcesEl);
+
+    tr.append(idTd, mergeTd, valTd, refsTd, srcsTd);
+    obj = { tr, member: m, subEl, mergeTd, valPreview, valToggle, refsTd, sourcesEl };
+    hwRowPool.set(m.id, obj);
+    return obj;
+  }
+
+  function updateHwRowStatic(obj, m) {
+    obj.member = m;
+    obj.mergeTd.textContent = m.merge_mode || "highest";
+    if (m.control) {
+      obj.subEl.textContent = localizedText(m.control, "").name;
+      obj.subEl.style.display = obj.subEl.textContent ? "" : "none";
+    } else {
+      obj.subEl.textContent = "";
+      obj.subEl.style.display = "none";
     }
 
-    const roots = (graph.members || []).filter(m => {
-      if (m.kind !== "state" || m.ref_target !== null) return false;
-      const hasRefs = (referrers.get(m.id) || []).length > 0;
-      const st = stateMap.get(m.id);
-      const hasActivity = st && (st.value !== null || (st.sources && st.sources.length > 0));
-      if (!showAdvanced && !hasRefs && !m.control && !hasActivity) return false;
-      if (searchTerm) {
-        const refsText = (referrers.get(m.id) || []).map(r => r.id).join(" ");
-        const hay = `${m.id} ${refsText}`.toLowerCase();
-        if (!hay.includes(searchTerm)) return false;
+    const refs = (graphIndex.referrersByKey.get(mKey(m.service, m.name)) || [])
+      .slice()
+      .sort((a, b) => a.id.localeCompare(b.id));
+    obj.refsTd.textContent = "";
+    if (refs.length === 0) {
+      const dash = document.createElement("span");
+      dash.className = "muted";
+      dash.textContent = "—";
+      obj.refsTd.appendChild(dash);
+    } else {
+      for (const r of refs) {
+        const pill = document.createElement("span");
+        pill.className = "ref-pill";
+        const xform = r.transform && r.transform.kind !== "identity" ? ` (${r.transform.kind})` : "";
+        pill.textContent = `${r.id}${xform}`;
+        obj.refsTd.appendChild(pill);
       }
-      return true;
-    }).sort((a, b) => a.id.localeCompare(b.id));
+    }
+  }
 
-    if (roots.length === 0) {
-      $app.innerHTML = `<div class="empty">No root state members match the filter.</div>`;
+  function updateHwRowLive(obj, m) {
+    const st = stateMap.get(m.id);
+    const val = st ? st.value : null;
+    const valStr = formatPayload(val);
+    const isLong = valStr.length > LONG_VALUE_CHARS || valStr.includes("\n");
+    const expanded = expandedHwValues.has(m.id);
+
+    obj.valPreview.textContent = valStr;
+    obj.valPreview.title = valStr;
+    obj.valPreview.classList.toggle("clamped", isLong && !expanded);
+    if (isLong) {
+      obj.valToggle.style.display = "";
+      obj.valToggle.textContent = expanded ? "Collapse" : "Show all";
+    } else {
+      obj.valToggle.style.display = "none";
+    }
+    renderSourcePills(obj.sourcesEl, m, graphIndex);
+  }
+
+  function matchesHwFilter(m) {
+    if (!searchTerm) return true;
+    const refs = graphIndex.referrersByKey.get(mKey(m.service, m.name)) || [];
+    const conns = graphIndex.connectionsByRootKey.get(mKey(m.service, m.name)) || [];
+    const ctrlName = m.control ? localizedText(m.control, "").name : "";
+    const refsText = refs.map(r => r.id).join(" ");
+    const connsText = conns.map(c => `${c.plugin_name} ${c.label} ${c.via_service}.${c.via_member}`).join(" ");
+    const hay = `${m.id} ${ctrlName} ${refsText} ${connsText}`.toLowerCase();
+    return hay.includes(searchTerm);
+  }
+
+  function reconcileHardwareView() {
+    activeGameCardsById.clear();
+    activeHwRowsById.clear();
+
+    const allRoots = (graph.members || []).filter(m => m.kind === "state" && m.ref_target === null);
+    const describedRoots = [];
+    const internalRoots = [];
+    for (const m of allRoots) {
+      const isDescribed = Boolean(m.control && m.control.level !== "hidden");
+      if (isDescribed) {
+        if (matchesHwFilter(m)) describedRoots.push(m);
+      } else if (showAdvanced) {
+        if (matchesHwFilter(m)) internalRoots.push(m);
+      }
+    }
+    describedRoots.sort((a, b) => a.id.localeCompare(b.id));
+    internalRoots.sort((a, b) => a.id.localeCompare(b.id));
+
+    if (describedRoots.length === 0 && internalRoots.length === 0) {
+      showEmpty("No root state members match the filter.");
       return;
     }
 
-    let html = `<div class="group-block"><table class="hw-table"><thead><tr>`;
-    html += `<th>Root Member</th><th>Merge</th><th>Merged Value</th><th>Referrers</th><th>Active Sources</th>`;
-    html += `</tr></thead><tbody>`;
-    for (const root of roots) {
-      const st = stateMap.get(root.id);
-      const val = st ? st.value : null;
-      const srcs = st ? (st.sources || []) : [];
-      const refs = (referrers.get(root.id) || []).slice().sort((a, b) => a.id.localeCompare(b.id));
-      html += `<tr>`;
-      html += `<td class="mono"><strong>${escapeHtml(root.id)}</strong></td>`;
-      html += `<td class="mono">${escapeHtml(root.merge_mode || "highest")}</td>`;
-      html += `<td class="mono">${escapeHtml(formatPayload(val))}</td>`;
-      html += `<td>`;
-      if (refs.length === 0) {
-        html += `<span style="color:var(--muted)">—</span>`;
-      } else {
-        for (const r of refs) {
-          const xform = r.transform && r.transform.kind !== "identity" ? ` (${r.transform.kind})` : "";
-          html += `<span class="ref-pill">${escapeHtml(r.id)}${escapeHtml(xform)}</span>`;
-        }
-      }
-      html += `</td><td>`;
-      if (srcs.length === 0) {
-        html += `<span style="color:var(--muted)">no sources</span>`;
-      } else {
-        html += `<div class="sources">`;
-        for (const s of srcs) {
-          html += `<span class="src-pill">${escapeHtml(formatSourceName(s))}: ${escapeHtml(formatPayload(s.data))}</span>`;
-        }
-        html += `</div>`;
-      }
-      html += `</td></tr>`;
+    if (mountedMode !== "hw") {
+      $app.textContent = "";
+      mountedMode = "hw";
     }
-    html += `</tbody></table></div>`;
-    $app.innerHTML = html;
+
+    const sectionEls = [];
+    if (describedRoots.length > 0) {
+      const sec = getOrCreateHwSection("hw", "Hardware Controls");
+      const rows = [];
+      for (const root of describedRoots) {
+        const row = getOrCreateHwRow(root);
+        updateHwRowStatic(row, root);
+        updateHwRowLive(row, root);
+        activeHwRowsById.set(root.id, row);
+        rows.push(row.tr);
+      }
+      syncChildren(sec.tbody, rows);
+      sectionEls.push(sec.el);
+    }
+    if (internalRoots.length > 0) {
+      const sec = getOrCreateHwSection("internal", "Internal / Undescribed States");
+      const rows = [];
+      for (const root of internalRoots) {
+        const row = getOrCreateHwRow(root);
+        updateHwRowStatic(row, root);
+        updateHwRowLive(row, root);
+        activeHwRowsById.set(root.id, row);
+        rows.push(row.tr);
+      }
+      syncChildren(sec.tbody, rows);
+      sectionEls.push(sec.el);
+    }
+    syncChildren($app, sectionEls);
   }
 
-  function bindWidgetEvents() {
-    for (const w of $app.querySelectorAll(".ctrl-widget")) {
-      const svc = w.dataset.service;
-      const mem = w.dataset.member;
-      const id = `${svc}.${mem}`;
-
-      const holdBtn = w.querySelector('[data-action="hold"]');
-      if (holdBtn) {
-        let down = false;
-        const press = (e) => {
-          e.preventDefault();
-          if (latchMode.has(id)) {
-            latchMode.delete(id);
-            releaseControl(svc, mem);
-            render();
-            return;
-          }
-          if (!down) {
-            down = true;
-            sendControl(svc, mem, { value: 1 });
-          }
-        };
-        const release = () => {
-          if (down) {
-            down = false;
-            if (!latchMode.has(id)) releaseControl(svc, mem);
-          }
-        };
-        holdBtn.addEventListener("pointerdown", press);
-        holdBtn.addEventListener("pointerup", release);
-        holdBtn.addEventListener("pointercancel", release);
-        holdBtn.addEventListener("pointerleave", release);
-      }
-
-      const toggleBtn = w.querySelector('[data-action="toggle"]');
-      if (toggleBtn) {
-        toggleBtn.addEventListener("click", () => {
-          if (latchMode.has(id)) {
-            latchMode.delete(id);
-            releaseControl(svc, mem);
-          } else {
-            latchMode.add(id);
-            sendControl(svc, mem, { value: 1 });
-          }
-          render();
-        });
-      }
-
-      const pulseBtn = w.querySelector('[data-action="pulse"]');
-      if (pulseBtn) {
-        pulseBtn.addEventListener("click", () => sendControl(svc, mem, { pulse: true }));
-      }
-
-      const range = w.querySelector('[data-action="range"]');
-      if (range) {
-        range.addEventListener("input", () => sendControl(svc, mem, { value: Number(range.value) }));
-      }
-
-      const relBtn = w.querySelector('[data-action="release"]');
-      if (relBtn) {
-        relBtn.addEventListener("click", () => releaseControl(svc, mem));
-      }
-    }
+  function updateLiveMember(id) {
+    const card = activeGameCardsById.get(id);
+    if (card) updateGameCardLive(card, card.member);
+    const row = activeHwRowsById.get(id);
+    if (row) updateHwRowLive(row, row.member);
   }
 
-  function render() {
-    // Avoid rebuilding the DOM while dragging a range slider.
-    if (document.activeElement && document.activeElement.dataset && document.activeElement.dataset.action === "range") {
-      return;
-    }
-    const memberById = new Map((graph.members || []).map(m => [m.id, m]));
-    if (activeView === "game") renderGameView(memberById);
-    else renderHardwareView(memberById);
+  function syncUI() {
+    if (activeView === "game") reconcileGameView();
+    else reconcileHardwareView();
   }
 
   function connect() {
     const es = new EventSource("/api/events");
     es.addEventListener("session", (e) => {
       const info = JSON.parse(e.data);
+      if (sessionId !== null && sessionId !== info.session) {
+        latchMode.clear();
+        syncUI();
+      }
       sessionId = info.session;
       $dot.classList.add("live");
       $session.textContent = `session: ${sessionId} (${UI_LABEL})`;
     });
     es.addEventListener("snapshot", (e) => applySnapshot(JSON.parse(e.data)));
     es.addEventListener("topology", (e) => {
-      graph = JSON.parse(e.data);
-      fetch("/api/states").then(r => r.json()).then(d => {
-        for (const s of (d.states || [])) stateMap.set(s.id, s);
-        render();
-      }).catch(() => render());
+      const ev = JSON.parse(e.data);
+      if (typeof ev.seq === "number" && ev.seq <= knownSeq) return;
+      scheduleGraphRefresh();
     });
     es.addEventListener("state", (e) => applyStateEvent(JSON.parse(e.data)));
     es.onerror = () => {
       $dot.classList.remove("live");
       $session.textContent = "reconnecting...";
+      releaseAllActiveHolds();
     };
   }
 
