@@ -216,7 +216,7 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 
 - `emulate.io4`、`emulate.slider` 将硬件引脚/滑条列描述为 `Advanced` 控件；`emulate.nfc` 提供 `Normal` 级别的 `scan` 状态供 `card_file` 触发，彻底不再直接读键盘。
 - 游戏插件用 `control` 在单一真值表上声明玩家按键（`Normal` 级别，含多语言、分组、顺序）、`test`/`service`/`coin`（作为到 `io4` 的透明 `Ref`）、`mu3.lever`（双向 `IntConvert` `Axis`）以及 `chusan.slider.1..16`；旧式字节位图 `buttons`（双向 `BitRemap`）和 `touch` 保留为无描述的内部引用供 `legacy/*` 使用。
-- 单一 `keyboard` 插件通过 `Ctx::graph()` 发现活跃控件，为需要的服务动态挂载 `ctx.when_service`，并在专用线程上使用事件驱动的 Win32 底层钩子（`WH_KEYBOARD_LL`，绑定 `Mouse` 时按需加挂 `WH_MOUSE_LL`；挂载失败时退回 1 ms 轮询）按不可变快照即时写入 `State`；服务或拓扑变更时重建并释放消失的连接，保证不卡键。
+- 单一 `keyboard` 插件通过 `Ctx::graph()` 发现活跃控件，为需要的服务动态挂载 `ctx.when_service`，并在专用线程上使用事件驱动的 Win32 底层钩子（`WH_KEYBOARD_LL`，绑定 `Mouse` 时按需加挂 `WH_MOUSE_LL`；挂载失败、前台为高完整性进程受 UIPI 拦截或周期性 `GetAsyncKeyState` 交叉检查发现漏键时记录原因并退回 1 ms 轮询）按不可变快照即时写入 `State`；服务或拓扑变更时重建并释放消失的连接，保证不卡键。
 - 只能依赖轮询的旧式 segatools IO DLL（`legacy`）支持通过 `[legacy].poll_rate_hz`（默认 `1000` Hz，范围 `60..=4000`）配置并热更新轮询频率：更高频率缩短采样延迟但提高 CPU 与 `dllhost` IPC 开销，更低频率省 CPU 但增加最多一个周期延迟。
 
 ### 和现状相比要改的

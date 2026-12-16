@@ -12,24 +12,33 @@
 //!
 //! Input delivery uses low-level Windows hooks (`WH_KEYBOARD_LL`, plus `WH_MOUSE_LL` when a
 //! `Mouse` axis is bound) on a dedicated message-loop thread so key presses reach the bus
-//! immediately instead of on a 1 ms poll; if hook installation fails, it falls back to 1 ms polling.
+//! immediately instead of on a 1 ms poll; if hook installation fails, UIPI hides foreground
+//! input, or cross-checking detects missed events, it logs why and falls back to 1 ms polling.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FALSE, HANDLE, LPARAM, LRESULT, POINT, TRUE, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    TRUE, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, INFINITE};
+use windows_sys::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    ResetEvent, SetEvent, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetSystemMetrics, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK,
-    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use srs_plugin::abi::VALUE_STR;
@@ -47,6 +56,8 @@ pub const ALL: [fn(&mut Registrar<'_>); 1] = [register::<Keyboard>];
 const PRESSURE: u8 = 128;
 /// Delay after the last topology/config change before warning about unmatched user bindings.
 const UNMATCHED_SETTLE_DELAY: Duration = Duration::from_millis(250);
+/// Interval between OS key-state / foreground-integrity cross-checks while LL hooks are active.
+const HOOK_CHECK_INTERVAL_MS: u32 = 25;
 
 /// Built-in default bindings keyed by full `<service>.<member>` control ID.
 const PRESETS: &[(&str, &str)] = &[
@@ -755,17 +766,30 @@ impl Keyboard {
             }
         })?;
 
-        // Event-driven input thread (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`), falling back to 1 ms polling.
+        // Event-driven input thread (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`), falling back to 1 ms
+        // polling if hook installation fails or hook delivery stops working.
         let input_coord = Arc::clone(&coord);
         let stop_event = WinEvent::new_manual();
         let stop_signal = stop_event.as_ref().map(|e| e.0 as usize).unwrap_or(0);
         let install_hooks = stop_event.is_some() && input_coord.input_wake.is_some();
         ctx.spawn("input", move |stop| {
             let _keep_stop = stop_event;
-            if install_hooks && run_hook_loop(&stop, &input_coord, stop_signal as HANDLE) {
-                return;
+            let mut proc = InputProcessor::new();
+            if install_hooks {
+                match run_hook_loop(&stop, &input_coord, stop_signal as HANDLE, &mut proc) {
+                    Ok(()) => return,
+                    Err(reason) => {
+                        input_coord
+                            .ctx
+                            .log(format!("{}; switching to 1 ms polling", reason.message()));
+                    }
+                }
+            } else {
+                input_coord
+                    .ctx
+                    .log("keyboard input wake event unavailable; switching to 1 ms polling");
             }
-            run_poll_loop(&stop, &input_coord);
+            run_poll_loop(&stop, &input_coord, proc);
         })?;
 
         let stop_flag = Arc::clone(&stopped);
@@ -803,6 +827,7 @@ fn install_hook(
     (!h.is_null()).then_some(HookGuard(h))
 }
 
+#[derive(Default)]
 struct InputProcessor {
     seen_gen: u64,
     snap: Arc<Snapshot>,
@@ -815,13 +840,7 @@ struct InputProcessor {
 
 impl InputProcessor {
     fn new() -> Self {
-        Self {
-            seen_gen: u64::MAX,
-            snap: Arc::default(),
-            was_down: Vec::new(),
-            last_mouse: None,
-            mod_sides: [false; 6],
-        }
+        Self { seen_gen: u64::MAX, ..Self::default() }
     }
 
     fn sync(&mut self, coord: &Coordinator, mut is_down: impl FnMut(Key) -> bool) {
@@ -886,20 +905,144 @@ impl InputProcessor {
             }
         }
     }
+
+    /// Reconciles hook-tracked key/mouse state with OS polling, updating any missed edges without
+    /// double-triggering and returning `true` when any discrepancy was seen.
+    fn reconcile(
+        &mut self,
+        mut is_down: impl FnMut(Key) -> bool,
+        mouse_x: Option<i32>,
+        width: i32,
+    ) -> bool {
+        let mut mismatch = false;
+        for (entry, prev) in self.snap.keys.iter().zip(self.was_down.iter_mut()) {
+            let down = is_down(entry.key);
+            if down != *prev {
+                mismatch = true;
+                apply_key_edge(entry, prev, down);
+            }
+        }
+        if mismatch {
+            for (idx, vk) in (0xA0u16..=0xA5).enumerate() {
+                self.mod_sides[idx] = is_down(Key(vk));
+            }
+        }
+        if let Some(x) = mouse_x {
+            if !self.snap.mice.is_empty() {
+                let pos = scale_mouse_x(x, width);
+                if self.last_mouse.is_some_and(|prev| prev != pos) {
+                    mismatch = true;
+                }
+                self.on_mouse_x(x, width);
+            }
+        }
+        mismatch
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FallbackReason {
+    InstallFailed(&'static str),
+    HigherIntegrityForeground,
+    HookSilentMismatch,
+}
+
+impl FallbackReason {
+    fn message(self) -> String {
+        match self {
+            Self::InstallFailed(kind) => format!("{kind} installation failed"),
+            Self::HigherIntegrityForeground => {
+                "foreground window has higher integrity level than srs (UIPI blocks low-level hooks)"
+                    .into()
+            }
+            Self::HookSilentMismatch => {
+                "low-level hook missed key/mouse changes seen by GetAsyncKeyState".into()
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct HookHealth {
+    last_hook_events: u64,
+    mismatch_streak: u32,
+}
+
+impl HookHealth {
+    fn observe(
+        &mut self,
+        hook_events: u64,
+        mismatch: bool,
+        higher_integrity_fg: bool,
+    ) -> Option<FallbackReason> {
+        if higher_integrity_fg {
+            return Some(FallbackReason::HigherIntegrityForeground);
+        }
+        if hook_events != self.last_hook_events {
+            self.last_hook_events = hook_events;
+            self.mismatch_streak = u32::from(mismatch);
+            return None;
+        }
+        if mismatch {
+            self.mismatch_streak += 1;
+            if self.mismatch_streak >= 2 {
+                return Some(FallbackReason::HookSilentMismatch);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HookEvent {
+    Key { vk: u16, down: bool },
+    MouseX(i32),
+}
+
+struct HookThreadState {
+    events: Vec<HookEvent>,
+    hook_events: u64,
+}
+
+impl HookThreadState {
+    fn new() -> Self {
+        Self { events: Vec::with_capacity(64), hook_events: 0 }
+    }
 }
 
 thread_local! {
-    static HOOK_INPUT: RefCell<Option<InputProcessor>> = const { RefCell::new(None) };
+    static HOOK_QUEUE: RefCell<Option<HookThreadState>> = const { RefCell::new(None) };
 }
 
-struct HookStateGuard;
+struct HookQueueGuard;
 
-impl Drop for HookStateGuard {
+impl Drop for HookQueueGuard {
     fn drop(&mut self) {
-        HOOK_INPUT.with(|cell| {
+        HOOK_QUEUE.with(|cell| {
             *cell.borrow_mut() = None;
         });
     }
+}
+
+fn flush_hook_events(proc: &mut InputProcessor) -> u64 {
+    HOOK_QUEUE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(st) = slot.as_mut() else { return 0 };
+        if !st.events.is_empty() {
+            let mut width = None;
+            for ev in st.events.drain(..) {
+                match ev {
+                    HookEvent::Key { vk, down } => proc.on_key(vk, down),
+                    HookEvent::MouseX(x) => {
+                        let w = *width
+                            .get_or_insert_with(|| unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1));
+                        proc.on_mouse_x(x, w);
+                    }
+                }
+            }
+        }
+        st.hook_events
+    })
 }
 
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -911,10 +1054,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         };
         if let Some(down) = down {
             let vk = (*(lparam as *const KBDLLHOOKSTRUCT)).vkCode as u16;
-            HOOK_INPUT.with(|cell| {
+            HOOK_QUEUE.with(|cell| {
                 if let Ok(mut slot) = cell.try_borrow_mut() {
-                    if let Some(proc) = slot.as_mut() {
-                        proc.on_key(vk, down);
+                    if let Some(st) = slot.as_mut() {
+                        st.hook_events = st.hook_events.wrapping_add(1);
+                        st.events.push(HookEvent::Key { vk, down });
                     }
                 }
             });
@@ -926,11 +1070,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && wparam as u32 == WM_MOUSEMOVE {
         let x = (*(lparam as *const MSLLHOOKSTRUCT)).pt.x;
-        let width = GetSystemMetrics(SM_CXSCREEN).max(1);
-        HOOK_INPUT.with(|cell| {
+        HOOK_QUEUE.with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
-                if let Some(proc) = slot.as_mut() {
-                    proc.on_mouse_x(x, width);
+                if let Some(st) = slot.as_mut() {
+                    st.hook_events = st.hook_events.wrapping_add(1);
+                    st.events.push(HookEvent::MouseX(x));
                 }
             }
         });
@@ -938,34 +1082,109 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-/// Runs the event-driven Win32 hook message loop. Returns `false` if hook registration fails so
-/// the caller can fall back to 1 ms polling.
-fn run_hook_loop(stop: &srs_plugin::Stop, coord: &Coordinator, stop_event: HANDLE) -> bool {
-    let Some(_kbd_hook) = install_hook(WH_KEYBOARD_LL, Some(keyboard_hook_proc)) else {
+struct HandleGuard(HANDLE);
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+fn token_integrity_rid(token: HANDLE) -> Option<u32> {
+    let mut buf = [0u64; 16];
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    unsafe {
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        if label.Label.Sid.is_null() {
+            return None;
+        }
+        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        (count > 0).then(|| *GetSidSubAuthority(label.Label.Sid, (count - 1) as u32))
+    }
+}
+
+fn self_integrity_rid() -> Option<u32> {
+    static SELF_RID: OnceLock<Option<u32>> = OnceLock::new();
+    *SELF_RID.get_or_init(|| unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let _guard = HandleGuard(token);
+        token_integrity_rid(token)
+    })
+}
+
+fn is_foreground_higher_integrity(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
         return false;
+    }
+    let Some(self_rid) = self_integrity_rid() else {
+        return false;
+    };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return false;
+    }
+    let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    if proc.is_null() {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let _proc_guard = HandleGuard(proc);
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(proc, TOKEN_QUERY, &mut token) } == 0 {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let _tok_guard = HandleGuard(token);
+    token_integrity_rid(token).is_some_and(|target_rid| target_rid > self_rid)
+}
+
+/// Runs the event-driven Win32 hook message loop. Returns `Err(reason)` if hook registration
+/// fails or periodic cross-checking detects that hook delivery stopped working.
+fn run_hook_loop(
+    stop: &srs_plugin::Stop,
+    coord: &Coordinator,
+    stop_event: HANDLE,
+    proc: &mut InputProcessor,
+) -> std::result::Result<(), FallbackReason> {
+    let Some(_kbd_hook) = install_hook(WH_KEYBOARD_LL, Some(keyboard_hook_proc)) else {
+        return Err(FallbackReason::InstallFailed("WH_KEYBOARD_LL"));
     };
     let Some(wake_ev) = coord.input_wake.as_ref() else {
-        return false;
+        return Err(FallbackReason::InstallFailed("input wake event"));
     };
     let mut mouse_hook: Option<HookGuard> = None;
-    HOOK_INPUT.with(|cell| {
-        *cell.borrow_mut() = Some(InputProcessor::new());
+    HOOK_QUEUE.with(|cell| {
+        *cell.borrow_mut() = Some(HookThreadState::new());
     });
-    let _state_guard = HookStateGuard;
+    let _queue_guard = HookQueueGuard;
     let handles = [stop_event, wake_ev.0];
+    let mut health = HookHealth::default();
+    let mut last_fg_hwnd: HWND = std::ptr::null_mut();
+    let mut last_fg_higher = false;
 
     loop {
         wake_ev.reset();
-        let need_mouse = HOOK_INPUT.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let proc = slot.as_mut().expect("hook processor initialized");
-            proc.sync(coord, Key::down);
-            !proc.snap.mice.is_empty()
-        });
+        proc.sync(coord, Key::down);
+        let need_mouse = !proc.snap.mice.is_empty();
         if need_mouse && mouse_hook.is_none() {
             mouse_hook = install_hook(WH_MOUSE_LL, Some(mouse_hook_proc));
             if mouse_hook.is_none() {
-                return false;
+                return Err(FallbackReason::InstallFailed("WH_MOUSE_LL"));
             }
         } else if !need_mouse {
             mouse_hook = None;
@@ -974,36 +1193,61 @@ fn run_hook_loop(stop: &srs_plugin::Stop, coord: &Coordinator, stop_event: HANDL
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
             if msg.message == WM_QUIT {
-                return true;
+                let _ = flush_hook_events(proc);
+                return Ok(());
             }
             unsafe {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+        let hook_events = flush_hook_events(proc);
         if stop.is_set() {
-            return true;
+            return Ok(());
         }
 
+        let has_bindings = !proc.snap.keys.is_empty() || !proc.snap.mice.is_empty();
+        if has_bindings {
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            if fg_hwnd != last_fg_hwnd {
+                last_fg_hwnd = fg_hwnd;
+                last_fg_higher = is_foreground_higher_integrity(fg_hwnd);
+            }
+            let (mouse_x, width) = if proc.snap.mice.is_empty() {
+                (None, 1)
+            } else {
+                let mut point = POINT { x: 0, y: 0 };
+                let w = unsafe {
+                    GetCursorPos(&mut point);
+                    GetSystemMetrics(SM_CXSCREEN).max(1)
+                };
+                (Some(point.x), w)
+            };
+            let mismatch = proc.reconcile(Key::down, mouse_x, width);
+            if let Some(reason) = health.observe(hook_events, mismatch, last_fg_higher) {
+                return Err(reason);
+            }
+        }
+
+        let timeout_ms = if has_bindings { HOOK_CHECK_INTERVAL_MS } else { INFINITE };
         let wait = unsafe {
             MsgWaitForMultipleObjectsEx(
                 handles.len() as u32,
                 handles.as_ptr(),
-                INFINITE,
+                timeout_ms,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             )
         };
         if wait == WAIT_OBJECT_0 || wait == WAIT_FAILED || stop.is_set() {
-            return true;
+            return Ok(());
         }
     }
 }
 
-/// 1 ms fallback poll loop used when low-level hooks cannot be installed.
-fn run_poll_loop(stop: &srs_plugin::Stop, coord: &Coordinator) {
+/// 1 ms fallback poll loop used when low-level hooks cannot deliver input.
+fn run_poll_loop(stop: &srs_plugin::Stop, coord: &Coordinator, mut proc: InputProcessor) {
     let mut tick = stop.every(Duration::from_millis(1));
-    let mut proc = InputProcessor::new();
     while tick.wait() {
         proc.sync(coord, Key::down);
         poll_keys(&proc.snap.keys, &mut proc.was_down, Key::down);
@@ -1710,8 +1954,44 @@ mod tests {
         proc.on_mouse_x(1000, 1000);
         assert_eq!(axis.value(|d| d.map(<[u8]>::to_vec)), Some(i16::MAX.to_le_bytes().to_vec()));
 
+        // Reconciling a missed pulse release + press delivers once without double-triggering on poll handoff.
+        let f3 = Key::parse("F3").unwrap();
+        assert!(proc.reconcile(|_| false, None, 1000));
+        assert!(proc.reconcile(|k| k == f3, None, 1000));
+        bus.find_plugin("watcher").unwrap().flush();
+        assert_eq!(pulse_hits.load(Ordering::Relaxed), 3);
+        // Polling the same held state does not re-trigger the pulse.
+        poll_keys(&proc.snap.keys, &mut proc.was_down, |k| k == f3);
+        bus.find_plugin("watcher").unwrap().flush();
+        assert_eq!(pulse_hits.load(Ordering::Relaxed), 3);
+        assert!(proc.reconcile(|_| false, None, 1000));
+        assert!(!proc.reconcile(|_| false, None, 1000));
+
         drop(coord);
         context.instances.stop_all(context);
         unsafe { drop(Box::from_raw(user_data)) };
+    }
+
+    #[test]
+    fn hook_health_decision_logic_handles_uipi_transient_races_and_silent_hooks() {
+        let mut health = HookHealth::default();
+
+        // Healthy hook with matching state stays in hook mode.
+        assert_eq!(health.observe(0, false, false), None);
+        assert_eq!(health.observe(5, false, false), None);
+
+        // Single transient race followed by hook delivery resets streak and does not switch.
+        assert_eq!(health.observe(5, true, false), None);
+        assert_eq!(health.observe(6, false, false), None);
+
+        // Two mismatches with zero hook deliveries in between (even with idle ticks between)
+        // triggers HookSilentMismatch.
+        assert_eq!(health.observe(6, true, false), None);
+        assert_eq!(health.observe(6, false, false), None);
+        assert_eq!(health.observe(6, true, false), Some(FallbackReason::HookSilentMismatch));
+
+        // Higher-integrity foreground triggers immediately regardless of mismatch streak.
+        let mut fresh = HookHealth::default();
+        assert_eq!(fresh.observe(10, false, true), Some(FallbackReason::HigherIntegrityForeground));
     }
 }
