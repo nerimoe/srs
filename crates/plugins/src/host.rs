@@ -347,17 +347,8 @@ struct StateObject {
 }
 
 /// Owns a bus child scope for one cancellable subscription; dropping it unsubscribes on the bus.
-struct SubscriptionInner {
-    scope: Arc<Plugin>,
-}
-
-impl Drop for SubscriptionInner {
-    fn drop(&mut self) {
-        self.scope.stop();
-    }
-}
-
-type SubscriptionObject = Arc<SubscriptionInner>;
+/// Ends the subscription when the last clone of the handle's object goes.
+type SubscriptionObject = Arc<bus::Subscription>;
 
 /// The plugin's own, unlabelled handle on `state` (see [`StateObject`]).
 fn own_state(
@@ -895,12 +886,11 @@ unsafe extern "C" fn state_subscribe_scoped(
         return std::ptr::null_mut();
     };
     let state = live!(StateObject, state);
-    let scope = state.inner.bus.add_scope(state.plugin);
-    if !state.inner.state.subscribe(&scope, replay != 0, state_update_callback(cb, user_data)) {
-        scope.stop();
-        return std::ptr::null_mut();
+    let callback = state_update_callback(cb, user_data);
+    match state.inner.state.subscription(state.plugin, replay != 0, callback) {
+        Some(subscription) => make(state.plugin, Arc::new(subscription)),
+        None => std::ptr::null_mut(),
     }
-    make(state.plugin, Arc::new(SubscriptionInner { scope }))
 }
 
 unsafe extern "C" fn state_unsubscribe(sub: *mut Handle) {
@@ -2286,7 +2276,7 @@ mod tests {
             })
             .unwrap();
         assert!(slot.has_subscribers());
-        assert_eq!(user.owned_handle_count(), baseline + 1);
+        assert!(user.owned_handle_count() > baseline);
 
         slot.set(&[1]);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);

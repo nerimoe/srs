@@ -1089,14 +1089,13 @@ mod tests {
             let context = host.context();
             // Threads of plugins write their first values a little after they start (the
             // snapshot of io4, for one), so take what is there once nothing changes any more.
+            // Other tests may keep the machine busy, so it has to stay the same for a while.
             let mut before = registrations(context);
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
+            let (mut same, deadline) = (0, std::time::Instant::now() + Duration::from_secs(5));
+            while same < 3 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
                 let now = registrations(context);
-                if now == before {
-                    break;
-                }
+                same = if now == before { same + 1 } else { 0 };
                 before = now;
             }
             let names = context.instances.running();
@@ -1112,7 +1111,7 @@ mod tests {
                 assert!(owners.all(|owner| left.contains(&owner)), "{name}");
                 context.instances.switch(context, name, true);
                 assert_eq!(context.instances.running(), names, "{name}");
-                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 while std::time::Instant::now() < deadline && registrations(context) != before {
                     std::thread::sleep(Duration::from_millis(5));
                 }

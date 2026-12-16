@@ -21,7 +21,7 @@ pub use device::{Claimed, Device, RawDevice, SnapshotSink, Transport};
 pub use interface::{
     ChangeWatch, Connection, ConnectionInfo, Hook, HookBuf, HookFlow, HookFn, HookOutcome,
     Interface, Member, MemberInfo, MemberKind, MergeMode, RefTransform, ServiceInfo, State,
-    StateSource, StateUpdate, StateUpdateFn,
+    StateSource, StateUpdate, StateUpdateFn, Subscription,
 };
 pub use plugin::{Entered, HandleToken, Plugin, PluginOrder};
 
@@ -771,6 +771,75 @@ mod tests {
         assert_eq!(st_key.value_bytes(), Some(b"a = 1\nb = 99\nc = 3".to_vec()));
         c_hi.close();
         assert_eq!(st_key.value_bytes(), Some(b"a = 1\nb = 2".to_vec()));
+    }
+
+    #[test]
+    fn subscriptions_end_when_dropped_and_leave_nothing_behind() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bus = Bus::default();
+        let [owner, writer, watcher] =
+            ["owner", "writer", "watcher"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&owner, "svc").unwrap();
+        let state = Arc::new(State::new(MergeMode::Latest));
+        svc.add("slot", Member::State(state.clone()));
+        let (_, conn) = bus.connect_state(&writer, &svc, "slot", "").unwrap();
+        let baseline = watcher.owned_handle_count();
+        let seen = Arc::new(AtomicUsize::new(0));
+        for round in 0..200u8 {
+            let count = seen.clone();
+            let sub = state
+                .subscription(
+                    &watcher,
+                    false,
+                    Arc::new(move |_| _ = count.fetch_add(1, Ordering::Relaxed)),
+                )
+                .unwrap();
+            assert!(state.has_subscribers());
+            state.set_with(&conn, &[round]);
+            watcher.flush();
+            drop(sub);
+            assert!(!state.has_subscribers());
+        }
+        assert_eq!(seen.load(Ordering::Relaxed), 200);
+        assert_eq!(watcher.owned_handle_count(), baseline);
+
+        // What is still queued when it ends is not delivered.
+        let count = seen.clone();
+        let sub = state
+            .subscription(
+                &watcher,
+                false,
+                Arc::new(move |_| _ = count.fetch_add(1, Ordering::Relaxed)),
+            )
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        watcher.post(move || _ = rx.recv()); // hold the queue
+        state.set_with(&conn, &[1]);
+        drop(sub);
+        tx.send(()).unwrap();
+        watcher.flush();
+        assert_eq!(seen.load(Ordering::Relaxed), 200);
+
+        // Ending it waits for a callback running on another thread, so its data may go.
+        let busy = Arc::new(AtomicUsize::new(0));
+        let inside = busy.clone();
+        let sub = state
+            .subscription(
+                &watcher,
+                false,
+                Arc::new(move |_| {
+                    inside.store(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    inside.store(2, Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+        state.set_with(&conn, &[2]);
+        while busy.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        drop(sub);
+        assert_eq!(busy.load(Ordering::SeqCst), 2);
     }
 
     #[test]

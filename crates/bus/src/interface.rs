@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use winhook::dprintf;
 
-use crate::plugin::Plugin;
+use crate::plugin::{HandleToken, Plugin};
 
 const SLOW_HANDLER: Duration = Duration::from_millis(50);
 const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -509,6 +509,70 @@ impl ChangeWatch {
     }
 }
 
+/// A subscription that ends when dropped, see [`State::subscription`].
+pub struct Subscription {
+    state: Arc<State>,
+    id: u64,
+    gate: Arc<Gate>,
+    plugin: Arc<Plugin>,
+    token: Option<HandleToken>,
+}
+
+impl Drop for Subscription {
+    /// Once this returns, the callback runs no more and is not running, unless it is the one
+    /// dropping it, so that whatever it uses may go.
+    fn drop(&mut self) {
+        self.gate.close();
+        if let Some(token) = self.token.take() {
+            self.plugin.disown_handle(token);
+        }
+        self.state.unsubscribe(self.id);
+    }
+}
+
+/// Whether a subscription still delivers, and whether its callback is running, and where.
+#[derive(Default)]
+struct Gate {
+    /// `(closed, the thread running the callback)`
+    state: Mutex<(bool, Option<std::thread::ThreadId>)>,
+    left: Condvar,
+}
+
+impl Gate {
+    fn enter(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.0 {
+            return false;
+        }
+        state.1 = Some(std::thread::current().id());
+        true
+    }
+
+    fn leave(&self) {
+        self.state.lock().unwrap().1 = None;
+        self.left.notify_all();
+    }
+
+    /// Stops deliveries, and waits for one running on another thread.
+    fn close(&self) {
+        let me = std::thread::current().id();
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        while state.1.is_some_and(|running| running != me) {
+            state = self.left.wait(state).unwrap();
+        }
+    }
+}
+
+/// Leaves the gate even if the callback panics.
+struct Leave<'a>(&'a Gate);
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
 enum StateKind {
     Owned {
         inner: Mutex<StateInner>,
@@ -772,8 +836,49 @@ impl State {
         replay: bool,
         callback: StateUpdateFn,
     ) -> bool {
-        if !plugin.alive() {
+        let Some((owner, sub_id)) = self.add_subscriber(plugin, replay, callback) else {
             return false;
+        };
+        plugin.own(move || owner.unsubscribe(sub_id));
+        true
+    }
+
+    /// Same as [`Self::subscribe`], but ends when the returned [`Subscription`] is dropped, or
+    /// when `plugin` stops. Updates still queued for it then are not delivered.
+    pub fn subscription(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        replay: bool,
+        callback: StateUpdateFn,
+    ) -> Option<Subscription> {
+        let gate = Arc::new(Gate::default());
+        let open = gate.clone();
+        let callback: StateUpdateFn = Arc::new(move |u: StateUpdate<'_>| {
+            if open.enter() {
+                let _left = Leave(&open);
+                callback(u);
+            }
+        });
+        let (state, id) = self.add_subscriber(plugin, replay, callback)?;
+        let (owner, closing) = (state.clone(), gate.clone());
+        // Bookkeeping that the subscription takes back when it ends first, so that a plugin
+        // subscribing and unsubscribing all the time does not pile it up.
+        let token = plugin.own_handle(move || {
+            closing.close();
+            owner.unsubscribe(id);
+        });
+        Some(Subscription { state, id, gate, plugin: plugin.clone(), token })
+    }
+
+    /// Adds a subscriber on the root state. Returns the root and the subscriber's id.
+    fn add_subscriber(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        replay: bool,
+        callback: StateUpdateFn,
+    ) -> Option<(Arc<State>, u64)> {
+        if !plugin.alive() {
+            return None;
         }
         let mut transforms = Vec::new();
         let mut cur = self.clone();
@@ -786,13 +891,13 @@ impl State {
         transforms.reverse();
 
         let StateKind::Owned { inner, sub_count, watch, .. } = &cur.kind else {
-            return false;
+            return None;
         };
 
         let sub_id = {
             let mut guard = inner.lock().unwrap();
             if !plugin.alive() {
-                return false;
+                return None;
             }
             guard.next_sub_id += 1;
             let sub_id = guard.next_sub_id;
@@ -870,9 +975,7 @@ impl State {
         if let Some(w) = watch.get() {
             w.notify();
         }
-        let owner = cur;
-        plugin.own(move || owner.unsubscribe(sub_id));
-        true
+        Some((cur, sub_id))
     }
 
     fn unsubscribe(&self, sub_id: u64) {
