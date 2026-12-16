@@ -75,10 +75,15 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 - **游戏不应察觉插件来去，也不应被单个慢插件拖垮**：游戏在设备 2 秒没有回应后就可能放弃它，而且之后恢复了也没用。所以有插件正在启停时命令会等待；没人回答或处理器卡死（1.5 秒）时，重复处理器用 `Request::keep` 标记过的上一个回复，即设备空闲时的样子（没有卡、没有按钮按下）。
 - **慢调用点名与卡死隔离**：`Hook` 层会为每次非独占回调计时，超过 50 ms 时按插件名和钩子名告警（限频）。若 `mux` 内的处理器卡住超过 1.5 秒，复用器会立刻将该插件从 `Hook` 摘除、清理它持有的 `hold`，并启用新的工作线程继续服务，同设备的内置模拟和其他正常插件不受阻塞；宿主同时在后台隔离该插件（若随后返回则标记为 `Failed`、一直不返则标记为 `Stuck`），直到改配置或热重载 DLL 时才重启。处理器在复用器自己的线程上运行，卡死的不会拖住游戏。
 
-### 简单抽象与共享内存快照（`Device::set_snapshot`）
-属于 `emulate.*` 自己，其他层都不知道它的存在：
-- `io4`：内核按 `MergeMode::Or` 自动合并按位开关（`switch.<group>.<bit>`）与整字开关掩码（`switches` / `games::ButtonMask`）并与 `active_low` 异或；摇杆（`adc.*`）等状态则由内核按 `MergeMode::Highest` / `Latest` 同步合并后零分配读出。生成 64 字节 `Io4Frame` 后执行 `Hook("frame")`——无论是在构建共享内存快照时，还是快路径因其他原因关闭而走每次实时读取路径时都会运行，因此挂载 `io4.frame` **不会**关闭快路径。连发等时变效果推荐由插件在自己的定时器线程上直接写 `io4`/游戏 `State`；若 `frame` 钩子的输出依赖 `io4` 状态之外的输入（时间、其他服务），可写入命令型状态 `io4.refresh` 触发快照重建。
-- **四层设备快照通道**：`Device` 与 IPC 携带通用的 `set_snapshot`（SeqLock 共享内存页，含心跳保活与写入代次检查），对内置与外部插件 100% 平权：`emulate` 通过 `Handlers::snapshot_publisher`（结合 `Export::change_seq` / `wait_changed`）在自身状态、`frame` 钩子链或 `refresh` 变更时经 `mux` → `frame` → `Device::set_snapshot` 发布快照；仅当 `mux` 存在真正需要每次读取拦截/观测的条件——非单一命令处理器（`HookRef::len() != 1`）、`reply` 钩子、`commands` 订阅者、`holder` 接管或开启 `SRS_LOG_COMMANDS=1`——缓存才会退化并透传每次实时读取；设备切换持有者或撤回认领时 `Device` 在 0 ms 内清空旧快照。
+### 简单抽象与共享内存镜像（Keyed `State` Mirror）
+属于设备四层的声明式传输镜像，内核与 hook 不理解具体设备语义：
+- **`State` 镜像映射（最多 16 槽位）**：`frame.<设备>` 通过 `Device::mirror(key, &MirrorSpec, &answer_state)`（SDK 侧用 `Dispatcher::answer_state` + `Device::mirror`）声明“请求键/掩码 + `WireCodec`（`Raw` / `Sg` / `Led15070` / `Slider`）+ 请求→应答字节补丁（`with_patch`）→ 响应 `State`”。内核把每个活跃响应 `State` 与心跳、写入代次同步镜像进游戏进程共享内存的 SeqLock 槽位；`frame.<dev>::answer.<name>` 作为普通 `State` 直接出现在 Graph、`--describe` 与 WebUI 中，任何插件都能提供并随停止自动撤回。缺值、心跳过期或 `srs` 退出时 hook 立即退回 Named Pipe IPC。
+- **异步观测环（`mux.<dev>.commands` & `SRS_LOG_COMMANDS`）**：hook 在本地通过镜像直接应答读请求或执行写入后滞（write-behind）时，将请求与应答摘要写入同页无锁 SPSC 环形缓冲区；`srs` 异步排空并标记 `[mirror]` 送入 `mux.<dev>.commands`（`CommandRecord::mirrored`）与 `SRS_LOG_COMMANDS`，环形满时丢弃并累计写入 `mux.<dev>.commands.dropped`（日志按 5 秒限频告警）。因此开启 `commands` 订阅或 `SRS_LOG_COMMANDS` **不再**关闭快路径。
+- **经完整 `mux` 链预构建 + 显式退出开关**：只要 `mux.<dev>.mirror.per_read` 为空，当上游 `emulate`、`refresh` 信号、以及 `mux.<dev>` 的 `command` 链、`reply` 链、持有人（`holders`）变化时，`frame` 通过 `mux` 完整链路（所有 `command` 处理器、holder 路由、`reply` 钩子、`emulate` 与 `io4.frame`）以只读预构建（`Request::is_prebuild()`）提前生成应答并写入对应 `answer.<name>` `State`。只有真正需要每次读取实时执行的处理器才需显式调用 `Handlers::require_per_read(ctx, reason)`，这只禁用对应设备的镜像，并把 `<plugin> <reason>` 写进可见状态 `mux.<dev>.mirror.per_read`；原有的多种推断式关闭条件已全部移除。
+- **泛化设备覆盖与跳过说明**：
+  - 已启用镜像/流式/write-behind：`io4`（HID 读报告，1 kHz 节拍）、`hwmon`（CPU 温度 IOCTL `0x8000_6000`）、`nfc`（仅在轮询中且无卡/无扫卡/无卡会话时镜像空闲 `0x42 card_detect` 并按 SG 协议修补序号，LED `0x80`/`0x81`/`0x82` 走有序 write-behind；预构建严格不消耗刷卡事件）、`slider`（扫条开启后以协议流周期本地按 1 kHz 生成 36 字节扫描报告，`0x02 set_led` 走 write-behind）、`led15070` / `led15093`（应答标志/地址就绪后的灯光更新包走固定应答补丁 write-behind，后续任意同步控制指令自动先刷空异步队列）。
+  - 跳过镜像的设备与原因：`nusec`（计费 NVRAM/日志读取带状态变更、多 KB 载荷超 256 B 上限、低频启动调用）、`vfd`（无帧头内联文本流 + 大图位图写入、无高频热循环）、`net`（`dns_resolve` 键为任意无界域名字符串、`get_netenv` 仅启动查询一次）。
+- **外部时变输入说明**：`emulate.*` 提供 `refresh` 状态，任何依赖时间或外部状态的 `frame`/`command`/`reply` 处理器可在值变化时写入 `<dev>.refresh`；纯连发/宏推荐直接在插件定时器线程写入 `io4`/游戏 `State`。
 - `nfc`：`State("card")` 或 `card_file` 给出一张卡，经 `Hook("emulate")` 改写后模拟成完整的卡。因此提供改写的插件对所有只给卡号的插件都有效。
 - `net`：声明式规则写入 `State("dns_rules")`，动态拦截挂 `Hook("dns_resolve")`（改写后 `Continue` 或直接返回结果 `Stop`）。
 
@@ -211,7 +216,8 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 
 - `emulate.io4`、`emulate.slider` 将硬件引脚/滑条列描述为 `Advanced` 控件；`emulate.nfc` 提供 `Normal` 级别的 `scan` 状态供 `card_file` 触发，彻底不再直接读键盘。
 - 游戏插件用 `control` 在单一真值表上声明玩家按键（`Normal` 级别，含多语言、分组、顺序）、`test`/`service`/`coin`（作为到 `io4` 的透明 `Ref`）、`mu3.lever`（双向 `IntConvert` `Axis`）以及 `chusan.slider.1..16`；旧式字节位图 `buttons`（双向 `BitRemap`）和 `touch` 保留为无描述的内部引用供 `legacy/*` 使用。
-- 单一 `keyboard` 插件通过 `Ctx::graph()` 发现活跃控件，为需要的服务动态挂载 `ctx.when_service` 并维持不可变快照供 1 ms 轮询线程使用；服务或拓扑变更时重建并释放消失的连接，保证不卡键。
+- 单一 `keyboard` 插件通过 `Ctx::graph()` 发现活跃控件，为需要的服务动态挂载 `ctx.when_service`，并在专用线程上使用事件驱动的 Win32 底层钩子（`WH_KEYBOARD_LL`，绑定 `Mouse` 时按需加挂 `WH_MOUSE_LL`；挂载失败时退回 1 ms 轮询）按不可变快照即时写入 `State`；服务或拓扑变更时重建并释放消失的连接，保证不卡键。
+- 只能依赖轮询的旧式 segatools IO DLL（`legacy`）支持通过 `[legacy].poll_rate_hz`（默认 `1000` Hz，范围 `60..=4000`）配置并热更新轮询频率：更高频率缩短采样延迟但提高 CPU 与 `dllhost` IPC 开销，更低频率省 CPU 但增加最多一个周期延迟。
 
 ### 和现状相比要改的
 
