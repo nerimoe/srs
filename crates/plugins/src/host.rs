@@ -318,6 +318,10 @@ impl std::ops::Deref for InterfaceState {
 }
 
 type InterfaceObject = InterfaceState;
+/// A state handle. Unlabelled ones are the plugin's own value on the member: one handle per
+/// plugin and member, connected on the first write and kept until the plugin stops, so plugins
+/// may ask for it as often as they like and readers never show up as writers. Labelled ones are
+/// separate connections that close with the handle.
 #[derive(Clone)]
 struct StateObject {
     state: Arc<State>,
@@ -325,6 +329,25 @@ struct StateObject {
     member: String,
     bus: &'static Bus,
     conn: Arc<Mutex<Option<Arc<Connection>>>>,
+    closable: bool,
+}
+
+/// The plugin's own, unlabelled handle on `state` (see [`StateObject`]).
+fn own_state(
+    plugin: &Arc<Plugin>,
+    state: Arc<State>,
+    iface: Arc<Interface>,
+    member: &str,
+    bus: &'static Bus,
+) -> *mut Handle {
+    make_once(plugin, Arc::as_ptr(&state).cast(), || StateObject {
+        state,
+        iface,
+        member: member.to_string(),
+        bus,
+        conn: Arc::new(Mutex::new(None)),
+        closable: false,
+    })
 }
 #[derive(Clone)]
 struct InputObject {
@@ -526,6 +549,14 @@ unsafe extern "C" fn open_writer(
     label: *const c_char,
 ) -> *mut Handle {
     let (interface, name, label) = (live!(InterfaceObject, interface), text(name), text(label));
+    if label.is_empty() {
+        if let Some(Member::State(state)) = interface.inner.member(name) {
+            let (iface, bus) = (interface.inner.interface.clone(), interface.inner.context.bus);
+            return own_state(interface.plugin, state, iface, name, bus);
+        }
+        missing(&interface, "state", name);
+        return std::ptr::null_mut();
+    }
     if let Some((state, conn)) = interface.inner.context.bus.connect_state(
         interface.plugin,
         &interface.inner.interface,
@@ -540,6 +571,7 @@ unsafe extern "C" fn open_writer(
                 member: name.to_string(),
                 bus: interface.inner.context.bus,
                 conn: Arc::new(Mutex::new(Some(conn))),
+                closable: true,
             },
         );
     }
@@ -551,6 +583,10 @@ unsafe extern "C" fn state_close(state: *mut Handle) {
     let Some(object) = state.cast::<Object<StateObject>>().as_ref() else {
         return;
     };
+    // The plugin's own handles are shared and last until it stops.
+    if object.inner.read().unwrap().as_ref().is_none_or(|sh| !sh.closable) {
+        return;
+    }
     if let Some(sh) = object.inner.write().unwrap().take() {
         if let Some(conn) = sh.conn.lock().unwrap().take() {
             conn.close();
@@ -666,16 +702,10 @@ unsafe extern "C" fn add_state(export: *mut Handle, name: *const c_char) -> *mut
     let (export, state, name_str) =
         (live!(InterfaceObject, export), Arc::new(State::default()), text(name));
     match export.inner.add(name_str, Member::State(state.clone())) {
-        true => make(
-            export.plugin,
-            StateObject {
-                state,
-                iface: export.inner.interface.clone(),
-                member: name_str.to_string(),
-                bus: export.inner.context.bus,
-                conn: Arc::new(Mutex::new(None)),
-            },
-        ),
+        true => {
+            let (iface, bus) = (export.inner.interface.clone(), export.inner.context.bus);
+            own_state(export.plugin, state, iface, name_str, bus)
+        }
         false => std::ptr::null_mut(),
     }
 }
@@ -2045,5 +2075,41 @@ mod tests {
         p_io4.flush();
 
         assert_eq!(*seen.lock().unwrap(), [(p_kbd.id as u32, "F3".to_string(), vec![])]);
+    }
+
+    #[test]
+    fn own_state_handles_are_shared_lazy_and_outlive_drops() {
+        let t = TestBus::new("", "");
+        let (_owner, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
+        let slot = owner_ctx.provide("svc").unwrap().state("slot").unwrap();
+        let (_user, user_ctx) = t.plugin_with("user", &[], &["svc"]);
+        let svc = user_ctx.service("svc").unwrap();
+
+        // Reading, however often, connects nothing.
+        for _ in 0..3 {
+            svc.state("slot").unwrap().for_each(|_| {});
+        }
+        assert!(t.bus.connections().is_empty());
+
+        // Every unlabelled handle is the same one, connected once on the first write.
+        let (a, b) = (svc.state("slot").unwrap(), svc.state("slot").unwrap());
+        assert!(a.is_same(&b));
+        a.set(&[1]);
+        b.set(&[2]);
+        assert_eq!(t.bus.connections().len(), 1);
+        drop((a, b));
+        let mut values = Vec::new();
+        slot.for_each(|v| values.push(v.to_vec()));
+        assert_eq!(values, [vec![2]]);
+
+        // A labelled writer is a connection of its own, gone with the handle.
+        let w = svc.writer("slot", "W").unwrap();
+        assert_eq!(t.bus.connections().len(), 2);
+        w.set(&[3]);
+        drop(w);
+        assert_eq!(t.bus.connections().len(), 1);
+        values.clear();
+        slot.for_each(|v| values.push(v.to_vec()));
+        assert_eq!(values, [vec![2]]);
     }
 }

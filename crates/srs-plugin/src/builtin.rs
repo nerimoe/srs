@@ -218,7 +218,9 @@ impl Nfc {
                 guard.as_ref().unwrap().set(&card.to_bytes())
             }
             None => {
-                guard.take();
+                if let Some(state) = guard.as_ref() {
+                    state.release();
+                }
                 0
             }
         }
@@ -226,7 +228,9 @@ impl Nfc {
 
     /// Withdraws this plugin's card from the reader.
     pub fn release_card(&self) {
-        self.card.lock().unwrap().take();
+        if let Some(state) = self.card.lock().unwrap().as_ref() {
+            state.release();
+        }
     }
 
     /// Hold-to-scan control (`nfc.scan`), used by `emulate.nfc.card_file`.

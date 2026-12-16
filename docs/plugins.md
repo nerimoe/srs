@@ -15,7 +15,7 @@ The bus exposes four building blocks across services — **Members**, **Refs**, 
 |---|---|
 | **Member (`State`, `Input`, `Event`, `Hook`)** | What a service provides, optionally carrying opaque descriptor bytes (`srs_plugin::control::Control`, encoded as `SRSC\x01`, describes `ControlKind`, `Level`, `group`, `order`, and i18n `Text`). |
 | **Ref** | A `State` or `Input` whose backing storage/handler belongs to another service's member, with optional bidirectional `RefCodec` (`encode` on write/send, `decode` on read; write-only if `decode` is omitted). Writes and sends preserve original caller identity, priority, and connection label. |
-| **Connection** | A writer (`Interface::writer`) or sender (`Interface::sender`) handle `(plugin, via service.member, label)`. State stores one row per connection (priority by `PluginOrder`, ties broken by newest connection); dropping or closing the handle withdraws its row and connection. |
+| **Connection** | A writer (`Interface::writer`) or sender (`Interface::sender`) handle `(plugin, via service.member, label)`, or a plugin's own `Interface::state` once it first writes. State stores one row per connection (priority by `PluginOrder`, ties broken by newest connection); dropping a labelled handle withdraws its row and connection. |
 | **Value** | Per-connection state row, readable together with plugin ID, connection ID, and label. |
 | **`Hook` & `Event`** | Ordered interceptor chain (`Hook` runs/detaches, `HookRef` attaches) and lock-free three-segment broadcast (`<domain>.<object>.<past_verb>`). |
 
@@ -175,7 +175,7 @@ Plugin DLLs can be replaced while srs runs, e.g. by building them straight into 
 
 Plugins can be stopped at any time, and `start` may run again afterwards.
 
-- `State` and `Input` handles are reference-counted (`Clone`, not `Copy`) and hold an open connection (`Interface::writer` / `Interface::sender`). Keep the returned handle alive as long as the written value should persist; dropping all clones closes the connection and withdraws its row. Calling `release()` withdraws the row without closing the handle, so you can `set()` again later.
+- `Interface::state(name)` is the plugin's own value on a state: the same handle however often it is asked for, connected on the first `set()` (reading never makes a plugin a writer) and kept until `release()` or the plugin stops; dropping it changes nothing. `Interface::writer(name, label)` / `Interface::sender(name, label)` open a connection of their own, shown on the bus right away with its label (a key, a pad button); dropping all clones closes it and withdraws its row. `release()` withdraws the row without closing the handle, so you can `set()` again later.
 - Whatever you register through a `Ctx` or `when` scope (hooks, subscriptions, connections, claims, services) is automatically torn down when the plugin or scope stops.
 - Start threads with `ctx.spawn("name", |stop| ...)` instead of `std::thread::spawn`. Use `stop.sleep(...)` to pause; it returns false once the thread has to return. Don't block without a timeout: make sockets non-blocking, and use `recv_timeout` for channels.
 - Hardware that is missing or unplugged is no reason to fail. Keep running, look for it on a thread, and take back what it has set, e.g. the card. Claim a device only once you can answer for it, and `release` it when you cannot any more. `start` returns an error only for what the user has to change, such as a missing setting. See [serial-bridge](../examples/serial-bridge/src/lib.rs).

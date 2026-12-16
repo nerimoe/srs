@@ -212,7 +212,6 @@ enum BoundHandle {
 
 #[derive(Clone)]
 struct PollKey {
-    id: String,
     key: Key,
     mode: PollMode,
 }
@@ -221,6 +220,16 @@ struct PollKey {
 enum PollMode {
     State { state: State, down_byte: u8 },
     Pulse { input: Input },
+}
+
+impl PollMode {
+    fn is_same(&self, other: &PollMode) -> bool {
+        match (self, other) {
+            (Self::State { state: a, .. }, Self::State { state: b, .. }) => a.is_same(b),
+            (Self::Pulse { input: a }, Self::Pulse { input: b }) => a.is_same(b),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -235,6 +244,9 @@ struct LiveService {
     iface: Interface,
 }
 
+/// Bindings by `(full_id, label)`: service generation, kind, handle.
+type Bound = BTreeMap<(String, String), (u64, BoundKind, BoundHandle)>;
+
 struct Coordinator {
     ctx: Ctx,
     config: Mutex<KeyboardConfig>,
@@ -242,7 +254,7 @@ struct Coordinator {
     service_gen: AtomicU64,
     watched_services: Mutex<BTreeSet<String>>,
     /// Keyed by `(full_id, label)` so unchanged connections keep their exact bus handle.
-    bound: Mutex<BTreeMap<(String, String), (u64, BoundKind, BoundHandle)>>,
+    bound: Mutex<Bound>,
     warned_unmatched: Mutex<BTreeSet<String>>,
     snapshot: RwLock<Arc<Snapshot>>,
     snapshot_gen: AtomicU64,
@@ -327,19 +339,17 @@ impl Coordinator {
         self.signal_rebuild();
     }
 
-    fn publish_snapshot(&self, bound: &BTreeMap<(String, String), (u64, BoundKind, BoundHandle)>) {
+    fn publish_snapshot(&self, bound: &Bound) {
         let mut keys = Vec::new();
         let mut mice = Vec::new();
-        for ((id, _), (_, _, handle)) in bound {
+        for (_, _, handle) in bound.values() {
             match handle {
                 BoundHandle::Button { key, state, down_byte } => keys.push(PollKey {
-                    id: id.clone(),
                     key: *key,
                     mode: PollMode::State { state: state.clone(), down_byte: *down_byte },
                 }),
                 BoundHandle::Pulse { key, input } => {
                     keys.push(PollKey {
-                        id: id.clone(),
                         key: *key,
                         mode: PollMode::Pulse { input: input.clone() },
                     });
@@ -371,10 +381,12 @@ impl Coordinator {
             id: &'a str,
             member: &'a MemberInfo,
             value: &'a BindingValue,
+            user_configured: bool,
         }
 
         let mut resolved = Vec::new();
         let mut unmatched_user_ids = Vec::new();
+        let mut unbindable = Vec::new();
 
         for (id, desired) in &config.bindings {
             if desired.value == BindingValue::Disabled {
@@ -382,7 +394,12 @@ impl Coordinator {
             }
             let matched = resolve_member(id, &services, &members);
             match matched {
-                Some(member) => resolved.push(Resolved { id, member, value: &desired.value }),
+                Some(member) => resolved.push(Resolved {
+                    id,
+                    member,
+                    value: &desired.value,
+                    user_configured: desired.user_configured,
+                }),
                 None if desired.user_configured => unmatched_user_ids.push(id.clone()),
                 None => {}
             }
@@ -410,6 +427,9 @@ impl Coordinator {
                 continue;
             };
             let Some((kind, label)) = binding_kind(item.member, item.value) else {
+                if item.user_configured {
+                    unbindable.push(item.id.to_string());
+                }
                 continue;
             };
             let map_key = (item.id.to_string(), label.clone());
@@ -462,6 +482,14 @@ impl Coordinator {
         }
         drop(bound);
 
+        {
+            let mut warned = self.warned_unmatched.lock().unwrap();
+            for id in unbindable {
+                if warned.insert(id.clone()) {
+                    self.ctx.log(format!("'{id}' is not a control that takes this key"));
+                }
+            }
+        }
         if check_unmatched
             && !unmatched_user_ids.is_empty()
             && !self.ctx.wait_for_changes(Duration::from_millis(1))
@@ -476,17 +504,23 @@ impl Coordinator {
     }
 }
 
+/// How a key or the mouse works a control. Only described controls are bound, and only in a way
+/// their kind takes: internal states and other inputs are never written by the keyboard.
 fn binding_kind(member: &MemberInfo, value: &BindingValue) -> Option<(BoundKind, String)> {
-    let ctrl = member.control();
-    match (member.kind, ctrl.as_ref().map(|c| c.kind), value) {
-        (MemberKind::State, Some(ControlKind::Axis), BindingValue::Mouse) => {
+    let kind = member.control()?.kind;
+    match (member.kind, kind, value) {
+        (MemberKind::State, ControlKind::Axis, BindingValue::Mouse) => {
             Some((BoundKind::Mouse, "Mouse".into()))
         }
-        (MemberKind::State, Some(ControlKind::Pressure), BindingValue::Key(k)) => {
+        (MemberKind::State, ControlKind::Pressure, BindingValue::Key(k)) => {
             Some((BoundKind::Button(PRESSURE), k.label()))
         }
-        (MemberKind::State, _, BindingValue::Key(k)) => Some((BoundKind::Button(1), k.label())),
-        (MemberKind::Input, _, BindingValue::Key(k)) => Some((BoundKind::Pulse, k.label())),
+        (MemberKind::State, ControlKind::Button, BindingValue::Key(k)) => {
+            Some((BoundKind::Button(1), k.label()))
+        }
+        (MemberKind::Input, ControlKind::Pulse, BindingValue::Key(k)) => {
+            Some((BoundKind::Pulse, k.label()))
+        }
         _ => None,
     }
 }
@@ -571,26 +605,34 @@ impl Plugin for Keyboard {
             let mut tick = stop.every(Duration::from_millis(1));
             let mut seen_gen = u64::MAX;
             let mut snap = Arc::new(Snapshot::default());
-            let mut down_state: HashMap<(String, String), bool> = HashMap::new();
+            // Whether each key of `snap` was down, by position: nothing allocates per tick.
+            let mut was_down: Vec<bool> = Vec::new();
             let mut last_mouse: Option<i16> = None;
 
             while tick.wait() {
                 let gen = poll_coord.snapshot_gen.load(Ordering::Acquire);
                 if gen != seen_gen {
-                    snap = poll_coord.snapshot.read().unwrap().clone();
+                    let next = poll_coord.snapshot.read().unwrap().clone();
+                    // A key held on a handle that stays is still held; a new handle starts up.
+                    was_down = next
+                        .keys
+                        .iter()
+                        .map(|new| {
+                            snap.keys
+                                .iter()
+                                .position(|old| old.key == new.key && old.mode.is_same(&new.mode))
+                                .is_some_and(|at| was_down[at])
+                        })
+                        .collect();
+                    snap = next;
                     seen_gen = gen;
-                    down_state.retain(|(id, lbl), _| {
-                        snap.keys.iter().any(|k| &k.id == id && k.key.label() == *lbl)
-                    });
                 }
-                for entry in &snap.keys {
+                for (entry, was_down) in snap.keys.iter().zip(was_down.iter_mut()) {
                     let down = entry.key.down();
-                    let state_key = (entry.id.clone(), entry.key.label());
-                    let prev = down_state.get(&state_key).copied().unwrap_or(false);
-                    if down == prev {
+                    if down == *was_down {
                         continue;
                     }
-                    down_state.insert(state_key, down);
+                    *was_down = down;
                     match &entry.mode {
                         PollMode::State { state, down_byte } => {
                             state.set(&[if down { *down_byte } else { 0 }]);
@@ -661,6 +703,41 @@ mod tests {
     use crate::loader::{builtin_spec, collect_builtin};
     use bus::PluginOrder;
     use winhook::toml::TomlDoc;
+
+    #[test]
+    fn only_controls_of_a_fitting_kind_are_bound() {
+        let member = |kind, control: Option<srs_plugin::control::Control>| MemberInfo {
+            service: "svc".into(),
+            name: "m".into(),
+            kind,
+            ref_target: None,
+            codec_owner: None,
+            readable: true,
+            descriptor: control.map(|c| c.encode()).unwrap_or_default(),
+        };
+        let key = BindingValue::parse("A").unwrap();
+        let bound = |m: &MemberInfo, v: &BindingValue| binding_kind(m, v).map(|(k, _)| k);
+        use srs_plugin::control::Control;
+        // Internal states and inputs without a description are never written.
+        assert!(bound(&member(MemberKind::State, None), &key).is_none());
+        assert!(bound(&member(MemberKind::Input, None), &key).is_none());
+        // A key does not move an axis, nor the mouse press a button.
+        assert!(bound(&member(MemberKind::State, Some(Control::axis())), &key).is_none());
+        let mouse = BindingValue::Mouse;
+        assert!(bound(&member(MemberKind::State, Some(Control::button())), &mouse).is_none());
+        assert!(
+            bound(&member(MemberKind::State, Some(Control::button())), &key)
+                == Some(BoundKind::Button(1))
+        );
+        assert!(
+            bound(&member(MemberKind::Input, Some(Control::pulse())), &key)
+                == Some(BoundKind::Pulse)
+        );
+        assert!(
+            bound(&member(MemberKind::State, Some(Control::axis())), &mouse)
+                == Some(BoundKind::Mouse)
+        );
+    }
 
     #[test]
     fn presets_match_declared_controls_and_do_not_collide_within_a_game() {

@@ -1036,8 +1036,9 @@ impl Interface {
         unsafe { (self.0.api().has_member)(self.0 .0, c_name.as_ptr()) != 0 }
     }
 
-    /// Opens a labelled writer connection onto state `name`. Dropping the returned [`State`]
-    /// closes the connection and removes its row.
+    /// Opens a labelled writer connection onto state `name`, which shows as such on the bus right
+    /// away. Dropping the last clone of the returned [`State`] closes the connection and removes
+    /// its row. With an empty label this is [`Self::state`].
     pub fn writer(&self, name: &str, label: &str) -> Result<State> {
         let c_name = c_str(name);
         let c_label = c_str(label);
@@ -1046,7 +1047,10 @@ impl Interface {
         H::check(handle, format!("state '{name}'")).map(State::from_raw)
     }
 
-    /// Opens an unlabelled writer connection onto state `name` (`writer(name, "")`).
+    /// This plugin's own value on state `name`: one per plugin, the same however often it is
+    /// asked for. It connects on the first write, so reading does not make this plugin a writer,
+    /// and it stays until released or the plugin stops; dropping it changes nothing. For a
+    /// connection of its own that closes when dropped, see [`Self::writer`].
     pub fn state(&self, name: &str) -> Result<State> {
         self.writer(name, "")
     }
@@ -1407,7 +1411,8 @@ impl Drop for StateInner {
     }
 }
 
-/// A value written on a connection. Stays until changed, [`Self::release`]d, or dropped.
+/// A value written on a connection. Stays until changed or [`Self::release`]d; that of a labelled
+/// [`Interface::writer`] also goes when its last clone is dropped.
 #[must_use]
 #[derive(Clone)]
 pub struct State(Arc<StateInner>);
@@ -1415,6 +1420,11 @@ pub struct State(Arc<StateInner>);
 impl State {
     fn from_raw(h: H) -> Self {
         Self(Arc::new(StateInner(h)))
+    }
+
+    /// Whether both are the same handle.
+    pub fn is_same(&self, other: &State) -> bool {
+        self.0 .0 .0 == other.0 .0 .0
     }
 
     /// Sets this connection's value and returns a monotonic revision (> 0).
@@ -1491,6 +1501,11 @@ pub struct Input(Arc<InputInner>);
 impl Input {
     fn from_raw(h: H) -> Self {
         Self(Arc::new(InputInner(h)))
+    }
+
+    /// Whether both are the same handle.
+    pub fn is_same(&self, other: &Input) -> bool {
+        self.0 .0 .0 == other.0 .0 .0
     }
 
     /// Sends a message asynchronously through this connection.

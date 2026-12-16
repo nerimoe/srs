@@ -361,13 +361,15 @@ static inline int srs_has_member(srs_interface *from, const char *name)
     return from->api->has_member(from, name) != 0;
 }
 
-/* Opens an unlabelled state writer connection; each call is a distinct connection. NULL if missing. */
+/* This plugin's own value on a state: the same handle however often it is asked for, connected on
+   the first write and kept until the plugin stops (srs_state_close does nothing to it). NULL if missing. */
 static inline srs_state *srs_get_state(srs_interface *from, const char *name)
 {
     return from->api->open_writer(from, name, "");
 }
 
-/* Opens a labelled state writer connection. Close with srs_state_close when done. */
+/* Opens a labelled state writer connection, a separate one on each call (an empty label gives
+   srs_get_state's handle). Close it with srs_state_close when done. */
 static inline srs_state *srs_open_writer(srs_interface *from, const char *name, const char *label)
 {
     return from->api->open_writer(from, name, label);
