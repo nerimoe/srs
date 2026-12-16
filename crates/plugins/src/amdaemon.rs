@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as Json};
 
-use srs_plugin::builtin::Srs;
+use std::sync::{Arc, Mutex};
+
+use srs_plugin::builtin::{DipSwitch, Srs};
 use srs_plugin::device::{Devices, Transport};
 use srs_plugin::{config, Ctx, Flow, Plugin, Result, State, Update, When};
 use winhook::dprintf;
@@ -61,7 +63,7 @@ impl Settings {
 }
 
 /// The value of the plugin loaded last.
-fn first(state: State) -> Option<String> {
+fn first(state: &State) -> Option<String> {
     let mut first = None;
     state.for_each(|data| {
         _ = first.get_or_insert_with(|| String::from_utf8_lossy(data).into_owned())
@@ -70,7 +72,7 @@ fn first(state: State) -> Option<String> {
 }
 
 /// What plugins change, by key: of several for one key, that of the plugin loaded last.
-fn changes(state: State) -> BTreeMap<String, Json> {
+fn changes(state: &State) -> BTreeMap<String, Json> {
     let mut all = BTreeMap::new();
     state.for_each(|data| {
         for line in String::from_utf8_lossy(data).lines().filter(|l| !l.trim().is_empty()) {
@@ -218,7 +220,7 @@ fn reader(settings: &Json) -> Option<Transport> {
 fn dipsw(srs: &Srs) -> u8 {
     (1..=crate::core::DIPSW).fold(0, |bits, n| {
         let on =
-            srs.dipsw(n).ok().and_then(|sw| first(sw.0)).map(|v| v.as_bytes().first() != Some(&0));
+            srs.dipsw(n).ok().and_then(|sw| first(&sw.0)).map(|v| v.as_bytes().first() != Some(&0));
         match on.unwrap_or(n == 1) {
             true => bits | 1 << (n - 1),
             false => bits,
@@ -227,7 +229,7 @@ fn dipsw(srs: &Srs) -> u8 {
 }
 
 pub struct Amdaemon {
-    cabinet: When<(Srs, Devices)>,
+    cabinet: When<(Srs, DipSwitch)>,
 }
 
 impl Plugin for Amdaemon {
@@ -239,9 +241,11 @@ impl Plugin for Amdaemon {
     fn start(ctx: Ctx, settings: Settings, (): ()) -> Result<Self> {
         let svc = ctx.provide("amdaemon")?;
         let (path, change) = (svc.state("path")?, svc.state("change")?);
+        let (l_path, l_change) = (path.clone(), change.clone());
         ctx.when_service("launch", move |_, launch| {
+            let (path, change) = (l_path.clone(), l_change.clone());
             launch.hook("daemon")?.attach(move |h| {
-                let command = command(&first(path).unwrap_or_default(), &changes(change));
+                let command = command(&first(&path).unwrap_or_default(), &changes(&change));
                 match command.is_empty() {
                     true => Flow::Continue,
                     false => {
@@ -253,25 +257,30 @@ impl Plugin for Amdaemon {
         })?;
         let server = settings.server();
         let cabinet = ctx.when(move |_, (srs, devices): (Srs, Devices)| {
-            srs.dipsw(1)?.set(server);
+            let dipsw1 = srs.dipsw(1)?;
+            dipsw1.set(server);
+            let declared: Arc<Mutex<Option<State>>> = Arc::default();
+            let (h_path, h_change) = (path.clone(), change.clone());
             srs.on_handshake(move || {
-                let path = first(path).unwrap_or_default();
+                let path = first(&h_path).unwrap_or_default();
                 if path.trim().is_empty() {
                     return;
                 }
-                let settings = effective(&path, dipsw(&srs), &changes(change));
+                let settings = effective(&path, dipsw(&srs), &changes(&h_change));
                 if let Some(reader) = reader(&settings) {
-                    let _ = devices.declare(&[("nfc", Some(reader))]);
+                    if let Ok(state) = devices.declare(&[("nfc", Some(reader))]) {
+                        *declared.lock().unwrap() = Some(state);
+                    }
                 }
             })?;
-            Ok((srs, devices))
+            Ok((srs, dipsw1))
         })?;
         Ok(Self { cabinet })
     }
 
     fn update(&mut self, _: Ctx, settings: Settings) -> Result<Update> {
-        if let Some((srs, _)) = self.cabinet.get() {
-            srs.dipsw(1)?.set(settings.server());
+        if let Some((_, dipsw1)) = self.cabinet.get() {
+            dipsw1.set(settings.server());
             dprintf!("amdaemon: the new delivery applies the next time the game starts\n");
         }
         Ok(Update::Applied)

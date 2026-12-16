@@ -2,6 +2,7 @@
 
 use srs_plugin::builtin::{self, SLIDER_CELLS, SLIDER_COLUMNS};
 use srs_plugin::command::Handlers;
+use srs_plugin::control::Control;
 use srs_plugin::{Ctx, Export, Flow, Result};
 
 use super::Emulator;
@@ -19,9 +20,22 @@ impl Emulator for Slider {
 
     fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
         let touch = svc.state("touch")?;
-        let columns: Vec<_> = (1..=SLIDER_COLUMNS)
-            .map(|c| svc.state(&format!("column.{c}")))
-            .collect::<Result<_>>()?;
+        let mut columns = Vec::with_capacity(SLIDER_COLUMNS);
+        for c in 1..=SLIDER_COLUMNS {
+            let name = format!("column.{c}");
+            let state = svc.state(&name)?;
+            svc.describe(
+                &name,
+                &Control::pressure()
+                    .advanced()
+                    .group("slider")
+                    .order(c as u16)
+                    .text("en", &format!("Slider column {c}"), "")
+                    .text("zh", &format!("滑条第 {c} 列"), "")
+                    .text("ja", &format!("スライダー列 {c}"), ""),
+            )?;
+            columns.push(state);
+        }
         let lights = svc.event("slider.lights")?;
         commands.on_command(move |cmd| {
             match cmd.opcode {
@@ -99,8 +113,10 @@ mod tests {
     fn columns_count_from_the_left_and_press_both_cells() {
         let rig = Rig::new("slider", "", "SDHD", Frame::new);
         let slider = rig.service_as::<Touch>();
-        slider.column(1).unwrap().set(&[128]);
-        slider.column(16).unwrap().set(&[60]);
+        let _c1 = slider.column(1).unwrap();
+        _c1.set(&[128]);
+        let _c16 = slider.column(16).unwrap();
+        _c16.set(&[60]);
         rig.device.process(&request(0x03, &[]));
         let mut out = [0u8; 256];
         let n = srs_plugin::device::RawDevice::on_read(&rig.device, &mut out).unwrap();

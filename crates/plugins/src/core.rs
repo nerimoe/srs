@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 use bus::{Bus, Member};
 use srs_plugin::settings::Section;
-use srs_plugin::{config, Ctx, Plugin, Result, Update};
+use srs_plugin::{config, Ctx, Plugin, Result, State, Update};
 use winhook::dprintf;
 use winhook::toml::TomlValue;
 
@@ -617,7 +617,9 @@ config! {
 }
 
 pub struct Srs {
-    language: srs_plugin::State,
+    language: State,
+    #[allow(dead_code)]
+    states: Vec<State>,
 }
 
 impl Plugin for Srs {
@@ -638,22 +640,32 @@ impl Plugin for Srs {
         let svc = ctx.provide("srs")?;
         let language = svc.state("language")?;
         language.set(config::language(&settings.language).as_bytes());
-        svc.state("config")?.set(core.config.to_string_lossy().as_bytes());
-        svc.state("plugins")?.set(plugins(&settings.plugins).to_string_lossy().as_bytes());
-        let version =
-            if core.version.is_empty() { env!("CARGO_PKG_VERSION") } else { &core.version };
-        svc.state("version")?.set(version.as_bytes());
-        svc.state("commit")?.set(core.commit.as_bytes());
-        svc.state("command")?.set(core.command.as_bytes());
-        svc.state("hooks")?.set(core.hooks.join("\n").as_bytes());
-        svc.state("dlls")?.set(core.dlls.join("\n").as_bytes());
-        svc.state("debug")?.set(if core.debug { b"1" } else { b"" });
-        svc.state("describe")?.set(if core.describe { b"1" } else { b"" });
+        let mut states = Vec::new();
+        for (name, val) in [
+            ("config", core.config.to_string_lossy().as_bytes().to_vec()),
+            ("plugins", plugins(&settings.plugins).to_string_lossy().as_bytes().to_vec()),
+            (
+                "version",
+                if core.version.is_empty() { env!("CARGO_PKG_VERSION") } else { &core.version }
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            ("commit", core.commit.as_bytes().to_vec()),
+            ("command", core.command.as_bytes().to_vec()),
+            ("hooks", core.hooks.join("\n").as_bytes().to_vec()),
+            ("dlls", core.dlls.join("\n").as_bytes().to_vec()),
+            ("debug", if core.debug { b"1".to_vec() } else { Vec::new() }),
+            ("describe", if core.describe { b"1".to_vec() } else { Vec::new() }),
+        ] {
+            let st = svc.state(name)?;
+            st.set(&val);
+            states.push(st);
+        }
         svc.event("srs.hook.ready")?;
         svc.event("srs.settings.declared")?;
         svc.hook("handshake")?;
         for n in 1..=DIPSW {
-            svc.state(&format!("dipsw.{n}"))?;
+            let _ = svc.state(&format!("dipsw.{n}"))?;
         }
         svc.input("exit", move |data| {
             let code = data.try_into().map_or(0, u32::from_le_bytes);
@@ -662,6 +674,6 @@ impl Plugin for Srs {
                 None => dprintf!("srs: asked to exit with {code}, but nobody listens\n"),
             }
         })?;
-        Ok(Self { language })
+        Ok(Self { language, states })
     }
 }

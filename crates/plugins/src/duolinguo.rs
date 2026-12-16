@@ -25,7 +25,9 @@ pub fn register(reg: &mut Registrar<'_>) {
             reg.name(format!("duolinguo.{}", file.stem())).uses("launch");
             let path = file.path().to_string_lossy().into_owned();
             reg.on_init(move |ctx| {
-                ctx.service("launch")?.state("game_dlls")?.set(path.as_bytes());
+                let state = ctx.service("launch")?.state("game_dlls")?;
+                state.set(path.as_bytes());
+                ctx.on_stop(move || drop(state));
                 ctx.log(format!("{path} goes into the game"));
                 Ok(())
             });

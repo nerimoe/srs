@@ -255,7 +255,8 @@ impl Plugin for DeviceTable {
         let svc = ctx.provide("devices")?;
         let (declare, resolve) = (svc.state("declare")?, svc.hook("resolve")?);
         let (registered, declared) = (BTreeMap::new(), BTreeSet::new());
-        let table = Table { ctx, declare, disabled: config.0, registered, declared };
+        let table =
+            Table { ctx, declare: declare.clone(), disabled: config.0, registered, declared };
         let table = Arc::new(Mutex::new(table));
         // As any plugin would, see `Devices::declare`.
         let common = common().into_iter().map(|(id, t)| Declared::line(id, t.as_ref()));

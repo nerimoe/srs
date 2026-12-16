@@ -6,6 +6,7 @@ use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
 use srs_plugin::builtin;
 use srs_plugin::command::{Handlers, Request};
+use srs_plugin::control::Control;
 use srs_plugin::{config, Ctx, Event, Export, Hook, Result, State};
 
 use super::Emulator;
@@ -56,8 +57,8 @@ struct Panel {
 #[derive(Default)]
 struct Latest {
     has_seen: AtomicBool,
-    /// For each plugin, its value and when that has changed
-    seen: Mutex<Vec<(u32, Vec<u8>, u64)>>,
+    /// For each connection, its value and when that has changed
+    seen: Mutex<Vec<(u64, Vec<u8>, u64)>>,
 }
 
 impl Latest {
@@ -70,7 +71,7 @@ impl Latest {
     ) -> Option<T> {
         if !self.has_seen.load(Ordering::Acquire) {
             let mut any = false;
-            state.for_each_source(|_, _, data| {
+            state.for_each(|data| {
                 if valid(data) {
                     any = true;
                 }
@@ -81,14 +82,14 @@ impl Latest {
         }
         let mut seen = self.seen.lock().unwrap();
         let mut present = 0u64;
-        state.for_each_source(|source, rev, data| {
+        state.for_each_connection(|_, conn_id, _, rev, data| {
             if !valid(data) {
                 return;
             }
-            let at = match seen.iter().position(|(s, ..)| *s == source) {
+            let at = match seen.iter().position(|(c, ..)| *c == conn_id) {
                 Some(at) => at,
                 None => {
-                    seen.push((source, Vec::new(), 0));
+                    seen.push((conn_id, Vec::new(), 0));
                     seen.len() - 1
                 }
             };
@@ -241,15 +242,45 @@ impl Emulator for Io4Board {
         for group in 0..2 {
             let mut group_bits = Vec::with_capacity(16);
             for bit in 0..16 {
-                group_bits.push(iface.state(&format!("switch.{group}.{bit}"))?);
+                let name = format!("switch.{group}.{bit}");
+                let state = iface.state(&name)?;
+                iface.describe(
+                    &name,
+                    &Control::button()
+                        .advanced()
+                        .group("switches")
+                        .order((group * 16 + bit) as u16)
+                        .text("en", &format!("Switch {group}.{bit}"), ""),
+                )?;
+                group_bits.push(state);
             }
             bits_vec.push(group_bits.try_into().ok().unwrap());
         }
         let bits: [[State; 16]; 2] = bits_vec.try_into().ok().unwrap();
 
         // Standard cabinet operator switches on every SEGA cabinet.
-        iface.alias_state("test", bits[0][9])?;
-        iface.alias_state("service", bits[0][6])?;
+        iface.control(
+            "test",
+            iface.target("switch.0.9"),
+            Control::button()
+                .advanced()
+                .group("cabinet")
+                .order(0)
+                .text("en", "Test", "")
+                .text("zh", "测试", "")
+                .text("ja", "テスト", ""),
+        )?;
+        iface.control(
+            "service",
+            iface.target("switch.0.6"),
+            Control::button()
+                .advanced()
+                .group("cabinet")
+                .order(1)
+                .text("en", "Service", "")
+                .text("zh", "服务", "")
+                .text("ja", "サービス", ""),
+        )?;
 
         let poll_hook = iface.hook("poll")?;
         let button_changed = iface.event("io4.button.changed")?;
@@ -262,24 +293,57 @@ impl Emulator for Io4Board {
         let counter = coins.clone();
         let coin_ev = coin_inserted;
         iface.input("coin", move |data| {
-            if let &[chute @ 0..=1, a, b] = data {
-                let added = u16::from_le_bytes([a, b]);
-                let total =
-                    counter[chute as usize].fetch_add(added, Ordering::Relaxed).wrapping_add(added);
-                if coin_ev.has_subscribers() {
-                    let [c, d] = total.to_le_bytes();
-                    coin_ev.publish(&[chute, a, b, c, d]);
-                }
+            let (chute, added) = match *data {
+                [chute @ 0..=1, a, b] => (chute, u16::from_le_bytes([a, b])),
+                [] => (0, 1),
+                _ => return,
+            };
+            let [a, b] = added.to_le_bytes();
+            let total =
+                counter[chute as usize].fetch_add(added, Ordering::Relaxed).wrapping_add(added);
+            if coin_ev.has_subscribers() {
+                let [c, d] = total.to_le_bytes();
+                coin_ev.publish(&[chute, a, b, c, d]);
             }
         })?;
+        iface.describe(
+            "coin",
+            &Control::pulse()
+                .advanced()
+                .group("cabinet")
+                .order(2)
+                .text("en", "Insert coin", "")
+                .text("zh", "投币", "")
+                .text("ja", "コイン投入", ""),
+        )?;
 
         let mut adcs = Vec::with_capacity(8);
         for i in 0..8 {
-            adcs.push((iface.state(&format!("adc.{i}"))?, Latest::default()));
+            let name = format!("adc.{i}");
+            let state = iface.state(&name)?;
+            iface.describe(
+                &name,
+                &Control::analog().advanced().group("adc").order(i as u16).text(
+                    "en",
+                    &format!("ADC {i}"),
+                    "",
+                ),
+            )?;
+            adcs.push((state, Latest::default()));
         }
         let mut spinners = Vec::with_capacity(4);
         for i in 0..4 {
-            spinners.push((iface.state(&format!("spinner.{i}"))?, Latest::default()));
+            let name = format!("spinner.{i}");
+            let state = iface.state(&name)?;
+            iface.describe(
+                &name,
+                &Control::analog().advanced().group("spinner").order(i as u16).text(
+                    "en",
+                    &format!("Spinner {i}"),
+                    "",
+                ),
+            )?;
+            spinners.push((state, Latest::default()));
         }
 
         let panel = Panel {
@@ -384,9 +448,11 @@ mod tests {
     #[test]
     fn polling_does_not_allocate() {
         let (rig, io4) = rig("SDEZ", "");
-        io4.set_active_low([0xF80D, 0xF80D]).unwrap();
-        io4.switch(0, 2).unwrap().set(true);
-        io4.adc(0).unwrap().set(0x1234);
+        let _al = io4.set_active_low([0xF80D, 0xF80D]).unwrap();
+        let _sw = io4.switch(0, 2).unwrap();
+        _sw.set(true);
+        let _adc = io4.adc(0).unwrap();
+        _adc.set(0x1234);
         let mut report = Vec::new();
         rig.device.poll_into(&mut report).unwrap();
         let before = counting::count();
@@ -405,7 +471,8 @@ mod tests {
     fn poll_hook_runs_zero_alloc_and_merges_with_simple_state() {
         let (rig, io4) = rig("SDEZ", "");
         // Simple State plugin sets switch(0, 2)
-        io4.switch(0, 2).unwrap().set(true);
+        let _sw = io4.switch(0, 2).unwrap();
+        _sw.set(true);
         // Hardware / macro plugin hooks `poll` and ORs switch(0, 4) into the aggregated frame
         io4.on_hook("poll", |h| {
             let mut frame = srs_plugin::builtin::Io4Frame::from_slice(h.data()).unwrap();
@@ -431,13 +498,14 @@ mod tests {
     fn switches_active_low_and_adc_release_work() {
         let (rig, io4) = rig("SDEZ", "");
         assert_eq!(words(&rig.device.poll().unwrap(), 29), [0, 0]);
-        io4.set_active_low([0xF80D, 0xF80D]).unwrap();
+        let _al = io4.set_active_low([0xF80D, 0xF80D]).unwrap();
         assert_eq!(words(&rig.device.poll().unwrap(), 29), [0xF80D, 0xF80D]);
 
         let sw = io4.switch(0, 2).unwrap();
         sw.set(true);
-        io4.test().unwrap().set(true);
-        io4.set_switches([0, 1 << 4]).unwrap();
+        let _test = io4.test().unwrap();
+        _test.set(true);
+        let _sws = io4.set_switches([0, 1 << 4]).unwrap();
         let report = rig.device.poll().unwrap();
         assert_eq!((report.len(), report[0]), (64, 1));
         assert_eq!(words(&report, 29), [0xF809 | 1 << 9, 0xF80D | 1 << 4]);
@@ -485,8 +553,9 @@ mod tests {
         let log = rig.record("io4", &["io4.gpio.changed"]);
         io4.insert_coin(0, 1).unwrap();
         io4.insert_coin(0, 2).unwrap();
+        io4.send("coin", &[]).unwrap();
         rig.builtin.flush();
-        assert_eq!(words(&rig.device.poll().unwrap(), 25), [3 << 8, 0]);
+        assert_eq!(words(&rig.device.poll().unwrap(), 25), [4 << 8, 0]);
 
         let board = &rig.device;
         assert_eq!(board.poll().unwrap()[33], 0x02);
@@ -517,15 +586,16 @@ mod tests {
     #[test]
     fn active_low_is_what_the_plugin_loaded_last_says() {
         let (rig, io4) = rig("SDEZ", "");
-        io4.set_active_low([(1 << 2) | (1 << 3), 0]).unwrap();
+        let _al1 = io4.set_active_low([(1 << 2) | (1 << 3), 0]).unwrap();
         assert_eq!(words(&rig.device.poll().unwrap(), 29), [(1 << 2) | (1 << 3), 0]);
         // Pressing 0.2 drops it to 0.
-        io4.switch(0, 2).unwrap().set(true);
+        let _sw = io4.switch(0, 2).unwrap();
+        _sw.set(true);
         assert_eq!(words(&rig.device.poll().unwrap(), 29), [1 << 3, 0]);
         // An override, such as one in the plugins folder, has the whole say.
         let (_, ctx) = rig.plugin_using("override", &["io4"]);
         let other: Io4 = srs_plugin::Import::new(ctx.service("io4").unwrap()).unwrap();
-        other.set_active_low([1 << 1, 1 << 15]).unwrap();
+        let _al2 = other.set_active_low([1 << 1, 1 << 15]).unwrap();
         assert_eq!(words(&rig.device.poll().unwrap(), 29), [(1 << 1) | (1 << 2), 1 << 15]);
     }
 
@@ -598,7 +668,8 @@ mod tests {
         assert_eq!(words(&snap, 29), [0, 0]);
         assert_eq!(snap[33], 0x02);
 
-        io4.switch(0, 2).unwrap().set(true);
+        let _sw = io4.switch(0, 2).unwrap();
+        _sw.set(true);
         let snap = wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == 1 << 2)).unwrap();
         assert_eq!(words(&snap, 29)[0], 1 << 2);
 

@@ -56,10 +56,15 @@ pub fn register(reg: &mut Registrar<'_>) {
                         let value = value.clone();
                         ctx.when_service(&service.clone(), move |ctx, svc| {
                             match svc.state(&state) {
-                                Ok(handle) => _ = handle.set(&value),
-                                Err(_) => ctx.log(format!("{service} has no state {state}")),
+                                Ok(handle) => {
+                                    handle.set(&value);
+                                    Ok(Some(handle))
+                                }
+                                Err(_) => {
+                                    ctx.log(format!("{service} has no state {state}"));
+                                    Ok(None)
+                                }
                             }
-                            Ok(())
                         })?;
                     }
                 }

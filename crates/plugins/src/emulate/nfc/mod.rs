@@ -3,6 +3,7 @@ mod card_file;
 
 use srs_plugin::builtin::{Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFARE};
 use srs_plugin::command::{Handlers, Request};
+use srs_plugin::control::Control;
 use srs_plugin::settings::Section;
 use srs_plugin::{config, Ctx, Event, Export, Flow, Hook, Result, State};
 use winhook::iobuf::{failed, ConstIoBuf, IoBuf};
@@ -33,6 +34,7 @@ struct Reader {
     card: Option<CardEvent>,
 
     cards: State,
+    scan: State,
     card_file: CardFile,
     /// Plugins may change a card before it gets onto the reader.
     emulate: Hook,
@@ -173,12 +175,16 @@ impl Reader {
 
     fn find_card(&self) -> Option<CardEvent> {
         let mut found: Option<CardEvent> = None;
-        self.cards.for_each_source(|source, rev, data| {
+        self.cards.for_each_connection(|source, _, _, rev, data| {
             if found.is_none() {
                 found = Card::from_bytes(data).map(|card| CardEvent { source, rev, card });
             }
         });
-        found.or_else(|| Some(CardEvent { source: 0, rev: 0, card: self.card_file.read()? }))
+        found.or_else(|| {
+            let mut active = false;
+            self.scan.for_each(|data| active |= data.first().is_some_and(|&p| p != 0));
+            Some(CardEvent { source: 0, rev: 0, card: self.card_file.read(active)? })
+        })
     }
 
     fn before_emulate(&self, card: Card) -> Card {
@@ -375,6 +381,19 @@ impl Emulator for NfcReader {
             polling: false,
             card: None,
             cards: svc.state("card")?,
+            scan: {
+                let scan = svc.state("scan")?;
+                svc.describe(
+                    "scan",
+                    &Control::button()
+                        .group("card")
+                        .order(0)
+                        .text("en", "Scan card", "Hold to place card on the reader")
+                        .text("zh", "刷卡", "按住以将卡片放在读卡器上")
+                        .text("ja", "カードをかざす", "押し続けている間カードをリーダーに置きます"),
+                )?;
+                scan
+            },
             emulate: svc.hook("emulate")?,
             mifare: MifareCard::default(),
             felica: FeliCaCard::default(),
@@ -587,5 +606,29 @@ mod tests {
         assert_eq!(events[1], ("nfc.led.thinca".into(), vec![4, 5, 6, 0, 10, 0, 2, 0, 2]));
         assert_eq!(events[2], ("nfc.led.changed".into(), vec![4, 5, 6]));
         assert_eq!(run(&rig, 5, 0x42, &[]), None);
+    }
+
+    #[test]
+    fn scan_state_drives_card_file() {
+        let dir = std::env::temp_dir().join(format!("srs_nfc_scan_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aime = dir.join("aime.txt");
+        let luid = "01234567890123456789";
+        std::fs::write(&aime, luid).unwrap();
+        let config = format!(
+            "[emulate.nfc.card_file]\nenable = true\naime_gen = false\naime_path = '{}'",
+            aime.to_string_lossy().replace('\\', "\\\\")
+        );
+        let rig = Rig::new("nfc", &config, "SDEZ", |ch| crate::frame::Reader::new(ch));
+        let nfc = rig.service_as::<Nfc>();
+        assert_eq!(run(&rig, 0, 0x40, &[]), Some((0, vec![])));
+        assert_eq!(run(&rig, 0, 0x42, &[]), Some((0, vec![0])));
+
+        let scan = nfc.scan().unwrap();
+        scan.set(true);
+        assert_eq!(run(&rig, 0, 0x42, &[]), Some((0, vec![1, 0x10, 4, 1, 2, 3, 4])));
+        scan.set(false);
+        assert_eq!(run(&rig, 0, 0x42, &[]), Some((0, vec![0])));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

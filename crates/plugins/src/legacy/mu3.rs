@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use dllhost::Arg;
-use srs_plugin::builtin::Io4;
-use srs_plugin::games::Mu3;
+use srs_plugin::builtin::{Button, Io4};
+use srs_plugin::games::{ButtonMask, Lever, Mu3};
 use srs_plugin::{Ctx, Result};
 
 use super::Io;
@@ -19,8 +19,10 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     io.start("poll", "init")?;
     let has_lever = io.has("get_lever");
     ctx.when(move |ctx, (io4, mu3): (Io4, Mu3)| {
-        let op = [io4.test()?, io4.service()?];
-        let (buttons, lever) = (mu3.buttons()?, mu3.lever()?);
+        let op = [Button(io4.writer("test", "mu3io")?), Button(io4.writer("service", "mu3io")?)];
+        let coin_sender = mu3.interface.sender("coin", "mu3io")?;
+        let buttons = ButtonMask(mu3.interface.writer("buttons", "mu3io")?);
+        let lever = Lever(mu3.interface.writer("lever", "mu3io")?);
         let io = io.clone();
         ctx.spawn("poll", move |stop| {
             let mut last = None;
@@ -49,7 +51,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                 // A coin is a press, however long the button is held.
                 let was_coin = last.is_some_and(|(_, c, ..)| c);
                 if coin && !was_coin {
-                    let _ = io4.insert_coin(0, 1);
+                    coin_sender.send(&[]);
                 }
                 if last.is_none_or(|prev| prev.0 != op_bits) {
                     op[0].set(op_bits & OPBTN_TEST != 0);

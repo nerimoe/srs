@@ -16,6 +16,7 @@ mod host;
 mod icf;
 mod instances;
 mod keyboard;
+mod keys;
 mod launch;
 mod legacy;
 mod loader;

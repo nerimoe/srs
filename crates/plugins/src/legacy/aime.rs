@@ -48,6 +48,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
         })?;
 
         let lock = reader.clone();
+        let poll_nfc = nfc.clone();
         // Runs on a worker thread: polls immediately on START_POLLING (within the ~300ms window
         // before CARD_DETECT), retries while polling with no card so cards tapped later are noticed,
         // and re-polls after CARD_DETECT reads our card so one-shot/removed cards clear cleanly.
@@ -72,6 +73,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
 
             let mut polling = false;
             let mut active: Option<Card> = None;
+            let mut card_writer: Option<srs_plugin::State> = None;
             loop {
                 let msg = match rx.recv_timeout(POLL_RETRY) {
                     Ok(msg) => Some(msg),
@@ -93,7 +95,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                         io.call("nfc_radio_off", &mut [Arg::Int(UNIT)]);
                         drop(_guard);
                         if active.take().is_some() {
-                            nfc.release_card();
+                            card_writer.take();
                         }
                         continue;
                     }
@@ -109,7 +111,19 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                 let next = poll_once();
                 if next != active {
                     active = next;
-                    nfc.set_card(active);
+                    match active {
+                        Some(card) => {
+                            if card_writer.is_none() {
+                                card_writer = poll_nfc.writer("card", "aimeio").ok();
+                            }
+                            if let Some(writer) = &card_writer {
+                                writer.set(&card.to_bytes());
+                            }
+                        }
+                        None => {
+                            card_writer.take();
+                        }
+                    }
                 }
             }
         })?;

@@ -104,18 +104,18 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("aime", "aimepath", "emulate.nfc.card_file.aime_path", As::Text),
     ("aime", "aimegen", "emulate.nfc.card_file.aime_gen", As::Flag),
     ("aime", "felicapath", "emulate.nfc.card_file.felica_path", As::Text),
-    ("aime", "scan", "emulate.nfc.card_file.scan_key", As::Key),
+    ("aime", "scan", "keyboard.nfc.scan", As::Key),
     ("vfd", "enable", "devices.vfd.enable", As::RealDevice),
     ("io4", "enable", "devices.io4.enable", As::RealDevice),
-    // Those of `keyboard.<game>`, for the game at hand.
-    ("io4", "test", "keyboard.test", As::Key),
-    ("io4", "service", "keyboard.service", As::Key),
-    ("io4", "coin", "keyboard.coin", As::Key),
+    // Mapped under `keyboard.<service>.*` for the detected game service.
+    ("io4", "test", "keyboard.{service}.test", As::Key),
+    ("io4", "service", "keyboard.{service}.service", As::Key),
+    ("io4", "coin", "keyboard.{service}.coin", As::Key),
 ];
 
-/// Reads `path`. `keyboard` is the keyboard plugin of the game, such as `keyboard.chusan`. Where
-/// devices are, srs knows from the game.
-pub fn import(path: &Path, keyboard: &str) -> Option<Import> {
+/// Reads `path`. `service` is the game's service name, such as `chusan` or `mai2`. Where devices
+/// are, srs knows from the game.
+pub fn import(path: &Path, service: &str) -> Option<Import> {
     let text = std::fs::read(path).ok()?;
     let mut import = Import { file: path.to_path_buf(), ..Import::default() };
     let all = parse(&String::from_utf8_lossy(&text));
@@ -138,10 +138,7 @@ pub fn import(path: &Path, keyboard: &str) -> Option<Import> {
                     As::Key => number(&value).map(|code| TomlValue::Str(format!("0x{code:02X}"))),
                     As::RealDevice => flag(&value).map(TomlValue::Bool),
                 };
-                let to = match to.strip_prefix("keyboard.") {
-                    Some(key) => format!("{keyboard}.{key}"),
-                    None => to.to_string(),
-                };
+                let to = to.replace("{service}", service);
                 value.map(|value| vec![(to, value)])
             }
             None => match (section.as_str(), key.as_str()) {
@@ -228,13 +225,13 @@ mod tests {
              [led15070]\nenable=1\n[io4]\ntest=0x70\n[aimeio]\npath=hinata.dll\nserverUrl=x\n[touch]\np1Enable=1\n",
         )
         .unwrap();
-        let import = import(&ini, "keyboard.mai2").unwrap();
+        let import = import(&ini, "mai2").unwrap();
         let get =
             |key: &str| import.settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(get("srs.vfs.amfs"), Some(TomlValue::Str("amfs".into())));
         assert_eq!(get("srs.vfs.option"), None);
         assert_eq!(get("devices.nfc.enable"), Some(TomlValue::Bool(false)));
-        assert_eq!(get("emulate.nfc.card_file.scan_key"), Some(TomlValue::Str("0x0D".into())));
+        assert_eq!(get("keyboard.nfc.scan"), Some(TomlValue::Str("0x0D".into())));
         assert_eq!(get("devices.nfc.baud"), None);
         assert_eq!(get("srs.keychip.id"), Some(TomlValue::Str("A69E-01A12345678".into())));
         assert_eq!(get("srs.gfx.windowed"), Some(TomlValue::Bool(true)));

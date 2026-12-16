@@ -1,289 +1,639 @@
-//! Built-in `keyboard.<game>` plugins: play with the keyboard, and with the mouse for the lever of
-//! O.N.G.E.K.I. Their settings say which key presses which input of the game; what the inputs are
-//! called and where they go is up to the game plugin. Controllers come as plugins of their own, in
-//! the same way.
+//! Built-in `keyboard` plugin: maps keyboard keys (and mouse movement for axis controls) onto
+//! any member in the bus [`Graph`](srs_plugin::graph::Graph).
+//!
+//! Configuration lives in `[keyboard]`:
+//! - `enable = true`
+//! - `<service>.<member> = "<key>"` (or `"Mouse"` for `Axis`, `""` to disable), e.g.
+//!   `mai2.p1_button1 = "W"`, `io4.switch.0.2 = "Space"`, `chusan.slider.1 = "Z"`,
+//!   `nfc.scan = "Enter"` (TOML `[keyboard.mai2]\np1_button1 = "W"` flattens identically).
+//!
+//! Default presets cover all built-in game services (`mai2`, `mu3`, `chusan`, `chuni`) and
+//! `nfc.scan`. Hardware services (`io4`, `slider`) never get default bindings.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN};
 
-use srs_plugin::games::{Chuni, Chusan, Mai2, Mu3};
+use srs_plugin::abi::VALUE_STR;
+use srs_plugin::control::ControlKind;
+use srs_plugin::graph::{MemberInfo, MemberKind};
 use srs_plugin::plugin::register;
-use srs_plugin::settings::{Config, IntoSetting, Setting, Settings};
-use srs_plugin::{Ctx, Interface, Plugin, Registrar, Result, State};
+use srs_plugin::settings::{Config, Setting, Settings};
+use srs_plugin::{Ctx, Input, Interface, Plugin, Registrar, Result, State, Update};
 
-use crate::emulate::keys::Key;
+use crate::keys::Key;
 
-pub const ALL: [fn(&mut Registrar<'_>); 4] = [
-    register::<Keyboard<Mai2Keys>>,
-    register::<Keyboard<Mu3Keys>>,
-    register::<Keyboard<ChusanKeys>>,
-    register::<Keyboard<ChuniKeys>>,
-];
+pub const ALL: [fn(&mut Registrar<'_>); 1] = [register::<Keyboard>];
 
-/// What a key does.
-#[derive(Clone, Copy)]
-enum Input {
-    /// A state of the game, 1 while the key is down.
-    Button(&'static str),
-    /// A column of the slider, from the left.
-    Column(u8),
-    /// A coin each time the key goes down.
-    Coin,
-}
-
-/// A key: what it is called in the settings, what it does, and the key by default.
-type Binding = (&'static str, Input, &'static str);
-
-/// How hard a key presses a column of the slider.
+/// How hard a key presses a `Pressure` control (e.g. CHUNITHM slider columns).
 const PRESSURE: u8 = 128;
 
-/// Those of every cabinet, which are shown in the settings; the others are only when set.
-const COMMON: [Binding; 3] = [
-    ("test", Input::Button("test"), "F1"),
-    ("service", Input::Button("service"), "F2"),
-    ("coin", Input::Coin, "F3"),
+/// Built-in default bindings keyed by full `<service>.<member>` control ID.
+const PRESETS: &[(&str, &str)] = &[
+    ("nfc.scan", "Enter"),
+    // maimai DX (`mai2`)
+    ("mai2.test", "F1"),
+    ("mai2.service", "F2"),
+    ("mai2.coin", "F3"),
+    ("mai2.p1_button1", "W"),
+    ("mai2.p1_button2", "E"),
+    ("mai2.p1_button3", "D"),
+    ("mai2.p1_button4", "C"),
+    ("mai2.p1_button5", "X"),
+    ("mai2.p1_button6", "Z"),
+    ("mai2.p1_button7", "A"),
+    ("mai2.p1_button8", "Q"),
+    ("mai2.p1_select", "3"),
+    ("mai2.p2_button1", "Numpad8"),
+    ("mai2.p2_button2", "Numpad9"),
+    ("mai2.p2_button3", "Numpad6"),
+    ("mai2.p2_button4", "Numpad3"),
+    ("mai2.p2_button5", "Numpad2"),
+    ("mai2.p2_button6", "Numpad1"),
+    ("mai2.p2_button7", "Numpad4"),
+    ("mai2.p2_button8", "Numpad7"),
+    ("mai2.p2_select", "NumpadMultiply"),
+    // O.N.G.E.K.I. (`mu3`)
+    ("mu3.test", "F1"),
+    ("mu3.service", "F2"),
+    ("mu3.coin", "F3"),
+    ("mu3.left1", "A"),
+    ("mu3.left2", "S"),
+    ("mu3.left3", "D"),
+    ("mu3.right1", "J"),
+    ("mu3.right2", "K"),
+    ("mu3.right3", "L"),
+    ("mu3.left_side", "Q"),
+    ("mu3.right_side", "E"),
+    ("mu3.left_menu", "U"),
+    ("mu3.right_menu", "O"),
+    ("mu3.lever", "Mouse"),
+    // CHUNITHM NEW+ (`chusan`)
+    ("chusan.test", "F1"),
+    ("chusan.service", "F2"),
+    ("chusan.coin", "F3"),
+    ("chusan.ir1", "1"),
+    ("chusan.ir2", "2"),
+    ("chusan.ir3", "3"),
+    ("chusan.ir4", "4"),
+    ("chusan.ir5", "5"),
+    ("chusan.ir6", "6"),
+    ("chusan.slider.1", "Z"),
+    ("chusan.slider.2", "S"),
+    ("chusan.slider.3", "X"),
+    ("chusan.slider.4", "D"),
+    ("chusan.slider.5", "C"),
+    ("chusan.slider.6", "F"),
+    ("chusan.slider.7", "V"),
+    ("chusan.slider.8", "G"),
+    ("chusan.slider.9", "B"),
+    ("chusan.slider.10", "H"),
+    ("chusan.slider.11", "N"),
+    ("chusan.slider.12", "J"),
+    ("chusan.slider.13", "M"),
+    ("chusan.slider.14", "K"),
+    ("chusan.slider.15", "0xBC"),
+    ("chusan.slider.16", "L"),
+    // Legacy CHUNITHM (`chuni`)
+    ("chuni.test", "F1"),
+    ("chuni.service", "F2"),
+    ("chuni.coin", "F3"),
+    ("chuni.ir1", "1"),
+    ("chuni.ir2", "2"),
+    ("chuni.ir3", "3"),
+    ("chuni.ir4", "4"),
+    ("chuni.ir5", "5"),
+    ("chuni.ir6", "6"),
 ];
 
-/// The keys of a game. Becomes a plugin as [`Keyboard`].
-trait Layout: 'static {
-    const NAME: &'static str;
-    const GAMES: &'static [&'static str];
-    const KEYS: &'static [Binding];
-    /// Whether there is a lever, which the mouse moves.
-    const LEVER: bool = false;
-    type Game: srs_plugin::Import;
-    fn interface(game: &Self::Game) -> Interface;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BindingValue {
+    Key(Key),
+    Mouse,
+    Disabled,
 }
 
-macro_rules! layout {
-    ($layout:ident, $name:literal, $game:ty, $games:expr, $keys:expr $(, $lever:ident)?) => {
-        struct $layout;
-        impl Layout for $layout {
-            const NAME: &'static str = $name;
-            const GAMES: &'static [&'static str] = &$games;
-            const KEYS: &'static [Binding] = $keys;
-            $(const $lever: bool = true;)?
-            type Game = $game;
-            fn interface(game: &$game) -> Interface {
-                game.interface
-            }
+impl BindingValue {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Some(Self::Disabled);
         }
-    };
-}
-
-/// Buttons of the game, each a key.
-macro_rules! buttons {
-    ($($name:literal => $key:literal),+ $(,)?) => {
-        &[$(($name, Input::Button($name), $key)),+]
-    };
-}
-
-layout!(
-    Mai2Keys,
-    "keyboard.mai2",
-    Mai2,
-    ["SDEZ", "SDGA", "SDGB"],
-    buttons! {
-        "p1_button1" => "W", "p1_button2" => "E", "p1_button3" => "D", "p1_button4" => "C",
-        "p1_button5" => "X", "p1_button6" => "Z", "p1_button7" => "A", "p1_button8" => "Q",
-        "p1_select" => "3",
-        "p2_button1" => "Numpad8", "p2_button2" => "Numpad9", "p2_button3" => "Numpad6",
-        "p2_button4" => "Numpad3", "p2_button5" => "Numpad2", "p2_button6" => "Numpad1",
-        "p2_button7" => "Numpad4", "p2_button8" => "Numpad7", "p2_select" => "NumpadMultiply",
+        if trimmed.eq_ignore_ascii_case("mouse") {
+            return Some(Self::Mouse);
+        }
+        Key::parse(trimmed).map(|k| if k.0 == 0 { Self::Disabled } else { Self::Key(k) })
     }
-);
-layout!(
-    Mu3Keys,
-    "keyboard.mu3",
-    Mu3,
-    ["SDDT"],
-    buttons! {
-        "left1" => "A", "left2" => "S", "left3" => "D", "right1" => "J", "right2" => "K",
-        "right3" => "L", "left_side" => "Q", "right_side" => "E", "left_menu" => "U",
-        "right_menu" => "O",
-    },
-    LEVER
-);
-layout!(ChusanKeys, "keyboard.chusan", Chusan, ["SDHD", "SDGS"], CHUNI_KEYS);
-layout!(
-    ChuniKeys,
-    "keyboard.chuni",
-    Chuni,
-    ["SDBT"],
-    buttons! {
-        "ir1" => "1", "ir2" => "2", "ir3" => "3", "ir4" => "4", "ir5" => "5", "ir6" => "6",
-    }
-);
-
-/// The air sensors from the bottom, then the slider from the left.
-const CHUNI_KEYS: &[Binding] = &[
-    ("ir1", Input::Button("ir1"), "1"),
-    ("ir2", Input::Button("ir2"), "2"),
-    ("ir3", Input::Button("ir3"), "3"),
-    ("ir4", Input::Button("ir4"), "4"),
-    ("ir5", Input::Button("ir5"), "5"),
-    ("ir6", Input::Button("ir6"), "6"),
-    ("slider1", Input::Column(1), "Z"),
-    ("slider2", Input::Column(2), "S"),
-    ("slider3", Input::Column(3), "X"),
-    ("slider4", Input::Column(4), "D"),
-    ("slider5", Input::Column(5), "C"),
-    ("slider6", Input::Column(6), "F"),
-    ("slider7", Input::Column(7), "V"),
-    ("slider8", Input::Column(8), "G"),
-    ("slider9", Input::Column(9), "B"),
-    ("slider10", Input::Column(10), "H"),
-    ("slider11", Input::Column(11), "N"),
-    ("slider12", Input::Column(12), "J"),
-    ("slider13", Input::Column(13), "M"),
-    ("slider14", Input::Column(14), "K"),
-    ("slider15", Input::Column(15), "0xBC"),
-    ("slider16", Input::Column(16), "L"),
-];
-
-fn all_keys<L: Layout>() -> impl Iterator<Item = &'static Binding> {
-    COMMON.iter().chain(L::KEYS)
 }
 
-/// `[keyboard.<game>]`
-struct Keys<L> {
+#[derive(Clone)]
+struct DesiredBinding {
+    value: BindingValue,
+    user_configured: bool,
+}
+
+#[derive(Clone)]
+struct KeyboardConfig {
     enable: bool,
-    keys: Vec<(Input, Key)>,
-    mouse_lever: bool,
-    layout: std::marker::PhantomData<fn() -> L>,
+    bindings: BTreeMap<String, DesiredBinding>,
+    invalid: Vec<(String, String)>,
 }
 
-impl<L: Layout> Config for Keys<L> {
+impl Config for KeyboardConfig {
     fn describe() -> Vec<Setting> {
-        let mut all = vec![
+        let mut star = Setting::new::<String>("*", None).hidden();
+        star.kind = VALUE_STR;
+        vec![
             Setting::section("")
-                .text("en", "Keyboard", "Plays the game with the keyboard. Keys such as F1, Enter or A, or codes such as 0x70.")
-                .text("zh", "键盘", "用键盘玩这款游戏。按键名如 F1、Enter、A，或按键代码如 0x70。")
-                .text("ja", "キーボード", "キーボードでこのゲームを遊びます。F1、Enter、A のようなキー名、または 0x70 のようなキーコード。"),
-            Setting::new("enable", Some(true)).text("en", "On", "").text("zh", "启用", "").text("ja", "有効", ""),
-        ];
-        let texts = [
-            ("test", ["Test", "测试键", "テスト"]),
-            ("service", ["Service", "服务键", "サービス"]),
-            ("coin", ["Coin", "投币键", "コイン"]),
-        ];
-        for &(name, _, key) in all_keys::<L>() {
-            let default: Key = key.into_setting();
-            let setting = Setting::new(name, Some(default));
-            all.push(match texts.iter().find(|(n, _)| *n == name) {
-                Some((_, [en, zh, ja])) => {
-                    setting.text("en", en, "").text("zh", zh, "").text("ja", ja, "")
-                }
-                // The keys of the game are many, and seldom changed.
-                None => setting.hidden(),
-            });
-        }
-        if L::LEVER {
-            all.push(
-                Setting::new("lever", Some("Mouse".to_string()))
-                    .text("en", "Lever", "\"Mouse\" to move it with the mouse, \"\" for none.")
-                    .text("zh", "摇杆", "\"Mouse\" 用鼠标左右移动来控制，\"\" 表示不用。")
-                    .text(
-                        "ja",
-                        "レバー",
-                        "\"Mouse\" ならマウスで動かします。\"\" なら使いません。",
-                    ),
-            );
-        }
-        all
+                .text(
+                    "en",
+                    "Keyboard",
+                    "Plays games and triggers controls using keys or the mouse. Map any control by full ID (<service>.<member> = \"Key\"), such as mai2.test = \"F1\", chusan.slider.1 = \"Z\", nfc.scan = \"Enter\", or io4.switch.0.2 = \"Space\"; use \"Mouse\" for axis controls or \"\" to disable. Built-in presets cover standard game keys automatically. Run `srs.exe --describe` to inspect all live controls and IDs.",
+                )
+                .text(
+                    "zh",
+                    "键盘",
+                    "用键盘或鼠标控制游戏。按完整 ID（<服务>.<成员> = \"按键\"）绑定任意操作，例如 mai2.test = \"F1\"、chusan.slider.1 = \"Z\"、nfc.scan = \"Enter\"、io4.switch.0.2 = \"Space\"；摇杆/轴向可用 \"Mouse\"，留空 \"\" 可禁用。常用游戏按键已自带预设。运行 `srs.exe --describe` 可查看所有可用操作及其 ID。",
+                )
+                .text(
+                    "ja",
+                    "キーボード",
+                    "キーボードやマウスでゲームを操作します。完全 ID（<サービス>.<メンバー> = \"キー\"）で任意の操作を割り当てられます（例: mai2.test = \"F1\"、chusan.slider.1 = \"Z\"、nfc.scan = \"Enter\"、io4.switch.0.2 = \"Space\"）。軸操作には \"Mouse\"、無効化には \"\" を使います。標準キーはプリセット済みです。`srs.exe --describe` で全コントロールと ID を確認できます。",
+                ),
+            Setting::new("enable", Some(true))
+                .text("en", "On", "")
+                .text("zh", "启用", "")
+                .text("ja", "有効", ""),
+            star,
+        ]
     }
 
     fn read(settings: &Settings) -> Self {
-        let keys = all_keys::<L>()
-            .map(|&(name, input, key)| (input, settings.get(name).unwrap_or(key.into_setting())));
+        let enable = settings.get("enable").unwrap_or(true);
+        let mut bindings: BTreeMap<String, DesiredBinding> = PRESETS
+            .iter()
+            .filter_map(|&(id, val)| {
+                Some((
+                    id.to_string(),
+                    DesiredBinding { value: BindingValue::parse(val)?, user_configured: false },
+                ))
+            })
+            .collect();
+        let mut invalid = Vec::new();
+        for raw_key in settings.keys() {
+            if raw_key == "enable" {
+                continue;
+            }
+            let Some(val) = settings.get::<String>(&raw_key) else {
+                continue;
+            };
+            let key = raw_key.replace('"', "");
+            match BindingValue::parse(&val) {
+                Some(parsed) => {
+                    bindings.insert(key, DesiredBinding { value: parsed, user_configured: true });
+                }
+                None => invalid.push((key, val)),
+            }
+        }
+        Self { enable, bindings, invalid }
+    }
+}
+
+#[derive(Clone)]
+enum BoundHandle {
+    Button { key: Key, state: State, down_byte: u8 },
+    Pulse { key: Key, input: Input },
+    Mouse { state: State },
+}
+
+#[derive(Clone)]
+struct PollKey {
+    id: String,
+    key: Key,
+    mode: PollMode,
+}
+
+#[derive(Clone)]
+enum PollMode {
+    State { state: State, down_byte: u8 },
+    Pulse { input: Input },
+}
+
+#[derive(Default)]
+struct Snapshot {
+    keys: Vec<PollKey>,
+    mice: Vec<State>,
+}
+
+struct LiveService {
+    /// Distinguishes restarts of the same service name.
+    generation: u64,
+    iface: Interface,
+}
+
+struct Coordinator {
+    ctx: Ctx,
+    config: Mutex<KeyboardConfig>,
+    live_services: Mutex<BTreeMap<String, LiveService>>,
+    service_gen: AtomicU64,
+    watched_services: Mutex<BTreeSet<String>>,
+    /// Keyed by `(full_id, label)` so unchanged connections keep their exact bus handle.
+    bound: Mutex<BTreeMap<(String, String), (u64, BoundKind, BoundHandle)>>,
+    warned_unmatched: Mutex<BTreeSet<String>>,
+    snapshot: RwLock<Arc<Snapshot>>,
+    snapshot_gen: AtomicU64,
+    wake: (Mutex<bool>, Condvar),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundKind {
+    Button(u8),
+    Pulse,
+    Mouse,
+}
+
+impl Coordinator {
+    fn new(ctx: Ctx, config: KeyboardConfig) -> Self {
         Self {
-            enable: settings.get("enable").unwrap_or(true),
-            keys: keys.filter(|(_, key): &(Input, Key)| key.0 != 0).collect(),
-            mouse_lever: L::LEVER
-                && settings
-                    .get::<String>("lever")
-                    .unwrap_or("Mouse".into())
-                    .eq_ignore_ascii_case("mouse"),
-            layout: std::marker::PhantomData,
+            ctx,
+            config: Mutex::new(config),
+            live_services: Mutex::default(),
+            service_gen: AtomicU64::new(0),
+            watched_services: Mutex::default(),
+            bound: Mutex::default(),
+            warned_unmatched: Mutex::default(),
+            snapshot: RwLock::new(Arc::default()),
+            snapshot_gen: AtomicU64::new(0),
+            wake: (Mutex::new(false), Condvar::new()),
         }
     }
-}
 
-struct Keyboard<L>(std::marker::PhantomData<fn() -> L>);
+    fn signal_rebuild(&self) {
+        *self.wake.0.lock().unwrap() = true;
+        self.wake.1.notify_all();
+    }
 
-impl<L: Layout> Plugin for Keyboard<L> {
-    const NAME: &'static str = L::NAME;
-    const GAMES: &'static [&'static str] = L::GAMES;
-    type Config = Keys<L>;
-    type Uses = L::Game;
-
-    fn start(ctx: Ctx, config: Keys<L>, game: L::Game) -> Result<Self> {
-        if config.enable {
-            watch(ctx, L::interface(&game), config)?;
+    fn log_invalid(ctx: Ctx, invalid: &[(String, String)]) {
+        for (id, val) in invalid {
+            ctx.log(format!("invalid key '{val}' for '{id}'"));
         }
-        Ok(Self(std::marker::PhantomData))
     }
-}
 
-/// What a key writes, and where.
-enum Target {
-    State(State, u8),
-    Coin,
-}
+    fn watch_service(self: &Arc<Self>, service: &str) {
+        if !self.watched_services.lock().unwrap().insert(service.to_string()) {
+            return;
+        }
+        let coord = Arc::clone(self);
+        let svc_name = service.to_string();
+        let _ = self.ctx.when_service(service, move |scope_ctx, iface| {
+            let gen = coord.service_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            coord
+                .live_services
+                .lock()
+                .unwrap()
+                .insert(svc_name.clone(), LiveService { generation: gen, iface });
 
-fn watch<L>(ctx: Ctx, game: Interface, config: Keys<L>) -> Result<()> {
-    let mut keys = Vec::new();
-    for (input, key) in config.keys {
-        let target = match input {
-            Input::Button(name) => Target::State(game.state(name)?, 1),
-            Input::Column(column) => {
-                Target::State(game.state(&format!("slider.{column}"))?, PRESSURE)
-            }
-            Input::Coin => Target::Coin,
-        };
-        keys.push((key, target, false));
-    }
-    let lever = match config.mouse_lever {
-        true => Some(game.state("lever")?),
-        false => None,
-    };
-    // Where the lever is from the start, not from when the thread first looks.
-    let mut last_lever = lever.map(|lever| {
-        let position = mouse_position();
-        lever.set(&position.to_le_bytes());
-        position
-    });
-    if keys.is_empty() && lever.is_none() {
-        return Ok(());
-    }
-    ctx.spawn("keyboard", move |stop| {
-        let mut tick = stop.every(Duration::from_millis(1));
-        while tick.wait() {
-            for (key, target, was_down) in &mut keys {
-                let down = key.down();
-                if down == *was_down {
-                    continue;
+            let on_stop_coord = Arc::clone(&coord);
+            let stop_svc = svc_name.clone();
+            scope_ctx.on_stop(move || {
+                let mut live = on_stop_coord.live_services.lock().unwrap();
+                if live.get(&stop_svc).is_some_and(|s| s.generation == gen) {
+                    live.remove(&stop_svc);
                 }
-                *was_down = down;
-                match target {
-                    Target::State(state, pressed) => {
-                        _ = state.set(&[if down { *pressed } else { 0 }])
+                drop(live);
+                on_stop_coord.drop_service_bindings(&stop_svc, gen);
+            });
+
+            coord.rebuild(false);
+            Ok(())
+        });
+    }
+
+    fn drop_service_bindings(&self, service: &str, generation: u64) {
+        let mut bound = self.bound.lock().unwrap();
+        let before = bound.len();
+        bound.retain(|(id, _), (g, _, _)| {
+            !(id.starts_with(service)
+                && id.as_bytes().get(service.len()) == Some(&b'.')
+                && *g == generation)
+        });
+        if bound.len() != before {
+            self.publish_snapshot(&bound);
+        }
+        self.signal_rebuild();
+    }
+
+    fn publish_snapshot(&self, bound: &BTreeMap<(String, String), (u64, BoundKind, BoundHandle)>) {
+        let mut keys = Vec::new();
+        let mut mice = Vec::new();
+        for ((id, _), (_, _, handle)) in bound {
+            match handle {
+                BoundHandle::Button { key, state, down_byte } => keys.push(PollKey {
+                    id: id.clone(),
+                    key: *key,
+                    mode: PollMode::State { state: state.clone(), down_byte: *down_byte },
+                }),
+                BoundHandle::Pulse { key, input } => {
+                    keys.push(PollKey {
+                        id: id.clone(),
+                        key: *key,
+                        mode: PollMode::Pulse { input: input.clone() },
+                    });
+                }
+                BoundHandle::Mouse { state } => mice.push(state.clone()),
+            }
+        }
+        *self.snapshot.write().unwrap() = Arc::new(Snapshot { keys, mice });
+        self.snapshot_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Reconciles live Graph members and `live_services` with active config bindings.
+    fn rebuild(self: &Arc<Self>, check_unmatched: bool) {
+        let config = self.config.lock().unwrap().clone();
+        if !config.enable {
+            let mut bound = self.bound.lock().unwrap();
+            if !bound.is_empty() {
+                bound.clear();
+                self.publish_snapshot(&bound);
+            }
+            return;
+        }
+
+        let graph = self.ctx.graph();
+        let services: Vec<String> = graph.services().into_iter().map(|s| s.name).collect();
+        let members = graph.members(None);
+
+        struct Resolved<'a> {
+            id: &'a str,
+            member: &'a MemberInfo,
+            value: &'a BindingValue,
+        }
+
+        let mut resolved = Vec::new();
+        let mut unmatched_user_ids = Vec::new();
+
+        for (id, desired) in &config.bindings {
+            if desired.value == BindingValue::Disabled {
+                continue;
+            }
+            let matched = resolve_member(id, &services, &members);
+            match matched {
+                Some(member) => resolved.push(Resolved { id, member, value: &desired.value }),
+                None if desired.user_configured => unmatched_user_ids.push(id.clone()),
+                None => {}
+            }
+        }
+
+        // Ensure every needed service has a registered `when_service` watcher.
+        for item in &resolved {
+            self.watch_service(&item.member.service);
+        }
+
+        let live_snapshot: HashMap<String, (u64, Interface)> = self
+            .live_services
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.generation, v.iface)))
+            .collect();
+
+        let mut next_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut bound = self.bound.lock().unwrap();
+        let mut changed = false;
+
+        for item in &resolved {
+            let Some(&(svc_gen, iface)) = live_snapshot.get(&item.member.service) else {
+                continue;
+            };
+            let Some((kind, label)) = binding_kind(item.member, item.value) else {
+                continue;
+            };
+            let map_key = (item.id.to_string(), label.clone());
+            next_keys.insert(map_key.clone());
+
+            let keep = bound.get(&map_key).is_some_and(|(existing_gen, existing_kind, _)| {
+                *existing_gen == svc_gen && *existing_kind == kind
+            });
+            if keep {
+                continue;
+            }
+
+            let handle = match (kind, item.value) {
+                (BoundKind::Button(down_byte), BindingValue::Key(key)) => {
+                    match iface.writer(&item.member.name, &label) {
+                        Ok(state) => Some(BoundHandle::Button { key: *key, state, down_byte }),
+                        Err(_) => None,
                     }
-                    Target::Coin if down => _ = game.send("coin", &[]),
-                    Target::Coin => {}
                 }
+                (BoundKind::Pulse, BindingValue::Key(key)) => {
+                    match iface.sender(&item.member.name, &label) {
+                        Ok(input) => Some(BoundHandle::Pulse { key: *key, input }),
+                        Err(_) => None,
+                    }
+                }
+                (BoundKind::Mouse, BindingValue::Mouse) => {
+                    match iface.writer(&item.member.name, &label) {
+                        Ok(state) => {
+                            state.set(&mouse_position().to_le_bytes());
+                            Some(BoundHandle::Mouse { state })
+                        }
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(handle) = handle {
+                bound.insert(map_key, (svc_gen, kind, handle));
+                changed = true;
             }
-            if let Some(lever) = &lever {
-                let position = mouse_position();
-                if last_lever != Some(position) {
-                    last_lever = Some(position);
-                    lever.set(&position.to_le_bytes());
+        }
+
+        let prev_len = bound.len();
+        bound.retain(|k, _| next_keys.contains(k));
+        if bound.len() != prev_len {
+            changed = true;
+        }
+        if changed {
+            self.publish_snapshot(&bound);
+        }
+        drop(bound);
+
+        if check_unmatched
+            && !unmatched_user_ids.is_empty()
+            && !self.ctx.wait_for_changes(Duration::from_millis(1))
+        {
+            let mut warned = self.warned_unmatched.lock().unwrap();
+            for id in unmatched_user_ids {
+                if warned.insert(id.clone()) {
+                    self.ctx.log(format!("no control matches '{id}'"));
                 }
             }
         }
-    })
+    }
+}
+
+fn binding_kind(member: &MemberInfo, value: &BindingValue) -> Option<(BoundKind, String)> {
+    let ctrl = member.control();
+    match (member.kind, ctrl.as_ref().map(|c| c.kind), value) {
+        (MemberKind::State, Some(ControlKind::Axis), BindingValue::Mouse) => {
+            Some((BoundKind::Mouse, "Mouse".into()))
+        }
+        (MemberKind::State, Some(ControlKind::Pressure), BindingValue::Key(k)) => {
+            Some((BoundKind::Button(PRESSURE), k.label()))
+        }
+        (MemberKind::State, _, BindingValue::Key(k)) => Some((BoundKind::Button(1), k.label())),
+        (MemberKind::Input, _, BindingValue::Key(k)) => Some((BoundKind::Pulse, k.label())),
+        _ => None,
+    }
+}
+
+/// Resolves `full_id` (`<service>.<member>`) against live services longest-prefix first.
+fn resolve_member<'a>(
+    full_id: &str,
+    services: &[String],
+    members: &'a [MemberInfo],
+) -> Option<&'a MemberInfo> {
+    let mut matching: Vec<&str> = services
+        .iter()
+        .map(String::as_str)
+        .filter(|svc| {
+            full_id.len() > svc.len() + 1
+                && full_id.starts_with(svc)
+                && full_id.as_bytes()[svc.len()] == b'.'
+        })
+        .collect();
+    matching.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for svc in matching {
+        let mem = &full_id[svc.len() + 1..];
+        if let Some(found) = members.iter().find(|m| m.service == svc && m.name == mem) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+struct Keyboard {
+    coord: Arc<Coordinator>,
+}
+
+impl Plugin for Keyboard {
+    const NAME: &'static str = "keyboard";
+    type Config = KeyboardConfig;
+    type Uses = ();
+
+    fn start(ctx: Ctx, config: KeyboardConfig, (): ()) -> Result<Self> {
+        Coordinator::log_invalid(ctx, &config.invalid);
+        let coord = Arc::new(Coordinator::new(ctx, config));
+        let stopped = Arc::new(AtomicBool::new(false));
+        coord.rebuild(false);
+
+        // Topology watcher: wakes coordinator immediately whenever services, members, or refs change.
+        let topo_coord = Arc::clone(&coord);
+        let topo_stop = Arc::clone(&stopped);
+        ctx.spawn("topology", move |stop| {
+            let graph = ctx.graph();
+            let mut seen = graph.topology_seq();
+            while !stop.is_set() {
+                seen = graph.wait_changed(seen, Duration::from_millis(500));
+                if stop.is_set() || topo_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                topo_coord.signal_rebuild();
+            }
+        })?;
+
+        // Coordinator thread: applies topology / setting rebuilds and warns once plugins settle.
+        let run_coord = Arc::clone(&coord);
+        let run_stop = Arc::clone(&stopped);
+        ctx.spawn("coord", move |stop| {
+            while !stop.is_set() && !run_stop.load(Ordering::Acquire) {
+                let _ = ctx.wait_for_changes(Duration::from_millis(500));
+                run_coord.rebuild(true);
+                let guard = run_coord.wake.0.lock().unwrap();
+                let (mut guard, _) = run_coord
+                    .wake
+                    .1
+                    .wait_timeout_while(guard, Duration::from_millis(250), |w| {
+                        !*w && !stop.is_set()
+                    })
+                    .unwrap();
+                *guard = false;
+            }
+        })?;
+
+        // High-resolution 1 ms input poll thread reading only immutable snapshots.
+        let poll_coord = Arc::clone(&coord);
+        ctx.spawn("poll", move |stop| {
+            let mut tick = stop.every(Duration::from_millis(1));
+            let mut seen_gen = u64::MAX;
+            let mut snap = Arc::new(Snapshot::default());
+            let mut down_state: HashMap<(String, String), bool> = HashMap::new();
+            let mut last_mouse: Option<i16> = None;
+
+            while tick.wait() {
+                let gen = poll_coord.snapshot_gen.load(Ordering::Acquire);
+                if gen != seen_gen {
+                    snap = poll_coord.snapshot.read().unwrap().clone();
+                    seen_gen = gen;
+                    down_state.retain(|(id, lbl), _| {
+                        snap.keys.iter().any(|k| &k.id == id && k.key.label() == *lbl)
+                    });
+                }
+                for entry in &snap.keys {
+                    let down = entry.key.down();
+                    let state_key = (entry.id.clone(), entry.key.label());
+                    let prev = down_state.get(&state_key).copied().unwrap_or(false);
+                    if down == prev {
+                        continue;
+                    }
+                    down_state.insert(state_key, down);
+                    match &entry.mode {
+                        PollMode::State { state, down_byte } => {
+                            state.set(&[if down { *down_byte } else { 0 }]);
+                        }
+                        PollMode::Pulse { input } if down => {
+                            input.send(&[]);
+                        }
+                        PollMode::Pulse { .. } => {}
+                    }
+                }
+                if !snap.mice.is_empty() {
+                    let pos = mouse_position();
+                    if last_mouse != Some(pos) {
+                        last_mouse = Some(pos);
+                        let bytes = pos.to_le_bytes();
+                        for mouse in &snap.mice {
+                            mouse.set(&bytes);
+                        }
+                    }
+                } else {
+                    last_mouse = None;
+                }
+            }
+        })?;
+
+        let stop_flag = Arc::clone(&stopped);
+        let wake_coord = Arc::clone(&coord);
+        ctx.on_stop(move || {
+            stop_flag.store(true, Ordering::Release);
+            wake_coord.signal_rebuild();
+        });
+
+        Ok(Self { coord })
+    }
+
+    fn update(&mut self, ctx: Ctx, config: KeyboardConfig) -> Result<Update> {
+        Coordinator::log_invalid(ctx, &config.invalid);
+        *self.coord.config.lock().unwrap() = config;
+        self.coord.warned_unmatched.lock().unwrap().clear();
+        self.coord.rebuild(false);
+        self.coord.signal_rebuild();
+        Ok(Update::Applied)
+    }
 }
 
 /// Where the mouse is, from the left of the screen to the right, as the lever has it.
@@ -299,23 +649,307 @@ fn mouse_position() -> i16 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use srs_plugin::control::Level;
+    use srs_plugin::settings::Config;
+
     use super::*;
+    use crate::games;
+    use crate::host::test::TestBus;
+    use crate::host::Context;
+    use crate::loader::{builtin_spec, collect_builtin};
+    use bus::PluginOrder;
+    use winhook::toml::TomlDoc;
 
     #[test]
-    fn default_keys_are_keys_and_differ() {
-        fn check<L: Layout>() {
-            let keys: Vec<_> = all_keys::<L>().collect();
-            for (i, (name, _, key)) in keys.iter().enumerate() {
-                assert!(Key::parse(key).is_some(), "{}.{name}: bad key", L::NAME);
-                for (other, _, other_key) in &keys[..i] {
-                    assert_ne!(name, other, "{}: twice {name}", L::NAME);
-                    assert_ne!(key, other_key, "{}: {name} and {other} have the same key", L::NAME);
+    fn presets_match_declared_controls_and_do_not_collide_within_a_game() {
+        let bus: &'static bus::Bus = Box::leak(Box::default());
+        let doc = Arc::new(TomlDoc::default());
+        let context: &'static Context = Box::leak(Box::new(Context::new(bus, doc, "")));
+        let t = TestBus { bus, context };
+
+        let mut specs = vec![
+            builtin_spec(|reg| {
+                reg.name("mock.io4").provides("io4").on_init(|ctx| {
+                    let exp = ctx.provide("io4")?;
+                    let mut keep = Vec::new();
+                    for g in 0..2 {
+                        for b in 0..16 {
+                            let name = format!("switch.{g}.{b}");
+                            keep.push(exp.state(&name)?);
+                            exp.describe(
+                                &name,
+                                &srs_plugin::control::Control::button()
+                                    .advanced()
+                                    .text("en", &name, ""),
+                            )?;
+                        }
+                    }
+                    exp.control(
+                        "test",
+                        exp.target("switch.0.9"),
+                        srs_plugin::control::Control::button().advanced().text("en", "Test", ""),
+                    )?;
+                    exp.control(
+                        "service",
+                        exp.target("switch.0.6"),
+                        srs_plugin::control::Control::button().advanced().text("en", "Service", ""),
+                    )?;
+                    keep.push(exp.state("switches")?);
+                    keep.push(exp.state("active_low")?);
+                    keep.push(exp.state("adc.0")?);
+                    exp.input("coin", |_| {})?;
+                    exp.describe(
+                        "coin",
+                        &srs_plugin::control::Control::pulse().advanced().text("en", "Coin", ""),
+                    )?;
+                    ctx.on_stop(move || drop(keep));
+                    Ok(())
+                });
+            }),
+            builtin_spec(|reg| {
+                reg.name("mock.slider").provides("slider").on_init(|ctx| {
+                    let exp = ctx.provide("slider")?;
+                    let mut keep = vec![exp.state("touch")?];
+                    for c in 1..=16 {
+                        let name = format!("column.{c}");
+                        keep.push(exp.state(&name)?);
+                        exp.describe(
+                            &name,
+                            &srs_plugin::control::Control::pressure()
+                                .advanced()
+                                .text("en", &name, ""),
+                        )?;
+                    }
+                    ctx.on_stop(move || drop(keep));
+                    Ok(())
+                });
+            }),
+            builtin_spec(|reg| {
+                reg.name("mock.nfc").provides("nfc").on_init(|ctx| {
+                    let exp = ctx.provide("nfc")?;
+                    let scan = exp.state("scan")?;
+                    exp.describe(
+                        "scan",
+                        &srs_plugin::control::Control::button().text("en", "Scan card", ""),
+                    )?;
+                    ctx.on_stop(move || drop(scan));
+                    Ok(())
+                });
+            }),
+        ];
+
+        // Strip `games` filter so all four built-in game plugins start simultaneously on one bus.
+        for (idx, &reg) in games::ALL.iter().enumerate() {
+            let mut spec = collect_builtin(PluginOrder::builtin(idx as i64 + 1, 0), reg);
+            spec.games.clear();
+            specs.push(spec);
+        }
+        context.instances.add(specs);
+        context.instances.configure_quietly(context);
+
+        let (_, viewer) = t.plugin("viewer");
+        let graph = viewer.graph();
+        let services: Vec<String> = graph.services().into_iter().map(|s| s.name).collect();
+        let members = graph.members(None);
+
+        let mut per_service_keys: HashMap<String, BTreeSet<u16>> = HashMap::new();
+        for &(id, raw_val) in PRESETS {
+            assert!(!id.starts_with("io4.") && !id.starts_with("slider."), "raw preset: {id}");
+            let member = resolve_member(id, &services, &members)
+                .unwrap_or_else(|| panic!("preset '{id}' not declared by any service"));
+            let ctrl = member.control().unwrap_or_else(|| panic!("preset '{id}' has no Control"));
+            assert_eq!(ctrl.level, Level::Normal, "preset '{id}' must be Normal");
+
+            let val = BindingValue::parse(raw_val).expect("preset value parses");
+            match (ctrl.kind, val) {
+                (ControlKind::Axis, BindingValue::Mouse) => {}
+                (ControlKind::Pulse, BindingValue::Key(k)) => {
+                    assert_eq!(member.kind, MemberKind::Input);
+                    assert!(
+                        per_service_keys.entry(member.service.clone()).or_default().insert(k.0),
+                        "key collision on {id} ({raw_val})"
+                    );
                 }
+                (ControlKind::Button | ControlKind::Pressure, BindingValue::Key(k)) => {
+                    assert_eq!(member.kind, MemberKind::State);
+                    assert!(
+                        per_service_keys.entry(member.service.clone()).or_default().insert(k.0),
+                        "key collision on {id} ({raw_val})"
+                    );
+                }
+                other => panic!("mismatch on preset '{id}': {other:?}"),
             }
         }
-        check::<Mai2Keys>();
-        check::<Mu3Keys>();
-        check::<ChusanKeys>();
-        check::<ChuniKeys>();
+        context.instances.stop_all(context);
+    }
+
+    #[test]
+    fn dotted_ids_and_subtables_resolve_regardless_of_dots() {
+        let doc = TomlDoc::parse(
+            "[keyboard]\n\
+             chusan.slider.1 = 'Z'\n\
+             io4.switch.0.2 = 'Space'\n\
+             [keyboard.mai2]\n\
+             p1_button1 = 'Q'\n",
+        );
+        let cfg_specs: Vec<_> = KeyboardConfig::describe()
+            .into_iter()
+            .map(|s| crate::config::Setting {
+                key: s.key,
+                kind: s.kind,
+                default: None,
+                range: s.range,
+                level: crate::config::Level::Normal,
+                texts: Vec::new(),
+            })
+            .collect();
+        let names = ["keyboard".to_string()].into();
+        let (vals, complaints) = crate::config::resolve("keyboard", &cfg_specs, &doc, &names);
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(vals.get("chusan.slider.1").and_then(|v| v.as_str()), Some("Z"));
+        assert_eq!(vals.get("io4.switch.0.2").and_then(|v| v.as_str()), Some("Space"));
+        assert_eq!(vals.get("mai2.p1_button1").and_then(|v| v.as_str()), Some("Q"));
+
+        let services = vec!["io4".into(), "chusan".into(), "mai2".into(), "my.svc".into()];
+        let members = vec![
+            MemberInfo {
+                service: "io4".into(),
+                name: "switch.0.2".into(),
+                kind: MemberKind::State,
+                ref_target: None,
+                codec_owner: None,
+                readable: true,
+                descriptor: Vec::new(),
+            },
+            MemberInfo {
+                service: "chusan".into(),
+                name: "slider.1".into(),
+                kind: MemberKind::State,
+                ref_target: None,
+                codec_owner: None,
+                readable: true,
+                descriptor: Vec::new(),
+            },
+            MemberInfo {
+                service: "my.svc".into(),
+                name: "sub.btn".into(),
+                kind: MemberKind::State,
+                ref_target: None,
+                codec_owner: None,
+                readable: true,
+                descriptor: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            resolve_member("io4.switch.0.2", &services, &members).unwrap().name,
+            "switch.0.2"
+        );
+        assert_eq!(
+            resolve_member("chusan.slider.1", &services, &members).unwrap().name,
+            "slider.1"
+        );
+        assert_eq!(
+            resolve_member("my.svc.sub.btn", &services, &members).unwrap().id(),
+            "my.svc.sub.btn"
+        );
+    }
+
+    #[test]
+    fn rebinds_and_releases_connections_on_topology_changes() {
+        let bus: &'static bus::Bus = Box::leak(Box::default());
+        let doc = TomlDoc::parse("[keyboard]\n\"io4.switch.0.2\" = \"Space\"\n");
+        let context: &'static Context =
+            Box::leak(Box::new(Context::new(bus, Arc::new(doc), "SDHD")));
+
+        let io4_spec = builtin_spec(|reg| {
+            reg.name("mock.io4").provides("io4").on_init(|ctx| {
+                let exp = ctx.provide("io4")?;
+                let sw = exp.state("switch.0.2")?;
+                exp.describe("switch.0.2", &srs_plugin::control::Control::button().advanced())?;
+                let test = exp.state("test")?;
+                exp.describe("test", &srs_plugin::control::Control::button().advanced())?;
+                exp.input("coin", |_| {})?;
+                exp.describe("coin", &srs_plugin::control::Control::pulse().advanced())?;
+                ctx.on_stop(move || drop((sw, test)));
+                Ok(())
+            });
+        });
+        let game_spec = builtin_spec(|reg| {
+            reg.name("mock.game").provides("chusan").uses("io4").on_init(|ctx| {
+                let io4 = ctx.service("io4")?;
+                let exp = ctx.provide("chusan")?;
+                exp.control("test", io4.target("test"), srs_plugin::control::Control::button())?;
+                exp.control("coin", io4.target("coin"), srs_plugin::control::Control::pulse())?;
+                Ok(())
+            });
+        });
+        let kbd_spec = collect_builtin(PluginOrder::builtin(10, 0), register::<Keyboard>);
+
+        context.instances.add([io4_spec, kbd_spec]);
+        context.instances.configure_quietly(context);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if bus.connections().iter().any(|c| {
+                c.via_service == "io4" && c.via_member == "switch.0.2" && c.label == "Space"
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(bus
+            .connections()
+            .iter()
+            .any(|c| c.via_service == "io4" && c.via_member == "switch.0.2" && c.label == "Space"));
+        assert!(!bus.connections().iter().any(|c| c.via_service == "chusan"));
+
+        // Dynamically add game service; settle and verify keyboard binds chusan.test + chusan.coin!
+        context.instances.add([game_spec]);
+        context.instances.configure_quietly(context);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            context.instances.settle(context);
+            let conns = bus.connections();
+            if conns
+                .iter()
+                .any(|c| c.via_service == "chusan" && c.via_member == "test" && c.label == "F1")
+                && conns
+                    .iter()
+                    .any(|c| c.via_service == "chusan" && c.via_member == "coin" && c.label == "F3")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let conns = bus.connections();
+        assert!(conns
+            .iter()
+            .any(|c| c.via_service == "chusan" && c.via_member == "test" && c.label == "F1"));
+        assert!(conns
+            .iter()
+            .any(|c| c.via_service == "chusan" && c.via_member == "coin" && c.label == "F3"));
+
+        // Disable mock.game; verify chusan connections disappear cleanly while io4.switch.0.2 stays!
+        context.set_doc(Arc::new(TomlDoc::parse(
+            "[keyboard]\n\"io4.switch.0.2\" = \"Space\"\n[mock.game]\nenable = false\n",
+        )));
+        context.instances.configure_quietly(context);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            context.instances.settle(context);
+            if !bus.connections().iter().any(|c| c.via_service == "chusan") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let conns = bus.connections();
+        assert!(!conns.iter().any(|c| c.via_service == "chusan"));
+        assert!(conns
+            .iter()
+            .any(|c| c.via_service == "io4" && c.via_member == "switch.0.2" && c.label == "Space"));
+
+        context.instances.stop_all(context);
     }
 }

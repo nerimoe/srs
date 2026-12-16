@@ -1,21 +1,20 @@
 //! Built-in game plugins (`game.mai2`, `game.mu3`, `game.chusan`, `game.chuni`): what they know of
 //! their cabinet.
 //!
-//! - What its inputs are called. Each provides a service (`mai2`, `mu3`, `chusan`, `chuni`) whose
-//!   states are the hardware they stand for, mapped onto `io4` and `slider` under the caller's own
-//!   ID, so that plugins pressing buttons by name and those talking to the hardware obey the same
-//!   priorities. Every game has `test` and `service`, and the input `coin`. Which key presses what
-//!   is up to input plugins such as `keyboard`.
+//! - What its controls are called. Each provides a service (`mai2`, `mu3`, `chusan`, `chuni`) whose
+//!   members are self-describing references onto `io4` and `slider` under the caller's own identity
+//!   and priority. Every game also exposes cabinet `test`, `service`, and `coin` controls.
 //! - Which devices it has beyond those of every cabinet, and where (to `devices`), its DIP
 //!   switches (to `srs`), what amdaemon needs changed for it to run outside a shop (to
 //!   `amdaemon`), and whether the game talks to devices itself (to `launch`).
 //!
 //! CHUNITHM comes in two kinds of cabinet, `[game.chusan] cabinet`, which tell all of that apart.
 
-use srs_plugin::builtin::{Io4, Slider, Srs, SLIDER_COLUMNS};
+use srs_plugin::builtin::{Adc, DipSwitch, Io4, Slider, Srs, SLIDER_COLUMNS};
+use srs_plugin::control::Control;
 use srs_plugin::device::{Devices, Transport};
 use srs_plugin::plugin::register;
-use srs_plugin::{config, Ctx, Plugin, Registrar, Result};
+use srs_plugin::{config, Ctx, Plugin, Registrar, Result, State};
 
 pub const ALL: [fn(&mut Registrar<'_>); 4] =
     [register::<Mai2Game>, register::<Mu3Game>, register::<ChusanGame>, register::<ChuniGame>];
@@ -26,6 +25,8 @@ trait Game {
     const BUTTONS: &'static [ButtonSpec];
     /// Whether there is a lever, like that of O.N.G.E.K.I.
     const LEVER: bool = false;
+    /// Ordering offset after the game's own controls (`cabinet` group follows).
+    const CABINET_ORDER: u16;
     type Config;
     fn cabinet(config: &Self::Config) -> Cabinet;
 }
@@ -72,14 +73,20 @@ impl Controls for (Io4, Slider) {
 
 macro_rules! game {
     (
-        $game:ident, $name:literal, $service:literal, $ids:expr, $buttons:expr, $uses:ty,
-        $config:ty, $cabinet:expr $(, $flag:ident)?
+        $game:ident, $name:literal, $service:literal, $ids:expr, $buttons:expr,
+        $cabinet_order:expr, $uses:ty, $config:ty, $cabinet:expr $(, $flag:ident)?
     ) => {
-        struct $game;
+        struct $game {
+            #[allow(dead_code)]
+            active_low: State,
+            #[allow(dead_code)]
+            lever_default: Option<Adc>,
+        }
 
         impl Game for $game {
             const SERVICE: &'static str = $service;
             const BUTTONS: &'static [ButtonSpec] = $buttons;
+            const CABINET_ORDER: u16 = $cabinet_order;
             $(const $flag: bool = true;)?
             type Config = $config;
             fn cabinet(config: &$config) -> Cabinet {
@@ -96,14 +103,13 @@ macro_rules! game {
             type Uses = $uses;
 
             fn start(ctx: Ctx, config: $config, devices: $uses) -> Result<Self> {
-                start::<Self>(ctx, Self::cabinet(&config), devices)?;
-                Ok(Self)
+                start::<Self>(ctx, Self::cabinet(&config), devices)
             }
         }
     };
 }
 
-game!(Mai2Game, "game.mai2", "mai2", ["SDEZ", "SDGA", "SDGB"], MAI2_BUTTONS, Io4, (), |()| {
+game!(Mai2Game, "game.mai2", "mai2", ["SDEZ", "SDGA", "SDGB"], MAI2_BUTTONS, 18, Io4, (), |()| {
     Cabinet {
         devices: vec![("led15070.0", serial(21)), ("led15070.1", serial(23))],
         dipsw: &[],
@@ -117,6 +123,7 @@ game!(
     "mu3",
     ["SDDT"],
     MU3_BUTTONS,
+    11,
     Io4,
     (),
     |()| {
@@ -135,11 +142,12 @@ game!(
     "chusan",
     ["SDHD", "SDGS"],
     CHUNI_IR_BUTTONS,
+    22,
     (Io4, Slider),
     ChusanSettings,
     ChusanSettings::cabinet
 );
-game!(ChuniGame, "game.chuni", "chuni", ["SDBT"], CHUNI_IR_BUTTONS, Io4, (), |()| {
+game!(ChuniGame, "game.chuni", "chuni", ["SDBT"], CHUNI_IR_BUTTONS, 6, Io4, (), |()| {
     Cabinet { devices: vec![], dipsw: &[], changes: &[], game_hook: true }
 });
 
@@ -198,49 +206,70 @@ struct ButtonSpec {
     group: usize,
     bit: u8,
     active_low: bool,
+    section: &'static str,
+    order: u16,
+    en: &'static str,
+    zh: &'static str,
+    ja: &'static str,
+}
+
+macro_rules! btn {
+    ($name:literal, $group:expr, $bit:expr, $al:expr, $sec:literal, $ord:expr, $en:literal, $zh:literal, $ja:literal) => {
+        ButtonSpec {
+            name: $name,
+            group: $group,
+            bit: $bit,
+            active_low: $al,
+            section: $sec,
+            order: $ord,
+            en: $en,
+            zh: $zh,
+            ja: $ja,
+        }
+    };
 }
 
 const MAI2_BUTTONS: &[ButtonSpec] = &[
-    ButtonSpec { name: "p1_button1", group: 0, bit: 2, active_low: true },
-    ButtonSpec { name: "p1_button2", group: 0, bit: 3, active_low: true },
-    ButtonSpec { name: "p1_button3", group: 0, bit: 0, active_low: true },
-    ButtonSpec { name: "p1_button4", group: 0, bit: 15, active_low: true },
-    ButtonSpec { name: "p1_button5", group: 0, bit: 14, active_low: true },
-    ButtonSpec { name: "p1_button6", group: 0, bit: 13, active_low: true },
-    ButtonSpec { name: "p1_button7", group: 0, bit: 12, active_low: true },
-    ButtonSpec { name: "p1_button8", group: 0, bit: 11, active_low: true },
-    ButtonSpec { name: "p1_select", group: 0, bit: 1, active_low: false },
-    ButtonSpec { name: "p2_button1", group: 1, bit: 2, active_low: true },
-    ButtonSpec { name: "p2_button2", group: 1, bit: 3, active_low: true },
-    ButtonSpec { name: "p2_button3", group: 1, bit: 0, active_low: true },
-    ButtonSpec { name: "p2_button4", group: 1, bit: 15, active_low: true },
-    ButtonSpec { name: "p2_button5", group: 1, bit: 14, active_low: true },
-    ButtonSpec { name: "p2_button6", group: 1, bit: 13, active_low: true },
-    ButtonSpec { name: "p2_button7", group: 1, bit: 12, active_low: true },
-    ButtonSpec { name: "p2_button8", group: 1, bit: 11, active_low: true },
-    ButtonSpec { name: "p2_select", group: 1, bit: 4, active_low: false },
+    btn!("p1_button1", 0, 2, true, "1P", 0, "P1 Button 1", "1P 按键 1", "1P ボタン 1"),
+    btn!("p1_button2", 0, 3, true, "1P", 1, "P1 Button 2", "1P 按键 2", "1P ボタン 2"),
+    btn!("p1_button3", 0, 0, true, "1P", 2, "P1 Button 3", "1P 按键 3", "1P ボタン 3"),
+    btn!("p1_button4", 0, 15, true, "1P", 3, "P1 Button 4", "1P 按键 4", "1P ボタン 4"),
+    btn!("p1_button5", 0, 14, true, "1P", 4, "P1 Button 5", "1P 按键 5", "1P ボタン 5"),
+    btn!("p1_button6", 0, 13, true, "1P", 5, "P1 Button 6", "1P 按键 6", "1P ボタン 6"),
+    btn!("p1_button7", 0, 12, true, "1P", 6, "P1 Button 7", "1P 按键 7", "1P ボタン 7"),
+    btn!("p1_button8", 0, 11, true, "1P", 7, "P1 Button 8", "1P 按键 8", "1P ボタン 8"),
+    btn!("p1_select", 0, 1, false, "1P", 8, "P1 Select", "1P 选择键", "1P セレクト"),
+    btn!("p2_button1", 1, 2, true, "2P", 9, "P2 Button 1", "2P 按键 1", "2P ボタン 1"),
+    btn!("p2_button2", 1, 3, true, "2P", 10, "P2 Button 2", "2P 按键 2", "2P ボタン 2"),
+    btn!("p2_button3", 1, 0, true, "2P", 11, "P2 Button 3", "2P 按键 3", "2P ボタン 3"),
+    btn!("p2_button4", 1, 15, true, "2P", 12, "P2 Button 4", "2P 按键 4", "2P ボタン 4"),
+    btn!("p2_button5", 1, 14, true, "2P", 13, "P2 Button 5", "2P 按键 5", "2P ボタン 5"),
+    btn!("p2_button6", 1, 13, true, "2P", 14, "P2 Button 6", "2P 按键 6", "2P ボタン 6"),
+    btn!("p2_button7", 1, 12, true, "2P", 15, "P2 Button 7", "2P 按键 7", "2P ボタン 7"),
+    btn!("p2_button8", 1, 11, true, "2P", 16, "P2 Button 8", "2P 按键 8", "2P ボタン 8"),
+    btn!("p2_select", 1, 4, false, "2P", 17, "P2 Select", "2P 选择键", "2P セレクト"),
 ];
 
 const MU3_BUTTONS: &[ButtonSpec] = &[
-    ButtonSpec { name: "left1", group: 0, bit: 0, active_low: false },
-    ButtonSpec { name: "left2", group: 0, bit: 5, active_low: false },
-    ButtonSpec { name: "left3", group: 0, bit: 4, active_low: false },
-    ButtonSpec { name: "right1", group: 0, bit: 1, active_low: false },
-    ButtonSpec { name: "right2", group: 1, bit: 0, active_low: false },
-    ButtonSpec { name: "right3", group: 0, bit: 15, active_low: false },
-    ButtonSpec { name: "left_side", group: 1, bit: 15, active_low: true },
-    ButtonSpec { name: "right_side", group: 0, bit: 14, active_low: true },
-    ButtonSpec { name: "left_menu", group: 1, bit: 14, active_low: false },
-    ButtonSpec { name: "right_menu", group: 0, bit: 13, active_low: false },
+    btn!("left1", 0, 0, false, "1P", 0, "Left 1", "左 1", "左 1"),
+    btn!("left2", 0, 5, false, "1P", 1, "Left 2", "左 2", "左 2"),
+    btn!("left3", 0, 4, false, "1P", 2, "Left 3", "左 3", "左 3"),
+    btn!("right1", 0, 1, false, "1P", 3, "Right 1", "右 1", "右 1"),
+    btn!("right2", 1, 0, false, "1P", 4, "Right 2", "右 2", "右 2"),
+    btn!("right3", 0, 15, false, "1P", 5, "Right 3", "右 3", "右 3"),
+    btn!("left_side", 1, 15, true, "1P", 6, "Left Side", "左侧键", "左サイド"),
+    btn!("right_side", 0, 14, true, "1P", 7, "Right Side", "右侧键", "右サイド"),
+    btn!("left_menu", 1, 14, false, "1P", 8, "Left Menu", "左菜单", "左メニュー"),
+    btn!("right_menu", 0, 13, false, "1P", 9, "Right Menu", "右菜单", "右メニュー"),
 ];
 
 const CHUNI_IR_BUTTONS: &[ButtonSpec] = &[
-    ButtonSpec { name: "ir1", group: 0, bit: 13, active_low: true },
-    ButtonSpec { name: "ir2", group: 1, bit: 13, active_low: true },
-    ButtonSpec { name: "ir3", group: 0, bit: 12, active_low: true },
-    ButtonSpec { name: "ir4", group: 1, bit: 12, active_low: true },
-    ButtonSpec { name: "ir5", group: 0, bit: 11, active_low: true },
-    ButtonSpec { name: "ir6", group: 1, bit: 11, active_low: true },
+    btn!("ir1", 0, 13, true, "ir", 0, "AIR 1", "红外 1", "AIR 1"),
+    btn!("ir2", 1, 13, true, "ir", 1, "AIR 2", "红外 2", "AIR 2"),
+    btn!("ir3", 0, 12, true, "ir", 2, "AIR 3", "红外 3", "AIR 3"),
+    btn!("ir4", 1, 12, true, "ir", 3, "AIR 4", "红外 4", "AIR 4"),
+    btn!("ir5", 0, 11, true, "ir", 4, "AIR 5", "红外 5", "AIR 5"),
+    btn!("ir6", 1, 11, true, "ir", 5, "AIR 6", "红外 6", "AIR 6"),
 ];
 
 fn active_low_mask(specs: &[ButtonSpec]) -> [u16; 2] {
@@ -258,87 +287,201 @@ fn describe(ctx: Ctx, cabinet: Cabinet) -> Result<()> {
     let known = cabinet.clone();
     ctx.when(move |_, devices: Devices| devices.declare(&known.devices))?;
     ctx.when(move |_, srs: Srs| {
-        for &(n, on) in cabinet.dipsw {
-            srs.dipsw(n)?.set(on);
-        }
-        Ok(())
+        cabinet
+            .dipsw
+            .iter()
+            .map(|&(n, on)| {
+                let sw = srs.dipsw(n)?;
+                sw.set(on);
+                Ok(sw)
+            })
+            .collect::<Result<Vec<DipSwitch>>>()
     })?;
     let changes = cabinet.changes.join("\n");
     if !changes.is_empty() {
         ctx.when_service("amdaemon", move |_, amdaemon| {
-            amdaemon.state("change")?.set(changes.as_bytes());
-            Ok(())
+            let state = amdaemon.state("change")?;
+            state.set(changes.as_bytes());
+            Ok(state)
         })?;
     }
     let game_hook = [u8::from(cabinet.game_hook)];
     ctx.when_service("launch", move |_, launch| {
-        launch.state("game_hook")?.set(&game_hook);
-        Ok(())
+        let state = launch.state("game_hook")?;
+        state.set(&game_hook);
+        Ok(state)
     })?;
     Ok(())
 }
 
-fn start<G: Game>(ctx: Ctx, cabinet: Cabinet, devices: impl Controls) -> Result<()> {
+fn start<G: Game>(ctx: Ctx, cabinet: Cabinet, devices: impl Controls) -> Result<G>
+where
+    G: FromGameHandles,
+{
     describe(ctx, cabinet)?;
     let io4 = devices.io4();
     let svc = ctx.provide(G::SERVICE)?;
-    io4.set_active_low(active_low_mask(G::BUTTONS))?;
-    for spec in G::BUTTONS {
-        svc.alias_state(spec.name, io4.switch(spec.group, spec.bit)?.0)?;
-    }
-    let buttons = G::BUTTONS;
-    svc.map_state("buttons", io4.switches()?, move |data| {
-        let &[a, b, c, d] = data else { return None };
-        let mask = u32::from_le_bytes([a, b, c, d]);
-        let mut groups = [0u16; 2];
-        for (i, spec) in buttons.iter().enumerate() {
-            if mask & (1u32 << i) != 0 {
-                groups[spec.group] |= 1 << spec.bit;
-            }
-        }
-        let [g0a, g0b] = groups[0].to_le_bytes();
-        let [g1a, g1b] = groups[1].to_le_bytes();
-        Some(vec![g0a, g0b, g1a, g1b])
-    })?;
-    svc.alias_state("test", io4.test()?.0)?;
-    svc.alias_state("service", io4.service()?.0)?;
-    // `[chute: u8, count: u16]` as `io4` has it, or nothing for one coin.
-    svc.input("coin", move |data| {
-        let (chute, count) = match *data {
-            [chute, a, b] => (chute, u16::from_le_bytes([a, b])),
-            _ => (0, 1),
-        };
-        let _ = io4.insert_coin(chute, count);
-    })?;
+    let active_low = io4.set_active_low(active_low_mask(G::BUTTONS))?;
 
-    if G::LEVER {
-        let adc0 = io4.adc(0)?;
-        svc.map_state("lever", adc0.0, |data| {
-            let [a, b] = *data else {
-                return None;
-            };
-            Some(lever_to_adc(i16::from_le_bytes([a, b])).to_le_bytes().to_vec())
-        })?;
-        // Center fallback under our own low priority; any user plugin writing `mu3.lever` or
-        // `io4.adc.0` overrides it automatically and falls back cleanly on `release()`.
-        adc0.set(lever_to_adc(0));
+    for spec in G::BUTTONS {
+        let target_name = format!("switch.{}.{}", spec.group, spec.bit);
+        svc.control(
+            spec.name,
+            io4.target(&target_name),
+            Control::button()
+                .group(spec.section)
+                .order(spec.order)
+                .text("en", spec.en, "")
+                .text("zh", spec.zh, "")
+                .text("ja", spec.ja, ""),
+        )?;
     }
+
+    let buttons = G::BUTTONS;
+    svc.reference_with(
+        "buttons",
+        io4.target("switches"),
+        move |data| {
+            let &[a, b, c, d] = data else { return None };
+            let mask = u32::from_le_bytes([a, b, c, d]);
+            let mut groups = [0u16; 2];
+            for (i, spec) in buttons.iter().enumerate() {
+                if mask & (1u32 << i) != 0 {
+                    groups[spec.group] |= 1 << spec.bit;
+                }
+            }
+            let [g0a, g0b] = groups[0].to_le_bytes();
+            let [g1a, g1b] = groups[1].to_le_bytes();
+            Some(vec![g0a, g0b, g1a, g1b])
+        },
+        move |data| {
+            let &[a, b, c, d] = data else { return None };
+            let groups = [u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])];
+            let mut mask = 0u32;
+            for (i, spec) in buttons.iter().enumerate() {
+                if groups[spec.group] & (1 << spec.bit) != 0 {
+                    mask |= 1u32 << i;
+                }
+            }
+            Some(mask.to_le_bytes().to_vec())
+        },
+    )?;
+
+    let base = G::CABINET_ORDER;
+    svc.control(
+        "test",
+        io4.target("test"),
+        Control::button()
+            .group("cabinet")
+            .order(base)
+            .text("en", "Test", "")
+            .text("zh", "测试", "")
+            .text("ja", "テスト", ""),
+    )?;
+    svc.control(
+        "service",
+        io4.target("service"),
+        Control::button()
+            .group("cabinet")
+            .order(base + 1)
+            .text("en", "Service", "")
+            .text("zh", "服务", "")
+            .text("ja", "サービス", ""),
+    )?;
+    svc.control(
+        "coin",
+        io4.target("coin"),
+        Control::pulse()
+            .group("cabinet")
+            .order(base + 2)
+            .text("en", "Insert coin", "")
+            .text("zh", "投币", "")
+            .text("ja", "コイン投入", ""),
+    )?;
+
+    let lever_default = if G::LEVER {
+        svc.control_with(
+            "lever",
+            io4.target("adc.0"),
+            Control::axis()
+                .group("1P")
+                .order(10)
+                .text("en", "Lever", "")
+                .text("zh", "摇杆", "")
+                .text("ja", "レバー", ""),
+            |data| {
+                let [a, b] = *data else { return None };
+                Some(lever_to_adc(i16::from_le_bytes([a, b])).to_le_bytes().to_vec())
+            },
+            |data| {
+                let [a, b] = *data else { return None };
+                Some(adc_to_lever(u16::from_le_bytes([a, b])).to_le_bytes().to_vec())
+            },
+        )?;
+        // Center fallback under our own low priority; any plugin writing `mu3.lever` or
+        // `io4.adc.0` overrides it automatically and falls back cleanly on `release()`.
+        let adc0 = io4.adc(0)?;
+        adc0.set(lever_to_adc(0));
+        Some(adc0)
+    } else {
+        None
+    };
+
     if let Some(slider) = devices.slider() {
-        svc.alias_state("touch", slider.touch()?)?;
+        svc.reference("touch", slider.target("touch"))?;
         for column in 1..=SLIDER_COLUMNS as u8 {
-            svc.alias_state(&format!("slider.{column}"), slider.column(column)?)?;
+            svc.control(
+                &format!("slider.{column}"),
+                slider.target(&format!("column.{column}")),
+                Control::pressure()
+                    .group("slider")
+                    .order(5 + column as u16)
+                    .text("en", &format!("Slider {column}"), "")
+                    .text("zh", &format!("滑条 {column}"), "")
+                    .text("ja", &format!("スライダー {column}"), ""),
+            )?;
         }
     }
-    Ok(())
+    Ok(G::from_handles(active_low, lever_default))
+}
+
+trait FromGameHandles: Game {
+    fn from_handles(active_low: State, lever_default: Option<Adc>) -> Self;
+}
+
+impl FromGameHandles for Mai2Game {
+    fn from_handles(active_low: State, lever_default: Option<Adc>) -> Self {
+        Self { active_low, lever_default }
+    }
+}
+impl FromGameHandles for Mu3Game {
+    fn from_handles(active_low: State, lever_default: Option<Adc>) -> Self {
+        Self { active_low, lever_default }
+    }
+}
+impl FromGameHandles for ChusanGame {
+    fn from_handles(active_low: State, lever_default: Option<Adc>) -> Self {
+        Self { active_low, lever_default }
+    }
+}
+impl FromGameHandles for ChuniGame {
+    fn from_handles(active_low: State, lever_default: Option<Adc>) -> Self {
+        Self { active_low, lever_default }
+    }
 }
 
 fn lever_to_adc(position: i16) -> u16 {
     !((position as u16) ^ 0x8000)
 }
 
+fn adc_to_lever(adc: u16) -> i16 {
+    ((!adc) ^ 0x8000) as i16
+}
+
 #[cfg(test)]
 mod tests {
     use srs_plugin::builtin::Io4;
+    use srs_plugin::control::{ControlKind, Level};
     use srs_plugin::games::{Chuni, Chusan, Mai2, Mu3};
 
     use super::*;
@@ -348,7 +491,7 @@ mod tests {
         [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
     }
 
-    fn setup<G: Plugin>(game_id: &str) -> (TestBus, crate::frame::Io4Board) {
+    fn setup<G: Plugin>(game_id: &str) -> (TestBus, crate::frame::Io4Board, G) {
         let t = TestBus::new(game_id, "");
         let ch = crate::emulate::test::init_io4_for_test(&t);
         let board = crate::frame::Io4Board::new(ch);
@@ -359,8 +502,8 @@ mod tests {
         let (_, ctx) = t.plugin_with(G::NAME, G::PROVIDES, &uses);
         let devices = <G::Uses as srs_plugin::Uses>::get(ctx).unwrap();
         let config = <G::Config as srs_plugin::settings::Config>::read(&ctx.settings());
-        G::start(ctx, config, devices).unwrap();
-        (t, board)
+        let game = G::start(ctx, config, devices).unwrap();
+        (t, board, game)
     }
 
     #[test]
@@ -378,15 +521,23 @@ mod tests {
     }
 
     #[test]
-    fn plugins_know_the_names_of_the_buttons() {
-        let names = |specs: &[ButtonSpec]| specs.iter().map(|b| b.name).collect::<Vec<_>>();
-        assert_eq!(names(MAI2_BUTTONS), Mai2::BUTTONS);
-        assert_eq!(names(MU3_BUTTONS), Mu3::BUTTONS);
+    fn game_controls_describe_player_inputs_and_hide_internal_refs() {
+        let (t, _board, _g) = setup::<ChusanGame>("SDHD");
+        let (_, viewer) = t.plugin("viewer");
+        let graph = viewer.graph();
+        assert_eq!(graph.find("chusan.ir1").unwrap().control().unwrap().level, Level::Normal);
+        assert_eq!(
+            graph.find("chusan.slider.1").unwrap().control().unwrap().kind,
+            ControlKind::Pressure
+        );
+        assert_eq!(graph.find("chusan.coin").unwrap().control().unwrap().kind, ControlKind::Pulse);
+        assert!(graph.find("chusan.buttons").unwrap().control().is_none());
+        assert!(graph.find("chusan.touch").unwrap().control().is_none());
     }
 
     #[test]
     fn mai2_controls_map_active_low_ring_buttons() {
-        let (t, board) = setup::<Mai2Game>("SDEZ");
+        let (t, board, _g) = setup::<Mai2Game>("SDEZ");
         let (_, user) = t.plugin_with("pad", &[], &["mai2"]);
         let mai2 = user.service_as::<Mai2>().unwrap();
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D, 0xF80D]);
@@ -399,8 +550,11 @@ mod tests {
     }
 
     #[test]
-    fn mu3_lever_preserves_caller_priority_over_raw_adc0_and_releases_to_center() {
-        let (t, board) = setup::<Mu3Game>("SDDT");
+    fn mu3_lever_roundtrips_bidirectionally_and_preserves_priority() {
+        for pos in [i16::MIN, -12345, -1, 0, 100, 12345, i16::MAX] {
+            assert_eq!(adc_to_lever(lever_to_adc(pos)), pos);
+        }
+        let (t, board, _g) = setup::<Mu3Game>("SDDT");
         // Default center value (0x7FFF) from mu3 plugin.
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF);
 
@@ -409,17 +563,21 @@ mod tests {
         let raw_adc0 = raw_plug.service_as::<Io4>().unwrap().adc(0).unwrap();
         let lever = xbox_plug.service_as::<Mu3>().unwrap().lever().unwrap();
 
-        // Lower-priority raw_plug sets adc.0; higher-priority xbox_plug writes via mu3.lever.
-        // Mapped state keeps xbox_plug's higher plugin ID, so xbox_plug wins without inversion!
         raw_adc0.set(0x1111);
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x1111);
 
         lever.set(i16::MIN);
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0xFFFF);
+        let mut read_back = Vec::new();
+        lever.0.for_each(|d| read_back.push(i16::from_le_bytes(d.try_into().unwrap())));
+        assert_eq!(read_back[0], i16::MIN);
+
         lever.set(100);
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF - 100);
+        let mut read_back = Vec::new();
+        lever.0.for_each(|d| read_back.push(i16::from_le_bytes(d.try_into().unwrap())));
+        assert_eq!(read_back[0], 100);
 
-        // Releasing lever hands control back to raw_plug, then releasing raw_plug falls back to center.
         lever.release();
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x1111);
         raw_adc0.release();
@@ -428,18 +586,21 @@ mod tests {
 
     #[test]
     fn chusan_and_chuni_ir_beams_are_active_low() {
-        let (t, board) = setup::<ChusanGame>("SDHD");
+        let (t, board, _g) = setup::<ChusanGame>("SDHD");
         let (_, user) = t.plugin_with("slider", &[], &["chusan"]);
         let chuni = user.service_as::<Chusan>().unwrap();
-        // No beam broken -> bits 11..=13 are 1 on both groups.
         assert_eq!(words(&board.poll().unwrap(), 29), [0x3800, 0x3800]);
-        chuni.ir(1).unwrap().set(true);
-        chuni.ir(2).unwrap().set(true);
+        let _ir1 = chuni.ir(1).unwrap();
+        let _ir2 = chuni.ir(2).unwrap();
+        _ir1.set(true);
+        _ir2.set(true);
         assert_eq!(words(&board.poll().unwrap(), 29), [0x1800, 0x1800]);
-        let (t2, board2) = setup::<ChuniGame>("SDBT");
+
+        let (t2, board2, _g2) = setup::<ChuniGame>("SDBT");
         let (_, user2) = t2.plugin_with("slider", &[], &["chuni"]);
         let chuni_old = user2.service_as::<Chuni>().unwrap();
-        chuni_old.ir(1).unwrap().set(true);
+        let _ir1_old = chuni_old.ir(1).unwrap();
+        _ir1_old.set(true);
         assert_eq!(words(&board2.poll().unwrap(), 29), [0x1800, 0x3800]);
     }
 
@@ -454,15 +615,16 @@ mod tests {
         let (_, ctx) = t.plugin_with("game.chusan", &["chusan"], &["io4", "slider"]);
         let devices = ctx.service_as::<Io4>().unwrap();
         let cabinet = super::ChusanSettings { cabinet: "sp".into() }.cabinet();
-        start::<ChusanGame>(ctx, cabinet, (devices, ctx.service_as().unwrap())).unwrap();
+        let _g = start::<ChusanGame>(ctx, cabinet, (devices, ctx.service_as().unwrap())).unwrap();
 
         let (_, user) = t.plugin_with("user", &[], &["chusan"]);
         let chusan = user.service_as::<Chusan>().unwrap();
         let mut cells = [0u8; srs_plugin::builtin::SLIDER_CELLS];
         cells[5] = 200;
-        chusan.touch().unwrap().set(&cells);
-        // The leftmost column is the last two cells.
-        chusan.slider(1).unwrap().set(&[128]);
+        let _touch = chusan.touch().unwrap();
+        _touch.set(&cells);
+        let _s1 = chusan.slider(1).unwrap();
+        _s1.set(&[128]);
         slider.process(&request(0x03, &[]));
         let mut out = [0u8; 64];
         let n = slider.on_read(&mut out).unwrap();
@@ -471,18 +633,21 @@ mod tests {
     }
 
     #[test]
-    fn atomic_button_masks_match_individual_buttons() {
-        let (t, board) = setup::<Mai2Game>("SDEZ");
+    fn atomic_button_masks_match_individual_buttons_and_roundtrip() {
+        let (t, board, _g) = setup::<Mai2Game>("SDEZ");
         let (_, user) = t.plugin_with("pad", &[], &["mai2"]);
         let mai2 = user.service_as::<Mai2>().unwrap();
         let mask = mai2.buttons().unwrap();
-        // Press p1_button1 (bit 0) + p1_button8 (bit 7) + p2_select (bit 17)
-        mask.set((1 << 0) | (1 << 7) | (1 << 17));
+        let bits = (1 << 0) | (1 << 7) | (1 << 17);
+        mask.set(bits);
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D ^ 0x0804, 0xF80D ^ 0x0010]);
+        let mut decoded = Vec::new();
+        mask.0.for_each(|d| decoded.push(u32::from_le_bytes(d.try_into().unwrap())));
+        assert_eq!(decoded, [bits]);
         mask.release();
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D, 0xF80D]);
 
-        let (t2, board2) = setup::<ChusanGame>("SDHD");
+        let (t2, board2, _g2) = setup::<ChusanGame>("SDHD");
         let (_, user2) = t2.plugin_with("slider", &[], &["chusan"]);
         let chusan = user2.service_as::<Chusan>().unwrap();
         let irs = chusan.irs().unwrap();

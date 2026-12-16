@@ -36,8 +36,8 @@ struct GameProfile {
     game_id: &'static str,
     platform_id: &'static str,
     game_args: &'static str,
-    /// The plugin that plays it with the keyboard.
-    keyboard: &'static str,
+    /// The service that names this game's controls.
+    service: &'static str,
 }
 
 const PROFILES: &[GameProfile] = &[
@@ -46,28 +46,28 @@ const PROFILES: &[GameProfile] = &[
         game_id: "SDEZ",
         platform_id: "ACA1",
         game_args: "-screen-fullscreen 0 -popupwindow -screen-width 2160 -screen-height 1920",
-        keyboard: "keyboard.mai2",
+        service: "mai2",
     },
     GameProfile {
         exe: "ChusanApp.exe",
         game_id: "SDHD",
         platform_id: "ACA2",
         game_args: "",
-        keyboard: "keyboard.chusan",
+        service: "chusan",
     },
     GameProfile {
         exe: "chuniApp.exe",
         game_id: "SDBT",
         platform_id: "ACA1",
         game_args: "",
-        keyboard: "keyboard.chuni",
+        service: "chuni",
     },
     GameProfile {
         exe: "mu3.exe",
         game_id: "SDDT",
         platform_id: "ACA1",
         game_args: "",
-        keyboard: "keyboard.mu3",
+        service: "mu3",
     },
 ];
 
@@ -142,13 +142,15 @@ impl Plugin for Auto {
 fn say(ctx: Ctx, found: &FoundGame) -> Result<()> {
     let game = found.game();
     ctx.when_service("launch", move |_, launch| {
-        launch.state("game")?.set(game.as_bytes());
-        Ok(())
+        let state = launch.state("game")?;
+        state.set(game.as_bytes());
+        Ok(state)
     })?;
     if let Some(path) = found.amdaemon() {
         ctx.when_service("amdaemon", move |_, amdaemon| {
-            amdaemon.state("path")?.set(path.as_bytes());
-            Ok(())
+            let state = amdaemon.state("path")?;
+            state.set(path.as_bytes());
+            Ok(state)
         })?;
     }
     Ok(())
@@ -478,8 +480,8 @@ fn header(lang: &str) -> String {
 前面带 # 的 键 = 值 是默认值，去掉 # 再改才算你的设置；没去掉的，默认值变了也会跟着变。
 
 常见情况
-- 用键盘玩：保持默认即可。按键在 [keyboard.<游戏>]，如 [keyboard.chusan]。
-- 刷卡：按住刷卡键（默认 Enter），读卡器上就是卡号文件里的卡，见 [emulate.nfc.card_file]。
+- 用键盘玩：保持默认即可。要改键时在 [keyboard] 里写完整操作 ID（如 mai2.test = 'F1'、chusan.slider.1 = 'Z'、nfc.scan = 'Enter'）；运行 `srs.exe --describe` 可列出所有操作。
+- 刷卡：按住 nfc.scan（默认 Enter），读卡器上就是卡号文件里的卡，见 [emulate.nfc.card_file]。
 - 读卡器有 srs 插件或 aimeio DLL：把它放进 srs_plugins 文件夹，其余保持默认。
 - 读卡器能直接和游戏通信（官方读卡器或兼容的）：在 [devices.nfc] 写 enable = false。
 - 使用真实的 IO4 板或兼容板：在 [devices.io4] 写 enable = false。
@@ -492,8 +494,8 @@ enable = false で無効にしたり、別のプラグインに置き換えた�
 # が付いた キー = 値 は初期値です。# を外して変えるとあなたの設定になります。付いたままなら、初期値が変わればそれに従います。
 
 よくある使い方
-- キーボードで遊ぶ：そのままで大丈夫です。キーは [keyboard.<ゲーム>]（[keyboard.chusan] など）にあります。
-- カードをかざす：スキャンキー（初期設定は Enter）を押している間、カードファイルのカードがリーダーに置かれます。[emulate.nfc.card_file] を参照。
+- キーボードで遊ぶ：そのままで大丈夫です。変更する場合は [keyboard] に完全 ID（mai2.test = 'F1'、chusan.slider.1 = 'Z'、nfc.scan = 'Enter' など）を書きます。一覧は `srs.exe --describe` で確認できます。
+- カードをかざす：nfc.scan（初期設定は Enter）を押している間、カードファイルのカードがリーダーに置かれます。[emulate.nfc.card_file] を参照。
 - カードリーダーに srs のプラグインか aimeio DLL がある：srs_plugins フォルダーに入れ、ほかはそのままにします。
 - カードリーダーがそれ自体でゲームと通信できる（純正品か互換品）：[devices.nfc] に enable = false と書きます。
 - 本物の IO4 ボードか互換ボードを使う：[devices.io4] に enable = false と書きます。
@@ -506,8 +508,8 @@ turn it off with enable = false, or replace it with another one. Settings of plu
 A key = value after # is a default. Take the # away to make it yours; while it is there, it follows the default.
 
 What people usually want
-- Play with the keyboard: nothing to change. The keys are in [keyboard.<game>], such as [keyboard.chusan].
-- Scan a card: while the scan key (Enter) is held, the card of the card files is on the reader, see [emulate.nfc.card_file].
+- Play with the keyboard: nothing to change. Override keys under [keyboard] by full ID (e.g. mai2.test = 'F1', chusan.slider.1 = 'Z', nfc.scan = 'Enter'); run `srs.exe --describe` to list all live IDs.
+- Scan a card: while nfc.scan (Enter by default) is held, the card of the card files is on the reader, see [emulate.nfc.card_file].
 - A card reader that comes with a plugin for srs or an aimeio DLL: put it into the srs_plugins folder, and change nothing else.
 - A card reader that talks to the game by itself (an original one, or one that works like it): write enable = false in [devices.nfc].
 - A real IO4 board, or one that works like it: write enable = false in [devices.io4].
@@ -770,7 +772,7 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
 fn import_segatools(dir: &Path) -> Option<segatools::Import> {
     let found = find_game_dir(dir)?;
     let path = segatools::find(&[&found.game_dir, dir])?;
-    segatools::import(&path, found.profile.keyboard)
+    segatools::import(&path, found.profile.service)
 }
 
 fn exists_ci(dir: &Path, filename: &str) -> bool {
@@ -1153,10 +1155,18 @@ mod tests {
                 let _ = reg.provides("srs");
                 reg.on_init(move |ctx| {
                     let svc = ctx.provide("srs")?;
-                    svc.state("config")?.set(cfg_str.as_bytes());
-                    svc.state("plugins")?.set(plugins_str.as_bytes());
-                    svc.state("describe")?.set(describe.as_bytes());
-                    svc.state("language")?.set(b"en");
+                    let mut held = Vec::new();
+                    for (k, v) in [
+                        ("config", cfg_str.as_bytes()),
+                        ("plugins", plugins_str.as_bytes()),
+                        ("describe", describe.as_bytes()),
+                        ("language", b"en"),
+                    ] {
+                        let s = svc.state(k)?;
+                        s.set(v);
+                        held.push(s);
+                    }
+                    ctx.on_stop(move || drop(held));
                     svc.event("srs.settings.declared")?;
                     Ok(())
                 });

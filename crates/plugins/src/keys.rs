@@ -51,6 +51,13 @@ impl Key {
         Some(Self(code))
     }
 
+    pub fn label(self) -> String {
+        match self.to_raw() {
+            Raw::Str(s) => s,
+            _ => String::new(),
+        }
+    }
+
     pub fn down(self) -> bool {
         self.0 != 0 && unsafe { GetAsyncKeyState(self.0 as i32) } < 0
     }

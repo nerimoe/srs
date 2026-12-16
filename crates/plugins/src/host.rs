@@ -9,14 +9,15 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
-    Bus, DeviceRef, Event, Hook, HookBuf, HookFlow, HookOutcome, Interface, MapFn, Member, Plugin,
-    RawDevice, State, Transport,
+    Bus, Connection, DeviceRef, Event, Hook, HookBuf, HookFlow, HookOutcome, Input, Interface,
+    Member, Plugin, RawDevice, RefCodec, State, Transport,
 };
 use srs_plugin::abi::{
-    Api, CRawDevice, DataFn, Handle, HookFn, InitFn, LoaderFn, MapStateFn, SourceDataFn,
-    SourcedDataFn, StopFn, UpdateFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED,
-    HOOK_OUT_STOPPED, HOOK_STOP, NOBODY, TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID,
-    TRANSPORT_IOCTL, TRANSPORT_NET, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
+    self, Api, CRawDevice, ConnectionEnumFn, DataFn, Handle, HookFn, InitFn, InputFn, LoaderFn,
+    MemberEnumFn, ServiceEnumFn, SourceDataFn, SourcedDataFn, StopFn, UpdateFn, WriteBytesFn,
+    ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP, NOBODY,
+    TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_NET,
+    TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -128,38 +129,45 @@ static API: Api = Api {
     log,
     game_id,
     plugin_name,
-    get_state,
-    send,
-    subscribe,
-    add_state,
-    on_input,
-    add_event,
-    state_set,
-    state_release,
-    state_for_each,
-    publish,
-    get_device,
-    claim_device,
-    release_device,
-    add_loader,
     plugin_id,
-    state_set_rev,
-    state_for_each_source,
-    add_mapped_state,
     open_service,
     resolve_service,
     service_provider,
+    has_member,
+    add_state,
+    open_writer,
+    state_close,
+    state_set,
+    state_release,
+    state_for_each,
+    state_for_each_source,
+    on_input,
+    open_sender,
+    input_close,
+    input_send,
+    send,
+    add_ref,
+    set_descriptor,
+    add_event,
+    get_event,
+    publish,
+    subscribe,
+    event_subscribe_sourced,
+    event_has_subscribers,
     add_hook,
     add_exclusive_hook,
     get_hook,
     hook_attach,
     hook_is_empty,
+    hook_count,
     hook_run,
-    get_event,
-    event_subscribe_sourced,
-    event_has_subscribers,
+    hook_detach_stuck,
     register_transport,
-    has_member,
+    get_device,
+    claim_device,
+    release_device,
+    device_set_snapshot,
+    add_loader,
     on_stop,
     is_stopping,
     when,
@@ -167,10 +175,11 @@ static API: Api = Api {
     setting_keys,
     on_update,
     wait_for_changes,
-    hook_detach_stuck,
-    device_set_snapshot,
     export_wait_changed,
-    hook_count,
+    enum_services,
+    enum_members,
+    enum_connections,
+    topology_wait_changed,
 };
 
 /// A handle together with what it stands for and whose it is.
@@ -309,7 +318,19 @@ impl std::ops::Deref for InterfaceState {
 }
 
 type InterfaceObject = InterfaceState;
-type StateObject = Arc<State>;
+#[derive(Clone)]
+struct StateObject {
+    state: Arc<State>,
+    iface: Arc<Interface>,
+    member: String,
+    bus: &'static Bus,
+    conn: Arc<Mutex<Option<Arc<Connection>>>>,
+}
+#[derive(Clone)]
+struct InputObject {
+    input: Arc<Input>,
+    conn: Arc<Connection>,
+}
 type EventObject = Arc<Event>;
 /// A hook, and whether this handle is its owner. Only the `Hook` (`srs_hook *`) returned by
 /// `add_hook` / `add_exclusive_hook` has `owner: true`; consumer handles from `get_hook`
@@ -357,6 +378,36 @@ fn data_callback(cb: DataFn, user_data: *mut c_void) -> bus::DataFn {
 fn sourced_data_callback(cb: SourcedDataFn, user_data: *mut c_void) -> bus::SourcedDataFn {
     let user_data = UserData(user_data);
     Arc::new(move |sender, data| unsafe { cb(user_data.get(), sender, data.as_ptr(), data.len()) })
+}
+
+fn input_callback(cb: InputFn, user_data: *mut c_void) -> bus::InputFn {
+    let user_data = UserData(user_data);
+    Arc::new(move |sender, label, data| {
+        let c_label = CString::new(label).unwrap_or_default();
+        unsafe { cb(user_data.get(), sender, c_label.as_ptr(), data.as_ptr(), data.len()) }
+    })
+}
+
+unsafe extern "C" fn host_write_vec(user_data: *mut c_void, data: *const u8, len: usize) {
+    let buf = &mut *user_data.cast::<Vec<u8>>();
+    buf.clear();
+    buf.extend_from_slice(bytes(data, len));
+}
+
+fn codec_callback(cb: abi::CodecFn, user_data: UserData) -> bus::CodecFn {
+    Arc::new(move |data: &[u8]| {
+        let mut out = Vec::new();
+        let ok = unsafe {
+            cb(
+                user_data.get(),
+                data.as_ptr(),
+                data.len(),
+                host_write_vec,
+                (&mut out as *mut Vec<u8>).cast(),
+            )
+        };
+        (ok != 0).then_some(out)
+    })
 }
 
 unsafe extern "C" fn host_write_hook_buf(user_data: *mut c_void, data: *const u8, len: usize) {
@@ -469,22 +520,77 @@ fn missing(interface: &InUse<InterfaceObject>, what: &str, name: &str) {
     }
 }
 
-/// Whatever the plugin sets through the handle goes away with the plugin.
-fn make_state(plugin: &Arc<Plugin>, state: Arc<State>) -> *mut Handle {
-    make_once(plugin, Arc::as_ptr(&state).cast(), || {
-        let (target, owner) = (state.clone(), plugin.clone());
-        plugin.own(move || target.release(&owner));
-        state
-    })
-}
-
-unsafe extern "C" fn get_state(interface: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (interface, name) = (live!(InterfaceObject, interface), text(name));
-    if let Some(Member::State(state)) = interface.inner.member(name) {
-        return make_state(interface.plugin, state);
+unsafe extern "C" fn open_writer(
+    interface: *mut Handle,
+    name: *const c_char,
+    label: *const c_char,
+) -> *mut Handle {
+    let (interface, name, label) = (live!(InterfaceObject, interface), text(name), text(label));
+    if let Some((state, conn)) = interface.inner.context.bus.connect_state(
+        interface.plugin,
+        &interface.inner.interface,
+        name,
+        label,
+    ) {
+        return make(
+            interface.plugin,
+            StateObject {
+                state,
+                iface: interface.inner.interface.clone(),
+                member: name.to_string(),
+                bus: interface.inner.context.bus,
+                conn: Arc::new(Mutex::new(Some(conn))),
+            },
+        );
     }
     missing(&interface, "state", name);
     std::ptr::null_mut()
+}
+
+unsafe extern "C" fn state_close(state: *mut Handle) {
+    let Some(object) = state.cast::<Object<StateObject>>().as_ref() else {
+        return;
+    };
+    if let Some(sh) = object.inner.write().unwrap().take() {
+        if let Some(conn) = sh.conn.lock().unwrap().take() {
+            conn.close();
+        }
+    }
+}
+
+unsafe extern "C" fn open_sender(
+    interface: *mut Handle,
+    name: *const c_char,
+    label: *const c_char,
+) -> *mut Handle {
+    let (interface, name, label) = (live!(InterfaceObject, interface), text(name), text(label));
+    if let Some((input, conn)) = interface.inner.context.bus.connect_input(
+        interface.plugin,
+        &interface.inner.interface,
+        name,
+        label,
+    ) {
+        return make(interface.plugin, InputObject { input, conn });
+    }
+    missing(&interface, "input", name);
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn input_close(input: *mut Handle) {
+    let Some(object) = input.cast::<Object<InputObject>>().as_ref() else {
+        return;
+    };
+    if let Some(ih) = object.inner.write().unwrap().take() {
+        ih.conn.close();
+    }
+}
+
+unsafe extern "C" fn input_send(input: *mut Handle, data: *const u8, len: usize) -> i32 {
+    let ih = live!(InputObject, input);
+    if !ih.inner.conn.is_alive() {
+        return 0;
+    }
+    ih.inner.input.send_as(&ih.inner.conn.plugin, &ih.inner.conn.label, bytes(data, len)) as i32
 }
 
 unsafe extern "C" fn get_event(interface: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -517,7 +623,7 @@ unsafe extern "C" fn send(
     len: usize,
 ) -> HRESULT {
     let (interface, input) = (live!(InterfaceObject, interface, E_HANDLE), text(input));
-    let sent = interface.inner.send(input, bytes(data, len));
+    let sent = interface.inner.send_as(interface.plugin, input, "", bytes(data, len));
     if !sent {
         missing(&interface, "input", input);
     }
@@ -557,9 +663,19 @@ unsafe extern "C" fn event_has_subscribers(event: *mut Handle) -> i32 {
 }
 
 unsafe extern "C" fn add_state(export: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (export, state) = (live!(InterfaceObject, export), StateObject::default());
-    match export.inner.add(text(name), Member::State(state.clone())) {
-        true => make_state(export.plugin, state),
+    let (export, state, name_str) =
+        (live!(InterfaceObject, export), Arc::new(State::default()), text(name));
+    match export.inner.add(name_str, Member::State(state.clone())) {
+        true => make(
+            export.plugin,
+            StateObject {
+                state,
+                iface: export.inner.interface.clone(),
+                member: name_str.to_string(),
+                bus: export.inner.context.bus,
+                conn: Arc::new(Mutex::new(None)),
+            },
+        ),
         false => std::ptr::null_mut(),
     }
 }
@@ -666,14 +782,16 @@ unsafe extern "C" fn hook_run(
 unsafe extern "C" fn on_input(
     export: *mut Handle,
     name: *const c_char,
-    cb: Option<DataFn>,
+    cb: Option<InputFn>,
     user_data: *mut c_void,
 ) -> HRESULT {
     let Some(cb) = cb else {
         return E_INVALIDARG;
     };
-    let member = Member::Input(data_callback(cb, user_data));
-    result(live!(InterfaceObject, export, E_HANDLE).inner.add(text(name), member))
+    let export = live!(InterfaceObject, export, E_HANDLE);
+    let member =
+        Member::Input(Arc::new(Input::new(export.plugin.clone(), input_callback(cb, user_data))));
+    result(export.inner.add(text(name), member))
 }
 
 unsafe extern "C" fn add_event(export: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -684,55 +802,80 @@ unsafe extern "C" fn add_event(export: *mut Handle, name: *const c_char) -> *mut
     }
 }
 
-unsafe extern "C" fn add_mapped_state(
+unsafe extern "C" fn add_ref(
     export: *mut Handle,
     name: *const c_char,
-    target: *mut Handle,
-    cb: Option<MapStateFn>,
+    target_service: *mut Handle,
+    target_member: *const c_char,
+    encode: Option<abi::CodecFn>,
+    decode: Option<abi::CodecFn>,
     user_data: *mut c_void,
-) -> *mut Handle {
-    if target.is_null() {
-        return std::ptr::null_mut();
+    descriptor: *const u8,
+    descriptor_len: usize,
+) -> HRESULT {
+    if target_service.is_null() {
+        return E_INVALIDARG;
     }
-    let export = live!(InterfaceObject, export);
-    let target = live!(StateObject, target).inner.clone();
-    let map: Option<MapFn> = cb.map(|cb| {
-        let user_data = UserData(user_data);
-        Arc::new(move |data: &[u8]| {
-            let cap = data.len().max(256);
-            let mut out = vec![0u8; cap];
-            let mut out_len = 0usize;
-            let ok = unsafe {
-                cb(user_data.get(), data.as_ptr(), data.len(), out.as_mut_ptr(), cap, &mut out_len)
-            };
-            if ok == 0 {
-                return None;
-            }
-            out.truncate(out_len.min(cap));
-            Some(out)
-        }) as MapFn
+    let export = live!(InterfaceObject, export, E_HANDLE);
+    let target = live!(InterfaceObject, target_service, E_HANDLE);
+    let Some(target_m) = target.inner.member(text(target_member)) else {
+        missing(&target, "member", text(target_member));
+        return E_INVALIDARG;
+    };
+    let user_data = UserData(user_data);
+    let codec = (encode.is_some() || decode.is_some()).then(|| RefCodec {
+        owner: export.plugin.clone(),
+        encode: encode.map(|f| codec_callback(f, user_data)),
+        decode: decode.map(|f| codec_callback(f, user_data)),
     });
-    let map = map.map(|map| (export.plugin.clone(), map));
-    let state = Arc::new(State::mapped(target, map));
-    match export.inner.add(text(name), Member::State(state.clone())) {
-        true => make_state(export.plugin, state),
-        false => std::ptr::null_mut(),
-    }
+    let member = match target_m {
+        Member::State(s) => Member::State(Arc::new(State::reference(s, codec))),
+        Member::Input(i) => Member::Input(Arc::new(Input::reference(i, codec))),
+        _ => return E_INVALIDARG,
+    };
+    let desc =
+        (!descriptor.is_null() && descriptor_len > 0).then(|| bytes(descriptor, descriptor_len));
+    result(export.inner.add_described(text(name), member, desc))
 }
 
-unsafe extern "C" fn state_set(state: *mut Handle, data: *const u8, len: usize) {
-    let state = live!(StateObject, state);
-    state.inner.set(state.plugin, bytes(data, len));
+unsafe extern "C" fn set_descriptor(
+    export: *mut Handle,
+    name: *const c_char,
+    descriptor: *const u8,
+    descriptor_len: usize,
+) -> HRESULT {
+    let export = live!(InterfaceObject, export, E_HANDLE);
+    let desc =
+        (!descriptor.is_null() && descriptor_len > 0).then(|| bytes(descriptor, descriptor_len));
+    result(export.inner.set_descriptor(text(name), desc.unwrap_or(&[])))
 }
 
-unsafe extern "C" fn state_set_rev(state: *mut Handle, data: *const u8, len: usize) -> u64 {
+unsafe extern "C" fn state_set(state: *mut Handle, data: *const u8, len: usize) -> u64 {
     let state = live!(StateObject, state);
-    state.inner.set(state.plugin, bytes(data, len))
+    let conn = {
+        let mut guard = state.inner.conn.lock().unwrap();
+        if guard.is_none() {
+            let Some((_, conn)) = state.inner.bus.connect_state(
+                state.plugin,
+                &state.inner.iface,
+                &state.inner.member,
+                "",
+            ) else {
+                return 0;
+            };
+            *guard = Some(conn);
+        }
+        guard.as_ref().unwrap().clone()
+    };
+    state.inner.state.set_with(&conn, bytes(data, len))
 }
 
 unsafe extern "C" fn state_release(state: *mut Handle) {
     let state = live!(StateObject, state);
-    state.inner.release(state.plugin);
+    let conn_id = state.inner.conn.lock().unwrap().as_ref().map(|c| c.id);
+    if let Some(id) = conn_id {
+        state.inner.state.remove_connection(id);
+    }
 }
 
 unsafe extern "C" fn state_for_each(
@@ -743,6 +886,7 @@ unsafe extern "C" fn state_for_each(
     if let Some(cb) = cb {
         live!(StateObject, state)
             .inner
+            .state
             .for_each(|_, _, value| cb(user_data, value.as_ptr(), value.len()));
     }
 }
@@ -753,9 +897,11 @@ unsafe extern "C" fn state_for_each_source(
     user_data: *mut c_void,
 ) {
     if let Some(cb) = cb {
-        live!(StateObject, state)
-            .inner
-            .for_each(|source, rev, value| cb(user_data, source, rev, value.as_ptr(), value.len()));
+        live!(StateObject, state).inner.state.for_each_connection_raw(
+            |source, conn, label, rev, value| {
+                cb(user_data, source, conn, label.as_ptr(), rev, value.as_ptr(), value.len());
+            },
+        );
     }
 }
 
@@ -959,6 +1105,105 @@ unsafe extern "C" fn export_wait_changed(export: *mut Handle, seen: u64, timeout
     watch.wait_changed(seen, Duration::from_millis(timeout_ms as u64))
 }
 
+unsafe extern "C" fn enum_services(
+    ctx: *mut Handle,
+    cb: Option<ServiceEnumFn>,
+    user_data: *mut c_void,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    let ctx = live!(CtxObject, ctx);
+    for svc in ctx.inner.context.bus.services() {
+        let name = CString::new(svc.name).unwrap_or_default();
+        let provider = CString::new(svc.provider_name).unwrap_or_default();
+        cb(user_data, name.as_ptr(), svc.provider_id, provider.as_ptr());
+    }
+}
+
+unsafe extern "C" fn enum_members(
+    ctx: *mut Handle,
+    service: *const c_char,
+    cb: Option<MemberEnumFn>,
+    user_data: *mut c_void,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    let ctx = live!(CtxObject, ctx);
+    let filter = (!service.is_null()).then(|| text(service)).filter(|s| !s.is_empty());
+    for m in ctx.inner.context.bus.members(filter) {
+        let svc = CString::new(m.service).unwrap_or_default();
+        let name = CString::new(m.name).unwrap_or_default();
+        let ref_c = m.ref_target.map(|(s, mem)| {
+            (CString::new(s).unwrap_or_default(), CString::new(mem).unwrap_or_default())
+        });
+        let codec_c =
+            m.codec_owner.map(|(id, cname)| (id, CString::new(cname).unwrap_or_default()));
+        let (ref_svc, ref_mem) = ref_c
+            .as_ref()
+            .map_or((std::ptr::null(), std::ptr::null()), |(s, mem)| (s.as_ptr(), mem.as_ptr()));
+        let (codec_id, codec_name) =
+            codec_c.as_ref().map_or((NOBODY, std::ptr::null()), |(id, n)| (*id, n.as_ptr()));
+        let (desc_ptr, desc_len) = if m.descriptor.is_empty() {
+            (std::ptr::null(), 0)
+        } else {
+            (m.descriptor.as_ptr(), m.descriptor.len())
+        };
+        cb(
+            user_data,
+            svc.as_ptr(),
+            name.as_ptr(),
+            m.kind as u32,
+            ref_svc,
+            ref_mem,
+            codec_id,
+            codec_name,
+            m.readable as i32,
+            desc_ptr,
+            desc_len,
+        );
+    }
+}
+
+unsafe extern "C" fn enum_connections(
+    ctx: *mut Handle,
+    cb: Option<ConnectionEnumFn>,
+    user_data: *mut c_void,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    let ctx = live!(CtxObject, ctx);
+    for conn in ctx.inner.context.bus.connections() {
+        let plugin = CString::new(conn.plugin_name).unwrap_or_default();
+        let via_svc = CString::new(conn.via_service).unwrap_or_default();
+        let via_mem = CString::new(conn.via_member).unwrap_or_default();
+        let label = CString::new(conn.label).unwrap_or_default();
+        cb(
+            user_data,
+            conn.id,
+            conn.plugin_id,
+            plugin.as_ptr(),
+            via_svc.as_ptr(),
+            via_mem.as_ptr(),
+            label.as_ptr(),
+        );
+    }
+}
+
+unsafe extern "C" fn topology_wait_changed(ctx: *mut Handle, seen: u64, timeout_ms: u32) -> u64 {
+    let ctx = live!(CtxObject, ctx);
+    if timeout_ms == 0 || !ctx.plugin.alive() {
+        return ctx.inner.context.bus.topology_seq();
+    }
+    ctx.inner.context.bus.wait_topology_changed(
+        ctx.plugin,
+        seen,
+        Duration::from_millis(timeout_ms as u64),
+    )
+}
+
 unsafe extern "C" fn hook_detach_stuck(hook: *mut Handle, min_age_ms: u32) -> u32 {
     let Some(hook) = get::<HookObject>(hook) else {
         return NOBODY;
@@ -1132,33 +1377,52 @@ mod tests {
         user.flush();
         assert_eq!(*log.lock().unwrap(), [[1], [2]]);
 
-        let rev = remote.state("mode").unwrap().set(&[7]);
+        let mode_conn = remote.state("mode").unwrap();
+        let rev = mode_conn.set(&[7]);
         assert!(rev > 0);
         let mut values = Vec::new();
         mode.for_each(|data| values.push(data.to_vec()));
         assert_eq!(values, [[7]]);
 
         let mut sourced = Vec::new();
-        mode.for_each_source(|src, r, data| sourced.push((src, r, data.to_vec())));
+        mode.for_each_connection(|src, _, _, r, data| sourced.push((src, r, data.to_vec())));
         assert_eq!(sourced, [(user_ctx.id(), rev, vec![7])]);
 
         let (mid, mid_ctx) = t.plugin_with("mid", &["view"], &["remote"]);
         let mid_export = mid_ctx.provide("view").unwrap();
-        let target = mid_ctx.service("remote").unwrap().state("mode").unwrap();
+        let target_svc = mid_ctx.service("remote").unwrap();
         mid_export
-            .map_state("doubled", target, |d| Some(vec![d.first().copied().unwrap_or(0) * 2]))
+            .reference_with(
+                "doubled",
+                target_svc.target("mode"),
+                |d| Some(vec![d.first().copied().unwrap_or(0) * 2]),
+                |d| Some(vec![d.first().copied().unwrap_or(0) / 2]),
+            )
             .unwrap();
         let (top, top_ctx) = t.plugin_with("top", &[], &["view"]);
         let _ = (mid, top);
-        let doubled = top_ctx.service("view").unwrap().state("doubled").unwrap();
+        let doubled = top_ctx.service("view").unwrap().writer("doubled", "top_w").unwrap();
         let rev2 = doubled.set(&[11]);
         let mut sourced = Vec::new();
-        mode.for_each_source(|src, r, data| sourced.push((src, r, data.to_vec())));
-        assert_eq!(sourced, [(top_ctx.id(), rev2, vec![22]), (user_ctx.id(), rev, vec![7])]);
+        mode.for_each_connection(|src, _, lbl, r, data| {
+            sourced.push((src, lbl.to_string(), r, data.to_vec()))
+        });
+        assert_eq!(
+            sourced,
+            [
+                (top_ctx.id(), "top_w".to_string(), rev2, vec![22]),
+                (user_ctx.id(), "".to_string(), rev, vec![7]),
+            ]
+        );
+        // Bidirectional decode reads back halved values through the ref.
+        let mut decoded = Vec::new();
+        doubled.for_each(|d| decoded.push(d.to_vec()));
+        assert_eq!(decoded, [vec![11], vec![3]]);
         doubled.release();
         let mut sourced = Vec::new();
-        mode.for_each_source(|src, r, data| sourced.push((src, r, data.to_vec())));
+        mode.for_each_connection(|src, _, _, r, data| sourced.push((src, r, data.to_vec())));
         assert_eq!(sourced, [(user_ctx.id(), rev, vec![7])]);
+        drop(doubled);
 
         assert!(remote.send("connected", &[]).is_err());
         assert!(remote.subscribe("vibrate", |_| {}).is_err());
@@ -1676,5 +1940,110 @@ mod tests {
         assert_eq!(settings.section("sub").get("n"), Some(5));
         assert_eq!(settings.keys(), ["led", "port", "sub.n"]);
         assert_eq!(settings.section("sub").keys(), ["n"]);
+    }
+
+    #[test]
+    fn abi_enumeration_descriptors_and_dotted_find_roundtrip() {
+        use srs_plugin::control::{Control, ControlKind, Level};
+        use srs_plugin::graph::MemberKind;
+
+        let t = TestBus::new("", "");
+        let (_p_raw, raw_ctx) = t.plugin_with("raw", &["raw"], &[]);
+        let raw_exp = raw_ctx.provide("raw").unwrap();
+        let _pin = raw_exp.state("switch.0.2").unwrap();
+        raw_exp
+            .describe(
+                "switch.0.2",
+                &Control::button().advanced().group("pins").order(2).text("en", "Pin 0.2", ""),
+            )
+            .unwrap();
+
+        let (_p_game, game_ctx) = t.plugin_with("game", &["game"], &["raw"]);
+        let game_exp = game_ctx.provide("game").unwrap();
+        let raw_iface = game_ctx.service("raw").unwrap();
+        game_exp
+            .control(
+                "btn.1",
+                raw_iface.target("switch.0.2"),
+                Control::button().group("1P").order(0).text("en", "Button 1", "Main"),
+            )
+            .unwrap();
+
+        let (p_user, user_ctx) = t.plugin_with("user", &[], &["game"]);
+        let graph = user_ctx.graph();
+        let services = graph.services();
+        assert_eq!(services.len(), 2);
+
+        let btn = graph.find("game.btn.1").unwrap();
+        assert_eq!(btn.kind, MemberKind::State);
+        assert_eq!(btn.ref_target, Some(("raw".into(), "switch.0.2".into())));
+        assert!(btn.readable);
+        let ctrl = btn.control().unwrap();
+        assert_eq!(
+            (ctrl.kind, ctrl.level, ctrl.group.as_str(), ctrl.order),
+            (ControlKind::Button, Level::Normal, "1P", 0)
+        );
+
+        let pin = graph.find("raw.switch.0.2").unwrap();
+        assert_eq!(pin.control().unwrap().level, Level::Advanced);
+        assert_eq!(graph.resolve_root("game", "btn.1").unwrap().id(), "raw.switch.0.2");
+
+        let w1 = user_ctx.service("game").unwrap().writer("btn.1", "KeyW").unwrap();
+        let w2 = user_ctx.service("game").unwrap().writer("btn.1", "KeyUp").unwrap();
+        w1.set(&[1]);
+        w2.set(&[0]);
+        let mut rows = Vec::new();
+        _pin.for_each_connection(|pid, cid, label, _, data| {
+            rows.push((pid, cid, label.to_string(), data.to_vec()))
+        });
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, p_user.id as u32);
+        assert_eq!(rows[0].2, "KeyUp");
+        assert_eq!(rows[0].3, [0]);
+        assert_eq!(rows[1].2, "KeyW");
+        assert_eq!(rows[1].3, [1]);
+
+        let conns = graph.connections();
+        assert_eq!(conns.len(), 2);
+        assert!(conns
+            .iter()
+            .any(|c| c.label == "KeyW" && c.via_service == "game" && c.via_member == "btn.1"));
+        assert!(conns
+            .iter()
+            .any(|c| c.label == "KeyUp" && c.via_service == "game" && c.via_member == "btn.1"));
+
+        drop(w2);
+        assert_eq!(graph.connections().len(), 1);
+        let mut after_drop = Vec::new();
+        _pin.for_each_connection(|_, _, label, _, data| {
+            after_drop.push((label.to_string(), data.to_vec()))
+        });
+        assert_eq!(after_drop, [("KeyW".to_string(), vec![1])]);
+    }
+
+    #[test]
+    fn input_ref_preserves_caller_identity_and_label_across_abi() {
+        let t = TestBus::new("", "");
+        let (p_io4, io4_ctx) = t.plugin_with("io4", &["io4"], &[]);
+        let io4_exp = io4_ctx.provide("io4").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        io4_exp
+            .input_sourced("coin", move |sender, label, data| {
+                seen_clone.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
+            })
+            .unwrap();
+
+        let (_p_game, game_ctx) = t.plugin_with("game", &["mai2"], &["io4"]);
+        let game_exp = game_ctx.provide("mai2").unwrap();
+        let io4_iface = game_ctx.service("io4").unwrap();
+        game_exp.input_ref("coin", io4_iface.target("coin")).unwrap();
+
+        let (p_kbd, kbd_ctx) = t.plugin_with("kbd", &[], &["mai2"]);
+        let sender = kbd_ctx.service("mai2").unwrap().sender("coin", "F3").unwrap();
+        assert!(sender.send(&[]));
+        p_io4.flush();
+
+        assert_eq!(*seen.lock().unwrap(), [(p_kbd.id as u32, "F3".to_string(), vec![])]);
     }
 }

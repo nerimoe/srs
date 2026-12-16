@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use bus::{Plugin, PluginOrder};
@@ -241,6 +241,7 @@ pub struct Instances {
     unknown: Mutex<Vec<Unknown>>,
     /// Held while something starts or stops, as that happens one at a time.
     busy: Mutex<()>,
+    wake: (Mutex<bool>, Condvar),
 }
 
 impl Instances {
@@ -264,6 +265,8 @@ impl Instances {
     /// from within plugins.
     pub fn when(&self, owner: &Arc<Plugin>, spec: Spec) {
         self.scopes.lock().unwrap().push((owner.clone(), spec));
+        *self.wake.0.lock().unwrap() = true;
+        self.wake.1.notify_all();
     }
 
     /// Plugins may call `when` or claim something at any time.
@@ -899,7 +902,16 @@ pub fn watch(context: &'static Context, path: PathBuf) {
     };
     let mut last = stamp();
     std::thread::spawn(move || loop {
-        std::thread::sleep(WATCH_INTERVAL);
+        {
+            let guard = context.instances.wake.0.lock().unwrap();
+            let (mut guard, _) = context
+                .instances
+                .wake
+                .1
+                .wait_timeout_while(guard, WATCH_INTERVAL, |w| !*w)
+                .unwrap();
+            *guard = false;
+        }
         if context.instances.needs_to_settle(context) {
             context.instances.settle(context);
         }
@@ -1387,10 +1399,11 @@ mod tests {
                 let svc = ctx.service("svc")?;
                 let (called, seen, answered, ran) = (count(0), count(1), count(2), count(3));
                 let state = svc.state("state")?;
+                let hook_state = state.clone();
                 svc.on_hook("hook", move |h| {
                     called();
                     h.set(&[2]);
-                    state.set(&[3]);
+                    hook_state.set(&[3]);
                     Flow::Stop
                 })?;
                 svc.subscribe("event", move |_| seen())?;
@@ -1525,7 +1538,7 @@ mod tests {
             });
             add(c, None, |reg| {
                 reg.name("emulate.x").provides("x").uses("mux.x").on_init(|ctx| {
-                    ctx.provide("x")?.state("state")?;
+                    let _ = ctx.provide("x")?.state("state")?;
                     Handlers::new(ctx.service("mux.x")?)?.on_command(answer(ctx))
                 });
             });
@@ -1830,7 +1843,7 @@ mod tests {
         });
         add(c, None, |reg| {
             reg.name("emulate.x").provides("x").uses("mux.x").on_init(|ctx| {
-                ctx.provide("x")?.state("state")?;
+                let _ = ctx.provide("x")?.state("state")?;
                 Handlers::new(ctx.service("mux.x")?)?.on_command(layers::answer(ctx))
             });
         });
@@ -1903,7 +1916,7 @@ mod tests {
         });
         add(c, None, |reg| {
             reg.name("emulate.x").provides("x").uses("mux.x").on_init(|ctx| {
-                ctx.provide("x")?.state("state")?;
+                let _ = ctx.provide("x")?.state("state")?;
                 Handlers::new(ctx.service("mux.x")?)?.on_command(layers::answer(ctx))
             });
         });

@@ -1,4 +1,4 @@
-//! The card from `aime.txt` (or `felica.txt`), on the reader while a key is held.
+//! The card from `aime.txt` (or `felica.txt`), on the reader while `nfc.scan` is active.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,25 +6,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use srs_plugin::builtin::Card;
 use srs_plugin::{config, Ctx};
 
-use crate::emulate::keys::Key;
-
 config! {
-    #[name(en = "Scan key and card files", zh = "刷卡键与卡号文件", ja = "スキャンキーとカードファイル")]
+    #[name(en = "Card files", zh = "卡号文件", ja = "カードファイル")]
     #[doc(
-        en = "While the scan key is held, the card of the card files is on the reader.",
-        zh = "按住刷卡键时，卡号文件里的卡就放在读卡器上。",
-        ja = "スキャンキーを押している間、カードファイルのカードがリーダーに置かれます。",
+        en = "While nfc.scan is active, the card of the card files is on the reader.",
+        zh = "nfc.scan 激活时，卡号文件里的卡就放在读卡器上。",
+        ja = "nfc.scan が有効な間、カードファイルのカードがリーダーに置かれます。",
     )]
     pub struct Settings {
         #[name(en = "On", zh = "启用", ja = "有効")]
         enable: bool = true,
-        #[name(en = "Scan key", zh = "刷卡键", ja = "スキャンキー")]
-        #[doc(
-            en = "A key such as Enter or F5, or a code such as 0x0D.",
-            zh = "按键名如 Enter、F5，或按键代码如 0x0D。",
-            ja = "Enter や F5 のようなキー名、または 0x0D のようなキーコード。",
-        )]
-        scan_key: Key = "Enter",
         #[name(en = "Aime card file", zh = "Aime 卡号文件", ja = "Aime カードのファイル")]
         #[doc(
             en = "Holds the 20 digits of an Aime card. It comes first if both files are there.",
@@ -59,8 +50,8 @@ impl CardFile {
         Self { ctx, config }
     }
 
-    pub fn read(&self) -> Option<Card> {
-        if !self.config.enable || !self.config.scan_key.down() {
+    pub fn read(&self, active: bool) -> Option<Card> {
+        if !self.config.enable || !active {
             return None;
         }
         if let Some(luid) = read_id(&self.config.aime_path) {

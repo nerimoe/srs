@@ -7,7 +7,6 @@
 
 mod hwmon;
 mod io4;
-pub(crate) mod keys;
 mod led15070;
 mod led15093;
 mod net;

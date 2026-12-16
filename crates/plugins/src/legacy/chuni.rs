@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dllhost::Arg;
-use srs_plugin::builtin::{Io4, Led15093, Slider, SLIDER_CELLS};
+use srs_plugin::builtin::{Button, Io4, Led15093, Slider, SLIDER_CELLS};
 use srs_plugin::games::{ButtonMask, Chuni, Chusan};
 use srs_plugin::{Ctx, Result};
 
@@ -43,17 +43,21 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     // Both CHUNITHMs have the same cabinet, but each game its own service.
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chusan): (Io4, Chusan)| {
-        watch(ctx, poll.clone(), io4, chusan.irs()?, api_version)
+        let irs = ButtonMask(chusan.interface.writer("buttons", "chuniio")?);
+        let coin = chusan.interface.sender("coin", "chuniio")?;
+        watch(ctx, poll.clone(), io4, irs, coin, api_version)
     })?;
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chuni): (Io4, Chuni)| {
-        watch(ctx, poll.clone(), io4, chuni.irs()?, api_version)
+        let irs = ButtonMask(chuni.interface.writer("buttons", "chuniio")?);
+        let coin = chuni.interface.sender("coin", "chuniio")?;
+        watch(ctx, poll.clone(), io4, irs, coin, api_version)
     })?;
 
     if io.has("slider_start") && io.init("slider_init").is_ok() {
         let io = io.clone();
         ctx.when(move |_, slider: Slider| {
-            let touch = slider.touch()?;
+            let touch = slider.writer("touch", "chuniio")?;
             let last = Mutex::new([0u8; SLIDER_CELLS]);
             io.on_callback(Arc::new(move |cells| {
                 let Ok(cells) = <[u8; SLIDER_CELLS]>::try_from(cells) else { return };
@@ -88,8 +92,15 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
 }
 
 /// Polls TEST, SERVICE, the air sensors and coins, and hands them to the game.
-fn watch(ctx: Ctx, io: Io, io4: Io4, irs: ButtonMask, api_version: u16) -> Result<()> {
-    let op = [io4.test()?, io4.service()?];
+fn watch(
+    ctx: Ctx,
+    io: Io,
+    io4: Io4,
+    irs: ButtonMask,
+    coin: srs_plugin::Input,
+    api_version: u16,
+) -> Result<()> {
+    let op = [Button(io4.writer("test", "chuniio")?), Button(io4.writer("service", "chuniio")?)];
     ctx.spawn("poll", move |stop| {
         let (mut last, mut coins) = (None, None);
         let mut tick = stop.every(Duration::from_millis(1));
@@ -104,7 +115,8 @@ fn watch(ctx: Ctx, io: Io, io4: Io4, irs: ButtonMask, api_version: u16) -> Resul
             if io.call("jvs_read_coin_counter", &mut [Arg::Out(&mut total)]).is_some() {
                 let total = u16::from_le_bytes(total);
                 if let Some(before) = coins.filter(|&before| total > before) {
-                    let _ = io4.insert_coin(0, total - before);
+                    let [a, b] = (total - before).to_le_bytes();
+                    coin.send(&[0, a, b]);
                 }
                 coins = Some(total);
             }

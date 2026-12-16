@@ -313,7 +313,10 @@ pub fn builtin_spec(register: impl FnOnce(&mut Registrar<'_>)) -> Spec {
     collect_builtin(PluginOrder::builtin(0, 0), register)
 }
 
-fn collect_builtin(order: PluginOrder, register: impl FnOnce(&mut Registrar<'_>)) -> Spec {
+pub(crate) fn collect_builtin(
+    order: PluginOrder,
+    register: impl FnOnce(&mut Registrar<'_>),
+) -> Spec {
     collect_registration(order, String::new(), |c_reg| {
         let mut reg = unsafe { Registrar::from_raw(c_reg) };
         register(&mut reg);

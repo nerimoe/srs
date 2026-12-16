@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use dllhost::Arg;
-use srs_plugin::builtin::Io4;
-use srs_plugin::games::Mai2;
+use srs_plugin::builtin::{Button, Io4};
+use srs_plugin::games::{ButtonMask, Mai2};
 use srs_plugin::{Ctx, Result};
 
 use super::Io;
@@ -15,8 +15,9 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     io.start("poll", "init")?;
     let poll_io = io.clone();
     ctx.when(move |ctx, (io4, mai2): (Io4, Mai2)| {
-        let op = [io4.test()?, io4.service()?];
-        let buttons = mai2.buttons()?;
+        let op = [Button(io4.writer("test", "mai2io")?), Button(io4.writer("service", "mai2io")?)];
+        let coin = mai2.interface.sender("coin", "mai2io")?;
+        let buttons = ButtonMask(mai2.interface.writer("buttons", "mai2io")?);
         let io = poll_io.clone();
         ctx.spawn("poll", move |stop| {
             let mut last = (0u8, 0u16, 0u16);
@@ -32,7 +33,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                     (now_op[0], u16::from_le_bytes(now_p1), u16::from_le_bytes(now_p2));
                 // mai2io reports each coin for exactly one poll.
                 if now_op & OPBTN_COIN != 0 {
-                    let _ = io4.insert_coin(0, 1);
+                    coin.send(&[]);
                 }
                 let op_bits = now_op & (OPBTN_TEST | OPBTN_SERVICE);
                 let now = (op_bits, now_p1, now_p2);
