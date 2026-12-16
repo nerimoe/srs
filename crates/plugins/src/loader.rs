@@ -83,8 +83,15 @@ fn copies() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let all = std::env::temp_dir().join("srs-plugins");
+        let stale = std::time::Duration::from_secs(60);
         for old in std::fs::read_dir(&all).into_iter().flatten().flatten() {
-            let _ = std::fs::remove_dir_all(old.path());
+            let expired = old
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|d| d > stale));
+            if expired {
+                let _ = std::fs::remove_dir_all(old.path());
+            }
         }
         all.join(std::process::id().to_string())
     })
