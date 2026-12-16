@@ -97,7 +97,7 @@ impl Board {
         let answer_poll = commands.answer_state("poll")?;
         device.mirror("poll", &MirrorSpec::hid_read(), &answer_poll)?;
         let board = Arc::new(Self {
-            commands,
+            commands: commands.clone(),
             answer_poll,
             snapshot_enabled: AtomicBool::new(false),
             system_status: AtomicU8::new(0x02),

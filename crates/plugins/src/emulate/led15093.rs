@@ -169,9 +169,8 @@ impl Emulator for Led15093 {
     type Device = builtin::Led15093;
     type Config = Settings;
 
-    fn init(ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
-        let _ = iface.state("refresh", MergeMode::Latest)?;
-        super::spawn_snapshot_watcher(ctx, iface, &commands)?;
+    fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
+        let snapshots = commands.snapshot_publisher();
         handle_state(
             commands,
             Boards {
@@ -184,7 +183,9 @@ impl Emulator for Led15093 {
                 updated: iface.state("led15093.updated", MergeMode::Latest)?,
             },
             Boards::handle,
-        )
+        )?;
+        snapshots.publish();
+        Ok(())
     }
 }
 
@@ -209,7 +210,7 @@ mod tests {
 
     #[test]
     fn lights_reach_plugins_with_the_board() {
-        let rig = Rig::new("led15093", "", "SDHD", |ch| [0, 1].map(|i| Board::new(ch, i)));
+        let rig = Rig::new("led15093", "", "SDHD", |ch| [0, 1].map(|i| Board::new(ch.clone(), i)));
         let log = rig.record("led15093", &["led15093.updated"]);
         rig.device[1].process(&mut request(2, 0x82, &[1, 2, 3, 4, 5, 6]));
         rig.device[0].process(&mut request(2, 0x81, &[9, 9, 9]));

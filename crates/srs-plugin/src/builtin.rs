@@ -444,13 +444,6 @@ impl Io4 {
             }
         })
     }
-
-    /// Asks `io4` to re-assemble its report (and refresh the shared-memory snapshot), for `frame`
-    /// hook handlers whose output depends on something outside `io4`'s own states.
-    pub fn refresh(&self) -> Result<()> {
-        self.interface.state("refresh")?.set(&[]);
-        Ok(())
-    }
 }
 
 /// 64-byte IO4 IN poll report flowing through the `"io4"` service's `"frame"` hook.

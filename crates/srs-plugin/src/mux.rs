@@ -8,10 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::abi::{CCommand, NOBODY};
-use crate::command::{
-    raw_command, run, CommandRecord, Commands, Wait, CMD_HANDLED_MIRRORED, CMD_HANDLED_PREBUILD,
-    OP_CLOSE, OP_MIRROR_DROPPED, OP_OPEN,
-};
+use crate::command::{raw_command, run, CommandRecord, Commands, Wait, OP_CLOSE, OP_OPEN};
 use crate::{
     panic_message, slice, Ctx, Export, Flow, Hook, MergeMode, Result, State, THREAD_TIMEOUT,
 };
@@ -88,6 +85,18 @@ pub fn serve_mux_waiting(
     let refresh_mux = mux.clone();
     _refresh.subscribe(false, move |_| {
         refresh_mux.sync_snapshot(true);
+    })?;
+    let mirror_cmds = mux.clone();
+    commands.iface().state("mirror.commands")?.subscribe(false, move |u| {
+        if let Some(bytes) = u.data.filter(|_| mirror_cmds.log.has_subscribers()) {
+            mirror_cmds.log.set(bytes);
+        }
+    })?;
+    let mirror_dropped = mux.clone();
+    commands.iface().state("mirror.dropped")?.subscribe(true, move |u| {
+        if let Some(bytes) = u.data {
+            mirror_dropped.dropped.set(bytes);
+        }
     })?;
     // Plugins run on a thread of their own, so that the game does not have to wait for them forever.
     let handle = mux.spawn_worker(worker)?;
@@ -279,35 +288,19 @@ impl Multiplexer {
             last_cmd_rev = cmd_rev;
             last_reply_rev = reply_rev;
             last_holders = holders;
-            self.sync_snapshot(changed);
+            if changed {
+                self.sync_snapshot(true);
+            }
             if self.is_closed() || self.svc.is_stopping() {
                 break;
             }
-            let _ = self.svc.wait_changed(seq, Duration::from_millis(50));
+            let _ = self.svc.wait_changed(seq, Duration::from_secs(60));
         }
     }
 
-    /// Runs on the thread of the game (or mirror drainer/prebuilder).
+    /// Runs on the thread of the game (or mirror prebuilder).
     fn answer(self: &Arc<Self>, raw: &mut CCommand) {
-        if raw.handled == CMD_HANDLED_MIRRORED {
-            if raw.opcode == OP_MIRROR_DROPPED {
-                self.dropped.set(unsafe { slice(raw.data, raw.len) });
-            } else if self.log.has_subscribers() {
-                let record = CommandRecord {
-                    opcode: raw.opcode,
-                    unit: raw.unit,
-                    addr: raw.addr,
-                    status: raw.status,
-                    answered: true,
-                    mirrored: true,
-                    request: unsafe { slice(raw.data, raw.len) },
-                    reply: unsafe { slice(raw.out, raw.out_len) },
-                };
-                self.log.set(&record.to_bytes());
-            }
-            return;
-        }
-        let prebuild = raw.handled == CMD_HANDLED_PREBUILD;
+        let prebuild = raw.prebuild != 0;
         raw.handled = 0;
         let deadline = Instant::now() + TIMEOUT;
         if self.ask(raw, deadline, prebuild) {

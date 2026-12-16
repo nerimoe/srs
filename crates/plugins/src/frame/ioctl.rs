@@ -26,6 +26,7 @@ impl Ioctls {
         let enabled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&enabled);
         let st = state.clone();
+        let build = commands.clone();
         commands.on_snapshot(move |on| {
             flag.store(on, Ordering::Release);
             if !on {
@@ -33,7 +34,7 @@ impl Ioctls {
                 return;
             }
             let mut out = [0u8; 64];
-            let ans = commands.dispatch_mirror_build(0, 0, code, &[], &mut out, 0, true);
+            let ans = build.dispatch_mirror_build(0, 0, code, &[], &mut out, 0, true);
             if ans.answered && ans.status == 0 {
                 st.set(&out[..ans.len]);
             } else {

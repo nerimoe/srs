@@ -1196,7 +1196,7 @@ unsafe extern "C" fn export_wait_changed(export: *mut Handle, seen: u64, timeout
     if timeout_ms == 0 || !export.plugin.alive() {
         return watch.seq();
     }
-    watch.wait_changed(seen, Duration::from_millis(timeout_ms as u64))
+    watch.wait_changed_while(seen, Duration::from_millis(timeout_ms as u64), || export.plugin.alive())
 }
 
 unsafe extern "C" fn enum_services(

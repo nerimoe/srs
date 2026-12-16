@@ -15,10 +15,11 @@ impl Emulator for Hwmon {
     type Device = builtin::Hwmon;
     type Config = ();
 
-    fn init(ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
+    fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
         let cpu_temp = svc.state("cpu_temp", MergeMode::Highest)?;
-        let _ = svc.state("refresh", MergeMode::Latest)?;
-        super::spawn_snapshot_watcher(ctx, svc, &commands)?;
+        let refresh_cmds = commands.clone();
+        let snapshots = commands.snapshot_publisher();
+        let watch_temp = cpu_temp.clone();
         commands.on_command(move |cmd| match cmd.opcode {
             GET_CPU_TEMP => {
                 let reply = cpu_temp.value(|data| {
@@ -29,7 +30,12 @@ impl Emulator for Hwmon {
                 Flow::Stop
             }
             _ => Flow::Continue,
-        })
+        })?;
+        watch_temp.subscribe(false, move |_| {
+            let _ = refresh_cmds.refresh();
+        })?;
+        snapshots.publish();
+        Ok(())
     }
 }
 

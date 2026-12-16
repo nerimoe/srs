@@ -199,9 +199,8 @@ impl Emulator for Led15070 {
     type Device = builtin::Led15070;
     type Config = Settings;
 
-    fn init(ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
-        let _ = iface.state("refresh", MergeMode::Latest)?;
-        super::spawn_snapshot_watcher(ctx, iface, &commands)?;
+    fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
+        let snapshots = commands.snapshot_publisher();
         handle_state(
             commands,
             Boards {
@@ -214,7 +213,9 @@ impl Emulator for Led15070 {
                 gs_updated: iface.state("led15070.gs.updated", MergeMode::Latest)?,
             },
             Boards::handle,
-        )
+        )?;
+        snapshots.publish();
+        Ok(())
     }
 }
 
@@ -237,7 +238,7 @@ mod tests {
 
     #[test]
     fn updates_name_the_board_and_start_fades_from_the_old_color() {
-        let rig = Rig::new("led15070", "", "SDEZ", |ch| [0, 1].map(|i| Board::new(ch, i)));
+        let rig = Rig::new("led15070", "", "SDEZ", |ch| [0, 1].map(|i| Board::new(ch.clone(), i)));
         let log = rig.record("led15070", &["led15070.fet.updated", "led15070.gs.updated"]);
         rig.device[1].process(&mut request(0x39, &[10, 20, 30]));
         rig.device[1].process(&mut request(0x31, &[0, 1, 2, 3]));

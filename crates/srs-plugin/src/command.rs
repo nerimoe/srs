@@ -44,9 +44,6 @@ use crate::{
 /// answer.
 pub const OP_OPEN: u32 = 0xFFFF_FF01;
 pub const OP_CLOSE: u32 = 0xFFFF_FF02;
-pub(crate) const OP_MIRROR_DROPPED: u32 = 0xFFFF_FF03;
-pub(crate) const CMD_HANDLED_MIRRORED: u32 = 2;
-pub(crate) const CMD_HANDLED_PREBUILD: u32 = 3;
 
 /// A device with commands. Its name is that of the service of its built-in emulation.
 pub trait HasCommands: 'static {
@@ -102,6 +99,10 @@ pub struct Commands {
 impl Commands {
     pub fn new(frame: Interface) -> Result<Self> {
         Ok(Self { iface: frame, hook: frame.hook("commands")? })
+    }
+
+    pub(crate) fn iface(&self) -> Interface {
+        self.iface
     }
 
     /// Answers all commands. The multiplexer stops along with all plugins that depend on it, unless you
@@ -283,10 +284,6 @@ where
         _: *mut std::ffi::c_void,
     ) -> i32 {
         let Some(raw) = command_in(slice(input, input_len)) else { return abi::HOOK_CONTINUE };
-        if matches!(raw.handled, CMD_HANDLED_MIRRORED | CMD_HANDLED_PREBUILD) {
-            let flow = guard(user_data, None, |f: &F| Some(f(&mut Request::new(raw, NOBODY))));
-            return flow.unwrap_or(Flow::Continue) as i32;
-        }
         let owner: H = (*(user_data as *const Callback<F>)).owner;
         let me = (owner.api().plugin_id)(owner.0);
         // Somebody before us may have an answer, which stays unless we have one.
@@ -468,9 +465,9 @@ impl<'a> CommandRecord<'a> {
         })
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
         let request = &self.request[..self.request.len().min(u16::MAX as usize)];
-        let mut out = Vec::with_capacity(19 + request.len() + self.reply.len());
+        out.reserve(19 + request.len() + self.reply.len());
         for word in [self.opcode, self.unit, self.addr, self.status] {
             out.extend_from_slice(&word.to_le_bytes());
         }
@@ -478,6 +475,11 @@ impl<'a> CommandRecord<'a> {
         out.extend_from_slice(&(request.len() as u16).to_le_bytes());
         out.extend_from_slice(request);
         out.extend_from_slice(self.reply);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out);
         out
     }
 }
@@ -496,11 +498,13 @@ pub struct Answer {
 const SLOW: Duration = Duration::from_millis(100);
 
 /// The side of the frame parser
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Dispatcher {
     ctx: Ctx,
     export: Export,
     commands: Hook,
+    mirrored: State,
+    mirror_dropped: State,
     names: &'static [(u32, &'static str)],
     wait: Option<Wait>,
 }
@@ -531,7 +535,9 @@ impl Dispatcher {
     pub fn provide(ctx: Ctx, service: &str, names: &'static [(u32, &'static str)]) -> Result<Self> {
         let export = ctx.provide(service)?;
         let commands = export.exclusive_hook("commands")?;
-        Ok(Self { ctx, export, commands, names, wait: None })
+        let mirrored = export.state("mirror.commands", MergeMode::Latest)?;
+        let mirror_dropped = export.state("mirror.dropped", MergeMode::Latest)?;
+        Ok(Self { ctx, export, commands, mirrored, mirror_dropped, names, wait: None })
     }
 
     /// Creates a response state `answer.<name>` on this `frame.<dev>` service.
@@ -612,8 +618,8 @@ impl Dispatcher {
         }
     }
 
-    /// Records a command answered locally by the game-side SHM mirror onto `mux.<dev>.commands`
-    /// and `SRS_LOG_COMMANDS` asynchronously without blocking or re-running handlers.
+    /// Records a command answered locally by the game-side SHM mirror onto `mirror.commands`
+    /// and `SRS_LOG_COMMANDS` asynchronously without blocking or sending fake commands down `Hook("commands")`.
     pub fn record_mirrored(
         &self,
         unit: u32,
@@ -623,26 +629,45 @@ impl Dispatcher {
         out: &[u8],
         status: u32,
     ) {
-        let mut raw = raw_command(unit, addr, opcode, data, &mut [], status, !out.is_empty());
-        raw.out = out.as_ptr().cast_mut();
-        raw.out_cap = out.len();
-        raw.out_len = out.len();
-        raw.handled = CMD_HANDLED_MIRRORED;
-        run(&self.commands, NOBODY, &mut raw);
+        if self.mirrored.has_subscribers() {
+            let record = CommandRecord {
+                opcode,
+                unit,
+                addr,
+                status,
+                answered: true,
+                mirrored: true,
+                request: data,
+                reply: out,
+            };
+            let req = &data[..data.len().min(u16::MAX as usize)];
+            let need = 19 + req.len() + out.len();
+            if need <= 544 {
+                let mut buf = [0u8; 544];
+                buf[0..4].copy_from_slice(&opcode.to_le_bytes());
+                buf[4..8].copy_from_slice(&unit.to_le_bytes());
+                buf[8..12].copy_from_slice(&addr.to_le_bytes());
+                buf[12..16].copy_from_slice(&status.to_le_bytes());
+                buf[16] = 1 | 2;
+                buf[17..19].copy_from_slice(&(req.len() as u16).to_le_bytes());
+                buf[19..19 + req.len()].copy_from_slice(req);
+                buf[19 + req.len()..need].copy_from_slice(out);
+                self.mirrored.set(&buf[..need]);
+            } else {
+                self.mirrored.set(&record.to_bytes());
+            }
+        }
         if log_commands() {
             self.log_command(unit, addr, opcode, data, out, status, true, true);
         }
     }
 
-    /// Reports overflow drops from the SHM mirror event ring.
+    /// Reports overflow drops from the SHM mirror event ring via dedicated telemetry `State`.
     pub fn record_mirror_overflow(&self, delta: u64, total: u64) {
         if delta > 0 && overflow_log_allowed() {
             self.ctx.log(format!("mirror ring overflowed: dropped {delta} events (total {total})"));
         }
-        let payload = total.to_le_bytes();
-        let mut raw = raw_command(0, 0, OP_MIRROR_DROPPED, &payload, &mut [], 0, false);
-        raw.handled = CMD_HANDLED_MIRRORED;
-        run(&self.commands, NOBODY, &mut raw);
+        self.mirror_dropped.set(&total.to_le_bytes());
     }
 
     /// Dispatches through the full mux chain (handlers, holders, reply, emulate/frame) to
@@ -659,7 +684,6 @@ impl Dispatcher {
         reply: bool,
     ) -> Answer {
         let mut raw = raw_command(unit, addr, opcode, data, out, status, reply);
-        raw.handled = CMD_HANDLED_PREBUILD;
         raw.prebuild = 1;
         run(&self.commands, NOBODY, &mut raw);
         let mut answer = Answer {
@@ -670,7 +694,6 @@ impl Dispatcher {
         };
         if !answer.answered && self.ctx.wait_for_changes(TIMEOUT) {
             raw = raw_command(unit, addr, opcode, data, out, status, reply);
-            raw.handled = CMD_HANDLED_PREBUILD;
             raw.prebuild = 1;
             run(&self.commands, NOBODY, &mut raw);
             answer = Answer {

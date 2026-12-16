@@ -18,8 +18,7 @@ impl Emulator for Slider {
     type Device = builtin::Slider;
     type Config = ();
 
-    fn init(ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
-        let _ = svc.state("refresh", MergeMode::Latest)?;
+    fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
         let touch = svc.state("touch", MergeMode::Max)?;
         let mut columns = Vec::with_capacity(SLIDER_COLUMNS);
         for c in 1..=SLIDER_COLUMNS {
@@ -36,10 +35,18 @@ impl Emulator for Slider {
                     .text("zh", &format!("滑条第 {c} 列"), "")
                     .text("ja", &format!("スライダー列 {c}"), ""),
             )?;
+            let r = commands.clone();
+            state.subscribe(false, move |_| {
+                let _ = r.refresh();
+            })?;
             columns.push(state);
         }
         let lights = svc.state("slider.lights", MergeMode::Latest)?;
-        super::spawn_snapshot_watcher(ctx, svc, &commands)?;
+        let r = commands.clone();
+        touch.subscribe(false, move |_| {
+            let _ = r.refresh();
+        })?;
+        let snapshots = commands.snapshot_publisher();
         commands.on_command(move |cmd| {
             match cmd.opcode {
                 builtin::Slider::REPORT => {
@@ -80,7 +87,9 @@ impl Emulator for Slider {
             }
             cmd.keep();
             Flow::Stop
-        })
+        })?;
+        snapshots.publish();
+        Ok(())
     }
 }
 

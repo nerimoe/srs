@@ -155,7 +155,7 @@ impl Board {
             states.push(state);
         }
         let board = Arc::new(Self {
-            commands,
+            commands: commands.clone(),
             unit,
             acks: AtomicBool::new(false),
             snapshot_enabled: AtomicBool::new(false),

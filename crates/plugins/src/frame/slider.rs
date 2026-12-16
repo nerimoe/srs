@@ -156,7 +156,7 @@ impl Slider {
         )?;
         let link = Link { received: Vec::new(), readable: VecDeque::new(), scanning: None };
         let slider = Arc::new(Self {
-            commands,
+            commands: commands.clone(),
             mirrors: Some(SliderMirrors { scan, set_led }),
             snapshot_enabled: AtomicBool::new(false),
             scan_active: AtomicBool::new(false),

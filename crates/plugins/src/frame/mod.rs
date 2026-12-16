@@ -80,7 +80,7 @@ impl<P: Parser> Plugin for FrameParser<P> {
         };
         for (unit, name) in names.iter().enumerate() {
             if let Ok(device) = devices.get(name) {
-                device.claim(P::raw(commands, device, unit as u32)?)?;
+                device.claim(P::raw(commands.clone(), device, unit as u32)?)?;
             }
         }
         Ok(Self(PhantomData))

@@ -153,7 +153,7 @@ impl Reader {
         )?;
 
         let reader = Arc::new(Self {
-            commands,
+            commands: commands.clone(),
             mirrors: Some(MirrorStates { card_detect, led_set, led_rgb, led_thinca }),
             received: Mutex::default(),
             readable: Mutex::default(),

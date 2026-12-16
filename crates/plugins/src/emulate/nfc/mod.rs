@@ -1,9 +1,6 @@
 mod card;
 mod card_file;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
 use srs_plugin::builtin::{Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFARE};
 use srs_plugin::command::{Handlers, Request};
 use srs_plugin::control::Control;
@@ -56,29 +53,15 @@ struct Reader {
     led_changed: State,
     led_thinca: State,
     to_normal_mode: State,
-    polling_flag: Arc<AtomicBool>,
-    in_session_flag: Arc<AtomicBool>,
-    refresh: State,
 }
 
 impl Reader {
-    fn sync_mirror_flags(&self) {
-        let prev_poll = self.polling_flag.swap(self.polling, Ordering::AcqRel);
-        let in_sess = self.card.is_some();
-        let prev_sess = self.in_session_flag.swap(in_sess, Ordering::AcqRel);
-        if prev_poll != self.polling || prev_sess != in_sess {
-            self.refresh.set(&[]);
-        }
-    }
-
     fn handle(&mut self, cmd: &mut Request) -> Flow {
-        let flow = match cmd.addr {
+        match cmd.addr {
             0 => self.reader(cmd),
             Nfc::LED_BOARD => self.led_board(cmd),
             _ => Flow::Continue,
-        };
-        self.sync_mirror_flags();
-        flow
+        }
     }
 
     /// The LED board of the reader, on the same line.
@@ -122,7 +105,6 @@ impl Reader {
             // Others may want to know about these, too.
             0x040 | 0x041 => {
                 self.polling = cmd.opcode == 0x040;
-                self.polling_flag.store(self.polling, Ordering::Release);
                 self.polling_changed.set(&[self.polling as u8]);
                 cmd.release();
                 cmd.answer();
@@ -174,6 +156,7 @@ impl Reader {
             if self.card.is_none() && self.find_card().is_none() {
                 cmd.release();
                 cmd.reply(&[0]);
+                cmd.keep();
             }
             return;
         }
@@ -403,9 +386,6 @@ impl Emulator for NfcReader {
 
     fn init(ctx: Ctx, commands: Handlers, svc: Export, config: Settings) -> Result<()> {
         let Settings { gen, mobile_felica, proxy_flag, authdata_path, card_file } = config;
-        let polling_flag = Arc::new(AtomicBool::new(false));
-        let in_session_flag = Arc::new(AtomicBool::new(false));
-        let refresh = svc.state("refresh", MergeMode::Latest)?;
         let cards = svc.state("card", MergeMode::Highest)?;
         let scan = svc.state("scan", MergeMode::Or)?;
         svc.describe(
@@ -418,31 +398,16 @@ impl Emulator for NfcReader {
                 .text("zh", "刷卡", "按住以将卡片放在读卡器上")
                 .text("ja", "カードをかざす", "押し続けている間カードをリーダーに置きます"),
         )?;
-        let cards_watch = cards.clone();
-        let scan_watch = scan.clone();
-        let w_poll = Arc::clone(&polling_flag);
-        let w_sess = Arc::clone(&in_session_flag);
+        let polling_changed = svc.state("nfc.polling.changed", MergeMode::Latest)?;
+        let card_detected = svc.state("nfc.card.detected", MergeMode::Latest)?;
+        let card_removed = svc.state("nfc.card.removed", MergeMode::Latest)?;
+        for st in [&cards, &scan, &polling_changed, &card_detected, &card_removed] {
+            let r = commands.clone();
+            st.subscribe(false, move |_| {
+                let _ = r.refresh();
+            })?;
+        }
         let snapshots = commands.snapshot_publisher();
-        let watch_svc = svc;
-        ctx.spawn("snapshot", move |stop| {
-            while !stop.is_set() && !watch_svc.is_stopping() {
-                let seq = watch_svc.change_seq();
-                let idle_polling = w_poll.load(Ordering::Acquire)
-                    && !w_sess.load(Ordering::Acquire)
-                    && cards_watch.value(|d| d.and_then(Card::from_bytes).is_none())
-                    && scan_watch.value(|d| d.is_none_or(|b| b.first().copied().unwrap_or(0) == 0));
-                if idle_polling {
-                    snapshots.publish();
-                } else {
-                    snapshots.clear();
-                }
-                if stop.is_set() || watch_svc.is_stopping() {
-                    break;
-                }
-                let _ = watch_svc.wait_changed(seq, std::time::Duration::from_millis(50));
-            }
-            snapshots.clear();
-        })?;
 
         let reader = Reader {
             ctx,
@@ -460,18 +425,17 @@ impl Emulator for NfcReader {
             felica: FeliCaCard::default(),
             allow_key_a: false,
             allow_key_b: false,
-            polling_changed: svc.state("nfc.polling.changed", MergeMode::Latest)?,
-            card_detected: svc.state("nfc.card.detected", MergeMode::Latest)?,
-            card_removed: svc.state("nfc.card.removed", MergeMode::Latest)?,
+            polling_changed,
+            card_detected,
+            card_removed,
             card_read: svc.state("nfc.card.read", MergeMode::Latest)?,
             led_changed: svc.state("nfc.led.changed", MergeMode::Latest)?,
             led_thinca: svc.state("nfc.led.thinca", MergeMode::Latest)?,
             to_normal_mode: svc.state("nfc.mode.normal", MergeMode::Latest)?,
-            polling_flag,
-            in_session_flag,
-            refresh,
         };
-        handle_state(commands, reader, Reader::handle)
+        handle_state(commands, reader, Reader::handle)?;
+        snapshots.publish();
+        Ok(())
     }
 }
 
@@ -799,9 +763,13 @@ mod tests {
         assert_eq!(raw_dev.on_write(&sg_req(0x40)), 0);
         wait_idle(true);
 
-        // Presenting a card withdraws the idle card_detect mirror so 0x42 runs on IPC.
+        // Presenting a card withdraws only card_detect while keeping LED write-behind active!
         nfc.set_card(Some(Card::aime([1; 10])));
         wait_idle(false);
+        assert!(
+            sink.0.lock().unwrap().iter().any(|s| s.as_ref().is_some_and(|(k, _)| *k == MirrorKind::WriteBehind as u8)),
+            "LED write-behind mirrors must stay active while a card is present"
+        );
         nfc.set_card(None);
         wait_idle(true);
 

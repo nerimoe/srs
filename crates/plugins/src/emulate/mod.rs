@@ -73,23 +73,6 @@ fn handle_state<S: Send + 'static>(
     commands.on_command(move |cmd| f(&mut state.lock().unwrap(), cmd))
 }
 
-/// Spawns a snapshot watcher that triggers `mux.<dev>.snapshot` rebuilds whenever any state or
-/// hook on `iface` changes (plus a 50 ms refresh tick fallback).
-pub(super) fn spawn_snapshot_watcher(ctx: Ctx, iface: Export, commands: &Handlers) -> Result<()> {
-    let snapshots = commands.snapshot_publisher();
-    ctx.spawn("snapshot", move |stop| {
-        while !stop.is_set() && !iface.is_stopping() {
-            let seq = iface.change_seq();
-            snapshots.publish();
-            if stop.is_set() || iface.is_stopping() {
-                break;
-            }
-            let _ = iface.wait_changed(seq, std::time::Duration::from_millis(50));
-        }
-        snapshots.clear();
-    })
-}
-
 #[cfg(test)]
 pub mod test {
     use std::sync::{Arc, Mutex};

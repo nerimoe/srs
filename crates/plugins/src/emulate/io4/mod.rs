@@ -165,6 +165,10 @@ impl Emulator for Io4Board {
             for bit in 0..16 {
                 let name = format!("switch.{group}.{bit}");
                 let state = iface.state(&name, MergeMode::Or)?;
+                let r = commands.clone();
+                state.subscribe(false, move |_| {
+                    let _ = r.refresh();
+                })?;
                 iface.describe(
                     &name,
                     &Control::button()
@@ -210,7 +214,6 @@ impl Emulator for Io4Board {
         )?;
 
         let frame_hook = iface.hook("frame")?;
-        let refresh = iface.state("refresh", MergeMode::Latest)?;
         let button_changed = iface.state("io4.button.changed", MergeMode::Latest)?;
         let coin_inserted = iface.state("io4.coin.inserted", MergeMode::Latest)?;
         let gpio_changed = iface.state("io4.gpio.changed", MergeMode::Latest)?;
@@ -220,7 +223,7 @@ impl Emulator for Io4Board {
         let coins: Arc<[AtomicU16; 2]> = Arc::default();
         let counter = coins.clone();
         let coin_ev = coin_inserted;
-        let coin_refresh = refresh.clone();
+        let coin_refresh = commands.clone();
         iface.state("coin", MergeMode::Latest)?.subscribe(false, move |u| {
             let Some(data) = u.data else { return };
             let (chute, added) = match *data {
@@ -235,7 +238,7 @@ impl Emulator for Io4Board {
                 let [c, d] = total.to_le_bytes();
                 coin_ev.set(&[chute, a, b, c, d]);
             }
-            coin_refresh.set(&[]);
+            let _ = coin_refresh.refresh();
         })?;
         iface.describe(
             "coin",
@@ -266,6 +269,10 @@ impl Emulator for Io4Board {
                     .order(i as u16)
                     .text("en", &format!("ADC {i}"), ""),
             )?;
+            let r = commands.clone();
+            state.subscribe(false, move |_| {
+                let _ = r.refresh();
+            })?;
             adcs.push(state);
         }
         let mut spinners = Vec::with_capacity(4);
@@ -281,16 +288,47 @@ impl Emulator for Io4Board {
                     .order(i as u16)
                     .text("en", &format!("Spinner {i}"), ""),
             )?;
+            let r = commands.clone();
+            state.subscribe(false, move |_| {
+                let _ = r.refresh();
+            })?;
             spinners.push(state);
         }
 
+        let switches = iface.state("switches", MergeMode::Or)?;
+        let active_low = iface.state("active_low", MergeMode::Highest)?;
+        let unique = iface.state("unique", MergeMode::Latest)?;
+        for s in [&switches, &active_low, &unique] {
+            let r = commands.clone();
+            s.subscribe(false, move |_| {
+                let _ = r.refresh();
+            })?;
+        }
+        let watch_hook = frame_hook.clone();
+        let watch_cmds = commands.clone();
+        ctx.spawn("frame-watch", move |stop| {
+            let mut seen_hook = watch_hook.rev();
+            while !stop.is_set() && !iface.is_stopping() {
+                let seq = iface.change_seq();
+                let hook_rev = watch_hook.rev();
+                if hook_rev != seen_hook {
+                    seen_hook = hook_rev;
+                    let _ = watch_cmds.refresh();
+                }
+                if stop.is_set() || iface.is_stopping() {
+                    break;
+                }
+                let _ = iface.wait_changed(seq, std::time::Duration::from_secs(60));
+            }
+        })?;
+
         let panel = Panel {
             bits,
-            switches: iface.state("switches", MergeMode::Or)?,
-            active_low: iface.state("active_low", MergeMode::Highest)?,
+            switches,
+            active_low,
             adcs: adcs.try_into().ok().unwrap(),
             spinners: spinners.try_into().ok().unwrap(),
-            unique: iface.state("unique", MergeMode::Latest)?,
+            unique,
             coins,
             frame_hook,
             button_changed,
@@ -298,8 +336,7 @@ impl Emulator for Io4Board {
             has_last_switches: AtomicBool::new(false),
         };
 
-        super::spawn_snapshot_watcher(ctx, iface, &commands)?;
-
+        let snapshots = commands.snapshot_publisher();
         commands.on_command(move |cmd| {
             match cmd.opcode {
                 OP_POLL => panel.poll(cmd),
@@ -328,7 +365,9 @@ impl Emulator for Io4Board {
                 cmd.keep();
             }
             Flow::Stop
-        })
+        })?;
+        snapshots.publish();
+        Ok(())
     }
 }
 
@@ -657,7 +696,7 @@ mod tests {
         assert_eq!(snap[33], 0);
 
         // 2. External `io4.frame` hook keeps snapshots enabled, applies in snapshots and per-read
-        //    reads alike, and `io4.refresh` re-runs it when external state changes.
+        //    reads alike, and `mux.io4.refresh` re-runs it when external state changes.
         let extra_bits = Arc::new(AtomicU16::new(1 << 4));
         let extra_cb = Arc::clone(&extra_bits);
         let (p_frame, ctx_frame) = t.external_plugin_with("ext.frame", &[], &["io4"]);
@@ -679,7 +718,7 @@ mod tests {
         assert_eq!(words(&snap, 29)[0], (1 << 2) | (1 << 4));
 
         extra_bits.store(1 << 5, Ordering::Release);
-        io4.refresh().unwrap();
+        cmds.refresh().unwrap();
         let snap =
             wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == ((1 << 2) | (1 << 5))))
                 .unwrap();

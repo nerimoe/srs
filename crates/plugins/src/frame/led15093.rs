@@ -125,7 +125,7 @@ impl Board {
             states.push((name, broadcast, op, mask, st));
         }
         let board = Arc::new(Self {
-            commands,
+            commands: commands.clone(),
             unit,
             responds: AtomicBool::new(true),
             addr: AtomicU8::new(BOARD_ADDR),
