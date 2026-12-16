@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use srs_plugin::builtin;
 use srs_plugin::command::{Handlers, Request};
-use srs_plugin::{config, Ctx, Event, Export, Flow, Result};
+use srs_plugin::{config, Ctx, Export, Flow, MergeMode, Result, State};
 
 use super::{handle_state, Emulator};
 
@@ -32,7 +32,7 @@ struct Boards {
     boot_chip_number: [u8; 5],
     fw_ver: u8,
     fw_sum: u16,
-    updated: Event,
+    updated: State,
 }
 
 /// `text` as `N` bytes, filled up with spaces.
@@ -58,12 +58,9 @@ impl Boards {
     }
 
     fn show(&mut self, cmd: &Request, count: usize) {
-        if !self.updated.has_subscribers() {
-            return;
-        }
         let leds = self.board(cmd).leds;
         let count = count.min(NLEDS);
-        self.updated.publish(&[&[cmd.unit as u8], leds[..count].as_flattened()].concat());
+        self.updated.set(&[&[cmd.unit as u8], leds[..count].as_flattened()].concat());
     }
 
     fn handle(&mut self, cmd: &mut Request) -> Flow {
@@ -182,7 +179,7 @@ impl Emulator for Led15093 {
                 boot_chip_number: padded(&config.boot_chip_number),
                 fw_ver: config.fw_ver,
                 fw_sum: config.fw_sum,
-                updated: iface.event("led15093.updated")?,
+                updated: iface.state("led15093.updated", MergeMode::Latest)?,
             },
             Boards::handle,
         )

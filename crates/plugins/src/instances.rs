@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -242,6 +243,7 @@ pub struct Instances {
     /// Held while something starts or stops, as that happens one at a time.
     busy: Mutex<()>,
     wake: (Mutex<bool>, Condvar),
+    declared_published: AtomicBool,
 }
 
 impl Instances {
@@ -350,6 +352,30 @@ impl Instances {
             }
         }
         self.report(context);
+        self.refresh_declared(context);
+    }
+
+    pub fn publish_declared(&self, context: &Context) {
+        self.declared_published.store(true, Ordering::Release);
+        let language = config::language(&context.doc().get_str("srs.language", ""));
+        crate::core::settings_declared(context.bus, &self.declared(language));
+    }
+
+    fn refresh_declared(&self, context: &Context) {
+        if !self.declared_published.load(Ordering::Acquire) {
+            return;
+        }
+        let unset =
+            context.bus.service("srs").and_then(|s| s.member("srs.settings.declared")).is_some_and(
+                |m| match m {
+                    bus::Member::State(s) => s.with_value(|v| v.is_none()),
+                    bus::Member::Hook(_) => false,
+                },
+            );
+        if unset {
+            let language = config::language(&context.doc().get_str("srs.language", ""));
+            crate::core::settings_declared(context.bus, &self.declared(language));
+        }
     }
 
     fn running_as(&self, plugin: &Arc<Plugin>) -> Option<usize> {
@@ -1139,7 +1165,9 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         add(c, None, |reg| {
             reg.name("base").provides("svc");
-            reg.on_init(|ctx| ctx.provide("svc")?.state("bye").map(|_| ()));
+            reg.on_init(|ctx| {
+                ctx.provide("svc")?.state("bye", srs_plugin::MergeMode::Highest).map(|_| ())
+            });
         });
         for (name, uses) in [("middle", "svc"), ("top", "middle"), ("other", "svc")] {
             let seen = log.clone();
@@ -1267,7 +1295,9 @@ mod tests {
         for name in ["one", "two"] {
             add(c, None, |reg| {
                 reg.name(name).provides(name);
-                reg.on_init(move |ctx| ctx.provide(name)?.event("event").map(|_| ()));
+                reg.on_init(move |ctx| {
+                    ctx.provide(name)?.state("event", srs_plugin::MergeMode::Latest).map(|_| ())
+                });
             });
         }
         let events = log.clone();
@@ -1281,7 +1311,7 @@ mod tests {
                         events.lock().unwrap().push(format!("+{what}"));
                         let gone = events.clone();
                         ctx.on_stop(move || gone.lock().unwrap().push(format!("-{what}")));
-                        svc.subscribe("event", |_| {})
+                        svc.state("event")?.subscribe(false, |_| {})
                     }
                 };
                 let (one, two, inner) = (part("one"), part("two"), part("inner"));
@@ -1322,7 +1352,9 @@ mod tests {
         let c = context();
         add(c, None, |reg| {
             reg.name("one").provides("one");
-            reg.on_init(|ctx| ctx.provide("one")?.state("state").map(|_| ()));
+            reg.on_init(|ctx| {
+                ctx.provide("one")?.state("state", srs_plugin::MergeMode::Highest).map(|_| ())
+            });
         });
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = Mutex::new(tx);
@@ -1368,8 +1400,9 @@ mod tests {
         });
         c.instances.settle(c);
         let (svc, commands) = rx.recv().unwrap();
-        let (hook, event) = (svc.hook("hook").unwrap(), svc.event("event").unwrap());
-        let state = svc.state("state").unwrap();
+        let (hook, event) =
+            (svc.hook("hook").unwrap(), svc.state("event", srs_plugin::MergeMode::Latest).unwrap());
+        let state = svc.state("state", srs_plugin::MergeMode::Highest).unwrap();
         t.bus.register_device("dev", bus::Transport::Net);
 
         struct Echo(Arc<()>);
@@ -1406,7 +1439,11 @@ mod tests {
                     hook_state.set(&[3]);
                     Flow::Stop
                 })?;
-                svc.subscribe("event", move |_| seen())?;
+                svc.state("event")?.subscribe(false, move |u| {
+                    if u.data.is_some() {
+                        seen();
+                    }
+                })?;
                 Commands::new(ctx.service("commands")?)?.claim(move |cmd| {
                     answered();
                     cmd.reply(&[4]);
@@ -1440,7 +1477,7 @@ mod tests {
                 assert_eq!(data, if outcome.stopped_by.is_some() { vec![2] } else { vec![] });
             })),
             load(Box::new(move || {
-                ev.publish(&[1]);
+                ev.set(&[1]);
                 std::thread::sleep(Duration::from_micros(50));
             })),
             load(Box::new(move || {
@@ -1466,7 +1503,7 @@ mod tests {
                     let seen = || calls[1].load(Ordering::Relaxed);
                     let (before, until) =
                         (seen(), std::time::Instant::now() + Duration::from_secs(1));
-                    event.publish(&[1]);
+                    event.set(&[1]);
                     while seen() == before && std::time::Instant::now() < until {
                         std::thread::sleep(Duration::from_millis(1));
                     }
@@ -1474,9 +1511,7 @@ mod tests {
                 _ => std::thread::yield_now(),
             }
             c.instances.switch(c, "restless", false);
-            let mut values = 0;
-            state.for_each(|_| values += 1);
-            assert_eq!(values, 0);
+            assert!(state.value(|v| v.is_none()));
             assert!(t.bus.registrations().iter().all(|(_, p)| p.name != "restless"));
         }
         done.store(true, Ordering::Relaxed);
@@ -1538,7 +1573,7 @@ mod tests {
             });
             add(c, None, |reg| {
                 reg.name("emulate.x").provides("x").uses("mux.x").on_init(|ctx| {
-                    let _ = ctx.provide("x")?.state("state")?;
+                    let _ = ctx.provide("x")?.state("state", srs_plugin::MergeMode::Highest)?;
                     Handlers::new(ctx.service("mux.x")?)?.on_command(answer(ctx))
                 });
             });
@@ -1675,7 +1710,10 @@ mod tests {
         let t = TestBus::new("", "a = 1");
         let (_, base) = t.plugin_with("base", &["svc"], &[]);
         let svc = base.provide("svc").unwrap();
-        let own = (svc.state("state").unwrap(), svc.hook("hook").unwrap());
+        let own = (
+            svc.state("state", srs_plugin::MergeMode::Highest).unwrap(),
+            svc.hook("hook").unwrap(),
+        );
         let (plugin, ctx) = t.plugin_with("gone", &["own", "later"], &["svc"]);
         let own_hook = ctx.provide("own").unwrap().hook("h").unwrap();
         own_hook.attach(|_| Flow::Stop).unwrap();
@@ -1685,19 +1723,16 @@ mod tests {
         assert!(state.set(&[1]) > 0);
         assert!(t.bus.remove_plugin(&plugin));
 
-        own.0.for_each(|_| panic!("the value should be gone"));
+        own.0.value(|v| assert!(v.is_none(), "the value should be gone"));
         assert_eq!(state.set(&[1]), 0);
         state.release();
-        state.for_each(|_| panic!("nothing to see"));
+        state.value(|v| assert!(v.is_none(), "nothing to see"));
         assert!(hook.attach(|_| Flow::Stop).is_err() && own.1.is_empty());
         assert!(own_hook.attach(|_| Flow::Stop).is_err());
         assert_eq!(own_hook.run(&[1]).0.stopped_by, None);
         assert_eq!(own_hook.detach_stuck(Duration::ZERO), None);
         assert!(
-            svc.state("state").is_err()
-                && svc.event("x").is_err()
-                && svc.publisher("x", "lbl").is_err()
-                && !svc.has("state")
+            svc.state("state").is_err() && svc.state_as("x", "lbl").is_err() && !svc.has("state")
         );
         assert!(ctx.service("svc").is_err());
         assert!(ctx.provide("later").is_err());
@@ -1848,7 +1883,7 @@ mod tests {
         });
         add(c, None, |reg| {
             reg.name("emulate.x").provides("x").uses("mux.x").on_init(|ctx| {
-                let _ = ctx.provide("x")?.state("state")?;
+                let _ = ctx.provide("x")?.state("state", srs_plugin::MergeMode::Highest)?;
                 Handlers::new(ctx.service("mux.x")?)?.on_command(layers::answer(ctx))
             });
         });
@@ -1921,7 +1956,7 @@ mod tests {
         });
         add(c, None, |reg| {
             reg.name("emulate.x").provides("x").uses("mux.x").on_init(|ctx| {
-                let _ = ctx.provide("x")?.state("state")?;
+                let _ = ctx.provide("x")?.state("state", srs_plugin::MergeMode::Highest)?;
                 Handlers::new(ctx.service("mux.x")?)?.on_command(layers::answer(ctx))
             });
         });

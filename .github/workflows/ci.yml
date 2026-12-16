@@ -77,7 +77,7 @@ jobs:
       - name: Build srs.exe and the example plugins
         run: >-
           cargo build --release --locked -p srs -p xbox-controller -p network-card -p net-router
-          -p nfc-monitor -p web-panel -p wled-lights -p serial-bridge
+          -p nfc-monitor -p wled-lights -p serial-bridge
       - name: Build the C example
         shell: cmd
         run: cl /nologo /utf-8 /W4 /WX /O2 /LD /I include examples\lights-c\lights.c /Fe:target\release\lights.dll
@@ -115,7 +115,7 @@ jobs:
           # Examples are not in srs_plugins, so that none of them runs unless it is copied there.
           New-Item -ItemType Directory -Force dist/examples | Out-Null
           Copy-Item target/release/srs.exe dist/
-          $examples = 'xbox_controller', 'network_card', 'net_router', 'nfc_monitor', 'web_panel',
+          $examples = 'xbox_controller', 'network_card', 'net_router', 'nfc_monitor',
                      'wled_lights', 'serial_bridge', 'lights'
           foreach ($name in $examples) { Copy-Item "target/release/$name.dll" dist/examples/ }
 

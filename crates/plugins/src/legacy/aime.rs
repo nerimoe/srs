@@ -114,7 +114,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                     match active {
                         Some(card) => {
                             if card_writer.is_none() {
-                                card_writer = poll_nfc.writer("card", "aimeio").ok();
+                                card_writer = poll_nfc.state_as("card", "aimeio").ok();
                             }
                             if let Some(writer) = &card_writer {
                                 writer.set(&card.to_bytes());
@@ -143,7 +143,8 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     if io.has("vfd_set_text") || io.has("vfd_set_state") {
         ctx.when_service("vfd", move |_, vfd| {
             let text_io = io.clone();
-            vfd.subscribe("vfd.text.written", move |data| {
+            vfd.state("vfd.text.written")?.subscribe(false, move |u| {
+                let Some(data) = u.data else { return };
                 if let Some((state, text)) = VfdState::split_from(data) {
                     let args = &mut [
                         Arg::In(text),
@@ -154,7 +155,8 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                 }
             })?;
             let io = io.clone();
-            vfd.subscribe("vfd.state.changed", move |data| {
+            vfd.state("vfd.state.changed")?.subscribe(false, move |u| {
+                let Some(data) = u.data else { return };
                 if let Some((state, _)) = VfdState::split_from(data) {
                     io.call("vfd_set_state", &mut [Arg::In(state.as_bytes())]);
                 }

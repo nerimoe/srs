@@ -15,9 +15,10 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     io.start("poll", "init")?;
     let poll_io = io.clone();
     ctx.when(move |ctx, (io4, mai2): (Io4, Mai2)| {
-        let op = [Button(io4.writer("test", "mai2io")?), Button(io4.writer("service", "mai2io")?)];
-        let coin = mai2.interface.publisher("coin", "mai2io")?;
-        let buttons = ButtonMask(mai2.interface.writer("buttons", "mai2io")?);
+        let op =
+            [Button(io4.state_as("test", "mai2io")?), Button(io4.state_as("service", "mai2io")?)];
+        let coin = mai2.interface.state_as("coin", "mai2io")?;
+        let buttons = ButtonMask(mai2.interface.state_as("buttons", "mai2io")?);
         let io = poll_io.clone();
         ctx.spawn("poll", move |stop| {
             let mut last = (0u8, 0u16, 0u16);
@@ -31,9 +32,8 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                 io.call("get_gamebtns", &mut [Arg::Out(&mut now_p1), Arg::Out(&mut now_p2)]);
                 let (now_op, now_p1, now_p2) =
                     (now_op[0], u16::from_le_bytes(now_p1), u16::from_le_bytes(now_p2));
-                // mai2io reports each coin for exactly one poll.
                 if now_op & OPBTN_COIN != 0 {
-                    coin.publish(&[]);
+                    coin.set(&[]);
                 }
                 let op_bits = now_op & (OPBTN_TEST | OPBTN_SERVICE);
                 let now = (op_bits, now_p1, now_p2);
@@ -60,9 +60,10 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     if !leds.is_empty() && io.init("led_init").is_ok() {
         let io = io.clone();
         ctx.when_service("led15070", move |_, boards| {
-            for &(event, function) in &leds {
+            for &(state_name, function) in &leds {
                 let io = io.clone();
-                boards.subscribe(event, move |data| {
+                boards.state(state_name)?.subscribe(false, move |u| {
+                    let Some(data) = u.data else { return };
                     if let Some((&board, colors)) = data.split_first() {
                         io.call(function, &mut [Arg::Int(board.into()), Arg::In(colors)]);
                     }
@@ -87,7 +88,8 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
         let io = io.clone();
         ctx.when(move |_, io4: Io4| {
             let io = io.clone();
-            io4.subscribe("io4.unique.changed", move |data| {
+            io4.state("io4.unique.changed")?.subscribe(false, move |u| {
+                let Some(data) = u.data else { return };
                 let &[_, _, r1, r2, g1, g2, b1, b2, ..] = data else {
                     return;
                 };

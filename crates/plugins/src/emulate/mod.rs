@@ -158,14 +158,20 @@ pub mod test {
             T::new(self.service(T::INTERFACE)).unwrap()
         }
 
-        pub fn record(&self, interface: &str, events: &[&str]) -> Log {
+        pub fn record(&self, interface: &str, states: &[&str]) -> Log {
             let log = Log::default();
             let interface = self.service(interface);
-            for event in events {
-                let (log, name) = (log.clone(), event.to_string());
-                let push =
-                    move |data: &[u8]| log.lock().unwrap().push((name.clone(), data.to_vec()));
-                interface.subscribe(event, push).unwrap();
+            for member in states {
+                let (log, name) = (log.clone(), member.to_string());
+                interface
+                    .state(member)
+                    .unwrap()
+                    .subscribe(false, move |u| {
+                        if let Some(data) = u.data {
+                            log.lock().unwrap().push((name.clone(), data.to_vec()));
+                        }
+                    })
+                    .unwrap();
             }
             log
         }

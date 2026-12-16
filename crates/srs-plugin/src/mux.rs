@@ -11,7 +11,9 @@ use crate::abi::{CCommand, NOBODY};
 use crate::command::{
     log_commands, raw_command, run, CommandRecord, Commands, Wait, OP_CLOSE, OP_OPEN,
 };
-use crate::{panic_message, slice, Ctx, Event, Export, Flow, Hook, Result, THREAD_TIMEOUT};
+use crate::{
+    panic_message, slice, Ctx, Export, Flow, Hook, MergeMode, Result, State, THREAD_TIMEOUT,
+};
 
 /// How long a command may take. Games give up on a device that does not answer for 2 seconds, often for
 /// good, no matter whether it works again later. The same as `HANDOVER_TIMEOUT` in `bus::ipc`, which is
@@ -49,7 +51,7 @@ pub fn serve_mux_waiting(
         wait,
         command: svc.hook("command")?,
         reply: svc.hook("reply")?,
-        log: svc.event("commands")?,
+        log: svc.state("commands", MergeMode::Latest)?,
         holders: Mutex::default(),
         kept: Mutex::default(),
         snapshot_requested: AtomicBool::new(false),
@@ -62,7 +64,8 @@ pub fn serve_mux_waiting(
         }),
     });
     let snap_mux = mux.clone();
-    svc.on("snapshot", move |_, _, data| {
+    svc.state("snapshot", MergeMode::Latest)?.subscribe(true, move |u| {
+        let Some(data) = u.data else { return };
         let want = data.first().copied().unwrap_or(0) != 0;
         snap_mux.snapshot_requested.store(want, Ordering::Release);
         if want {
@@ -119,7 +122,7 @@ struct Multiplexer {
     wait: Option<Wait>,
     command: Hook,
     reply: Hook,
-    log: Event,
+    log: State,
     /// By unit and address: holding the card reader does not hold its LED board.
     holders: Mutex<BTreeMap<(u32, u32), u32>>,
     /// By unit, address and opcode
@@ -518,7 +521,7 @@ impl Multiplexer {
                 request: unsafe { slice(raw.data, raw.len) },
                 reply: unsafe { slice(raw.out, raw.out_len) },
             };
-            self.log.publish(&record.to_bytes());
+            self.log.set(&record.to_bytes());
         }
     }
 }

@@ -3,7 +3,7 @@
 use srs_plugin::builtin::{self, SLIDER_CELLS, SLIDER_COLUMNS};
 use srs_plugin::command::Handlers;
 use srs_plugin::control::Control;
-use srs_plugin::{Ctx, Export, Flow, Result};
+use srs_plugin::{Ctx, Export, Flow, MergeMode, Result};
 
 use super::Emulator;
 
@@ -19,11 +19,11 @@ impl Emulator for Slider {
     type Config = ();
 
     fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
-        let touch = svc.state("touch")?;
+        let touch = svc.state("touch", MergeMode::Max)?;
         let mut columns = Vec::with_capacity(SLIDER_COLUMNS);
         for c in 1..=SLIDER_COLUMNS {
             let name = format!("column.{c}");
-            let state = svc.state(&name)?;
+            let state = svc.state(&name, MergeMode::Max)?;
             svc.describe(
                 &name,
                 &Control::pressure()
@@ -36,32 +36,35 @@ impl Emulator for Slider {
             )?;
             columns.push(state);
         }
-        let lights = svc.event("slider.lights")?;
+        let lights = svc.state("slider.lights", MergeMode::Latest)?;
         commands.on_command(move |cmd| {
             match cmd.opcode {
                 builtin::Slider::REPORT => {
                     let mut cells = [0u8; SLIDER_CELLS];
-                    touch.for_each(|data| {
-                        for (cell, &pressure) in cells.iter_mut().zip(data) {
-                            *cell = (*cell).max(pressure);
+                    touch.value(|data| {
+                        if let Some(data) = data {
+                            for (cell, &pressure) in cells.iter_mut().zip(data) {
+                                *cell = pressure;
+                            }
                         }
                     });
                     // Columns from the left, cells from the right.
                     for (i, column) in columns.iter().enumerate() {
                         let at = (SLIDER_COLUMNS - 1 - i) * 2;
-                        column.for_each(|data| {
-                            let pressure = data.first().copied().unwrap_or(0);
+                        let pressure =
+                            column.value(|data| data.and_then(|d| d.first().copied()).unwrap_or(0));
+                        if pressure > 0 {
                             for cell in &mut cells[at..at + 2] {
                                 *cell = (*cell).max(pressure);
                             }
-                        });
+                        }
                     }
                     cmd.reply(&cells);
                 }
                 // Brightness, then the colors.
                 0x02 => {
-                    if let Some(colors) = cmd.data.get(1..).filter(|_| lights.has_subscribers()) {
-                        lights.publish(colors);
+                    if let Some(colors) = cmd.data.get(1..) {
+                        lights.set(colors);
                     }
                 }
                 0x03 | 0x04 | 0x09 | 0x0A | 0x10 => {}

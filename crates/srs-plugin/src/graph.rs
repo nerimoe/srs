@@ -4,20 +4,18 @@ use std::ffi::{c_void, CStr};
 use std::time::Duration;
 
 use crate::control::Control;
-use crate::{abi, c_str, slice, Ctx, H};
+use crate::{abi, c_str, slice, Ctx, MergeMode, RefTransform, H};
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberKind {
     State = abi::MEMBER_STATE,
-    Event = abi::MEMBER_EVENT,
     Hook = abi::MEMBER_HOOK,
 }
 
 impl MemberKind {
     fn from_u32(v: u32) -> Self {
         match v {
-            abi::MEMBER_EVENT => Self::Event,
             abi::MEMBER_HOOK => Self::Hook,
             _ => Self::State,
         }
@@ -36,9 +34,9 @@ pub struct MemberInfo {
     pub service: String,
     pub name: String,
     pub kind: MemberKind,
+    pub merge_mode: Option<MergeMode>,
     pub ref_target: Option<(String, String)>,
-    pub codec_owner: Option<(u32, String)>,
-    pub readable: bool,
+    pub transform: Option<RefTransform>,
     pub descriptor: Vec<u8>,
 }
 
@@ -101,35 +99,28 @@ impl Graph {
             service: abi::Str,
             name: abi::Str,
             kind: u32,
+            merge_mode: u32,
             ref_service: abi::Str,
             ref_member: abi::Str,
-            codec_owner_id: u32,
-            codec_owner_name: abi::Str,
-            readable: i32,
+            transform: *const abi::CTransform,
             descriptor: *const u8,
             descriptor_len: usize,
         ) {
             let out = &mut *(user_data as *mut Vec<MemberInfo>);
+            let kind = MemberKind::from_u32(kind);
             let ref_target = (!ref_service.is_null() && !ref_member.is_null()).then(|| {
                 (
                     CStr::from_ptr(ref_service).to_string_lossy().into_owned(),
                     CStr::from_ptr(ref_member).to_string_lossy().into_owned(),
                 )
             });
-            let codec_owner =
-                (codec_owner_id != abi::NOBODY && !codec_owner_name.is_null()).then(|| {
-                    (
-                        codec_owner_id,
-                        CStr::from_ptr(codec_owner_name).to_string_lossy().into_owned(),
-                    )
-                });
             out.push(MemberInfo {
                 service: CStr::from_ptr(service).to_string_lossy().into_owned(),
                 name: CStr::from_ptr(name).to_string_lossy().into_owned(),
-                kind: MemberKind::from_u32(kind),
+                kind,
+                merge_mode: (kind == MemberKind::State).then(|| MergeMode::from_u32(merge_mode)),
                 ref_target,
-                codec_owner,
-                readable: readable != 0,
+                transform: RefTransform::from_raw(transform),
                 descriptor: slice(descriptor, descriptor_len).to_vec(),
             });
         }

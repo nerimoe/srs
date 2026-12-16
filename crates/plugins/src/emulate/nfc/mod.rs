@@ -5,7 +5,7 @@ use srs_plugin::builtin::{Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFA
 use srs_plugin::command::{Handlers, Request};
 use srs_plugin::control::Control;
 use srs_plugin::settings::Section;
-use srs_plugin::{config, Ctx, Event, Export, Flow, Hook, Result, State};
+use srs_plugin::{config, Ctx, Export, Flow, Hook, MergeMode, Result, State};
 use winhook::iobuf::{failed, ConstIoBuf, IoBuf};
 
 use super::{handle_state, Emulator};
@@ -46,13 +46,13 @@ struct Reader {
     allow_key_a: bool,
     allow_key_b: bool,
 
-    polling_changed: Event,
-    card_detected: Event,
-    card_removed: Event,
-    card_read: Event,
-    led_changed: Event,
-    led_thinca: Event,
-    to_normal_mode: Event,
+    polling_changed: State,
+    card_detected: State,
+    card_removed: State,
+    card_read: State,
+    led_changed: State,
+    led_thinca: State,
+    to_normal_mode: State,
 }
 
 impl Reader {
@@ -70,13 +70,13 @@ impl Reader {
             0x80 => {}
             0x81 => {
                 if let Some(rgb) = cmd.data.get(..3) {
-                    self.led_changed.publish(rgb);
+                    self.led_changed.set(rgb);
                 }
             }
             0x82 => {
-                self.led_thinca.publish(cmd.data);
+                self.led_thinca.set(cmd.data);
                 if let Some(rgb) = cmd.data.get(..3) {
-                    self.led_changed.publish(rgb);
+                    self.led_changed.set(rgb);
                 }
             }
             0xF0 => cmd.reply(match self.gen {
@@ -105,7 +105,7 @@ impl Reader {
             // Others may want to know about these, too.
             0x040 | 0x041 => {
                 self.polling = cmd.opcode == 0x040;
-                self.polling_changed.publish(&[self.polling as u8]);
+                self.polling_changed.set(&[self.polling as u8]);
                 cmd.release();
                 cmd.answer();
                 cmd.keep();
@@ -136,7 +136,7 @@ impl Reader {
             }
             0x062 => {
                 cmd.set_status(STATUS_INVALID_COMMAND);
-                self.to_normal_mode.publish(&[]);
+                self.to_normal_mode.set(&[]);
             }
             0x064 => cmd.set_status(STATUS_SEND_FIN),
             _ => return Flow::Continue,
@@ -157,7 +157,7 @@ impl Reader {
             cmd.reply(&[0]);
             cmd.keep();
             if last.is_some() {
-                self.card_removed.publish(&[]);
+                self.card_removed.set(&[]);
             }
             return;
         };
@@ -166,23 +166,29 @@ impl Reader {
         cmd.hold();
         cmd.reply(&[1]);
         cmd.reply(&self.present(found.card));
-        self.card_read.publish(&found.to_bytes());
+        if self.card_read.has_subscribers() {
+            self.card_read.set(&found.to_bytes());
+        }
         if last.is_none_or(|last| (last.source, last.card) != (found.source, found.card)) {
-            self.card_detected.publish(&found.to_bytes());
+            self.card_detected.set(&found.to_bytes());
         }
         self.card = Some(found);
     }
 
     fn find_card(&self) -> Option<CardEvent> {
         let mut found: Option<CardEvent> = None;
-        self.cards.for_each_connection(|source, _, _, rev, data| {
+        self.cards.sources(|s| {
             if found.is_none() {
-                found = Card::from_bytes(data).map(|card| CardEvent { source, rev, card });
+                found = Card::from_bytes(s.data).map(|card| CardEvent {
+                    source: s.plugin_id,
+                    rev: s.rev,
+                    card,
+                });
             }
         });
         found.or_else(|| {
-            let mut active = false;
-            self.scan.for_each(|data| active |= data.first().is_some_and(|&p| p != 0));
+            let active =
+                self.scan.value(|d| d.is_some_and(|data| data.first().is_some_and(|&p| p != 0)));
             Some(CardEvent { source: 0, rev: 0, card: self.card_file.read(active)? })
         })
     }
@@ -380,9 +386,9 @@ impl Emulator for NfcReader {
             authdata_path,
             polling: false,
             card: None,
-            cards: svc.state("card")?,
+            cards: svc.state("card", MergeMode::Highest)?,
             scan: {
-                let scan = svc.state("scan")?;
+                let scan = svc.state("scan", MergeMode::Or)?;
                 svc.describe(
                     "scan",
                     &Control::button()
@@ -399,13 +405,13 @@ impl Emulator for NfcReader {
             felica: FeliCaCard::default(),
             allow_key_a: false,
             allow_key_b: false,
-            polling_changed: svc.event("nfc.polling.changed")?,
-            card_detected: svc.event("nfc.card.detected")?,
-            card_removed: svc.event("nfc.card.removed")?,
-            card_read: svc.event("nfc.card.read")?,
-            led_changed: svc.event("nfc.led.changed")?,
-            led_thinca: svc.event("nfc.led.thinca")?,
-            to_normal_mode: svc.event("nfc.mode.normal")?,
+            polling_changed: svc.state("nfc.polling.changed", MergeMode::Latest)?,
+            card_detected: svc.state("nfc.card.detected", MergeMode::Latest)?,
+            card_removed: svc.state("nfc.card.removed", MergeMode::Latest)?,
+            card_read: svc.state("nfc.card.read", MergeMode::Latest)?,
+            led_changed: svc.state("nfc.led.changed", MergeMode::Latest)?,
+            led_thinca: svc.state("nfc.led.thinca", MergeMode::Latest)?,
+            to_normal_mode: svc.state("nfc.mode.normal", MergeMode::Latest)?,
         };
         handle_state(commands, reader, Reader::handle)
     }
@@ -420,7 +426,7 @@ mod tests {
 
     fn rig() -> (NfcRig, Nfc) {
         let config = "[emulate.nfc.card_file]\nenable = false";
-        let rig = Rig::new("nfc", config, "SDEZ", |ch| crate::frame::Reader::new(ch));
+        let rig = Rig::new("nfc", config, "SDEZ", crate::frame::Reader::new);
         let nfc = rig.service_as::<Nfc>();
         (rig, nfc)
     }
@@ -619,7 +625,7 @@ mod tests {
             "[emulate.nfc.card_file]\nenable = true\naime_gen = false\naime_path = '{}'",
             aime.to_string_lossy().replace('\\', "\\\\")
         );
-        let rig = Rig::new("nfc", &config, "SDEZ", |ch| crate::frame::Reader::new(ch));
+        let rig = Rig::new("nfc", &config, "SDEZ", crate::frame::Reader::new);
         let nfc = rig.service_as::<Nfc>();
         assert_eq!(run(&rig, 0, 0x40, &[]), Some((0, vec![])));
         assert_eq!(run(&rig, 0, 0x42, &[]), Some((0, vec![0])));

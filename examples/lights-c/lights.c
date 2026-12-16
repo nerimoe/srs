@@ -11,30 +11,47 @@
 static srs_ctx *srs;
 static int show_light;
 
-/* Event listeners (`srs_subscribe`) run asynchronously on a thread of this plugin, so they may take
-   their time without blocking anyone else. A real plugin would talk to an LED strip here. */
-static void on_led(void *user_data, const uint8_t *rgb, size_t len)
+/* State subscribers (`srs_state_subscribe`) run asynchronously on a thread of this plugin, so they
+   may take their time without blocking anyone else. A real plugin would talk to an LED strip here. */
+static void on_led(
+        void *user_data, uint32_t source_id, const char *source_name, const char *label,
+        const uint8_t *rgb, size_t len, const uint8_t *value, size_t value_len, int32_t changed)
 {
     char text[64];
 
     (void) user_data;
-    if (show_light && len == 3) {
+    (void) source_id;
+    (void) source_name;
+    (void) label;
+    (void) value;
+    (void) value_len;
+    (void) changed;
+    if (show_light && rgb != NULL && len == 3) {
         snprintf(text, sizeof(text), "reader light #%02x%02x%02x", rgb[0], rgb[1], rgb[2]);
         srs_log(srs, text);
     }
 }
 
-static void on_card(void *user_data, const uint8_t *card, size_t len)
+static void on_card(
+        void *user_data, uint32_t source_id, const char *source_name, const char *label,
+        const uint8_t *card, size_t len, const uint8_t *value, size_t value_len, int32_t changed)
 {
-    /* The same function listens to both events; user_data tells them apart. */
-    (void) card;
+    /* The same function listens to both states; user_data tells them apart. */
+    (void) source_id;
+    (void) source_name;
+    (void) label;
     (void) len;
-    srs_log(srs, (const char *) user_data);
+    (void) value;
+    (void) value_len;
+    (void) changed;
+    if (card != NULL) {
+        srs_log(srs, (const char *) user_data);
+    }
 }
 
 /* Advanced: `srs_on_command` runs synchronously on the mux worker thread, so it must return
    quickly (slow handlers >= 50 ms are logged by plugin name, and handlers stalling > 1.5 s are
-   disabled until the plugin restarts). Most plugins only need `srs_state_set` / `srs_subscribe`. */
+   disabled until the plugin restarts). Most plugins only need `srs_state_set` / `srs_state_subscribe`. */
 static int32_t on_command(void *user_data, srs_command *cmd)
 {
     const char *version = (const char *) user_data;
@@ -65,9 +82,15 @@ static HRESULT init(void *user_data, srs_ctx *ctx)
         return E_FAIL;
     }
 
-    srs_subscribe(nfc, "nfc.led.changed", on_led, NULL);
-    srs_subscribe(nfc, "nfc.card.detected", on_card, "card detected");
-    srs_subscribe(nfc, "nfc.card.removed", on_card, "card removed");
+    srs_state *led = srs_get_state(nfc, "nfc.led.changed");
+    srs_state *detected = srs_get_state(nfc, "nfc.card.detected");
+    srs_state *removed = srs_get_state(nfc, "nfc.card.removed");
+    if (led == NULL || detected == NULL || removed == NULL) {
+        return E_FAIL;
+    }
+    srs_state_subscribe(led, 0, on_led, NULL);
+    srs_state_subscribe(detected, 0, on_card, "card detected");
+    srs_state_subscribe(removed, 0, on_card, "card removed");
     srs_on_command(mux, on_command, version);
 
     return S_OK;

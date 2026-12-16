@@ -3,7 +3,7 @@
 
 use srs_plugin::builtin;
 use srs_plugin::command::Handlers;
-use srs_plugin::{Ctx, Event, Export, Flow, Hook, Result, State};
+use srs_plugin::{Ctx, Export, Flow, Hook, MergeMode, Result, State};
 
 use super::Emulator;
 
@@ -46,8 +46,8 @@ fn match_rules_text<'a>(host_lower: &str, text: &'a str) -> Option<(u8, &'a str)
     None
 }
 
-fn emit_dns_event(ev: &Event, status: u8, host: &[u8], target: &[u8]) {
-    if !ev.has_subscribers() {
+fn emit_dns_event(st: &State, status: u8, host: &[u8], target: &[u8]) {
+    if !st.has_subscribers() {
         return;
     }
     let mut payload = Vec::with_capacity(2 + host.len() + target.len());
@@ -55,7 +55,7 @@ fn emit_dns_event(ev: &Event, status: u8, host: &[u8], target: &[u8]) {
     payload.extend_from_slice(host);
     payload.push(0);
     payload.extend_from_slice(target);
-    ev.publish(&payload);
+    st.set(&payload);
 }
 
 pub struct Net;
@@ -67,12 +67,12 @@ impl Emulator for Net {
     type Config = ();
 
     fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
-        let dns_rules: State = svc.state("dns_rules")?;
-        let netenv_state: State = svc.state("netenv")?;
+        let dns_rules: State = svc.state("dns_rules", MergeMode::Highest)?;
+        let netenv_state: State = svc.state("netenv", MergeMode::Highest)?;
         let dns_resolve_hook: Hook = svc.hook("dns_resolve")?;
         let get_netenv_hook: Hook = svc.hook("get_netenv")?;
-        let dns_resolved_ev: Event = svc.event("net.dns.resolved")?;
-        let netenv_queried_ev: Event = svc.event("net.netenv.queried")?;
+        let dns_resolved_ev: State = svc.state("net.dns.resolved", MergeMode::Latest)?;
+        let netenv_queried_ev: State = svc.state("net.netenv.queried", MergeMode::Latest)?;
 
         // Default DNS resolver (tail of `dns_resolve` hook): checks multi-source `State("dns_rules")`
         // in priority order (last-loaded plugin first).
@@ -82,11 +82,11 @@ impl Emulator for Net {
             };
             let host_lower = host_str.to_ascii_lowercase();
             let mut hit: Option<(u8, String)> = None;
-            dns_rules.for_each(|raw| {
+            dns_rules.sources(|s| {
                 if hit.is_some() {
                     return;
                 }
-                if let Ok(text) = std::str::from_utf8(raw) {
+                if let Ok(text) = std::str::from_utf8(s.data) {
                     if let Some((status, target)) = match_rules_text(&host_lower, text) {
                         hit = Some((status, target.to_string()));
                     }
@@ -107,9 +107,9 @@ impl Emulator for Net {
         // 23-byte entry from `State("netenv")`.
         get_netenv_hook.attach(move |h| {
             let mut found: Option<[u8; NETENV_LEN]> = None;
-            netenv_state.for_each(|raw| {
+            netenv_state.sources(|s| {
                 if found.is_none() {
-                    if let Ok(arr) = <[u8; NETENV_LEN]>::try_from(raw) {
+                    if let Ok(arr) = <[u8; NETENV_LEN]>::try_from(s.data) {
                         found = Some(arr);
                     }
                 }
@@ -145,7 +145,7 @@ impl Emulator for Net {
                     cmd.set_status(STATUS_OK);
                     cmd.reply(&data);
                     if netenv_queried_ev.has_subscribers() {
-                        netenv_queried_ev.publish(&data);
+                        netenv_queried_ev.set(&data);
                     }
                 } else {
                     cmd.set_status(STATUS_FALLBACK);

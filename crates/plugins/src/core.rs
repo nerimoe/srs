@@ -4,11 +4,11 @@
 //! - `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks` and `dlls` (one per
 //!   line), `debug` (`1` or nothing), `describe` (`1` when srs only says what plugins say, and starts
 //!   nothing)
-//! - `Event`: `exit`, with a `u32` exit code
-//! - `Event`: `srs.hook.ready`, when a process with the hook has read its settings
+//! - `State`: `exit`, with a `u32` exit code (`MergeMode::Latest`)
+//! - `State`: `srs.hook.ready`, when a process with the hook has read its settings (`MergeMode::Latest`)
 //! - `State`: `language` of what srs writes to the config, e.g. `zh`
-//! - `Event`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
-//!   of `[key, default, comment]` for settings and `[table, comment]` for sections
+//! - `State`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
+//!   of `[key, default, comment]` for settings and `[table, comment]` for sections (`MergeMode::Latest`)
 //! - `Hook`: `handshake`, run when a process with the hook connects, before it learns its devices
 //!   and settings, for those who tell it something then, such as `devices`
 //! - `State`: `dipsw.1` to `dipsw.8`, the DIP switches of the cabinet, `[1]` for on and `[0]` for
@@ -17,11 +17,11 @@
 //!   switch 1, which is on.
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bus::{Bus, Member};
 use srs_plugin::settings::Section;
-use srs_plugin::{config, Ctx, Plugin, Result, State, Update};
+use srs_plugin::{config, Ctx, MergeMode, Plugin, Result, State, Update};
 use winhook::dprintf;
 use winhook::toml::TomlValue;
 
@@ -82,9 +82,28 @@ pub(crate) fn set(core: Core) {
     let _ = CORE.set(core);
 }
 
-fn publish(bus: &Bus, event: &str, data: &[u8]) {
-    if let Some(Member::Event(event)) = bus.service("srs").and_then(|srs| srs.member(event)) {
-        event.publish(data);
+fn set_state(bus: &Bus, member: &str, data: &[u8]) {
+    type Entry = (usize, &'static str, Arc<bus::State>, Arc<bus::Connection>);
+    static CONNS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let Some(iface) = bus.service("srs") else { return };
+    let bus_key = (bus as *const Bus) as usize;
+    let mut conns = CONNS.lock().unwrap();
+    conns.retain(|(_, _, _, c)| c.is_alive());
+    if let Some((_, _, state, conn)) = conns
+        .iter()
+        .find(|(k, m, _, c)| *k == bus_key && *m == member && Arc::ptr_eq(&c.plugin, &iface.owner))
+    {
+        state.set_with(conn, data);
+        return;
+    }
+    if let Some((state, conn)) = bus.connect_state(&iface.owner, &iface, member, "") {
+        state.set_with(&conn, data);
+        let static_member: &'static str = match member {
+            "srs.hook.ready" => "srs.hook.ready",
+            "srs.settings.declared" => "srs.settings.declared",
+            other => Box::leak(other.to_string().into_boxed_str()),
+        };
+        conns.push((bus_key, static_member, state, conn));
     }
 }
 
@@ -104,17 +123,24 @@ pub fn hook_settings(bus: &Bus, mut settings: config::Values) -> config::Values 
     for n in 1..=DIPSW {
         let state = srs.as_ref().and_then(|srs| srs.member(&format!("dipsw.{n}")));
         let Some(Member::State(state)) = state else { continue };
-        if let Some(value) = state.values().first() {
-            let on = value.first().is_some_and(|&b| b != 0);
-            settings.insert(format!("system.dipsw{n}"), TomlValue::Bool(on));
-        }
+        state.with_value(|value| {
+            if let Some(value) = value {
+                let on = value.first().is_some_and(|&b| b != 0);
+                settings.insert(format!("system.dipsw{n}"), TomlValue::Bool(on));
+            }
+        });
     }
     settings
 }
 
 /// Tells plugins that a process with the hook has read its settings.
 pub fn hook_ready(bus: &Bus) {
-    publish(bus, "srs.hook.ready", &[]);
+    let Some(iface) = bus.service("srs") else { return };
+    if let Some(Member::State(state)) = iface.member("srs.hook.ready") {
+        if state.has_subscribers() {
+            set_state(bus, "srs.hook.ready", &[]);
+        }
+    }
 }
 
 /// Tells plugins, such as `auto`, what running plugins say about their settings: what they are
@@ -130,7 +156,7 @@ pub(crate) fn settings_declared(bus: &Bus, declared: &[Declared]) {
             TomlValue::Array(vec![TomlValue::Str(table.clone()), TomlValue::Str(comment.clone())])
         }
     });
-    publish(bus, "srs.settings.declared", &TomlValue::Array(items.collect()).encode());
+    set_state(bus, "srs.settings.declared", &TomlValue::Array(items.collect()).encode());
 }
 
 config! {
@@ -638,7 +664,7 @@ impl Plugin for Srs {
     fn start(ctx: Ctx, settings: Settings, (): ()) -> Result<Self> {
         let core = CORE.get().cloned().unwrap_or_default();
         let svc = ctx.provide("srs")?;
-        let language = svc.state("language")?;
+        let language = svc.state("language", MergeMode::Highest)?;
         language.set(config::language(&settings.language).as_bytes());
         let mut states = Vec::new();
         for (name, val) in [
@@ -657,17 +683,18 @@ impl Plugin for Srs {
             ("debug", if core.debug { b"1".to_vec() } else { Vec::new() }),
             ("describe", if core.describe { b"1".to_vec() } else { Vec::new() }),
         ] {
-            let st = svc.state(name)?;
+            let st = svc.state(name, MergeMode::Highest)?;
             st.set(&val);
             states.push(st);
         }
-        svc.event("srs.hook.ready")?;
-        svc.event("srs.settings.declared")?;
+        let _ = svc.state("srs.hook.ready", MergeMode::Latest)?;
+        let _ = svc.state("srs.settings.declared", MergeMode::Latest)?;
         svc.hook("handshake")?;
         for n in 1..=DIPSW {
-            let _ = svc.state(&format!("dipsw.{n}"))?;
+            let _ = svc.state(&format!("dipsw.{n}"), MergeMode::Highest)?;
         }
-        svc.on("exit", move |_, _, data| {
+        svc.state("exit", MergeMode::Latest)?.subscribe(false, move |u| {
+            let Some(data) = u.data else { return };
             let code = data.try_into().map_or(0, u32::from_le_bytes);
             match &core.exit {
                 Some(exit) => exit(code),

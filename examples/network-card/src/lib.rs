@@ -10,7 +10,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use srs_plugin::builtin::{Card, Nfc};
-use srs_plugin::{config, export, Ctx, Event, Plugin, Result, Stop};
+use srs_plugin::{config, export, Ctx, MergeMode, Plugin, Result, State, Stop};
 
 config! {
     #[name(en = "Cards over the network", zh = "网络刷卡", ja = "ネットワーク経由のカード")]
@@ -76,7 +76,7 @@ fn read_request(stream: impl Read) -> std::io::Result<Option<String>> {
 
 struct Server {
     nfc: Nfc,
-    scanned: Event,
+    scanned: State,
     hold: Duration,
     stop: Stop,
 }
@@ -91,7 +91,7 @@ impl Server {
         drop(stream);
 
         if let Some(card) = card {
-            self.scanned.publish(&card.to_bytes());
+            self.scanned.set(&card.to_bytes());
             // The game only notices the card if it stays for a moment. Blocking here is fine:
             // this is our own thread.
             self.nfc.set_card(Some(card));
@@ -104,13 +104,13 @@ impl Server {
 
 impl Plugin for NetworkCard {
     const NAME: &'static str = "network_card";
-    /// Others can listen to its event `scanned`.
+    /// Others can listen to its state `scanned`.
     const PROVIDES: &'static [&'static str] = &["network_card"];
     type Config = Settings;
     type Uses = Nfc;
 
     fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
-        let scanned = ctx.provide("network_card")?.event("scanned")?;
+        let scanned = ctx.provide("network_card")?.state("scanned", MergeMode::Latest)?;
         let hold = Duration::from_millis(config.hold_ms);
         let listener = TcpListener::bind(&config.listen)?;
         // Waiting for a connection could not be interrupted when the plugin has to stop.

@@ -240,8 +240,8 @@ impl Nfc {
 
     /// Fired on `START_POLLING` (`true`) and `STOP_POLLING` (`false`).
     pub fn on_polling_changed(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("nfc.polling.changed", move |data| {
-            if let &[on] = data {
+        self.interface.state("nfc.polling.changed")?.subscribe(false, move |u| {
+            if let Some(&[on]) = u.data {
                 f(on != 0);
             }
         })
@@ -249,8 +249,8 @@ impl Nfc {
 
     /// Fired every time `CARD_DETECT` hands a card to the game.
     pub fn on_card_read(&self, f: impl Fn(CardEvent) + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("nfc.card.read", move |data| {
-            if let Some(ev) = CardEvent::from_bytes(data) {
+        self.interface.state("nfc.card.read")?.subscribe(false, move |u| {
+            if let Some(ev) = u.data.and_then(CardEvent::from_bytes) {
                 f(ev);
             }
         })
@@ -258,8 +258,8 @@ impl Nfc {
 
     /// Edge-triggered: fired when the game first sees a card or a different card.
     pub fn on_card_detected(&self, f: impl Fn(CardEvent) + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("nfc.card.detected", move |data| {
-            if let Some(ev) = CardEvent::from_bytes(data) {
+        self.interface.state("nfc.card.detected")?.subscribe(false, move |u| {
+            if let Some(ev) = u.data.and_then(CardEvent::from_bytes) {
                 f(ev);
             }
         })
@@ -267,13 +267,17 @@ impl Nfc {
 
     /// Edge-triggered: fired when the card disappears from `CARD_DETECT`.
     pub fn on_card_removed(&self, f: impl Fn() + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("nfc.card.removed", move |_| f())
+        self.interface.state("nfc.card.removed")?.subscribe(false, move |u| {
+            if u.data.is_some() {
+                f();
+            }
+        })
     }
 
     pub fn on_led_changed(&self, f: impl Fn(u8, u8, u8) + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("nfc.led.changed", move |data| {
-            if let &[r, g, b] = data {
-                f(r, g, b)
+        self.interface.state("nfc.led.changed")?.subscribe(false, move |u| {
+            if let Some(&[r, g, b]) = u.data {
+                f(r, g, b);
             }
         })
     }
@@ -362,10 +366,12 @@ impl Io4 {
 
     pub fn insert_coin(&self, chute: u8, count: u16) -> Result<()> {
         let [a, b] = count.to_le_bytes();
-        if self.interface.event("coin")?.publish(&[chute, a, b]) > 0 {
+        let coin = self.interface.state("coin")?;
+        if coin.has_subscribers() {
+            coin.set(&[chute, a, b]);
             Ok(())
         } else {
-            crate::err("no subscriber for event 'coin'")
+            crate::err("no subscriber for 'coin'")
         }
     }
 
@@ -395,20 +401,24 @@ impl Io4 {
     }
 
     pub fn on_gpio_changed(&self, f: impl Fn(&[u8]) + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("io4.gpio.changed", f)
+        self.interface.state("io4.gpio.changed")?.subscribe(false, move |u| {
+            if let Some(data) = u.data {
+                f(data);
+            }
+        })
     }
 
     pub fn on_button_changed(&self, f: impl Fn([u16; 2]) + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("io4.button.changed", move |data| {
-            if let &[a, b, c, d] = data {
+        self.interface.state("io4.button.changed")?.subscribe(false, move |u| {
+            if let Some(&[a, b, c, d]) = u.data {
                 f([u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])]);
             }
         })
     }
 
     pub fn on_coin_inserted(&self, f: impl Fn(u8, u16, u16) + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("io4.coin.inserted", move |data| {
-            if let &[chute, a, b, c, d] = data {
+        self.interface.state("io4.coin.inserted")?.subscribe(false, move |u| {
+            if let Some(&[chute, a, b, c, d]) = u.data {
                 f(chute, u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
             }
         })
@@ -513,8 +523,8 @@ impl Vfd {
         &self,
         f: impl Fn(VfdState, &str) + Send + Sync + 'static,
     ) -> Result<()> {
-        self.subscribe("vfd.text.written", move |data| {
-            if let Some((state, text)) = VfdState::split_from(data) {
+        self.state("vfd.text.written")?.subscribe(false, move |u| {
+            if let Some((state, text)) = u.data.and_then(VfdState::split_from) {
                 f(state, &state.decode(text));
             }
         })
@@ -522,8 +532,8 @@ impl Vfd {
 
     /// Anything else has changed, such as the cursor, or [`VfdState::clear_seq`].
     pub fn on_state_changed(&self, f: impl Fn(VfdState) + Send + Sync + 'static) -> Result<()> {
-        self.subscribe("vfd.state.changed", move |data| {
-            if let Some((state, _)) = VfdState::split_from(data) {
+        self.state("vfd.state.changed")?.subscribe(false, move |u| {
+            if let Some((state, _)) = u.data.and_then(VfdState::split_from) {
                 f(state);
             }
         })
@@ -534,8 +544,8 @@ impl Led15070 {
     /// The board shows new colors on its 32 LEDs: board, then R, G, B and the speed at which it
     /// fades to them, 0 for at once.
     pub fn on_gs_updated(&self, f: impl Fn(u8, &[[u8; 4]]) + Send + Sync + 'static) -> Result<()> {
-        self.subscribe("led15070.gs.updated", move |data| {
-            if let Some((&board, leds)) = data.split_first() {
+        self.state("led15070.gs.updated")?.subscribe(false, move |u| {
+            if let Some((&board, leds)) = u.data.and_then(<[u8]>::split_first) {
                 f(board, leds.as_chunks().0);
             }
         })
@@ -546,8 +556,8 @@ impl Led15093 {
     /// The board shows new colors: board, then R, G and B of each LED, in the order the board
     /// drives them.
     pub fn on_updated(&self, f: impl Fn(u8, &[[u8; 3]]) + Send + Sync + 'static) -> Result<()> {
-        self.subscribe("led15093.updated", move |data| {
-            if let Some((&board, leds)) = data.split_first() {
+        self.state("led15093.updated")?.subscribe(false, move |u| {
+            if let Some((&board, leds)) = u.data.and_then(<[u8]>::split_first) {
                 f(board, leds.as_chunks().0);
             }
         })
@@ -579,7 +589,11 @@ impl Slider {
     /// The slider shows new colors: B, R and G of each of its 31 LEDs, from the right, as the
     /// game sends them.
     pub fn on_lights(&self, f: impl Fn(&[[u8; 3]]) + Send + Sync + 'static) -> Result<()> {
-        self.subscribe("slider.lights", move |data| f(data.as_chunks().0))
+        self.state("slider.lights")?.subscribe(false, move |u| {
+            if let Some(data) = u.data {
+                f(data.as_chunks().0);
+            }
+        })
     }
 }
 
@@ -645,13 +659,9 @@ impl Import for Srs {
 
 impl Srs {
     fn text(&self, state: &str) -> Result<String> {
-        let mut text = String::new();
-        self.interface.state(state)?.for_each(|data| {
-            if text.is_empty() {
-                text = String::from_utf8_lossy(data).into_owned();
-            }
-        });
-        Ok(text)
+        Ok(self.interface.state(state)?.value(|data| {
+            data.map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
+        }))
     }
 
     /// The path of `srs.toml`.
@@ -706,16 +716,22 @@ impl Srs {
 
     /// Ends srs, with `code` for whoever started it.
     pub fn exit(&self, code: u32) -> Result<()> {
-        if self.interface.event("exit")?.publish(&code.to_le_bytes()) > 0 {
+        let state = self.interface.state("exit")?;
+        if state.has_subscribers() {
+            state.set(&code.to_le_bytes());
             Ok(())
         } else {
-            crate::err("no subscriber for event 'exit'")
+            crate::err("no subscriber for 'exit'")
         }
     }
 
     /// Fired when a process with the hook has read its settings.
     pub fn on_hook_ready(&self, f: impl Fn() + Send + Sync + 'static) -> Result<()> {
-        self.interface.subscribe("srs.hook.ready", move |_| f())
+        self.interface.state("srs.hook.ready")?.subscribe(false, move |u| {
+            if u.data.is_some() {
+                f();
+            }
+        })
     }
 
     /// Runs when a process with the hook connects, before it learns its devices and settings.

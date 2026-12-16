@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use srs_plugin::builtin;
 use srs_plugin::command::{Handlers, Request};
-use srs_plugin::{config, Ctx, Event, Export, Flow, Result};
+use srs_plugin::{config, Ctx, Export, Flow, MergeMode, Result, State};
 
 use super::{handle_state, Emulator};
 
@@ -23,9 +23,9 @@ struct Boards {
     board_number: [u8; 8],
     fw_ver: u8,
     fw_sum: u16,
-    fet_updated: Event,
-    dc_updated: Event,
-    gs_updated: Event,
+    fet_updated: State,
+    dc_updated: State,
+    gs_updated: State,
 }
 
 impl Boards {
@@ -34,12 +34,9 @@ impl Boards {
     }
 }
 
-/// Event payloads start with the board index.
-fn publish(event: &Event, cmd: &Request, data: &[u8]) {
-    if !event.has_subscribers() {
-        return;
-    }
-    event.publish(&[&[cmd.unit as u8], data].concat());
+/// State payloads start with the board index.
+fn set_board(state: &State, cmd: &Request, data: &[u8]) {
+    state.set(&[&[cmd.unit as u8], data].concat());
 }
 
 /// LEDs addressed by the multi flash/fade commands.
@@ -98,25 +95,25 @@ impl Boards {
                 }
             }
             0x39 => match cmd.data.get(..3) {
-                Some(fet) => publish(&self.fet_updated, cmd, fet),
+                Some(fet) => set_board(&self.fet_updated, cmd, fet),
                 None => cmd.set_reply(false),
             },
             0x3B => {
                 let dc = self.board(cmd).dc;
-                publish(&self.dc_updated, cmd, dc.as_flattened());
+                set_board(&self.dc_updated, cmd, dc.as_flattened());
             }
             0x3C => {
-                let event = self.gs_updated.clone();
+                let state = self.gs_updated.clone();
                 let board = self.board(cmd);
                 if board.gs_fade.iter().any(Option::is_some) {
                     // First jump to the colors the fade starts from, then fade.
                     let start = board.gs.map(|[r, g, b, _]| [r, g, b, 0]);
-                    publish(&event, cmd, start.as_flattened());
+                    set_board(&state, cmd, start.as_flattened());
                     for (led, fade) in board.gs.iter_mut().zip(&mut board.gs_fade) {
                         *led = fade.take().unwrap_or(*led);
                     }
                 }
-                publish(&event, cmd, board.gs.as_flattened());
+                set_board(&state, cmd, board.gs.as_flattened());
             }
             0x3F => {
                 let &[start, end, skip, r, g, b, ..] = cmd.data else {
@@ -210,9 +207,9 @@ impl Emulator for Led15070 {
                 board_number: board_number(&config.board_number),
                 fw_ver: config.fw_ver,
                 fw_sum: config.fw_sum,
-                fet_updated: iface.event("led15070.fet.updated")?,
-                dc_updated: iface.event("led15070.dc.updated")?,
-                gs_updated: iface.event("led15070.gs.updated")?,
+                fet_updated: iface.state("led15070.fet.updated", MergeMode::Latest)?,
+                dc_updated: iface.state("led15070.dc.updated", MergeMode::Latest)?,
+                gs_updated: iface.state("led15070.gs.updated", MergeMode::Latest)?,
             },
             Boards::handle,
         )

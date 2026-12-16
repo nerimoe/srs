@@ -43,21 +43,21 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     // Both CHUNITHMs have the same cabinet, but each game its own service.
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chusan): (Io4, Chusan)| {
-        let irs = ButtonMask(chusan.interface.writer("buttons", "chuniio")?);
-        let coin = chusan.interface.publisher("coin", "chuniio")?;
+        let irs = ButtonMask(chusan.interface.state_as("buttons", "chuniio")?);
+        let coin = chusan.interface.state_as("coin", "chuniio")?;
         watch(ctx, poll.clone(), io4, irs, coin, api_version)
     })?;
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chuni): (Io4, Chuni)| {
-        let irs = ButtonMask(chuni.interface.writer("buttons", "chuniio")?);
-        let coin = chuni.interface.publisher("coin", "chuniio")?;
+        let irs = ButtonMask(chuni.interface.state_as("buttons", "chuniio")?);
+        let coin = chuni.interface.state_as("coin", "chuniio")?;
         watch(ctx, poll.clone(), io4, irs, coin, api_version)
     })?;
 
     if io.has("slider_start") && io.init("slider_init").is_ok() {
         let io = io.clone();
         ctx.when(move |_, slider: Slider| {
-            let touch = slider.writer("touch", "chuniio")?;
+            let touch = slider.state_as("touch", "chuniio")?;
             let last = Mutex::new([0u8; SLIDER_CELLS]);
             io.on_callback(Arc::new(move |cells| {
                 let Ok(cells) = <[u8; SLIDER_CELLS]>::try_from(cells) else { return };
@@ -97,10 +97,11 @@ fn watch(
     io: Io,
     io4: Io4,
     irs: ButtonMask,
-    coin: srs_plugin::Event,
+    coin: srs_plugin::State,
     api_version: u16,
 ) -> Result<()> {
-    let op = [Button(io4.writer("test", "chuniio")?), Button(io4.writer("service", "chuniio")?)];
+    let op =
+        [Button(io4.state_as("test", "chuniio")?), Button(io4.state_as("service", "chuniio")?)];
     ctx.spawn("poll", move |stop| {
         let (mut last, mut coins) = (None, None);
         let mut tick = stop.every(Duration::from_millis(1));
@@ -116,7 +117,7 @@ fn watch(
                 let total = u16::from_le_bytes(total);
                 if let Some(before) = coins.filter(|&before| total > before) {
                     let [a, b] = (total - before).to_le_bytes();
-                    coin.publish(&[0, a, b]);
+                    coin.set(&[0, a, b]);
                 }
                 coins = Some(total);
             }

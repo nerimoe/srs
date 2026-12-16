@@ -400,7 +400,15 @@ fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Option<String> {
     if plugin.order.external && config::is_core(&plugin.name) {
         return Some(format!("the name '{}' belongs to srs itself", plugin.name));
     }
-    let mut wanted = true;
+    let mut wanted = plugin
+        .settings
+        .iter()
+        .find(|s| s.key == "enable")
+        .and_then(|s| match s.default {
+            Some(winhook::toml::TomlValue::Bool(b)) => Some(b),
+            _ => None,
+        })
+        .unwrap_or(true);
     let mut prefix = String::new();
     for seg in plugin.name.split('.') {
         if !prefix.is_empty() {
@@ -562,8 +570,7 @@ impl Host {
             dprintf!("Plugins: {file} is not used: it is not a plugin\n");
         }
 
-        let language = config::language(&self.doc().get_str("srs.language", ""));
-        core::settings_declared(context.bus, &context.instances.declared(language));
+        context.instances.publish_declared(context);
         context.bus.log_handlers();
         instances::watch(context, self.config.to_path_buf());
     }

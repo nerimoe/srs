@@ -3,7 +3,7 @@
 //!
 //! What it starts comes from `srs.exe <command>`, or else from `[launch]`: the game, or without one
 //! that of the state `game`, after the daemon, or without one what the hook `daemon` says, such as
-//! amdaemon as the plugin `amdaemon` has it. Events of `launch`:
+//! amdaemon as the plugin `amdaemon` has it. Notification states of `launch`:
 //! - `launch.process.started`: `"<role>\t<command line>"`
 //! - `launch.process.exited`: `"<role>\t<exit code>"`
 //!
@@ -44,7 +44,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use srs_plugin::builtin::Srs;
-use srs_plugin::{config, Ctx, Event, Plugin, Result, Stop, Update};
+use srs_plugin::{config, Ctx, MergeMode, Plugin, Result, State, Stop, Update};
 use winhook::dprintf;
 use winhook::inject::{inject_dll, run_to_entry, Arch};
 use winhook::log::OWN_CONSOLE;
@@ -160,13 +160,20 @@ impl Plugin for Launch {
 
     fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
         let svc = ctx.provide("launch")?;
-        let events = (svc.event("launch.process.started")?, svc.event("launch.process.exited")?);
+        let states = (
+            svc.state("launch.process.started", MergeMode::Latest)?,
+            svc.state("launch.process.exited", MergeMode::Latest)?,
+        );
         let command = srs.command()?;
         // Not every game has amdaemon, so `launch` does not wait for it.
         let daemon = svc.hook("daemon")?;
-        let (game, game_hook) = (svc.state("game")?, svc.state("game_hook")?);
+        let (game, game_hook) =
+            (svc.state("game", MergeMode::Highest)?, svc.state("game_hook", MergeMode::Highest)?);
         let job = Job::new()?;
-        let added = [svc.state("daemon_dlls")?, svc.state("game_dlls")?];
+        let added = [
+            svc.state("daemon_dlls", MergeMode::Highest)?,
+            svc.state("game_dlls", MergeMode::Highest)?,
+        ];
         let mut processes = Processes {
             job: job.0 as usize,
             hooks: srs.hooks()?,
@@ -187,20 +194,20 @@ impl Plugin for Launch {
             }
             // What plugins have added by now.
             for (role, state) in processes.roles.iter_mut().zip(added) {
-                state.for_each(|data| {
-                    role.extend(String::from_utf8_lossy(data).lines().map(String::from));
+                state.sources(|s| {
+                    role.extend(String::from_utf8_lossy(s.data).lines().map(String::from));
                 });
             }
             let said = Said {
                 daemon: text(&daemon.run(&[]).1),
-                game: first(game).map(|g| text(&g)).unwrap_or_default(),
-                game_hook: first(game_hook).is_none_or(|on| on.first() != Some(&0)),
+                game: game.value(|g| g.map(text).unwrap_or_default()),
+                game_hook: game_hook.value(|on| on.is_none_or(|b| b.first() != Some(&0))),
             };
             let Some(plan) = Plan::new(command, &settings, said) else {
                 dprintf!("Launch: nothing to start, set 'game' in [launch]\n");
                 return;
             };
-            let code = processes.run(&plan, &stop, &ready, &events);
+            let code = processes.run(&plan, &stop, &ready, &states);
             if let Some(code) = code {
                 let _ = srs.exit(code);
             }
@@ -276,11 +283,11 @@ impl Processes {
         plan: &Plan,
         stop: &Stop,
         ready: &mpsc::Receiver<()>,
-        (started, exited): &(Event, Event),
+        (started, exited): &(State, State),
     ) -> Option<u32> {
-        let tell = |event: &Event, role: &str, what: &str| {
-            if event.has_subscribers() {
-                event.publish(format!("{role}\t{what}").as_bytes());
+        let tell = |state: &State, role: &str, what: &str| {
+            if state.has_subscribers() {
+                state.set(format!("{role}\t{what}").as_bytes());
             }
         };
         match plan {
@@ -328,13 +335,6 @@ impl Processes {
             }
         }
     }
-}
-
-/// The value of the plugin loaded last.
-fn first(state: srs_plugin::State) -> Option<Vec<u8>> {
-    let mut first = None;
-    state.for_each(|data| _ = first.get_or_insert_with(|| data.to_vec()));
-    first
 }
 
 fn text(data: &[u8]) -> String {

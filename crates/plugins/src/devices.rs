@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use srs_plugin::builtin::Srs;
 use srs_plugin::device::{Declared, Transport};
 use srs_plugin::settings::{Config, Setting, Settings};
-use srs_plugin::{Ctx, Flow, Plugin, Result, State, Update};
+use srs_plugin::{Ctx, Flow, MergeMode, Plugin, Result, State, Update};
 use winhook::dprintf;
 
 /// `[devices]`: the devices that srs leaves alone.
@@ -166,14 +166,15 @@ struct Table {
 }
 
 impl Table {
-    /// What counts of what plugins say, without those that srs leaves alone.
+    /// Reads the core-merged `Keyed` declarations, without those that srs leaves alone.
     fn declared(&self) -> BTreeMap<String, Option<Transport>> {
         let mut all = BTreeMap::new();
-        self.declare.for_each(|data| {
+        self.declare.value(|data| {
+            let Some(data) = data else { return };
             for line in String::from_utf8_lossy(data).lines() {
                 match Declared::parse(line) {
                     Some((id, transport)) => {
-                        all.entry(id.to_string()).or_insert(transport);
+                        all.insert(id.to_string(), transport);
                     }
                     None if !line.trim().is_empty() => dprintf!("Devices: what is '{line}'?\n"),
                     None => {}
@@ -253,7 +254,7 @@ impl Plugin for DeviceTable {
 
     fn start(ctx: Ctx, config: Disabled, srs: Srs) -> Result<Self> {
         let svc = ctx.provide("devices")?;
-        let (declare, resolve) = (svc.state("declare")?, svc.hook("resolve")?);
+        let (declare, resolve) = (svc.state("declare", MergeMode::Keyed)?, svc.hook("resolve")?);
         let (registered, declared) = (BTreeMap::new(), BTreeSet::new());
         let table =
             Table { ctx, declare: declare.clone(), disabled: config.0, registered, declared };

@@ -753,7 +753,7 @@ fn describe_prints_refs_controls_and_connections() {
     );
     assert!(stdout.contains("[mai2]"), "stdout:\n{stdout}");
     assert!(stdout.contains("  p1_button1 -> io4.switch.0.2"), "stdout:\n{stdout}");
-    assert!(stdout.contains("  event coin -> io4.coin"), "stdout:\n{stdout}");
+    assert!(stdout.contains("  coin -> io4.coin"), "stdout:\n{stdout}");
     assert!(stdout.contains("  conn coin <- keyboard [F3]"), "stdout:\n{stdout}");
     assert!(stdout.contains("keyboard"), "stdout:\n{stdout}");
 }

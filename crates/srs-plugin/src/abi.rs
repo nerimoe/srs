@@ -27,8 +27,19 @@ pub const NOBODY: u32 = u32::MAX;
 
 /// Member kinds returned by `enum_members`.
 pub const MEMBER_STATE: u32 = 0;
-pub const MEMBER_EVENT: u32 = 1;
-pub const MEMBER_HOOK: u32 = 2;
+pub const MEMBER_HOOK: u32 = 1;
+
+/// State merge modes passed to `add_state` and returned by `enum_members`.
+pub const MERGE_HIGHEST: u32 = 0;
+pub const MERGE_OR: u32 = 1;
+pub const MERGE_MAX: u32 = 2;
+pub const MERGE_LATEST: u32 = 3;
+pub const MERGE_KEYED: u32 = 4;
+
+/// Declarative ref transform kinds (`CTransform::kind`).
+pub const TRANSFORM_IDENTITY: u32 = 0;
+pub const TRANSFORM_BIT_REMAP: u32 = 1;
+pub const TRANSFORM_INT_CONVERT: u32 = 2;
 
 /// Transport kinds for `register_transport`.
 pub const TRANSPORT_VIRTUAL: u32 = 0;
@@ -54,7 +65,7 @@ pub const SETTING_ADVANCED: u32 = 1 << 1;
 /// Flags for `register_transport`.
 pub const TRANSPORT_FLAG_THROTTLE_ASYNC_READ: u32 = 1 << 0;
 
-/// Everything srs hands out (ctx, interface, export, state, event, hook, device) starts
+/// Everything srs hands out (ctx, interface, export, state, hook, device) starts
 /// like this. They stay valid for the life of the process and may be used from any thread.
 #[repr(C)]
 pub struct Handle {
@@ -110,36 +121,60 @@ pub struct CRawDevice {
     >,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CBitMap {
+    pub src_bit: u8,
+    pub dst_bit: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CTransform {
+    pub struct_size: u32,
+    pub kind: u32,
+    pub src_len: u32,
+    pub dst_len: u32,
+    pub invert: u32,
+    pub offset: i32,
+    pub pairs: *const CBitMap,
+    pub pair_count: usize,
+}
+
 pub type Str = *const c_char;
 
 /// Caller-owned sink callback for returning arbitrary-length byte buffers across DLL boundaries
 /// without sharing allocators or truncating at a fixed stack size.
 pub type WriteBytesFn = unsafe extern "C" fn(user_data: *mut c_void, data: *const u8, len: usize);
 
-pub type DataFn = unsafe extern "C" fn(user_data: *mut c_void, data: *const u8, len: usize);
-pub type SourcedDataFn = unsafe extern "C" fn(
+/// Receives the current merged state value (`data == null` if absent; non-null with `len == 0` for empty).
+pub type ValueFn = unsafe extern "C" fn(user_data: *mut c_void, data: *const u8, len: usize);
+
+#[allow(clippy::too_many_arguments)]
+pub type SourceFn = unsafe extern "C" fn(
     user_data: *mut c_void,
-    sender: u32,
-    label: Str,
-    data: *const u8,
-    len: usize,
-);
-pub type SourceDataFn = unsafe extern "C" fn(
-    user_data: *mut c_void,
-    source: u32,
+    plugin_id: u32,
+    plugin_name: Str,
     conn: u64,
     label: Str,
     rev: u64,
+    changed_rev: u64,
     data: *const u8,
     len: usize,
 );
-pub type CodecFn = unsafe extern "C" fn(
+
+#[allow(clippy::too_many_arguments)]
+pub type StateUpdateFn = unsafe extern "C" fn(
     user_data: *mut c_void,
+    source_id: u32,
+    source_name: Str,
+    label: Str,
     data: *const u8,
-    len: usize,
-    write_out: WriteBytesFn,
-    write_data: *mut c_void,
-) -> i32;
+    data_len: usize,
+    value: *const u8,
+    value_len: usize,
+    changed: i32,
+);
 
 pub type ServiceEnumFn =
     unsafe extern "C" fn(user_data: *mut c_void, name: Str, provider_id: u32, provider_name: Str);
@@ -149,11 +184,10 @@ pub type MemberEnumFn = unsafe extern "C" fn(
     service: Str,
     name: Str,
     kind: u32,
+    merge_mode: u32,
     ref_service: Str,
     ref_member: Str,
-    codec_owner_id: u32,
-    codec_owner_name: Str,
-    readable: i32,
+    transform: *const CTransform,
     descriptor: *const u8,
     descriptor_len: usize,
 );
@@ -204,26 +238,31 @@ pub struct Api {
     pub resolve_service: unsafe extern "C" fn(ctx: H, name: Str) -> H,
     pub service_provider:
         unsafe extern "C" fn(ctx: H, name: Str, out: *mut c_char, cap: usize) -> usize,
-    /// Whether a service has a state, event or hook of that name.
+    /// Whether a service has a state or hook of that name.
     pub has_member: unsafe extern "C" fn(interface: H, name: Str) -> i32,
 
-    pub add_state: unsafe extern "C" fn(export: H, name: Str) -> H,
-    pub open_writer: unsafe extern "C" fn(interface: H, name: Str, label: Str) -> H,
+    pub add_state: unsafe extern "C" fn(export: H, name: Str, merge_mode: u32) -> H,
+    pub open_state: unsafe extern "C" fn(interface: H, name: Str, label: Str) -> H,
     pub state_close: unsafe extern "C" fn(state: H),
     pub state_set: unsafe extern "C" fn(state: H, data: *const u8, len: usize) -> u64,
     pub state_release: unsafe extern "C" fn(state: H),
-    pub state_for_each: unsafe extern "C" fn(state: H, cb: Option<DataFn>, user_data: *mut c_void),
-    pub state_for_each_source:
-        unsafe extern "C" fn(state: H, cb: Option<SourceDataFn>, user_data: *mut c_void),
+    pub state_value:
+        unsafe extern "C" fn(state: H, cb: Option<ValueFn>, user_data: *mut c_void) -> i32,
+    pub state_sources: unsafe extern "C" fn(state: H, cb: Option<SourceFn>, user_data: *mut c_void),
+    pub state_subscribe: unsafe extern "C" fn(
+        state: H,
+        replay: i32,
+        cb: Option<StateUpdateFn>,
+        user_data: *mut c_void,
+    ) -> HResult,
+    pub state_has_subscribers: unsafe extern "C" fn(state: H) -> i32,
 
     pub add_ref: unsafe extern "C" fn(
         export: H,
         name: Str,
         target_service: H,
         target_member: Str,
-        encode: Option<CodecFn>,
-        decode: Option<CodecFn>,
-        user_data: *mut c_void,
+        transform: *const CTransform,
         descriptor: *const u8,
         descriptor_len: usize,
     ) -> HResult,
@@ -233,24 +272,6 @@ pub struct Api {
         descriptor: *const u8,
         descriptor_len: usize,
     ) -> HResult,
-
-    pub add_event: unsafe extern "C" fn(export: H, name: Str) -> H,
-    pub get_event: unsafe extern "C" fn(interface: H, name: Str) -> H,
-    pub open_publisher: unsafe extern "C" fn(interface: H, name: Str, label: Str) -> H,
-    pub event_close: unsafe extern "C" fn(event: H),
-    pub publish: unsafe extern "C" fn(event: H, data: *const u8, len: usize) -> usize,
-    pub subscribe: unsafe extern "C" fn(
-        interface: H,
-        event: Str,
-        cb: Option<DataFn>,
-        user_data: *mut c_void,
-    ) -> HResult,
-    pub event_subscribe_sourced: unsafe extern "C" fn(
-        event: H,
-        cb: Option<SourcedDataFn>,
-        user_data: *mut c_void,
-    ) -> HResult,
-    pub event_has_subscribers: unsafe extern "C" fn(event: H) -> i32,
 
     pub add_hook: unsafe extern "C" fn(export: H, name: Str) -> H,
     /// Only its first handler is ever called.
@@ -450,9 +471,11 @@ mod tests {
             ("pub struct CRegistrar {", "typedef struct srs_registrar {"),
             ("pub struct CFile {", "typedef struct srs_file {"),
             ("pub struct CSetting {", "typedef struct srs_setting {"),
+            ("pub struct CBitMap {", "typedef struct srs_bit_map {"),
+            ("pub struct CTransform {", "typedef struct srs_transform {"),
         ] {
             let names = fields(rust, rust_start, rust_name);
-            assert!(names.len() > 3, "{rust_start}");
+            assert!(names.len() > 1, "{rust_start}");
             assert_eq!(names, fields(header, c_start, c_name), "{rust_start}");
         }
     }
@@ -471,6 +494,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [376, 88, 56, 96, 32, 56]));
     }
 }

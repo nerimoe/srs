@@ -14,7 +14,7 @@ use srs_plugin::builtin::{Adc, DipSwitch, Io4, Slider, Srs, SLIDER_COLUMNS};
 use srs_plugin::control::Control;
 use srs_plugin::device::{Devices, Transport};
 use srs_plugin::plugin::register;
-use srs_plugin::{config, Ctx, Plugin, Registrar, Result, State};
+use srs_plugin::{config, BitMap, Ctx, Plugin, RefTransform, Registrar, Result, State};
 
 pub const ALL: [fn(&mut Registrar<'_>); 4] =
     [register::<Mai2Game>, register::<Mu3Game>, register::<ChusanGame>, register::<ChuniGame>];
@@ -329,6 +329,7 @@ fn start<G: Game + FromGameHandles>(
         svc.control(
             spec.name,
             io4.target(&target_name),
+            RefTransform::Identity,
             Control::button()
                 .group(spec.section)
                 .order(spec.order)
@@ -338,40 +339,22 @@ fn start<G: Game + FromGameHandles>(
         )?;
     }
 
-    let buttons = G::BUTTONS;
-    svc.reference_with(
+    let pairs = G::BUTTONS
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| BitMap { src_bit: i as u8, dst_bit: (spec.group as u8 * 16) + spec.bit })
+        .collect();
+    svc.reference(
         "buttons",
         io4.target("switches"),
-        move |data| {
-            let &[a, b, c, d] = data else { return None };
-            let mask = u32::from_le_bytes([a, b, c, d]);
-            let mut groups = [0u16; 2];
-            for (i, spec) in buttons.iter().enumerate() {
-                if mask & (1u32 << i) != 0 {
-                    groups[spec.group] |= 1 << spec.bit;
-                }
-            }
-            let [g0a, g0b] = groups[0].to_le_bytes();
-            let [g1a, g1b] = groups[1].to_le_bytes();
-            Some(vec![g0a, g0b, g1a, g1b])
-        },
-        move |data| {
-            let &[a, b, c, d] = data else { return None };
-            let groups = [u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])];
-            let mut mask = 0u32;
-            for (i, spec) in buttons.iter().enumerate() {
-                if groups[spec.group] & (1 << spec.bit) != 0 {
-                    mask |= 1u32 << i;
-                }
-            }
-            Some(mask.to_le_bytes().to_vec())
-        },
+        RefTransform::BitRemap { src_len: 4, dst_len: 4, pairs },
     )?;
 
     let base = G::CABINET_ORDER;
     svc.control(
         "test",
         io4.target("test"),
+        RefTransform::Identity,
         Control::button()
             .group("cabinet")
             .order(base)
@@ -382,6 +365,7 @@ fn start<G: Game + FromGameHandles>(
     svc.control(
         "service",
         io4.target("service"),
+        RefTransform::Identity,
         Control::button()
             .group("cabinet")
             .order(base + 1)
@@ -392,6 +376,7 @@ fn start<G: Game + FromGameHandles>(
     svc.control(
         "coin",
         io4.target("coin"),
+        RefTransform::Identity,
         Control::pulse()
             .group("cabinet")
             .order(base + 2)
@@ -401,23 +386,16 @@ fn start<G: Game + FromGameHandles>(
     )?;
 
     let lever_default = if G::LEVER {
-        svc.control_with(
+        svc.control(
             "lever",
             io4.target("adc.0"),
+            RefTransform::IntConvert { offset: 32768, invert: true },
             Control::axis()
                 .group("1P")
                 .order(10)
                 .text("en", "Lever", "")
                 .text("zh", "摇杆", "")
                 .text("ja", "レバー", ""),
-            |data| {
-                let [a, b] = *data else { return None };
-                Some(lever_to_adc(i16::from_le_bytes([a, b])).to_le_bytes().to_vec())
-            },
-            |data| {
-                let [a, b] = *data else { return None };
-                Some(adc_to_lever(u16::from_le_bytes([a, b])).to_le_bytes().to_vec())
-            },
         )?;
         // Center fallback under our own low priority; any plugin writing `mu3.lever` or
         // `io4.adc.0` overrides it automatically and falls back cleanly on `release()`.
@@ -429,11 +407,12 @@ fn start<G: Game + FromGameHandles>(
     };
 
     if let Some(slider) = devices.slider() {
-        svc.reference("touch", slider.target("touch"))?;
+        svc.reference("touch", slider.target("touch"), RefTransform::Identity)?;
         for column in 1..=SLIDER_COLUMNS as u8 {
             svc.control(
                 &format!("slider.{column}"),
                 slider.target(&format!("column.{column}")),
+                RefTransform::Identity,
                 Control::pressure()
                     .group("slider")
                     .order(5 + column as u16)
@@ -475,6 +454,7 @@ fn lever_to_adc(position: i16) -> u16 {
     !((position as u16) ^ 0x8000)
 }
 
+#[cfg(test)]
 fn adc_to_lever(adc: u16) -> i16 {
     ((!adc) ^ 0x8000) as i16
 }
@@ -531,7 +511,7 @@ mod tests {
             graph.find("chusan.slider.1").unwrap().control().unwrap().kind,
             ControlKind::Pressure
         );
-        assert_eq!(graph.find("chusan.coin").unwrap().kind, srs_plugin::graph::MemberKind::Event);
+        assert_eq!(graph.find("chusan.coin").unwrap().kind, srs_plugin::graph::MemberKind::State);
         assert_eq!(graph.find("chusan.coin").unwrap().control().unwrap().kind, ControlKind::Pulse);
         assert!(graph.find("chusan.buttons").unwrap().control().is_none());
         assert!(graph.find("chusan.touch").unwrap().control().is_none());
@@ -570,15 +550,11 @@ mod tests {
 
         lever.set(i16::MIN);
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0xFFFF);
-        let mut read_back = Vec::new();
-        lever.0.for_each(|d| read_back.push(i16::from_le_bytes(d.try_into().unwrap())));
-        assert_eq!(read_back[0], i16::MIN);
+        assert_eq!(lever.0.value(|d| i16::from_le_bytes(d.unwrap().try_into().unwrap())), i16::MIN);
 
         lever.set(100);
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x7FFF - 100);
-        let mut read_back = Vec::new();
-        lever.0.for_each(|d| read_back.push(i16::from_le_bytes(d.try_into().unwrap())));
-        assert_eq!(read_back[0], 100);
+        assert_eq!(lever.0.value(|d| i16::from_le_bytes(d.unwrap().try_into().unwrap())), 100);
 
         lever.release();
         assert_eq!(words(&board.poll().unwrap(), 1)[0], 0x1111);
@@ -643,9 +619,7 @@ mod tests {
         let bits = (1 << 0) | (1 << 7) | (1 << 17);
         mask.set(bits);
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D ^ 0x0804, 0xF80D ^ 0x0010]);
-        let mut decoded = Vec::new();
-        mask.0.for_each(|d| decoded.push(u32::from_le_bytes(d.try_into().unwrap())));
-        assert_eq!(decoded, [bits]);
+        assert_eq!(mask.0.value(|d| u32::from_le_bytes(d.unwrap().try_into().unwrap())), bits);
         mask.release();
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D, 0xF80D]);
 

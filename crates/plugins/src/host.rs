@@ -2,22 +2,22 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
-    Bus, Connection, DeviceRef, Event, HandleToken, Hook, HookBuf, HookFlow, HookOutcome,
-    Interface, Member, Plugin, RawDevice, RefCodec, State, Transport,
+    Bus, Connection, DeviceRef, HandleToken, Hook, HookBuf, HookFlow, HookOutcome, Interface,
+    Member, MergeMode, Plugin, RawDevice, RefTransform, State, StateSource, StateUpdate, Transport,
 };
 use srs_plugin::abi::{
-    self, Api, CRawDevice, ConnectionEnumFn, DataFn, Handle, HookFn, InitFn, LoaderFn,
-    MemberEnumFn, ServiceEnumFn, SourceDataFn, SourcedDataFn, StopFn, UpdateFn, WriteBytesFn,
-    ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP, NOBODY,
-    TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_NET,
-    TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
+    Api, CBitMap, CRawDevice, CTransform, ConnectionEnumFn, Handle, HookFn, InitFn, LoaderFn,
+    MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn, WriteBytesFn,
+    ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP, NOBODY, TRANSFORM_BIT_REMAP,
+    TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT, TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID,
+    TRANSPORT_IOCTL, TRANSPORT_NET, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -135,22 +135,16 @@ static API: Api = Api {
     service_provider,
     has_member,
     add_state,
-    open_writer,
+    open_state,
     state_close,
     state_set,
     state_release,
-    state_for_each,
-    state_for_each_source,
+    state_value,
+    state_sources,
+    state_subscribe,
+    state_has_subscribers,
     add_ref,
     set_descriptor,
-    add_event,
-    get_event,
-    open_publisher,
-    event_close,
-    publish,
-    subscribe,
-    event_subscribe_sourced,
-    event_has_subscribers,
     add_hook,
     add_exclusive_hook,
     get_hook,
@@ -337,10 +331,9 @@ impl std::ops::Deref for InterfaceState {
 }
 
 type InterfaceObject = InterfaceState;
-/// A state handle. Unlabelled ones are the plugin's own value on the member: one handle per
-/// plugin and member, connected on the first write and kept until the plugin stops, so plugins
-/// may ask for it as often as they like and readers never show up as writers. Labelled ones are
-/// separate connections that close with the handle.
+/// A state handle. Unlabelled ones (`state`) stay lazy until first `set` and live until the
+/// plugin stops. Labelled ones (`open_state` with non-empty label) are separate connections that
+/// close with the handle.
 #[derive(Clone)]
 struct StateObject {
     state: Arc<State>,
@@ -366,38 +359,6 @@ fn own_state(
         member,
         bus,
         conn: Arc::new(Mutex::new(None)),
-        closable: false,
-    })
-}
-/// An event handle. Unlabelled ones (`get_event`, `add_event`) are the plugin's own handle on
-/// the member: one handle per plugin and member, connected lazily on first publish and kept until
-/// the plugin stops. Labelled ones (`open_publisher`) are separate connections that close with the
-/// handle.
-#[derive(Clone)]
-struct EventObject {
-    event: Arc<Event>,
-    iface: Arc<Interface>,
-    member: Arc<str>,
-    bus: &'static Bus,
-    conn: Arc<OnceLock<Arc<Connection>>>,
-    closable: bool,
-}
-
-/// The plugin's own, unlabelled handle on `event` (see [`EventObject`]).
-fn own_event(
-    plugin: &Arc<Plugin>,
-    event: Arc<Event>,
-    iface: Arc<Interface>,
-    member: &str,
-    bus: &'static Bus,
-) -> *mut Handle {
-    let member: Arc<str> = Arc::from(member);
-    make_once(plugin, Arc::as_ptr(&event).cast(), || EventObject {
-        event,
-        iface,
-        member,
-        bus,
-        conn: Arc::new(OnceLock::new()),
         closable: false,
     })
 }
@@ -439,42 +400,62 @@ impl UserData {
     }
 }
 
-fn data_callback(cb: DataFn, user_data: *mut c_void) -> bus::DataFn {
-    let user_data = UserData(user_data);
-    Arc::new(move |data| unsafe { cb(user_data.get(), data.as_ptr(), data.len()) })
+static EMPTY_BYTES: [u8; 1] = [0];
+
+fn opt_bytes_ptr(opt: Option<&[u8]>) -> (*const u8, usize) {
+    match opt {
+        None => (std::ptr::null(), 0),
+        Some([]) => (EMPTY_BYTES.as_ptr(), 0),
+        Some(slice) => (slice.as_ptr(), slice.len()),
+    }
 }
 
-fn sourced_data_callback(cb: SourcedDataFn, user_data: *mut c_void) -> bus::SourcedDataFn {
-    let user_data = UserData(user_data);
-    Arc::new(move |sender, label, data| {
-        if label.is_empty() {
-            unsafe { cb(user_data.get(), sender, c"".as_ptr(), data.as_ptr(), data.len()) }
-        } else {
-            let c_label = CString::new(label).unwrap_or_default();
-            unsafe { cb(user_data.get(), sender, c_label.as_ptr(), data.as_ptr(), data.len()) }
+unsafe fn decode_transform(raw: *const CTransform) -> RefTransform {
+    if raw.is_null() {
+        return RefTransform::Identity;
+    }
+    let t = &*raw;
+    match t.kind {
+        TRANSFORM_BIT_REMAP => {
+            let pairs = if t.pairs.is_null() || t.pair_count == 0 {
+                Arc::from([])
+            } else {
+                std::slice::from_raw_parts(t.pairs, t.pair_count)
+                    .iter()
+                    .map(|p| (p.src_bit, p.dst_bit))
+                    .collect()
+            };
+            RefTransform::BitRemap {
+                src_len: t.src_len.min(u8::MAX as u32) as u8,
+                dst_len: t.dst_len.min(u8::MAX as u32) as u8,
+                pairs,
+            }
         }
-    })
+        TRANSFORM_INT_CONVERT => {
+            RefTransform::IntConvert { offset: t.offset, invert: t.invert != 0 }
+        }
+        _ => RefTransform::Identity,
+    }
 }
 
-unsafe extern "C" fn host_write_vec(user_data: *mut c_void, data: *const u8, len: usize) {
-    let buf = &mut *user_data.cast::<Vec<u8>>();
-    buf.clear();
-    buf.extend_from_slice(bytes(data, len));
-}
-
-fn codec_callback(cb: abi::CodecFn, user_data: UserData) -> bus::CodecFn {
-    Arc::new(move |data: &[u8]| {
-        let mut out = Vec::new();
-        let ok = unsafe {
+fn state_update_callback(cb: StateUpdateFn, user_data: *mut c_void) -> bus::StateUpdateFn {
+    let user_data = UserData(user_data);
+    Arc::new(move |u: StateUpdate<'_>| {
+        let (dp, dl) = opt_bytes_ptr(u.data);
+        let (vp, vl) = opt_bytes_ptr(u.value);
+        unsafe {
             cb(
                 user_data.get(),
-                data.as_ptr(),
-                data.len(),
-                host_write_vec,
-                (&mut out as *mut Vec<u8>).cast(),
-            )
-        };
-        (ok != 0).then_some(out)
+                u.plugin_id,
+                u.plugin_name.as_ptr(),
+                u.label.as_ptr(),
+                dp,
+                dl,
+                vp,
+                vl,
+                i32::from(u.changed),
+            );
+        }
     })
 }
 
@@ -588,7 +569,7 @@ fn missing(interface: &InUse<InterfaceObject>, what: &str, name: &str) {
     }
 }
 
-unsafe extern "C" fn open_writer(
+unsafe extern "C" fn open_state(
     interface: *mut Handle,
     name: *const c_char,
     label: *const c_char,
@@ -632,62 +613,6 @@ unsafe extern "C" fn state_close(state: *mut Handle) {
     }
 }
 
-unsafe extern "C" fn get_event(interface: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (interface, name) = (live!(InterfaceObject, interface), text(name));
-    if let Some(Member::Event(event)) = interface.inner.member(name) {
-        let (iface, bus) = (interface.inner.interface.clone(), interface.inner.context.bus);
-        return own_event(interface.plugin, event, iface, name, bus);
-    }
-    missing(&interface, "event", name);
-    std::ptr::null_mut()
-}
-
-unsafe extern "C" fn open_publisher(
-    interface: *mut Handle,
-    name: *const c_char,
-    label: *const c_char,
-) -> *mut Handle {
-    let (interface, name, label) = (live!(InterfaceObject, interface), text(name), text(label));
-    if label.is_empty() {
-        if let Some(Member::Event(event)) = interface.inner.member(name) {
-            let (iface, bus) = (interface.inner.interface.clone(), interface.inner.context.bus);
-            return own_event(interface.plugin, event, iface, name, bus);
-        }
-        missing(&interface, "event", name);
-        return std::ptr::null_mut();
-    }
-    if let Some((event, conn)) = interface.inner.context.bus.connect_event(
-        interface.plugin,
-        &interface.inner.interface,
-        name,
-        label,
-    ) {
-        let lock = OnceLock::new();
-        let _ = lock.set(conn);
-        return make(
-            interface.plugin,
-            EventObject {
-                event,
-                iface: interface.inner.interface.clone(),
-                member: Arc::from(name),
-                bus: interface.inner.context.bus,
-                conn: Arc::new(lock),
-                closable: true,
-            },
-        );
-    }
-    missing(&interface, "event", name);
-    std::ptr::null_mut()
-}
-
-unsafe extern "C" fn event_close(event: *mut Handle) {
-    if let Some(eh) = take_closable::<EventObject>(event, |eh| eh.closable) {
-        if let Some(conn) = eh.conn.get() {
-            conn.close();
-        }
-    }
-}
-
 unsafe extern "C" fn get_hook(interface: *mut Handle, name: *const c_char) -> *mut Handle {
     let (interface, name) = (live!(InterfaceObject, interface), text(name));
     if let Some(Member::Hook(hook)) = interface.inner.member(name) {
@@ -702,39 +627,14 @@ unsafe extern "C" fn get_hook(interface: *mut Handle, name: *const c_char) -> *m
     std::ptr::null_mut()
 }
 
-unsafe extern "C" fn subscribe(
-    interface: *mut Handle,
-    event: *const c_char,
-    cb: Option<DataFn>,
-    user_data: *mut c_void,
-) -> HRESULT {
-    let (interface, name) = (live!(InterfaceObject, interface, E_HANDLE), text(event));
-    let (Some(Member::Event(event)), Some(cb)) = (interface.inner.member(name), cb) else {
-        missing(&interface, "event", name);
-        return E_INVALIDARG;
-    };
-    result(event.subscribe(interface.plugin, data_callback(cb, user_data)))
-}
-
-unsafe extern "C" fn event_subscribe_sourced(
-    event: *mut Handle,
-    cb: Option<SourcedDataFn>,
-    user_data: *mut c_void,
-) -> HRESULT {
-    let Some(cb) = cb else {
-        return E_INVALIDARG;
-    };
-    let ev = live!(EventObject, event, E_HANDLE);
-    result(ev.inner.event.subscribe_sourced(ev.plugin, sourced_data_callback(cb, user_data)))
-}
-
-unsafe extern "C" fn event_has_subscribers(event: *mut Handle) -> i32 {
-    live!(EventObject, event).inner.event.has_subscribers() as i32
-}
-
-unsafe extern "C" fn add_state(export: *mut Handle, name: *const c_char) -> *mut Handle {
+unsafe extern "C" fn add_state(
+    export: *mut Handle,
+    name: *const c_char,
+    merge_mode: u32,
+) -> *mut Handle {
+    let mode = MergeMode::from_u32(merge_mode).unwrap_or_default();
     let (export, state, name_str) =
-        (live!(InterfaceObject, export), Arc::new(State::default()), text(name));
+        (live!(InterfaceObject, export), Arc::new(State::new(mode)), text(name));
     match export.inner.add(name_str, Member::State(state.clone())) {
         true => {
             let (iface, bus) = (export.inner.interface.clone(), export.inner.context.bus);
@@ -843,26 +743,12 @@ unsafe extern "C" fn hook_run(
     encode_outcome(outcome, out_provider)
 }
 
-unsafe extern "C" fn add_event(export: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (export, event, name_str) =
-        (live!(InterfaceObject, export), Arc::new(Event::default()), text(name));
-    match export.inner.add(name_str, Member::Event(event.clone())) {
-        true => {
-            let (iface, bus) = (export.inner.interface.clone(), export.inner.context.bus);
-            own_event(export.plugin, event, iface, name_str, bus)
-        }
-        false => std::ptr::null_mut(),
-    }
-}
-
 unsafe extern "C" fn add_ref(
     export: *mut Handle,
     name: *const c_char,
     target_service: *mut Handle,
     target_member: *const c_char,
-    encode: Option<abi::CodecFn>,
-    decode: Option<abi::CodecFn>,
-    user_data: *mut c_void,
+    transform: *const CTransform,
     descriptor: *const u8,
     descriptor_len: usize,
 ) -> HRESULT {
@@ -871,21 +757,11 @@ unsafe extern "C" fn add_ref(
     }
     let export = live!(InterfaceObject, export, E_HANDLE);
     let target = live!(InterfaceObject, target_service, E_HANDLE);
-    let Some(target_m) = target.inner.member(text(target_member)) else {
-        missing(&target, "member", text(target_member));
+    let Some(Member::State(s)) = target.inner.member(text(target_member)) else {
+        missing(&target, "state", text(target_member));
         return E_INVALIDARG;
     };
-    let user_data = UserData(user_data);
-    let codec = (encode.is_some() || decode.is_some()).then(|| RefCodec {
-        owner: export.plugin.clone(),
-        encode: encode.map(|f| codec_callback(f, user_data)),
-        decode: decode.map(|f| codec_callback(f, user_data)),
-    });
-    let member = match target_m {
-        Member::State(s) => Member::State(Arc::new(State::reference(s, codec))),
-        Member::Event(e) => Member::Event(Arc::new(Event::reference(e, codec))),
-        _ => return E_INVALIDARG,
-    };
+    let member = Member::State(Arc::new(State::reference(s, decode_transform(transform))));
     let desc =
         (!descriptor.is_null() && descriptor_len > 0).then(|| bytes(descriptor, descriptor_len));
     result(export.inner.add_described(text(name), member, desc))
@@ -931,52 +807,67 @@ unsafe extern "C" fn state_release(state: *mut Handle) {
     }
 }
 
-unsafe extern "C" fn state_for_each(
+unsafe extern "C" fn state_value(
     state: *mut Handle,
-    cb: Option<DataFn>,
+    cb: Option<ValueFn>,
     user_data: *mut c_void,
-) {
-    if let Some(cb) = cb {
-        live!(StateObject, state)
-            .inner
-            .state
-            .for_each(|_, _, value| cb(user_data, value.as_ptr(), value.len()));
-    }
-}
-
-unsafe extern "C" fn state_for_each_source(
-    state: *mut Handle,
-    cb: Option<SourceDataFn>,
-    user_data: *mut c_void,
-) {
-    if let Some(cb) = cb {
-        live!(StateObject, state).inner.state.for_each_connection_raw(
-            |source, conn, label, rev, value| {
-                cb(user_data, source, conn, label.as_ptr(), rev, value.as_ptr(), value.len());
-            },
-        );
-    }
-}
-
-unsafe extern "C" fn publish(event: *mut Handle, data: *const u8, len: usize) -> usize {
-    let ev = live!(EventObject, event);
-    let conn = match ev.inner.conn.get() {
-        Some(conn) => conn,
-        None => {
-            if let Some((_, conn)) =
-                ev.inner.bus.connect_event(ev.plugin, &ev.inner.iface, &ev.inner.member, "")
-            {
-                if let Err(duplicate) = ev.inner.conn.set(conn) {
-                    duplicate.close();
-                }
-            }
-            match ev.inner.conn.get() {
-                Some(conn) => conn,
-                None => return 0,
-            }
+) -> i32 {
+    let Some(state) = get::<StateObject>(state) else {
+        if let Some(cb) = cb {
+            cb(user_data, std::ptr::null(), 0);
         }
+        return 0;
     };
-    ev.inner.event.publish_with(conn, bytes(data, len))
+    state.inner.state.with_value(|val| {
+        if let Some(cb) = cb {
+            let (ptr, len) = opt_bytes_ptr(val);
+            cb(user_data, ptr, len);
+        }
+        i32::from(val.is_some())
+    })
+}
+
+unsafe extern "C" fn state_sources(
+    state: *mut Handle,
+    cb: Option<SourceFn>,
+    user_data: *mut c_void,
+) {
+    if let Some(cb) = cb {
+        live!(StateObject, state).inner.state.for_each_source(|s: StateSource<'_>| {
+            cb(
+                user_data,
+                s.plugin_id,
+                s.plugin_name.as_ptr(),
+                s.conn_id,
+                s.label.as_ptr(),
+                s.rev,
+                s.changed_rev,
+                s.data.as_ptr(),
+                s.data.len(),
+            );
+        });
+    }
+}
+
+unsafe extern "C" fn state_subscribe(
+    state: *mut Handle,
+    replay: i32,
+    cb: Option<StateUpdateFn>,
+    user_data: *mut c_void,
+) -> HRESULT {
+    let Some(cb) = cb else {
+        return E_INVALIDARG;
+    };
+    let state = live!(StateObject, state, E_HANDLE);
+    result(state.inner.state.subscribe(
+        state.plugin,
+        replay != 0,
+        state_update_callback(cb, user_data),
+    ))
+}
+
+unsafe extern "C" fn state_has_subscribers(state: *mut Handle) -> i32 {
+    live!(StateObject, state).inner.state.has_subscribers() as i32
 }
 
 unsafe extern "C" fn get_device(iface: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -1207,28 +1098,60 @@ unsafe extern "C" fn enum_members(
         let ref_c = m.ref_target.map(|(s, mem)| {
             (CString::new(s).unwrap_or_default(), CString::new(mem).unwrap_or_default())
         });
-        let codec_c =
-            m.codec_owner.map(|(id, cname)| (id, CString::new(cname).unwrap_or_default()));
         let (ref_svc, ref_mem) = ref_c
             .as_ref()
             .map_or((std::ptr::null(), std::ptr::null()), |(s, mem)| (s.as_ptr(), mem.as_ptr()));
-        let (codec_id, codec_name) =
-            codec_c.as_ref().map_or((NOBODY, std::ptr::null()), |(id, n)| (*id, n.as_ptr()));
         let (desc_ptr, desc_len) = if m.descriptor.is_empty() {
             (std::ptr::null(), 0)
         } else {
             (m.descriptor.as_ptr(), m.descriptor.len())
         };
+        let mut c_pairs: Vec<CBitMap> = Vec::new();
+        let c_transform = m.transform.map(|t| match t {
+            RefTransform::Identity => CTransform {
+                struct_size: size_of::<CTransform>() as u32,
+                kind: TRANSFORM_IDENTITY,
+                src_len: 0,
+                dst_len: 0,
+                invert: 0,
+                offset: 0,
+                pairs: std::ptr::null(),
+                pair_count: 0,
+            },
+            RefTransform::BitRemap { src_len, dst_len, pairs } => {
+                c_pairs =
+                    pairs.iter().map(|&(src_bit, dst_bit)| CBitMap { src_bit, dst_bit }).collect();
+                CTransform {
+                    struct_size: size_of::<CTransform>() as u32,
+                    kind: TRANSFORM_BIT_REMAP,
+                    src_len: src_len as u32,
+                    dst_len: dst_len as u32,
+                    invert: 0,
+                    offset: 0,
+                    pairs: c_pairs.as_ptr(),
+                    pair_count: c_pairs.len(),
+                }
+            }
+            RefTransform::IntConvert { offset, invert } => CTransform {
+                struct_size: size_of::<CTransform>() as u32,
+                kind: TRANSFORM_INT_CONVERT,
+                src_len: 0,
+                dst_len: 0,
+                invert: u32::from(invert),
+                offset,
+                pairs: std::ptr::null(),
+                pair_count: 0,
+            },
+        });
         cb(
             user_data,
             svc.as_ptr(),
             name.as_ptr(),
             m.kind as u32,
+            m.merge_mode.map_or(0, |mode| mode as u32),
             ref_svc,
             ref_mem,
-            codec_id,
-            codec_name,
-            m.readable as i32,
+            c_transform.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
             desc_ptr,
             desc_len,
         );
@@ -1424,25 +1347,40 @@ mod tests {
 
     #[test]
     fn plugins_offer_services_to_each_other() {
+        use srs_plugin::{MergeMode, RefTransform};
+
         let t = TestBus::new("", "");
         let (phone, phone_ctx) = t.plugin_with("phone", &["remote"], &[]);
         let (user, user_ctx) = t.plugin_with("user", &[], &["remote"]);
         let log = Arc::new(Mutex::new(Vec::new()));
 
         let export = phone_ctx.provide("remote").unwrap();
+        let vibrate = export.state("vibrate", MergeMode::Latest).unwrap();
         let seen = log.clone();
-        export.on("vibrate", move |_, _, data| seen.lock().unwrap().push(data.to_vec())).unwrap();
-        let connected = export.event("connected").unwrap();
-        let mode = export.state("mode").unwrap();
+        vibrate
+            .subscribe(false, move |u| {
+                if let Some(data) = u.data {
+                    seen.lock().unwrap().push(data.to_vec());
+                }
+            })
+            .unwrap();
+        let connected = export.state("connected", MergeMode::Latest).unwrap();
+        let mode = export.state("mode", MergeMode::Highest).unwrap();
 
         let remote = user_ctx.service("remote").unwrap();
         let seen = log.clone();
-        assert!(remote
-            .subscribe("connected", move |data| seen.lock().unwrap().push(data.to_vec()))
-            .is_ok());
-        assert_eq!(remote.event("vibrate").unwrap().publish(&[1]), 1);
+        remote
+            .state("connected")
+            .unwrap()
+            .subscribe(false, move |u| {
+                if let Some(data) = u.data {
+                    seen.lock().unwrap().push(data.to_vec());
+                }
+            })
+            .unwrap();
+        remote.state("vibrate").unwrap().set(&[1]);
         phone.flush();
-        assert_eq!(connected.publish(&[2]), 1);
+        connected.set(&[2]);
         user.flush();
         assert_eq!(*log.lock().unwrap(), [[1], [2]]);
         assert!(t
@@ -1450,63 +1388,60 @@ mod tests {
             .connections()
             .iter()
             .any(|c| c.via_service == "remote" && c.via_member == "vibrate" && c.label.is_empty()));
-        assert!(t.bus.describe().contains("conn vibrate <- user"));
+        assert!(t.bus.describe().contains("vibrate = 01  <- user"));
 
         let mode_conn = remote.state("mode").unwrap();
-        let rev = mode_conn.set(&[7]);
+        let rev = mode_conn.set(&32768u16.to_le_bytes());
         assert!(rev > 0);
-        let mut values = Vec::new();
-        mode.for_each(|data| values.push(data.to_vec()));
-        assert_eq!(values, [[7]]);
+        assert_eq!(mode.value(|v| v.map(|b| b.to_vec())), Some(32768u16.to_le_bytes().to_vec()));
 
         let mut sourced = Vec::new();
-        mode.for_each_connection(|src, _, _, r, data| sourced.push((src, r, data.to_vec())));
-        assert_eq!(sourced, [(user_ctx.id(), rev, vec![7])]);
+        mode.sources(|s| sourced.push((s.plugin_id, s.rev, s.data.to_vec())));
+        assert_eq!(sourced, [(user_ctx.id(), rev, 32768u16.to_le_bytes().to_vec())]);
 
         let (mid, mid_ctx) = t.plugin_with("mid", &["view"], &["remote"]);
         let mid_export = mid_ctx.provide("view").unwrap();
         let target_svc = mid_ctx.service("remote").unwrap();
         mid_export
-            .reference_with(
-                "doubled",
+            .reference(
+                "lever",
                 target_svc.target("mode"),
-                |d| Some(vec![d.first().copied().unwrap_or(0) * 2]),
-                |d| Some(vec![d.first().copied().unwrap_or(0) / 2]),
+                RefTransform::IntConvert { offset: 32768, invert: false },
             )
             .unwrap();
         let (top, top_ctx) = t.plugin_with("top", &[], &["view"]);
         let _ = (mid, top);
-        let doubled = top_ctx.service("view").unwrap().writer("doubled", "top_w").unwrap();
-        let rev2 = doubled.set(&[11]);
+        let lever = top_ctx.service("view").unwrap().state_as("lever", "top_w").unwrap();
+        let rev2 = lever.set(&(-1000i16).to_le_bytes());
         let mut sourced = Vec::new();
-        mode.for_each_connection(|src, _, lbl, r, data| {
-            sourced.push((src, lbl.to_string(), r, data.to_vec()))
-        });
+        mode.sources(|s| sourced.push((s.plugin_id, s.label.to_string(), s.rev, s.data.to_vec())));
         assert_eq!(
             sourced,
             [
-                (top_ctx.id(), "top_w".to_string(), rev2, vec![22]),
-                (user_ctx.id(), "".to_string(), rev, vec![7]),
+                (top_ctx.id(), "top_w".to_string(), rev2, 31768u16.to_le_bytes().to_vec()),
+                (user_ctx.id(), "".to_string(), rev, 32768u16.to_le_bytes().to_vec()),
             ]
         );
-        // Bidirectional decode reads back halved values through the ref.
+        // Bidirectional decode reads back signed value through the ref.
+        assert_eq!(lever.value(|v| v.map(|b| b.to_vec())), Some((-1000i16).to_le_bytes().to_vec()));
         let mut decoded = Vec::new();
-        doubled.for_each(|d| decoded.push(d.to_vec()));
-        assert_eq!(decoded, [vec![11], vec![3]]);
-        doubled.release();
+        lever.sources(|s| decoded.push(s.data.to_vec()));
+        assert_eq!(decoded, [(-1000i16).to_le_bytes().to_vec(), 0i16.to_le_bytes().to_vec()]);
+        lever.release();
         let mut sourced = Vec::new();
-        mode.for_each_connection(|src, _, _, r, data| sourced.push((src, r, data.to_vec())));
-        assert_eq!(sourced, [(user_ctx.id(), rev, vec![7])]);
-        drop(doubled);
+        mode.sources(|s| sourced.push((s.plugin_id, s.rev, s.data.to_vec())));
+        assert_eq!(sourced, [(user_ctx.id(), rev, 32768u16.to_le_bytes().to_vec())]);
+        drop(lever);
 
         assert!(remote.state("nope").is_err());
-        assert!(remote.event("nope").is_err());
-        assert!(remote.publisher("nope", "lbl").is_err());
+        assert!(remote.state_as("nope", "lbl").is_err());
         assert!(phone_ctx.service("nothing").is_err());
     }
 
     #[test]
-    fn services_hooks_and_open_events_work_across_c_abi() {
+    fn services_hooks_and_states_work_across_c_abi() {
+        use srs_plugin::MergeMode;
+
         let t = TestBus::new("", "");
         let (owner, owner_ctx) = t.plugin_with("shell", &["demo"], &[]);
         let (p1, p1_ctx) = t.plugin_with("p1", &["demo"], &["demo"]);
@@ -1521,20 +1456,28 @@ mod tests {
 
         let work = svc.hook("work").unwrap();
         assert!(work.is_empty());
-        let ev = svc.event("broadcast").unwrap();
+        let broadcast = svc.state("broadcast", MergeMode::Latest).unwrap();
 
-        // Any plugin can subscribe AND publish on an open event, with sender ID and label tracked.
+        // Any plugin can subscribe AND write on a state, with source ID and label tracked.
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s1 = seen.clone();
-        ev.subscribe_sourced(move |sender, label, data| {
-            s1.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
-        })
-        .unwrap();
+        broadcast
+            .subscribe(false, move |u| {
+                s1.lock().unwrap().push((
+                    u.source.0,
+                    u.source.2.to_string(),
+                    u.data.map(|d| d.to_vec()),
+                ));
+            })
+            .unwrap();
 
         let p1_svc = p1_ctx.service("demo").unwrap();
-        assert_eq!(p1_svc.event("broadcast").unwrap().publish(b"from-p1"), 1);
+        assert!(p1_svc.state("broadcast").unwrap().set(b"from-p1") > 0);
         owner.flush();
-        assert_eq!(*seen.lock().unwrap(), vec![(p1_ctx.id(), String::new(), b"from-p1".to_vec())]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(p1_ctx.id(), String::new(), Some(b"from-p1".to_vec()))]
+        );
 
         // Single-chain hook across C ABI (p2 -> p1 -> default) and one of them asked first.
         work.attach(|h| {
@@ -2021,11 +1964,12 @@ mod tests {
     fn abi_enumeration_descriptors_and_dotted_find_roundtrip() {
         use srs_plugin::control::{Control, ControlKind, Level};
         use srs_plugin::graph::MemberKind;
+        use srs_plugin::{MergeMode, RefTransform};
 
         let t = TestBus::new("", "");
         let (_p_raw, raw_ctx) = t.plugin_with("raw", &["raw"], &[]);
         let raw_exp = raw_ctx.provide("raw").unwrap();
-        let _pin = raw_exp.state("switch.0.2").unwrap();
+        let pin_state = raw_exp.state("switch.0.2", MergeMode::Or).unwrap();
         raw_exp
             .describe(
                 "switch.0.2",
@@ -2040,6 +1984,7 @@ mod tests {
             .control(
                 "btn.1",
                 raw_iface.target("switch.0.2"),
+                RefTransform::Identity,
                 Control::button().group("1P").order(0).text("en", "Button 1", "Main"),
             )
             .unwrap();
@@ -2051,8 +1996,9 @@ mod tests {
 
         let btn = graph.find("game.btn.1").unwrap();
         assert_eq!(btn.kind, MemberKind::State);
+        assert_eq!(btn.merge_mode, Some(MergeMode::Or));
         assert_eq!(btn.ref_target, Some(("raw".into(), "switch.0.2".into())));
-        assert!(btn.readable);
+        assert_eq!(btn.transform, Some(RefTransform::Identity));
         let ctrl = btn.control().unwrap();
         assert_eq!(
             (ctrl.kind, ctrl.level, ctrl.group.as_str(), ctrl.order),
@@ -2063,14 +2009,13 @@ mod tests {
         assert_eq!(pin.control().unwrap().level, Level::Advanced);
         assert_eq!(graph.resolve_root("game", "btn.1").unwrap().id(), "raw.switch.0.2");
 
-        let w1 = user_ctx.service("game").unwrap().writer("btn.1", "KeyW").unwrap();
-        let w2 = user_ctx.service("game").unwrap().writer("btn.1", "KeyUp").unwrap();
+        let w1 = user_ctx.service("game").unwrap().state_as("btn.1", "KeyW").unwrap();
+        let w2 = user_ctx.service("game").unwrap().state_as("btn.1", "KeyUp").unwrap();
         w1.set(&[1]);
         w2.set(&[0]);
         let mut rows = Vec::new();
-        _pin.for_each_connection(|pid, cid, label, _, data| {
-            rows.push((pid, cid, label.to_string(), data.to_vec()))
-        });
+        pin_state
+            .sources(|s| rows.push((s.plugin_id, s.conn, s.label.to_string(), s.data.to_vec())));
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, p_user.id as u32);
         assert_eq!(rows[0].2, "KeyUp");
@@ -2090,22 +2035,30 @@ mod tests {
         drop(w2);
         assert_eq!(graph.connections().len(), 1);
         let mut after_drop = Vec::new();
-        _pin.for_each_connection(|_, _, label, _, data| {
-            after_drop.push((label.to_string(), data.to_vec()))
-        });
+        pin_state.sources(|s| after_drop.push((s.label.to_string(), s.data.to_vec())));
         assert_eq!(after_drop, [("KeyW".to_string(), vec![1])]);
     }
 
     #[test]
-    fn event_ref_preserves_caller_identity_and_label_and_decodes_across_abi() {
+    fn state_ref_preserves_caller_identity_and_label_and_transforms_across_abi() {
+        use srs_plugin::{BitMap, MergeMode, RefTransform};
+
         let t = TestBus::new("", "");
         let (p_io4, io4_ctx) = t.plugin_with("io4", &["io4"], &[]);
         let io4_exp = io4_ctx.provide("io4").unwrap();
+        let switches = io4_exp.state("switches", MergeMode::Or).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = seen.clone();
-        io4_exp
-            .on("coin", move |sender, label, data| {
-                seen_clone.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
+        switches
+            .subscribe(false, move |u| {
+                seen_clone.lock().unwrap().push((
+                    u.source.0,
+                    u.source.1.to_string(),
+                    u.source.2.to_string(),
+                    u.data.map(|d| d.to_vec()),
+                    u.value.map(|v| v.to_vec()),
+                    u.changed,
+                ));
             })
             .unwrap();
 
@@ -2113,13 +2066,13 @@ mod tests {
         let game_exp = game_ctx.provide("mai2").unwrap();
         let io4_iface = game_ctx.service("io4").unwrap();
         game_exp
-            .reference_with(
-                "coin",
-                io4_iface.target("coin"),
-                |d| Some(if d.is_empty() { vec![0, 1, 0] } else { d.to_vec() }),
-                |d| match *d {
-                    [0, n, 0] if n > 0 => Some(vec![n]),
-                    _ => None,
+            .reference(
+                "buttons",
+                io4_iface.target("switches"),
+                RefTransform::BitRemap {
+                    src_len: 4,
+                    dst_len: 4,
+                    pairs: vec![BitMap { src_bit: 0, dst_bit: 2 }],
                 },
             )
             .unwrap();
@@ -2130,157 +2083,136 @@ mod tests {
         sub_ctx
             .service("mai2")
             .unwrap()
-            .event("coin")
+            .state("buttons")
             .unwrap()
-            .subscribe_sourced(move |sender, label, data| {
-                decoded_clone.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
+            .subscribe(false, move |u| {
+                decoded_clone.lock().unwrap().push((
+                    u.source.0,
+                    u.source.2.to_string(),
+                    u.data.map(|d| d.to_vec()),
+                    u.value.map(|v| v.to_vec()),
+                    u.changed,
+                ));
             })
             .unwrap();
 
         let (p_kbd, kbd_ctx) = t.plugin_with("kbd", &[], &["mai2"]);
-        let pub_h = kbd_ctx.service("mai2").unwrap().publisher("coin", "F3").unwrap();
-        assert_eq!(pub_h.publish(&[]), 2);
-        assert_eq!(pub_h.publish(&[1, 9, 0]), 2);
+        let btn_h = kbd_ctx.service("mai2").unwrap().state_as("buttons", "KeyW").unwrap();
+        assert!(btn_h.set(&1u32.to_le_bytes()) > 0);
+        assert!(btn_h.set(&0u32.to_le_bytes()) > 0);
         p_io4.flush();
         p_sub.flush();
 
         assert_eq!(
             *seen.lock().unwrap(),
             [
-                (p_kbd.id as u32, "F3".to_string(), vec![0, 1, 0]),
-                (p_kbd.id as u32, "F3".to_string(), vec![1, 9, 0]),
+                (
+                    p_kbd.id as u32,
+                    "kbd".to_string(),
+                    "KeyW".to_string(),
+                    Some(vec![4, 0, 0, 0]),
+                    Some(vec![4, 0, 0, 0]),
+                    true,
+                ),
+                (
+                    p_kbd.id as u32,
+                    "kbd".to_string(),
+                    "KeyW".to_string(),
+                    Some(vec![0, 0, 0, 0]),
+                    Some(vec![0, 0, 0, 0]),
+                    true,
+                ),
             ]
         );
-        assert_eq!(*decoded.lock().unwrap(), [(p_kbd.id as u32, "F3".to_string(), vec![1])]);
+        assert_eq!(
+            *decoded.lock().unwrap(),
+            [
+                (
+                    p_kbd.id as u32,
+                    "KeyW".to_string(),
+                    Some(vec![1, 0, 0, 0]),
+                    Some(vec![1, 0, 0, 0]),
+                    true,
+                ),
+                (
+                    p_kbd.id as u32,
+                    "KeyW".to_string(),
+                    Some(vec![0, 0, 0, 0]),
+                    Some(vec![0, 0, 0, 0]),
+                    true,
+                ),
+            ]
+        );
     }
 
     #[test]
     fn own_state_handles_are_shared_lazy_and_outlive_drops() {
+        use srs_plugin::MergeMode;
+
         let t = TestBus::new("", "");
         let (_owner, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
-        let slot = owner_ctx.provide("svc").unwrap().state("slot").unwrap();
-        let (_user, user_ctx) = t.plugin_with("user", &[], &["svc"]);
+        let slot = owner_ctx.provide("svc").unwrap().state("slot", MergeMode::Highest).unwrap();
+        let (user, user_ctx) = t.plugin_with("user", &[], &["svc"]);
         let svc = user_ctx.service("svc").unwrap();
 
         // Reading, however often, connects nothing.
         for _ in 0..3 {
-            svc.state("slot").unwrap().for_each(|_| {});
+            assert_eq!(svc.state("slot").unwrap().value(|v| v.map(|b| b.to_vec())), None);
         }
         assert!(t.bus.connections().is_empty());
 
         // Every unlabelled handle is the same one, connected once on the first write.
-        let (a, b) = (svc.state("slot").unwrap(), svc.state("slot").unwrap());
+        let (a, b) = (svc.state("slot").unwrap(), svc.state_as("slot", "").unwrap());
         assert!(a.is_same(&b));
         a.set(&[1]);
         b.set(&[2]);
         assert_eq!(t.bus.connections().len(), 1);
+        assert!(t.bus.describe().contains("slot = 02  <- user"));
         drop((a, b));
-        let mut values = Vec::new();
-        slot.for_each(|v| values.push(v.to_vec()));
-        assert_eq!(values, [vec![2]]);
+        assert_eq!(slot.value(|v| v.map(|b| b.to_vec())), Some(vec![2]));
 
-        // A labelled writer is a connection of its own, gone with the handle.
-        let w = svc.writer("slot", "W").unwrap();
+        // A labelled connection is a connection of its own, gone with the handle.
+        let w = svc.state_as("slot", "W").unwrap();
         assert_eq!(t.bus.connections().len(), 2);
+        assert!(t.bus.describe().contains("conn slot <- user [W]"));
         w.set(&[3]);
+        assert_eq!(slot.value(|v| v.map(|b| b.to_vec())), Some(vec![3]));
         drop(w);
         assert_eq!(t.bus.connections().len(), 1);
-        values.clear();
-        slot.for_each(|v| values.push(v.to_vec()));
-        assert_eq!(values, [vec![2]]);
-    }
+        assert_eq!(slot.value(|v| v.map(|b| b.to_vec())), Some(vec![2]));
 
-    #[test]
-    fn own_event_handles_are_shared_lazy_and_show_in_connections_and_describe() {
-        let t = TestBus::new("", "");
-        let (owner, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let log = received.clone();
-        let own_ev = owner_ctx
-            .provide("svc")
-            .unwrap()
-            .on("ping", move |sender, label, data| {
-                log.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
-            })
-            .unwrap();
-        let (user, user_ctx) = t.plugin_with("user", &[], &["svc"]);
-        let svc = user_ctx.service("svc").unwrap();
-
-        // Opening the unlabelled handle connects nothing until the first publish.
-        let a = svc.event("ping").unwrap();
-        let b = svc.publisher("ping", "").unwrap();
-        assert!(a.is_same(&b));
-        assert!(t.bus.connections().is_empty());
-
-        assert_eq!(a.publish(&[1]), 1);
-        owner.flush();
-        assert_eq!(t.bus.connections().len(), 1);
-        assert!(t.bus.describe().contains("conn ping <- user"));
-        drop((a, b));
-        // Unlabelled handle stays connected across drops until the plugin stops.
-        assert_eq!(t.bus.connections().len(), 1);
-        assert_eq!(svc.event("ping").unwrap().publish(&[2]), 1);
-        owner.flush();
-
-        // Labelled publisher opens a separate connection immediately and closes on drop.
-        let labelled = svc.publisher("ping", "F3").unwrap();
-        assert_eq!(t.bus.connections().len(), 2);
-        assert!(t.bus.describe().contains("conn ping <- user [F3]"));
-        assert_eq!(labelled.publish(&[3]), 1);
-        owner.flush();
-        drop(labelled);
-        assert_eq!(t.bus.connections().len(), 1);
-
-        assert_eq!(
-            *received.lock().unwrap(),
-            [
-                (user.id as u32, "".to_string(), vec![1]),
-                (user.id as u32, "".to_string(), vec![2]),
-                (user.id as u32, "F3".to_string(), vec![3]),
-            ]
-        );
         t.bus.remove_plugin(&user);
         assert!(t.bus.connections().is_empty());
-        // With no subscribers, publish returns 0.
-        let (_other, other_ctx) = t.plugin_with("other", &["svc2"], &[]);
-        let quiet = other_ctx.provide("svc2").unwrap().event("quiet").unwrap();
-        assert_eq!(quiet.publish(&[9]), 0);
-        drop(own_ev);
+        assert_eq!(slot.value(|v| v.map(|b| b.to_vec())), None);
     }
 
     #[test]
     fn closing_labelled_handles_frees_bookkeeping_and_keeps_stale_handles_safe() {
+        use srs_plugin::MergeMode;
+
         let t = TestBus::new("", "");
         let (_owner, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
         let exp = owner_ctx.provide("svc").unwrap();
-        let _slot = exp.state("slot").unwrap();
-        exp.on("ping", |_, _, _| {}).unwrap();
+        let _slot = exp.state("slot", MergeMode::Highest).unwrap();
 
         let (user, user_ctx) = t.plugin_with("user", &[], &["svc"]);
         let svc = user_ctx.service("svc").unwrap();
         let baseline = user.owned_handle_count();
 
         for _ in 0..500 {
-            let w = svc.writer("slot", "w").unwrap();
+            let w = svc.state_as("slot", "w").unwrap();
             assert!(w.set(&[1]) > 0);
             assert_eq!(user.owned_handle_count(), baseline + 1);
             drop(w);
-            assert_eq!(user.owned_handle_count(), baseline);
-
-            let p = svc.publisher("ping", "p").unwrap();
-            assert_eq!(p.publish(&[2]), 1);
-            assert_eq!(user.owned_handle_count(), baseline + 1);
-            drop(p);
             assert_eq!(user.owned_handle_count(), baseline);
         }
 
         // Stale raw handles remain valid memory and safely return dead values after close.
         let raw_iface = unsafe { std::mem::transmute::<srs_plugin::Interface, *mut Handle>(svc) };
         let c_slot = CString::new("slot").unwrap();
-        let c_ping = CString::new("ping").unwrap();
         let c_lbl = CString::new("lbl").unwrap();
         unsafe {
-            let w_raw = (API.open_writer)(raw_iface, c_slot.as_ptr(), c_lbl.as_ptr());
+            let w_raw = (API.open_state)(raw_iface, c_slot.as_ptr(), c_lbl.as_ptr());
             assert!(!w_raw.is_null());
             assert!((API.state_set)(w_raw, [9u8].as_ptr(), 1) > 0);
             assert_eq!(user.owned_handle_count(), baseline + 1);
@@ -2288,15 +2220,9 @@ mod tests {
             assert_eq!(user.owned_handle_count(), baseline);
             assert_eq!((API.state_set)(w_raw, [9u8].as_ptr(), 1), 0);
             (API.state_release)(w_raw);
-            (API.state_for_each)(w_raw, None, std::ptr::null_mut());
-
-            let p_raw = (API.open_publisher)(raw_iface, c_ping.as_ptr(), c_lbl.as_ptr());
-            assert!(!p_raw.is_null());
-            assert_eq!((API.publish)(p_raw, [9u8].as_ptr(), 1), 1);
-            assert_eq!(user.owned_handle_count(), baseline + 1);
-            (API.event_close)(p_raw);
-            assert_eq!(user.owned_handle_count(), baseline);
-            assert_eq!((API.publish)(p_raw, [9u8].as_ptr(), 1), 0);
+            assert_eq!((API.state_value)(w_raw, None, std::ptr::null_mut()), 0);
+            (API.state_sources)(w_raw, None, std::ptr::null_mut());
+            assert_eq!((API.state_has_subscribers)(w_raw), 0);
         }
     }
 }

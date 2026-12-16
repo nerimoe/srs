@@ -10,7 +10,7 @@
 //! 0       4      magic = b"SRSC"
 //! 4       1      version = 1
 //! 5       1      kind: 0=Button(u8 0/1), 1=Pressure(u8 0..=255), 2=Axis(i16 LE),
-//!                      3=Analog(u16 LE), 4=Pulse(Event empty payload)
+//!                      3=Analog(u16 LE), 4=Pulse(empty payload)
 //! 6       1      level: 0=Normal, 1=Advanced, 2=Hidden
 //! 7       2      order: u16 LE
 //! 9       1      group_len: u8, followed by UTF-8 group bytes
@@ -37,7 +37,7 @@ pub enum ControlKind {
     Axis = 2,
     /// `State`: `u16` little-endian (`0..=65535`).
     Analog = 3,
-    /// `Event`: empty payload (`&[]`) triggers one pulse.
+    /// Empty payload (`&[]`) triggers one pulse on each set.
     Pulse = 4,
 }
 

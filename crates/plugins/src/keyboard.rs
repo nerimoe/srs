@@ -23,7 +23,7 @@ use srs_plugin::control::ControlKind;
 use srs_plugin::graph::{MemberInfo, MemberKind};
 use srs_plugin::plugin::register;
 use srs_plugin::settings::{Config, Setting, Settings};
-use srs_plugin::{Ctx, Event, Interface, Plugin, Registrar, Result, State, Update};
+use srs_plugin::{Ctx, Interface, Plugin, Registrar, Result, State, Update};
 
 use crate::keys::Key;
 
@@ -208,7 +208,7 @@ impl Config for KeyboardConfig {
 #[derive(Clone)]
 enum BoundHandle {
     Button { key: Key, state: State, down_byte: u8 },
-    Pulse { key: Key, event: Event },
+    Pulse { key: Key, state: State },
     Mouse { state: State },
 }
 
@@ -221,14 +221,14 @@ struct PollKey {
 #[derive(Clone)]
 enum PollMode {
     State { state: State, down_byte: u8 },
-    Pulse { event: Event },
+    Pulse { state: State },
 }
 
 impl PollMode {
     fn is_same(&self, other: &PollMode) -> bool {
         match (self, other) {
             (Self::State { state: a, .. }, Self::State { state: b, .. }) => a.is_same(b),
-            (Self::Pulse { event: a }, Self::Pulse { event: b }) => a.is_same(b),
+            (Self::Pulse { state: a }, Self::Pulse { state: b }) => a.is_same(b),
             _ => false,
         }
     }
@@ -389,10 +389,10 @@ impl Coordinator {
                     key: *key,
                     mode: PollMode::State { state: state.clone(), down_byte: *down_byte },
                 }),
-                BoundHandle::Pulse { key, event } => {
+                BoundHandle::Pulse { key, state } => {
                     keys.push(PollKey {
                         key: *key,
-                        mode: PollMode::Pulse { event: event.clone() },
+                        mode: PollMode::Pulse { state: state.clone() },
                     });
                 }
                 BoundHandle::Mouse { state } => mice.push(state.clone()),
@@ -489,19 +489,19 @@ impl Coordinator {
 
             let handle = match (kind, item.value) {
                 (BoundKind::Button(down_byte), BindingValue::Key(key)) => {
-                    match iface.writer(&item.member.name, &label) {
+                    match iface.state_as(&item.member.name, &label) {
                         Ok(state) => Some(BoundHandle::Button { key: *key, state, down_byte }),
                         Err(_) => None,
                     }
                 }
                 (BoundKind::Pulse, BindingValue::Key(key)) => {
-                    match iface.publisher(&item.member.name, &label) {
-                        Ok(event) => Some(BoundHandle::Pulse { key: *key, event }),
+                    match iface.state_as(&item.member.name, &label) {
+                        Ok(state) => Some(BoundHandle::Pulse { key: *key, state }),
                         Err(_) => None,
                     }
                 }
                 (BoundKind::Mouse, BindingValue::Mouse) => {
-                    match iface.writer(&item.member.name, &label) {
+                    match iface.state_as(&item.member.name, &label) {
                         Ok(state) => {
                             state.set(&mouse_position().to_le_bytes());
                             Some(BoundHandle::Mouse { state })
@@ -581,7 +581,7 @@ fn binding_kind(member: &MemberInfo, value: &BindingValue) -> Option<(BoundKind,
         (MemberKind::State, ControlKind::Button, BindingValue::Key(k)) => {
             Some((BoundKind::Button(1), k.label()))
         }
-        (MemberKind::Event, ControlKind::Pulse, BindingValue::Key(k)) => {
+        (MemberKind::State, ControlKind::Pulse, BindingValue::Key(k)) => {
             Some((BoundKind::Pulse, k.label()))
         }
         _ => None,
@@ -777,8 +777,8 @@ fn poll_keys(keys: &[PollKey], was_down: &mut [bool], mut is_down: impl FnMut(Ke
             PollMode::State { state, down_byte } => {
                 state.set(&[if down { *down_byte } else { 0 }]);
             }
-            PollMode::Pulse { event } if down => {
-                event.publish(&[]);
+            PollMode::Pulse { state } if down => {
+                state.set(&[]);
             }
             PollMode::Pulse { .. } => {}
         }
@@ -809,6 +809,7 @@ mod tests {
     use crate::host::Context;
     use crate::loader::{builtin_spec, collect_builtin};
     use bus::PluginOrder;
+    use srs_plugin::{MergeMode, RefTransform};
     use winhook::toml::TomlDoc;
 
     #[test]
@@ -817,17 +818,17 @@ mod tests {
             service: "svc".into(),
             name: "m".into(),
             kind,
+            merge_mode: Some(MergeMode::Highest),
             ref_target: None,
-            codec_owner: None,
-            readable: true,
+            transform: None,
             descriptor: control.map(|c| c.encode()).unwrap_or_default(),
         };
         let key = BindingValue::parse("A").unwrap();
         let bound = |m: &MemberInfo, v: &BindingValue| binding_kind(m, v).map(|(k, _)| k);
         use srs_plugin::control::Control;
-        // Internal states and events without a description are never written.
+        // Internal states without a description are never written.
         assert!(bound(&member(MemberKind::State, None), &key).is_none());
-        assert!(bound(&member(MemberKind::Event, None), &key).is_none());
+        assert!(bound(&member(MemberKind::Hook, None), &key).is_none());
         // A key does not move an axis, nor the mouse press a button.
         assert!(bound(&member(MemberKind::State, Some(Control::axis())), &key).is_none());
         let mouse = BindingValue::Mouse;
@@ -837,7 +838,7 @@ mod tests {
                 == Some(BoundKind::Button(1))
         );
         assert!(
-            bound(&member(MemberKind::Event, Some(Control::pulse())), &key)
+            bound(&member(MemberKind::State, Some(Control::pulse())), &key)
                 == Some(BoundKind::Pulse)
         );
         assert!(
@@ -861,7 +862,7 @@ mod tests {
                     for g in 0..2 {
                         for b in 0..16 {
                             let name = format!("switch.{g}.{b}");
-                            keep.push(exp.state(&name)?);
+                            keep.push(exp.state(&name, MergeMode::Or)?);
                             exp.describe(
                                 &name,
                                 &srs_plugin::control::Control::button()
@@ -873,17 +874,19 @@ mod tests {
                     exp.control(
                         "test",
                         exp.target("switch.0.9"),
+                        RefTransform::Identity,
                         srs_plugin::control::Control::button().advanced().text("en", "Test", ""),
                     )?;
                     exp.control(
                         "service",
                         exp.target("switch.0.6"),
+                        RefTransform::Identity,
                         srs_plugin::control::Control::button().advanced().text("en", "Service", ""),
                     )?;
-                    keep.push(exp.state("switches")?);
-                    keep.push(exp.state("active_low")?);
-                    keep.push(exp.state("adc.0")?);
-                    exp.on("coin", |_, _, _| {})?;
+                    keep.push(exp.state("switches", MergeMode::Or)?);
+                    keep.push(exp.state("active_low", MergeMode::Highest)?);
+                    keep.push(exp.state("adc.0", MergeMode::Latest)?);
+                    keep.push(exp.state("coin", MergeMode::Latest)?);
                     exp.describe(
                         "coin",
                         &srs_plugin::control::Control::pulse().advanced().text("en", "Coin", ""),
@@ -895,10 +898,10 @@ mod tests {
             builtin_spec(|reg| {
                 reg.name("mock.slider").provides("slider").on_init(|ctx| {
                     let exp = ctx.provide("slider")?;
-                    let mut keep = vec![exp.state("touch")?];
+                    let mut keep = vec![exp.state("touch", MergeMode::Max)?];
                     for c in 1..=16 {
                         let name = format!("column.{c}");
-                        keep.push(exp.state(&name)?);
+                        keep.push(exp.state(&name, MergeMode::Max)?);
                         exp.describe(
                             &name,
                             &srs_plugin::control::Control::pressure()
@@ -913,7 +916,7 @@ mod tests {
             builtin_spec(|reg| {
                 reg.name("mock.nfc").provides("nfc").on_init(|ctx| {
                     let exp = ctx.provide("nfc")?;
-                    let scan = exp.state("scan")?;
+                    let scan = exp.state("scan", MergeMode::Or)?;
                     exp.describe(
                         "scan",
                         &srs_plugin::control::Control::button().text("en", "Scan card", ""),
@@ -950,7 +953,7 @@ mod tests {
             match (ctrl.kind, val) {
                 (ControlKind::Axis, BindingValue::Mouse) => {}
                 (ControlKind::Pulse, BindingValue::Key(k)) => {
-                    assert_eq!(member.kind, MemberKind::Event);
+                    assert_eq!(member.kind, MemberKind::State);
                     assert!(
                         per_service_keys.entry(member.service.clone()).or_default().insert(k.0),
                         "key collision on {id} ({raw_val})"
@@ -1002,27 +1005,27 @@ mod tests {
                 service: "io4".into(),
                 name: "switch.0.2".into(),
                 kind: MemberKind::State,
+                merge_mode: Some(MergeMode::Or),
                 ref_target: None,
-                codec_owner: None,
-                readable: true,
+                transform: None,
                 descriptor: Vec::new(),
             },
             MemberInfo {
                 service: "chusan".into(),
                 name: "slider.1".into(),
                 kind: MemberKind::State,
+                merge_mode: Some(MergeMode::Max),
                 ref_target: None,
-                codec_owner: None,
-                readable: true,
+                transform: None,
                 descriptor: Vec::new(),
             },
             MemberInfo {
                 service: "my.svc".into(),
                 name: "sub.btn".into(),
                 kind: MemberKind::State,
+                merge_mode: Some(MergeMode::Highest),
                 ref_target: None,
-                codec_owner: None,
-                readable: true,
+                transform: None,
                 descriptor: Vec::new(),
             },
         ];
@@ -1050,13 +1053,13 @@ mod tests {
         let io4_spec = builtin_spec(|reg| {
             reg.name("mock.io4").provides("io4").on_init(|ctx| {
                 let exp = ctx.provide("io4")?;
-                let sw = exp.state("switch.0.2")?;
+                let sw = exp.state("switch.0.2", MergeMode::Or)?;
                 exp.describe("switch.0.2", &srs_plugin::control::Control::button().advanced())?;
-                let test = exp.state("test")?;
+                let test = exp.state("test", MergeMode::Or)?;
                 exp.describe("test", &srs_plugin::control::Control::button().advanced())?;
-                exp.on("coin", |_, _, _| {})?;
+                let coin = exp.state("coin", MergeMode::Latest)?;
                 exp.describe("coin", &srs_plugin::control::Control::pulse().advanced())?;
-                ctx.on_stop(move || drop((sw, test)));
+                ctx.on_stop(move || drop((sw, test, coin)));
                 Ok(())
             });
         });
@@ -1064,8 +1067,18 @@ mod tests {
             reg.name("mock.game").provides("chusan").uses("io4").on_init(|ctx| {
                 let io4 = ctx.service("io4")?;
                 let exp = ctx.provide("chusan")?;
-                exp.control("test", io4.target("test"), srs_plugin::control::Control::button())?;
-                exp.control("coin", io4.target("coin"), srs_plugin::control::Control::pulse())?;
+                exp.control(
+                    "test",
+                    io4.target("test"),
+                    RefTransform::Identity,
+                    srs_plugin::control::Control::button(),
+                )?;
+                exp.control(
+                    "coin",
+                    io4.target("coin"),
+                    RefTransform::Identity,
+                    srs_plugin::control::Control::pulse(),
+                )?;
                 Ok(())
             });
         });
@@ -1149,7 +1162,7 @@ mod tests {
         let io4_spec = builtin_spec(|reg| {
             reg.name("mock.io4").provides("io4").on_init(|ctx| {
                 let exp = ctx.provide("io4")?;
-                let sw = exp.state("switch.0.2")?;
+                let sw = exp.state("switch.0.2", MergeMode::Or)?;
                 exp.describe("switch.0.2", &srs_plugin::control::Control::button().advanced())?;
                 ctx.on_stop(move || drop(sw));
                 Ok(())
@@ -1227,8 +1240,14 @@ mod tests {
             reg.name("mock.io4").provides("io4").on_init(move |ctx| {
                 let exp = ctx.provide("io4")?;
                 let seen = Arc::clone(&seen);
-                exp.on("coin", move |sender, label, data| {
-                    seen.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
+                exp.state("coin", MergeMode::Latest)?.subscribe(false, move |u| {
+                    if let Some(data) = u.data {
+                        seen.lock().unwrap().push((
+                            u.source.0,
+                            u.source.2.to_string(),
+                            data.to_vec(),
+                        ));
+                    }
                 })?;
                 exp.describe("coin", &srs_plugin::control::Control::pulse().advanced())?;
                 Ok(())
@@ -1238,7 +1257,12 @@ mod tests {
             reg.name("mock.game").provides("chusan").uses("io4").on_init(|ctx| {
                 let io4 = ctx.service("io4")?;
                 let exp = ctx.provide("chusan")?;
-                exp.control("coin", io4.target("coin"), srs_plugin::control::Control::pulse())?;
+                exp.control(
+                    "coin",
+                    io4.target("coin"),
+                    RefTransform::Identity,
+                    srs_plugin::control::Control::pulse(),
+                )?;
                 Ok(())
             });
         });

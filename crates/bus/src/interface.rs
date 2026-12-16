@@ -832,7 +832,11 @@ impl State {
                 })
             };
 
-            guard.subs.push(Subscriber { id: sub_id, plugin: plugin.clone(), callback: wrapped.clone() });
+            guard.subs.push(Subscriber {
+                id: sub_id,
+                plugin: plugin.clone(),
+                callback: wrapped.clone(),
+            });
             sub_count.store(guard.subs.len(), Ordering::Release);
 
             if replay {
@@ -908,7 +912,10 @@ impl State {
     pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
         match &self.kind {
             StateKind::Owned { inner, .. } => {
-                inner.lock().unwrap().entries.iter().map(|e| e.conn.plugin.clone()).collect()
+                let guard = inner.lock().unwrap();
+                let writers = guard.entries.iter().map(|e| e.conn.plugin.clone());
+                let subs = guard.subs.iter().map(|s| s.plugin.clone());
+                writers.chain(subs).collect()
             }
             StateKind::Ref { .. } => Vec::new(),
         }
@@ -1283,9 +1290,7 @@ struct MemberEntry {
 impl MemberEntry {
     fn info(&self, service: &str, name: &str) -> MemberInfo {
         let (merge_mode, ref_target, transform) = match &self.member {
-            Member::State(s) => {
-                (Some(s.merge_mode()), s.ref_target(), s.transform().cloned())
-            }
+            Member::State(s) => (Some(s.merge_mode()), s.ref_target(), s.transform().cloned()),
             Member::Hook(_) => (None, None, None),
         };
         MemberInfo {

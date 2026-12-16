@@ -1,6 +1,6 @@
 use srs_plugin::builtin;
 use srs_plugin::command::Handlers;
-use srs_plugin::{Ctx, Export, Flow, Result};
+use srs_plugin::{Ctx, Export, Flow, MergeMode, Result};
 
 use super::Emulator;
 
@@ -16,12 +16,13 @@ impl Emulator for Hwmon {
     type Config = ();
 
     fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
-        let cpu_temp = svc.state("cpu_temp")?;
+        let cpu_temp = svc.state("cpu_temp", MergeMode::Highest)?;
         commands.on_command(move |cmd| match cmd.opcode {
             GET_CPU_TEMP => {
-                let mut temp = None;
-                cpu_temp.for_each(|data| temp = temp.or(data.try_into().ok()));
-                cmd.reply(&temp.unwrap_or(DEFAULT_CPU_TEMP));
+                let reply = cpu_temp.value(|data| {
+                    data.and_then(|d| <[u8; 4]>::try_from(d).ok()).unwrap_or(DEFAULT_CPU_TEMP)
+                });
+                cmd.reply(&reply);
                 cmd.keep();
                 Flow::Stop
             }

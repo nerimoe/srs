@@ -1,9 +1,8 @@
 //! Advanced synchronous protocol command layer (`frame.<device>`, `mux.<device>`).
 //!
-//! Prefer the asynchronous [`crate::builtin`] and [`crate::games`] services (`State` and `Event`)
-//! unless your plugin genuinely has to participate in synchronous command transactions (such as
-//! forwarding MIFARE/FeliCa commands to real card-reader hardware). Passive observers should use
-//! [`Handlers::on_done`] (async `Event`), which cannot stall anyone.
+//! Prefer the asynchronous [`crate::builtin`] and [`crate::games`] services (`State`): they
+//! run on your plugin's own thread and cannot stall the game or other plugins. Passive observers
+//! should use [`Handlers::on_done`] (subscribes to a `State`), which cannot stall anyone.
 //!
 //! ```text
 //! device ── frame.nfc ── mux.nfc ─┬─ emulate.nfc
@@ -37,8 +36,8 @@ use crate::abi::{self, CCommand, NOBODY};
 use crate::mux::TIMEOUT;
 pub use crate::mux::{serve_mux, serve_mux_waiting};
 use crate::{
-    err, guard, leak, slice, Callback, Ctx, Event, Export, Flow, Hook, HookRef, Import, Interface,
-    Result, H,
+    err, guard, leak, slice, Callback, Ctx, Export, Flow, Hook, HookRef, Import, Interface,
+    MergeMode, Result, State, H,
 };
 
 /// The game has opened the device. Like [`OP_CLOSE`], the same for all devices, and there is nothing to
@@ -115,8 +114,8 @@ impl Commands {
     /// or require live per-command dispatch (`false`).
     pub fn notify_snapshot(&self, enabled: bool) {
         if self.iface.has("snapshot") {
-            if let Ok(event) = self.iface.event("snapshot") {
-                event.publish(&[u8::from(enabled)]);
+            if let Ok(state) = self.iface.state("snapshot") {
+                state.set(&[u8::from(enabled)]);
             }
         }
     }
@@ -137,37 +136,37 @@ pub struct Handlers {
     iface: Interface,
     command: HookRef,
     reply: HookRef,
-    log: Event,
+    log: State,
 }
 
 /// Handle returned by [`Handlers::snapshot_publisher`] for driving fast device snapshots.
 #[derive(Clone)]
 pub struct SnapshotPublisher {
     iface: Interface,
-    snapshot: std::sync::Arc<OnceLock<Option<crate::Event>>>,
+    snapshot: std::sync::Arc<OnceLock<Option<State>>>,
 }
 
 impl SnapshotPublisher {
-    fn event(&self) -> Option<&crate::Event> {
+    fn state(&self) -> Option<&State> {
         self.snapshot
             .get_or_init(|| {
-                self.iface.has("snapshot").then(|| self.iface.event("snapshot").ok()).flatten()
+                self.iface.has("snapshot").then(|| self.iface.state("snapshot").ok()).flatten()
             })
             .as_ref()
     }
 
     /// Requests a snapshot refresh when the mux permits snapshot caching.
     pub fn publish(&self) {
-        if let Some(event) = self.event() {
-            event.publish(&[1]);
+        if let Some(state) = self.state() {
+            state.set(&[1]);
         }
     }
 
     /// Clears/disables device snapshot caching (for example while an extension hook requires live
     /// per-read polling).
     pub fn clear(&self) {
-        if let Some(event) = self.event() {
-            event.publish(&[0]);
+        if let Some(state) = self.state() {
+            state.set(&[0]);
         }
     }
 }
@@ -178,7 +177,7 @@ impl Handlers {
             iface: mux,
             command: mux.hook("command")?,
             reply: mux.hook("reply")?,
-            log: mux.event("commands")?,
+            log: mux.state("commands")?,
         })
     }
 
@@ -203,7 +202,8 @@ impl Handlers {
 
     /// Every command along with its reply, afterwards
     pub fn on_done(&self, f: impl Fn(CommandRecord<'_>) + Send + Sync + 'static) -> Result<()> {
-        self.log.subscribe(move |data| {
+        self.log.subscribe(false, move |u| {
+            let Some(data) = u.data else { return };
             if let Some(record) = CommandRecord::from_bytes(data) {
                 f(record);
             }
@@ -475,8 +475,11 @@ impl Dispatcher {
     /// Registers a handler invoked when upstream mux availability for fast device snapshots
     /// changes or a refresh is requested.
     pub fn on_snapshot(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
-        self.export.on("snapshot", move |_, _, data| f(data.first().copied().unwrap_or(0) != 0))?;
-        Ok(())
+        self.export.state("snapshot", MergeMode::Latest)?.subscribe(false, move |u| {
+            if let Some(data) = u.data {
+                f(data.first().copied().unwrap_or(0) != 0);
+            }
+        })
     }
 
     /// Returns `true` when `SRS_LOG_COMMANDS` logging is active.

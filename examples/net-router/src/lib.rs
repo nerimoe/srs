@@ -2,7 +2,7 @@
 //! - Injects declarative DNS rules via `State("dns_rules")` (newline-separated `from=to` rules).
 //! - Attaches to `Hook("dns_resolve")` for dynamic suffix blocking/redirection without replacing
 //!   built-in `net`.
-//! - Subscribes to `Event("net.dns.resolved")` to log DNS decisions.
+//! - Subscribes to `State("net.dns.resolved")` to log DNS decisions.
 
 use srs_plugin::builtin::Net;
 use srs_plugin::{config, export, Ctx, Flow, Plugin, Result};
@@ -66,7 +66,7 @@ impl Plugin for NetRouter {
         // 1. Declarative DNS rules via State("dns_rules")
         let formatted = format_rules(&config.rules);
         let rules = if !formatted.is_empty() {
-            let st = net.writer("dns_rules", "net_router")?;
+            let st = net.state_as("dns_rules", "net_router")?;
             st.set(formatted.as_bytes());
             Some(st)
         } else {
@@ -91,7 +91,8 @@ impl Plugin for NetRouter {
 
         // 3. Read-only DNS resolution broadcast
         if config.log {
-            net.event("net.dns.resolved")?.subscribe(move |payload| {
+            net.state("net.dns.resolved")?.subscribe(false, move |u| {
+                let Some(payload) = u.data else { return };
                 if payload.len() >= 2 {
                     let status = payload[0];
                     let rest = &payload[1..];

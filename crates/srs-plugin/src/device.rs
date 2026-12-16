@@ -1,6 +1,6 @@
 //! Advanced raw OS byte-level device layer (`devices` service, [`Transport`], [`RawDevice`]).
 //!
-//! Prefer the asynchronous [`crate::builtin`] and [`crate::games`] services (`State` and `Event`)
+//! Prefer the asynchronous [`crate::builtin`] and [`crate::games`] services (`State`)
 //! for ordinary plugins: they run on your own thread and cannot stall the game or other plugins. Use
 //! this module only when claiming raw OS transports (to speak raw protocol bytes or bridge real
 //! hardware) or declaring cabinet devices.

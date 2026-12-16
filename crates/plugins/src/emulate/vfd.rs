@@ -1,6 +1,6 @@
 use srs_plugin::builtin::{self, VfdState};
 use srs_plugin::command::{Handlers, Request, OP_OPEN};
-use srs_plugin::{Ctx, Event, Export, Flow, Result};
+use srs_plugin::{Ctx, Export, Flow, MergeMode, Result, State};
 
 use super::{handle_state, Emulator};
 
@@ -8,9 +8,9 @@ const ENC_SHIFT_JIS: u8 = 2;
 
 struct Display {
     vfd: VfdState,
-    state_changed: Event,
-    text_written: Event,
-    image_drawn: Event,
+    state_changed: State,
+    text_written: State,
+    image_drawn: State,
 }
 
 fn initial() -> VfdState {
@@ -20,12 +20,12 @@ fn initial() -> VfdState {
 impl Display {
     fn change(&mut self, f: impl FnOnce(&mut VfdState)) {
         f(&mut self.vfd);
-        self.state_changed.publish(self.vfd.as_bytes());
+        self.state_changed.set(self.vfd.as_bytes());
     }
 
     fn write_text(&mut self, cmd: &mut Request) {
         if self.text_written.has_subscribers() {
-            self.text_written.publish(&[self.vfd.as_bytes(), cmd.data].concat());
+            self.text_written.set(&[self.vfd.as_bytes(), cmd.data].concat());
         }
     }
 
@@ -52,7 +52,7 @@ impl Display {
             }
             // Request: x (be16), first line, width (be16), last line, pixels.
             0x2E => {
-                self.image_drawn.publish(cmd.data);
+                self.image_drawn.set(cmd.data);
             }
             0x30 => {
                 if let [x1, x0, y] = *cmd.data {
@@ -113,9 +113,9 @@ impl Emulator for Vfd {
             commands,
             Display {
                 vfd: initial(),
-                state_changed: iface.event("vfd.state.changed")?,
-                text_written: iface.event("vfd.text.written")?,
-                image_drawn: iface.event("vfd.image.drawn")?,
+                state_changed: iface.state("vfd.state.changed", MergeMode::Latest)?,
+                text_written: iface.state("vfd.text.written", MergeMode::Latest)?,
+                image_drawn: iface.state("vfd.image.drawn", MergeMode::Latest)?,
             },
             Display::handle,
         )
@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn text_event_carries_the_state() {
-        let rig = Rig::new("vfd", "", "SDEZ", |ch| crate::frame::Display::new(ch));
+        let rig = Rig::new("vfd", "", "SDEZ", crate::frame::Display::new);
         let log = rig.record("vfd", &["vfd.text.written"]);
         let reply = rig.device.process(&mut b"\x1B\x41\x09\x1B\x50\x02hi\x1B\x5B\x01".to_vec());
         assert_eq!(reply, b"01.20\x01");

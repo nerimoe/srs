@@ -1,13 +1,12 @@
-use srs_plugin::Flow;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
 use srs_plugin::builtin;
 use srs_plugin::command::{Handlers, Request};
 use srs_plugin::control::Control;
-use srs_plugin::{config, Ctx, Event, Export, Hook, Result, State};
+use srs_plugin::{config, Ctx, Export, Flow, Hook, MergeMode, RefTransform, Result, State};
 
 use super::Emulator;
 
@@ -39,128 +38,53 @@ struct Panel {
     bits: [[State; 16]; 2],
     /// Bitmask switches (`[u16; 2]` LE), merged by bitwise OR.
     switches: State,
-    /// Which switches of the cabinet are low while pressed (`[u16; 2]` LE), as the plugin loaded
-    /// last says, such as an override in the plugins folder. XOR'd last.
+    /// Which switches of the cabinet are low while pressed (`[u16; 2]` LE), `Highest` priority.
     active_low: State,
-    adcs: [(State, Latest); 8],
-    spinners: [(State, Latest); 4],
-    unique: (State, Latest),
+    adcs: [State; 8],
+    spinners: [State; 4],
+    unique: State,
     coins: Arc<[AtomicU16; 2]>,
     poll_hook: Hook,
-    button_changed: Event,
+    button_changed: State,
     last_switches: [AtomicU16; 2],
     has_last_switches: AtomicBool,
 }
 
-/// For values that cannot be merged: whatever has changed last applies, so a controller that lies
-/// around does not keep others from working.
-#[derive(Default)]
-struct Latest {
-    has_seen: AtomicBool,
-    /// For each connection, its value and when that has changed
-    seen: Mutex<Vec<(u64, Vec<u8>, u64)>>,
+fn read_u16_state(state: &State) -> u16 {
+    state.value(|data| match data {
+        Some(&[a, b]) => u16::from_le_bytes([a, b]),
+        _ => 0,
+    })
 }
 
-impl Latest {
-    /// Calls `f` with the value, if there is one. Others are ignored if `valid` says so.
-    fn with<T>(
-        &self,
-        state: &State,
-        valid: impl Fn(&[u8]) -> bool,
-        f: impl FnOnce(&[u8]) -> T,
-    ) -> Option<T> {
-        if !self.has_seen.load(Ordering::Acquire) {
-            let mut any = false;
-            state.for_each(|data| {
-                if valid(data) {
-                    any = true;
-                }
-            });
-            if !any {
-                return None;
-            }
-        }
-        let mut seen = self.seen.lock().unwrap();
-        let mut present = 0u64;
-        state.for_each_connection(|_, conn_id, _, rev, data| {
-            if !valid(data) {
-                return;
-            }
-            let at = match seen.iter().position(|(c, ..)| *c == conn_id) {
-                Some(at) => at,
-                None => {
-                    seen.push((conn_id, Vec::new(), 0));
-                    seen.len() - 1
-                }
-            };
-            let (_, value, changed) = &mut seen[at];
-            if *changed == 0 || value != data {
-                value.clear();
-                value.extend_from_slice(data);
-                *changed = rev;
-            }
-            present |= 1 << at.min(63);
-        });
-        let mut at = 0;
-        seen.retain(|_| {
-            at += 1;
-            present & 1 << (at - 1).min(63) != 0
-        });
-        self.has_seen.store(!seen.is_empty(), Ordering::Release);
-        seen.iter().max_by_key(|(_, _, changed)| *changed).map(|(_, value, _)| f(value))
-    }
-
-    fn word(&self, state: &State) -> u16 {
-        let word = |data: &[u8]| u16::from_le_bytes([data[0], data[1]]);
-        self.with(state, |data| data.len() == 2, word).unwrap_or(0)
-    }
-}
-
-fn or_words(state: &State) -> [u16; 2] {
-    let mut groups = [0u16; 2];
-    state.for_each(|data| {
-        if let &[a, b, c, d] = data {
-            groups[0] |= u16::from_le_bytes([a, b]);
-            groups[1] |= u16::from_le_bytes([c, d]);
-        }
-    });
-    groups
-}
-
-/// What the plugin loaded last says, as words.
-fn first_words(state: &State) -> [u16; 2] {
-    let mut words = None;
-    state.for_each(|data| {
-        if let (None, &[a, b, c, d]) = (words, data) {
-            words = Some([u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])]);
-        }
-    });
-    words.unwrap_or_default()
+fn read_words_pair(state: &State) -> [u16; 2] {
+    state.value(|data| match data {
+        Some(&[a, b, c, d]) => [u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])],
+        _ => [0, 0],
+    })
 }
 
 impl Panel {
     /// As bits, and whether any are pressed
     fn switches(&self) -> ([u16; 2], bool) {
-        let mut groups = or_words(&self.switches);
+        let mut groups = read_words_pair(&self.switches);
         for (group, bits) in self.bits.iter().enumerate() {
             for (bit, state) in bits.iter().enumerate() {
-                let mut pressed = false;
-                state.for_each(|data| pressed |= data.first().is_some_and(|p| *p != 0));
-                if pressed {
+                if state.value(|data| data.is_some_and(|d| d.first().is_some_and(|&p| p != 0))) {
                     groups[group] |= 1 << bit;
                 }
             }
         }
-        let active_low = first_words(&self.active_low);
+        let active_low = read_words_pair(&self.active_low);
         ([groups[0] ^ active_low[0], groups[1] ^ active_low[1]], groups != [0, 0])
     }
 
     fn adcs(&self) -> [u16; 8] {
-        self.adcs.each_ref().map(|(state, latest)| latest.word(state))
+        self.adcs.each_ref().map(read_u16_state)
     }
 
     fn spinners(&self) -> [u16; 4] {
-        self.spinners.each_ref().map(|(state, latest)| latest.word(state))
+        self.spinners.each_ref().map(read_u16_state)
     }
 
     fn chutes(&self) -> [u16; 2] {
@@ -181,15 +105,12 @@ impl Panel {
         buf[pos] = cmd.data.first().copied().unwrap_or(0);
         buf[pos + 1] = 0;
         pos += 2;
-        let (unique, latest) = &self.unique;
-        latest.with(
-            unique,
-            |_| true,
-            |data| {
+        self.unique.value(|data| {
+            if let Some(data) = data {
                 let n = data.len().min(buf.len() - pos);
                 buf[pos..pos + n].copy_from_slice(&data[..n]);
-            },
-        );
+            }
+        });
         let mut len = buf.len();
         if !self.poll_hook.is_empty() {
             self.poll_hook.run_in_place(&mut buf, &mut len);
@@ -200,7 +121,7 @@ impl Panel {
         let prev1 = self.last_switches[1].swap(sw1, Ordering::Relaxed);
         let had = self.has_last_switches.swap(true, Ordering::Relaxed);
         if had && (prev0 != sw0 || prev1 != sw1) && self.button_changed.has_subscribers() {
-            self.button_changed.publish(&buf[29..33]);
+            self.button_changed.set(&buf[29..33]);
         }
         cmd.reply(&buf[..len]);
         // No button must get stuck.
@@ -243,7 +164,7 @@ impl Emulator for Io4Board {
             let mut group_bits = Vec::with_capacity(16);
             for bit in 0..16 {
                 let name = format!("switch.{group}.{bit}");
-                let state = iface.state(&name)?;
+                let state = iface.state(&name, MergeMode::Or)?;
                 iface.describe(
                     &name,
                     &Control::button()
@@ -262,6 +183,7 @@ impl Emulator for Io4Board {
         iface.control(
             "test",
             iface.target("switch.0.9"),
+            RefTransform::Identity,
             Control::button()
                 .advanced()
                 .group("cabinet")
@@ -273,6 +195,7 @@ impl Emulator for Io4Board {
         iface.control(
             "service",
             iface.target("switch.0.6"),
+            RefTransform::Identity,
             Control::button()
                 .advanced()
                 .group("cabinet")
@@ -283,16 +206,17 @@ impl Emulator for Io4Board {
         )?;
 
         let poll_hook = iface.hook("poll")?;
-        let button_changed = iface.event("io4.button.changed")?;
-        let coin_inserted = iface.event("io4.coin.inserted")?;
-        let gpio_changed = iface.event("io4.gpio.changed")?;
-        let pwm_changed = iface.event("io4.pwm.changed")?;
-        let unique_changed = iface.event("io4.unique.changed")?;
+        let button_changed = iface.state("io4.button.changed", MergeMode::Latest)?;
+        let coin_inserted = iface.state("io4.coin.inserted", MergeMode::Latest)?;
+        let gpio_changed = iface.state("io4.gpio.changed", MergeMode::Latest)?;
+        let pwm_changed = iface.state("io4.pwm.changed", MergeMode::Latest)?;
+        let unique_changed = iface.state("io4.unique.changed", MergeMode::Latest)?;
 
         let coins: Arc<[AtomicU16; 2]> = Arc::default();
         let counter = coins.clone();
         let coin_ev = coin_inserted;
-        iface.on("coin", move |_, _, data| {
+        iface.state("coin", MergeMode::Latest)?.subscribe(false, move |u| {
+            let Some(data) = u.data else { return };
             let (chute, added) = match *data {
                 [chute @ 0..=1, a, b] => (chute, u16::from_le_bytes([a, b])),
                 [] => (0, 1),
@@ -303,7 +227,7 @@ impl Emulator for Io4Board {
                 counter[chute as usize].fetch_add(added, Ordering::Relaxed).wrapping_add(added);
             if coin_ev.has_subscribers() {
                 let [c, d] = total.to_le_bytes();
-                coin_ev.publish(&[chute, a, b, c, d]);
+                coin_ev.set(&[chute, a, b, c, d]);
             }
         })?;
         iface.describe(
@@ -320,7 +244,7 @@ impl Emulator for Io4Board {
         let mut adcs = Vec::with_capacity(8);
         for i in 0..8 {
             let name = format!("adc.{i}");
-            let state = iface.state(&name)?;
+            let state = iface.state(&name, MergeMode::Latest)?;
             iface.describe(
                 &name,
                 &Control::analog().advanced().group("adc").order(i as u16).text(
@@ -329,12 +253,12 @@ impl Emulator for Io4Board {
                     "",
                 ),
             )?;
-            adcs.push((state, Latest::default()));
+            adcs.push(state);
         }
         let mut spinners = Vec::with_capacity(4);
         for i in 0..4 {
             let name = format!("spinner.{i}");
-            let state = iface.state(&name)?;
+            let state = iface.state(&name, MergeMode::Latest)?;
             iface.describe(
                 &name,
                 &Control::analog().advanced().group("spinner").order(i as u16).text(
@@ -343,16 +267,16 @@ impl Emulator for Io4Board {
                     "",
                 ),
             )?;
-            spinners.push((state, Latest::default()));
+            spinners.push(state);
         }
 
         let panel = Panel {
             bits,
-            switches: iface.state("switches")?,
-            active_low: iface.state("active_low")?,
+            switches: iface.state("switches", MergeMode::Or)?,
+            active_low: iface.state("active_low", MergeMode::Highest)?,
             adcs: adcs.try_into().ok().unwrap(),
             spinners: spinners.try_into().ok().unwrap(),
-            unique: (iface.state("unique")?, Latest::default()),
+            unique: iface.state("unique", MergeMode::Latest)?,
             coins,
             poll_hook,
             button_changed,
@@ -380,15 +304,21 @@ impl Emulator for Io4Board {
         commands.on_command(move |cmd| {
             match cmd.opcode {
                 OP_POLL => panel.poll(cmd),
-                0x01 | 0x02 | 0x03 => {}
+                0x01..=0x03 => {}
                 0x04 => {
-                    gpio_changed.publish(cmd.data);
+                    if gpio_changed.has_subscribers() {
+                        gpio_changed.set(cmd.data);
+                    }
                 }
                 0x05 => {
-                    pwm_changed.publish(cmd.data);
+                    if pwm_changed.has_subscribers() {
+                        pwm_changed.set(cmd.data);
+                    }
                 }
                 0x41 => {
-                    unique_changed.publish(cmd.data);
+                    if unique_changed.has_subscribers() {
+                        unique_changed.set(cmd.data);
+                    }
                 }
                 IOCTL_HID_GET_MANUFACTURER_STRING => reply_utf16(cmd, MANUFACTURER),
                 IOCTL_HID_GET_PRODUCT_STRING => reply_utf16(cmd, PRODUCT),
@@ -405,6 +335,8 @@ impl Emulator for Io4Board {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use windows_sys::Win32::Foundation::E_FAIL;
 
     use srs_plugin::builtin::Io4;
@@ -413,7 +345,7 @@ mod tests {
     use crate::emulate::test::Rig;
 
     fn rig(game_id: &str, config: &str) -> (Rig<crate::frame::Io4Board>, Io4) {
-        let rig = Rig::new("io4", &config, game_id, |ch| crate::frame::Io4Board::new(ch));
+        let rig = Rig::new("io4", config, game_id, crate::frame::Io4Board::new);
         let io4 = rig.service_as();
         (rig, io4)
     }
@@ -474,36 +406,36 @@ mod tests {
     }
 
     #[test]
-    fn publishing_with_no_subscribers_does_not_allocate_and_insert_coin_errors() {
+    fn set_without_subscribers_does_not_allocate_and_insert_coin_errors() {
         let t = crate::host::test::TestBus::new("SDEZ", "");
         let (_, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
-        let ev = owner_ctx.provide("svc").unwrap().event("ev").unwrap();
+        let st = owner_ctx.provide("svc").unwrap().state("st", MergeMode::Latest).unwrap();
 
         let (_, mid_ctx) = t.plugin_with("mid", &["mid"], &["svc"]);
         let svc_iface = mid_ctx.service("svc").unwrap();
         mid_ctx
             .provide("mid")
             .unwrap()
-            .reference_write_only("ev_ref", svc_iface.target("ev"), |d| Some(d.to_vec()))
+            .reference("st_ref", svc_iface.target("st"), RefTransform::Identity)
             .unwrap();
 
         let (_, user_ctx) = t.plugin_with("user", &[], &["mid"]);
-        let ev_ref = user_ctx.service("mid").unwrap().event("ev_ref").unwrap();
+        let st_ref = user_ctx.service("mid").unwrap().state("st_ref").unwrap();
 
-        // Warm up the one-time lazy connection on first publish.
-        assert_eq!(ev.publish(&[1, 2, 3]), 0);
-        assert_eq!(ev_ref.publish(&[1, 2, 3]), 0);
+        // Warm up the one-time lazy connections on first set.
+        assert!(st.set(&[1, 2, 3]) > 0);
+        assert!(st_ref.set(&[1, 2, 3]) > 0);
 
         let before = counting::count();
         for _ in 0..100 {
-            assert_eq!(ev.publish(&[1, 2, 3]), 0);
-            assert_eq!(ev_ref.publish(&[1, 2, 3]), 0);
+            assert!(st.set(&[1, 2, 3]) > 0);
+            assert!(st_ref.set(&[1, 2, 3]) > 0);
         }
         assert_eq!(counting::count() - before, 0);
 
         // `Io4::insert_coin` errors when nobody is subscribed to `io4.coin`.
         let (_, mock_io4_ctx) = t.plugin_with("mock_io4", &["io4"], &[]);
-        mock_io4_ctx.provide("io4").unwrap().event("coin").unwrap();
+        let _coin = mock_io4_ctx.provide("io4").unwrap().state("coin", MergeMode::Latest).unwrap();
         let (_, caller_ctx) = t.plugin_with("caller", &[], &["io4"]);
         let io4 = caller_ctx.service_as::<Io4>().unwrap();
         assert!(io4.insert_coin(0, 1).is_err());
@@ -564,29 +496,32 @@ mod tests {
     #[test]
     fn whoever_moves_the_lever_has_it() {
         let t = crate::host::test::TestBus::new("", "");
-        let state = t.plugin_with("io4", &["x"], &[]).1.provide("x").unwrap().state("adc").unwrap();
+        let state = t
+            .plugin_with("io4", &["x"], &[])
+            .1
+            .provide("x")
+            .unwrap()
+            .state("adc", MergeMode::Latest)
+            .unwrap();
         let source =
             |name| t.plugin_with(name, &[], &["x"]).1.service("x").unwrap().state("adc").unwrap();
         let (mouse, pad) = (source("mouse"), source("pad"));
-        let latest = Latest::default();
-        assert_eq!(latest.word(&state), 0);
+        assert_eq!(read_u16_state(&state), 0);
         mouse.set(&[1, 0]);
         pad.set(&[9, 0]);
-        assert_eq!(latest.word(&state), 9);
+        assert_eq!(read_u16_state(&state), 9);
         mouse.set(&[2, 0]);
         for _ in 0..3 {
             // It reports its position all the time, without being touched.
             pad.set(&[9, 0]);
-            assert_eq!(latest.word(&state), 2);
+            assert_eq!(read_u16_state(&state), 2);
         }
         pad.set(&[8, 0]);
-        assert_eq!(latest.word(&state), 8);
+        assert_eq!(read_u16_state(&state), 8);
         pad.release();
-        assert_eq!(latest.word(&state), 2);
+        assert_eq!(read_u16_state(&state), 2);
         pad.set(&[8, 0]);
-        assert_eq!(latest.word(&state), 8, "it is back");
-        mouse.set(&[3]);
-        assert_eq!(latest.word(&state), 8, "not a value");
+        assert_eq!(read_u16_state(&state), 8, "it is back");
     }
 
     #[test]
@@ -595,7 +530,7 @@ mod tests {
         let log = rig.record("io4", &["io4.gpio.changed"]);
         io4.insert_coin(0, 1).unwrap();
         io4.insert_coin(0, 2).unwrap();
-        assert!(io4.event("coin").unwrap().publish(&[]) > 0);
+        assert!(io4.state("coin").unwrap().set(&[]) > 0);
         rig.builtin.flush();
         assert_eq!(words(&rig.device.poll().unwrap(), 25), [4 << 8, 0]);
 

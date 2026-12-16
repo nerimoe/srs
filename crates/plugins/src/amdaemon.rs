@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use srs_plugin::builtin::{DipSwitch, Srs};
 use srs_plugin::device::{Devices, Transport};
-use srs_plugin::{config, Ctx, Flow, Plugin, Result, State, Update, When};
+use srs_plugin::{config, Ctx, Flow, MergeMode, Plugin, Result, State, Update, When};
 use winhook::dprintf;
 
 /// The files amdaemon may have, in the order it reads them.
@@ -62,25 +62,22 @@ impl Settings {
     }
 }
 
-/// The value of the plugin loaded last.
-fn first(state: &State) -> Option<String> {
-    let mut first = None;
-    state.for_each(|data| {
-        _ = first.get_or_insert_with(|| String::from_utf8_lossy(data).into_owned())
-    });
-    first
+/// Reads a UTF-8 state value from its core-merged result.
+fn read_text(state: &State) -> Option<String> {
+    state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()))
 }
 
-/// What plugins change, by key: of several for one key, that of the plugin loaded last.
+/// Parses the core-merged `Keyed` `change` state (`key = <JSON>`) into structured JSON entries.
 fn changes(state: &State) -> BTreeMap<String, Json> {
     let mut all = BTreeMap::new();
-    state.for_each(|data| {
+    state.value(|data| {
+        let Some(data) = data else { return };
         for line in String::from_utf8_lossy(data).lines().filter(|l| !l.trim().is_empty()) {
             let parsed = line.split_once('=').and_then(|(key, value)| {
                 Some((key.trim().to_string(), serde_json::from_str(value.trim()).ok()?))
             });
             match parsed {
-                Some((key, value)) => _ = all.entry(key).or_insert(value),
+                Some((key, value)) => _ = all.insert(key, value),
                 None => dprintf!("amdaemon: what is '{line}'? Changes are key = <JSON>\n"),
             }
         }
@@ -219,8 +216,7 @@ fn reader(settings: &Json) -> Option<Transport> {
 /// The DIP switches of the cabinet as the hook gets them, switch 1 in bit 0.
 fn dipsw(srs: &Srs) -> u8 {
     (1..=crate::core::DIPSW).fold(0, |bits, n| {
-        let on =
-            srs.dipsw(n).ok().and_then(|sw| first(&sw.0)).map(|v| v.as_bytes().first() != Some(&0));
+        let on = srs.dipsw(n).ok().and_then(|sw| sw.0.value(|v| v.map(|b| b.first() != Some(&0))));
         match on.unwrap_or(n == 1) {
             true => bits | 1 << (n - 1),
             false => bits,
@@ -240,12 +236,13 @@ impl Plugin for Amdaemon {
 
     fn start(ctx: Ctx, settings: Settings, (): ()) -> Result<Self> {
         let svc = ctx.provide("amdaemon")?;
-        let (path, change) = (svc.state("path")?, svc.state("change")?);
+        let (path, change) =
+            (svc.state("path", MergeMode::Highest)?, svc.state("change", MergeMode::Keyed)?);
         let (l_path, l_change) = (path.clone(), change.clone());
         ctx.when_service("launch", move |_, launch| {
             let (path, change) = (l_path.clone(), l_change.clone());
             launch.hook("daemon")?.attach(move |h| {
-                let command = command(&first(&path).unwrap_or_default(), &changes(&change));
+                let command = command(&read_text(&path).unwrap_or_default(), &changes(&change));
                 match command.is_empty() {
                     true => Flow::Continue,
                     false => {
@@ -262,7 +259,7 @@ impl Plugin for Amdaemon {
             let declared: Arc<Mutex<Option<State>>> = Arc::default();
             let (h_path, h_change) = (path.clone(), change.clone());
             srs.on_handshake(move || {
-                let path = first(&h_path).unwrap_or_default();
+                let path = read_text(&h_path).unwrap_or_default();
                 if path.trim().is_empty() {
                     return;
                 }

@@ -123,7 +123,8 @@ impl Plugin for Auto {
             let lang = crate::config::language(&srs.language().unwrap_or_default());
             warn_if_icf_missing(&cwd, &config_path, found.is_some(), lang);
         }
-        srs.subscribe("srs.settings.declared", move |data| {
+        srs.state("srs.settings.declared")?.subscribe(true, move |u| {
+            let Some(data) = u.data else { return };
             let declared = Declared::decode(data);
             let lang = srs.language().unwrap_or_default();
             let note = import.as_ref().map(|import| import.note(&lang));
@@ -1162,12 +1163,12 @@ mod tests {
                         ("describe", describe.as_bytes()),
                         ("language", b"en"),
                     ] {
-                        let s = svc.state(k)?;
+                        let s = svc.state(k, srs_plugin::MergeMode::Highest)?;
                         s.set(v);
                         held.push(s);
                     }
                     ctx.on_stop(move || drop(held));
-                    svc.event("srs.settings.declared")?;
+                    let _ = svc.state("srs.settings.declared", srs_plugin::MergeMode::Latest)?;
                     Ok(())
                 });
             });

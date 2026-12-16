@@ -701,8 +701,10 @@ mod tests {
     #[test]
     fn state_merge_modes_compute_value_synchronously() {
         let bus = Bus::default();
-        let [low, high] = ["low", "high"]
-            .map(|n| bus.add_plugin_ordered(n, n, PluginOrder::external(if n == "high" { 10 } else { 0 }, 0)).unwrap());
+        let [low, high] = ["low", "high"].map(|n| {
+            bus.add_plugin_ordered(n, n, PluginOrder::external(if n == "high" { 10 } else { 0 }, 0))
+                .unwrap()
+        });
         let svc = bus.provide_service(&low, "svc").unwrap();
 
         // 1. Highest (default)
@@ -786,7 +788,12 @@ mod tests {
 
         let mut rows = Vec::new();
         state.for_each_source(|src| {
-            rows.push((src.plugin_id, src.conn_id, src.label.to_str().unwrap().to_string(), src.data[0]));
+            rows.push((
+                src.plugin_id,
+                src.conn_id,
+                src.label.to_str().unwrap().to_string(),
+                src.data[0],
+            ));
         });
         assert_eq!(
             rows,
@@ -826,11 +833,7 @@ mod tests {
         ));
         let buttons = Arc::new(State::reference(
             switches.clone(),
-            RefTransform::BitRemap {
-                src_len: 4,
-                dst_len: 4,
-                pairs: Arc::from([(0, 2), (1, 16)]),
-            },
+            RefTransform::BitRemap { src_len: 4, dst_len: 4, pairs: Arc::from([(0, 2), (1, 16)]) },
         ));
         game_svc.add("lever", Member::State(lever.clone()));
         game_svc.add("buttons", Member::State(buttons.clone()));
@@ -859,7 +862,8 @@ mod tests {
     #[test]
     fn state_subscribe_delivers_every_set_replay_and_release_asynchronously() {
         let bus = Bus::default();
-        let [owner, writer, sub] = ["owner", "writer", "sub"].map(|n| bus.add_plugin(n, n).unwrap());
+        let [owner, writer, sub] =
+            ["owner", "writer", "sub"].map(|n| bus.add_plugin(n, n).unwrap());
         let svc = bus.provide_service(&owner, "svc").unwrap();
         let state = Arc::new(State::new(MergeMode::Latest));
         svc.add("coin", Member::State(state.clone()));
@@ -895,9 +899,30 @@ mod tests {
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
-                (writer.id as u32, "writer".into(), "F3".into(), Some(vec![1]), Some(vec![1]), true),
-                (writer.id as u32, "writer".into(), "F3".into(), Some(vec![1]), Some(vec![1]), false),
-                (writer.id as u32, "writer".into(), "F3".into(), Some(vec![2]), Some(vec![2]), true),
+                (
+                    writer.id as u32,
+                    "writer".into(),
+                    "F3".into(),
+                    Some(vec![1]),
+                    Some(vec![1]),
+                    true
+                ),
+                (
+                    writer.id as u32,
+                    "writer".into(),
+                    "F3".into(),
+                    Some(vec![1]),
+                    Some(vec![1]),
+                    false
+                ),
+                (
+                    writer.id as u32,
+                    "writer".into(),
+                    "F3".into(),
+                    Some(vec![2]),
+                    Some(vec![2]),
+                    true
+                ),
                 (writer.id as u32, "writer".into(), "F3".into(), None, None, true),
             ]
         );
@@ -1049,7 +1074,7 @@ mod tests {
         bus.register_device_of(&a, "dev", Transport::Net);
         bus.device(&a, "dev").unwrap().claim(&a, Arc::new(DummyRaw));
         bus.provide_service(&a, "own").unwrap();
-        assert_eq!(bus.registrations().iter().filter(|(_, p)| p.name == "a").count(), 3);
+        assert_eq!(bus.registrations().iter().filter(|(_, p)| p.name == "a").count(), 4);
 
         let order = Arc::new(Mutex::new(Vec::new()));
         for i in 0..2 {

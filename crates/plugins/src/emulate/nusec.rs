@@ -6,7 +6,7 @@ use windows_sys::Win32::Foundation::{
 
 use srs_plugin::builtin;
 use srs_plugin::command::{Handlers, Request};
-use srs_plugin::{config, Ctx, Event, Export, Flow, Result};
+use srs_plugin::{config, Ctx, Export, Flow, MergeMode, Result, State};
 
 use super::{handle_state, Emulator};
 
@@ -47,7 +47,7 @@ struct Keychip {
     log: Vec<[u8; LOG_RECORD_SIZE]>,
     log_head: usize,
     log_tail: usize,
-    play_count_added: Event,
+    play_count_added: State,
 }
 
 fn le32(data: &[u8], at: usize) -> Option<u32> {
@@ -84,7 +84,7 @@ impl Keychip {
                     let mut buf = [0u8; 8];
                     buf[..4].copy_from_slice(&delta.to_le_bytes());
                     buf[4..].copy_from_slice(&self.play_count.to_le_bytes());
-                    self.play_count_added.publish(&buf);
+                    self.play_count_added.set(&buf);
                 }
                 reply_u32(cmd, self.play_count);
             }
@@ -194,7 +194,7 @@ impl Emulator for Nusec {
                 log: vec![[0; LOG_RECORD_SIZE]; LOG_CAP],
                 log_head: 0,
                 log_tail: 0,
-                play_count_added: iface.event("nusec.play_count.added")?,
+                play_count_added: iface.state("nusec.play_count.added", MergeMode::Latest)?,
             },
             Keychip::handle,
         )

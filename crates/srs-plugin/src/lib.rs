@@ -38,7 +38,7 @@
 //! # fn main() {}
 //! ```
 //!
-//! Prefer the asynchronous [`builtin`] and [`games`] services (`State` and `Event`): they run on
+//! Prefer the asynchronous [`builtin`] and [`games`] services (`State`): they run on
 //! your plugin's own thread and cannot block the game or other plugins. Use [`command`]
 //! (`Mux`, `Frame`) or [`device`] (`Devices`, `RawDevice`) only when you need to answer protocol
 //! commands synchronously or replace a device at the byte level.
@@ -203,14 +203,149 @@ impl<F> Visitor<F> {
     }
 }
 
-unsafe extern "C" fn call_data<F: Fn(&[u8])>(user_data: *mut c_void, data: *const u8, len: usize) {
-    guard(user_data, (), |f: &F| f(slice(data, len)))
-}
-
 unsafe extern "C" fn write_to_vec(user_data: *mut c_void, data: *const u8, len: usize) {
     let out = &mut *(user_data as *mut Vec<u8>);
     out.clear();
     out.extend_from_slice(slice(data, len));
+}
+
+/// Strategy used by the core to compute a state's merged `value` from its active sources.
+///
+/// Defaults to [`MergeMode::Highest`] when not overridden.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeMode {
+    /// Highest-priority source by plugin startup order, then newest connection.
+    #[default]
+    Highest = abi::MERGE_HIGHEST,
+    /// Bytewise bitwise OR across all active sources.
+    Or = abi::MERGE_OR,
+    /// Bytewise maximum across all active sources.
+    Max = abi::MERGE_MAX,
+    /// Source whose data changed most recently.
+    Latest = abi::MERGE_LATEST,
+    /// Text lines keyed by first whitespace-separated token, highest-priority source wins per key.
+    Keyed = abi::MERGE_KEYED,
+}
+
+impl MergeMode {
+    pub(crate) fn from_u32(v: u32) -> Self {
+        match v {
+            abi::MERGE_OR => Self::Or,
+            abi::MERGE_MAX => Self::Max,
+            abi::MERGE_LATEST => Self::Latest,
+            abi::MERGE_KEYED => Self::Keyed,
+            _ => Self::Highest,
+        }
+    }
+}
+
+/// Bit mapping between a reference state (`src_bit`) and its target state (`dst_bit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitMap {
+    pub src_bit: u8,
+    pub dst_bit: u8,
+}
+
+/// Declarative value transform applied by the core on a reference state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RefTransform {
+    /// Pass bytes unchanged.
+    #[default]
+    Identity,
+    /// Remap individual bits between little-endian bitmask buffers.
+    BitRemap { src_len: u8, dst_len: u8, pairs: Vec<BitMap> },
+    /// Signed `i16` LE <-> unsigned `u16` LE conversion (`(src as i32) * (-1 if invert) + offset`).
+    IntConvert { offset: i32, invert: bool },
+}
+
+impl RefTransform {
+    pub(crate) fn with_raw<R>(&self, f: impl FnOnce(*const abi::CTransform) -> R) -> R {
+        match self {
+            RefTransform::Identity => f(std::ptr::null()),
+            RefTransform::BitRemap { src_len, dst_len, pairs } => {
+                let c_pairs: Vec<abi::CBitMap> = pairs
+                    .iter()
+                    .map(|p| abi::CBitMap { src_bit: p.src_bit, dst_bit: p.dst_bit })
+                    .collect();
+                let raw = abi::CTransform {
+                    struct_size: size_of::<abi::CTransform>() as u32,
+                    kind: abi::TRANSFORM_BIT_REMAP,
+                    src_len: *src_len as u32,
+                    dst_len: *dst_len as u32,
+                    invert: 0,
+                    offset: 0,
+                    pairs: c_pairs.as_ptr(),
+                    pair_count: c_pairs.len(),
+                };
+                f(&raw)
+            }
+            RefTransform::IntConvert { offset, invert } => {
+                let raw = abi::CTransform {
+                    struct_size: size_of::<abi::CTransform>() as u32,
+                    kind: abi::TRANSFORM_INT_CONVERT,
+                    src_len: 0,
+                    dst_len: 0,
+                    invert: u32::from(*invert),
+                    offset: *offset,
+                    pairs: std::ptr::null(),
+                    pair_count: 0,
+                };
+                f(&raw)
+            }
+        }
+    }
+
+    pub(crate) unsafe fn from_raw(ptr: *const abi::CTransform) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        let raw = &*ptr;
+        Some(match raw.kind {
+            abi::TRANSFORM_BIT_REMAP => {
+                let pairs = if raw.pairs.is_null() || raw.pair_count == 0 {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(raw.pairs, raw.pair_count)
+                        .iter()
+                        .map(|p| BitMap { src_bit: p.src_bit, dst_bit: p.dst_bit })
+                        .collect()
+                };
+                RefTransform::BitRemap {
+                    src_len: raw.src_len.min(u8::MAX as u32) as u8,
+                    dst_len: raw.dst_len.min(u8::MAX as u32) as u8,
+                    pairs,
+                }
+            }
+            abi::TRANSFORM_INT_CONVERT => {
+                RefTransform::IntConvert { offset: raw.offset, invert: raw.invert != 0 }
+            }
+            _ => RefTransform::Identity,
+        })
+    }
+}
+
+/// Active connection source entry on a [`State`].
+pub struct StateSource<'a> {
+    pub plugin_id: u32,
+    pub plugin_name: &'a str,
+    pub conn: u64,
+    pub label: &'a str,
+    pub rev: u64,
+    pub changed_rev: u64,
+    pub data: &'a [u8],
+}
+
+/// Asynchronous state change notification delivered to subscribers.
+pub struct StateUpdate<'a> {
+    /// `(plugin_id, plugin_name, label)` of the connection that updated or released.
+    pub source: (u32, &'a str, &'a str),
+    /// New source bytes (`None` if the connection was released or closed).
+    pub data: Option<&'a [u8]>,
+    /// Merged state value right after this update (`None` if no sources remain).
+    pub value: Option<&'a [u8]>,
+    /// `true` if the merged state `value` changed as a result of this update.
+    pub changed: bool,
 }
 
 /// The plugin's view of srs.
@@ -1021,41 +1156,28 @@ impl Interface {
         MemberRef { service: self.0, member }
     }
 
-    /// Whether the service has a state, event, hook or command channel of that name.
+    /// Whether the service has a state or hook of that name.
     pub fn has(&self, name: &str) -> bool {
         let c_name = c_str(name);
         unsafe { (self.0.api().has_member)(self.0 .0, c_name.as_ptr()) != 0 }
     }
 
-    /// Opens a labelled writer connection onto state `name`, which shows as such on the bus right
-    /// away. Dropping the last clone of the returned [`State`] closes the connection and removes
-    /// its row. With an empty label this is [`Self::state`].
-    pub fn writer(&self, name: &str, label: &str) -> Result<State> {
-        let c_name = c_str(name);
-        let c_label = c_str(label);
-        let handle =
-            unsafe { (self.0.api().open_writer)(self.0 .0, c_name.as_ptr(), c_label.as_ptr()) };
-        H::check(handle, format!("state '{name}'")).map(State::from_raw)
-    }
-
-    /// This plugin's own value on state `name`: one per plugin, the same however often it is
-    /// asked for. It connects on the first write, so reading does not make this plugin a writer,
-    /// and it stays until released or the plugin stops; dropping it changes nothing. For a
-    /// connection of its own that closes when dropped, see [`Self::writer`].
+    /// This plugin's own unlabelled handle on state `name` (connected on first `set` and kept until
+    /// released or the plugin stops; dropping it changes nothing).
     pub fn state(&self, name: &str) -> Result<State> {
-        self.writer(name, "")
+        self.state_as(name, "")
     }
 
-    /// Opens a labelled publisher connection onto event `name`, which shows as such on the bus
-    /// right away. Dropping the last clone of the returned [`Event`] closes the connection.
-    /// With an empty label this is [`Self::event`].
-    #[must_use = "dropping a publisher closes its connection"]
-    pub fn publisher(&self, name: &str, label: &str) -> Result<Event> {
+    /// Opens a separate labelled connection onto state `name`, visible immediately on the bus.
+    /// Dropping the last clone closes the connection and removes its source. An empty label
+    /// returns [`Self::state`]'s handle.
+    #[must_use = "dropping a labelled state closes its connection"]
+    pub fn state_as(&self, name: &str, label: &str) -> Result<State> {
         let c_name = c_str(name);
         let c_label = c_str(label);
         let handle =
-            unsafe { (self.0.api().open_publisher)(self.0 .0, c_name.as_ptr(), c_label.as_ptr()) };
-        H::check(handle, format!("event '{name}'")).map(Event::from_raw)
+            unsafe { (self.0.api().open_state)(self.0 .0, c_name.as_ptr(), c_label.as_ptr()) };
+        H::check(handle, format!("state '{name}'")).map(State::from_raw)
     }
 
     /// Gets a consumer reference to a named hook defined by this service for attaching handlers or
@@ -1073,27 +1195,6 @@ impl Interface {
     {
         self.hook(name)?.attach(f)
     }
-
-    /// This plugin's own handle on event `name`: one per plugin, the same however often it is
-    /// asked for. Allows publishing (connecting lazily on first publish, kept until the plugin
-    /// stops; dropping changes nothing) and subscribing. For a publisher connection of its own
-    /// that closes when dropped, see [`Self::publisher`].
-    pub fn event(&self, name: &str) -> Result<Event> {
-        let c_name = c_str(name);
-        let handle = unsafe { (self.0.api().get_event)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("event '{name}'")).map(Event::from_raw)
-    }
-
-    /// Listens to an event. This cannot affect the game or other plugins.
-    pub fn subscribe<F: Fn(&[u8]) + Send + Sync + 'static>(&self, event: &str, f: F) -> Result<()> {
-        let name = c_str(event);
-        let subscribe = self.0.api().subscribe;
-        match unsafe { subscribe(self.0 .0, name.as_ptr(), Some(call_data::<F>), leak(self.0, f)) }
-        {
-            hr if hr < 0 => err(format!("event '{event}' does not exist")),
-            _ => Ok(()),
-        }
-    }
 }
 
 /// A service or interface this plugin offers.
@@ -1106,10 +1207,10 @@ impl Export {
         MemberRef { service: self.0, member }
     }
 
-    /// Something others set and this plugin reads.
-    pub fn state(&self, name: &str) -> Result<State> {
+    /// Creates a state member on this service with `mode` (`MergeMode::default()` = `Highest`).
+    pub fn state(&self, name: &str, mode: MergeMode) -> Result<State> {
         let c_name = c_str(name);
-        let handle = unsafe { (self.0.api().add_state)(self.0 .0, c_name.as_ptr()) };
+        let handle = unsafe { (self.0.api().add_state)(self.0 .0, c_name.as_ptr(), mode as u32) };
         H::check(handle, format!("state '{name}'")).map(State::from_raw)
     }
 
@@ -1117,9 +1218,7 @@ impl Export {
         &self,
         name: &str,
         target: impl IntoMemberRef<'a>,
-        encode: Option<abi::CodecFn>,
-        decode: Option<abi::CodecFn>,
-        user_data: *mut c_void,
+        transform: &RefTransform,
         descriptor: Option<&[u8]>,
     ) -> Result<()> {
         let target = target.into_member_ref();
@@ -1127,19 +1226,17 @@ impl Export {
         let c_target = c_str(target.member);
         let (desc_ptr, desc_len) =
             descriptor.map_or((std::ptr::null(), 0), |d| (d.as_ptr(), d.len()));
-        let hr = unsafe {
+        let hr = transform.with_raw(|raw_t| unsafe {
             (self.0.api().add_ref)(
                 self.0 .0,
                 c_name.as_ptr(),
                 target.service.0,
                 c_target.as_ptr(),
-                encode,
-                decode,
-                user_data,
+                raw_t,
                 desc_ptr,
                 desc_len,
             )
-        };
+        });
         if hr < 0 {
             err(format!("reference '{name}' could not be created"))
         } else {
@@ -1147,69 +1244,26 @@ impl Export {
         }
     }
 
-    /// Exports a transparent reference onto another service's `State` or `Event`.
-    pub fn reference<'a>(&self, name: &str, target: impl IntoMemberRef<'a>) -> Result<()> {
-        self.add_ref_raw(name, target, None, None, std::ptr::null_mut(), None)
-    }
-
-    /// Exports a bidirectional transformed reference onto `target`.
-    pub fn reference_with<'a, E, D>(
+    /// Exports a declarative reference onto another service's `State`.
+    pub fn reference<'a>(
         &self,
         name: &str,
         target: impl IntoMemberRef<'a>,
-        encode: E,
-        decode: D,
-    ) -> Result<()>
-    where
-        E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-        D: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-    {
-        let (enc_fn, dec_fn, data) = codec_pair(self.0, encode, decode);
-        self.add_ref_raw(name, target, Some(enc_fn), Some(dec_fn), data, None)
+        transform: RefTransform,
+    ) -> Result<()> {
+        self.add_ref_raw(name, target, &transform, None)
     }
 
-    /// Exports a write-only transformed reference onto `target` (reading/subscribing through it
-    /// yields no values and `MemberInfo::readable` is `false`).
-    pub fn reference_write_only<'a, E>(
-        &self,
-        name: &str,
-        target: impl IntoMemberRef<'a>,
-        encode: E,
-    ) -> Result<()>
-    where
-        E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-    {
-        let (enc_fn, data) = codec_single(self.0, encode);
-        self.add_ref_raw(name, target, Some(enc_fn), None, data, None)
-    }
-
-    /// Exports a transparent reference with a [`control::Control`] descriptor in one call.
+    /// Exports a declarative reference with a [`control::Control`] descriptor in one call.
     pub fn control<'a>(
         &self,
         name: &str,
         target: impl IntoMemberRef<'a>,
+        transform: RefTransform,
         control: control::Control,
     ) -> Result<()> {
         let bytes = control.encode();
-        self.add_ref_raw(name, target, None, None, std::ptr::null_mut(), Some(&bytes))
-    }
-
-    /// Exports a bidirectional transformed reference with a [`control::Control`] descriptor in one call.
-    pub fn control_with<'a, E, D>(
-        &self,
-        name: &str,
-        target: impl IntoMemberRef<'a>,
-        control: control::Control,
-        encode: E,
-        decode: D,
-    ) -> Result<()>
-    where
-        E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-        D: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-    {
-        let bytes = control.encode();
-        let (enc_fn, dec_fn, data) = codec_pair(self.0, encode, decode);
-        self.add_ref_raw(name, target, Some(enc_fn), Some(dec_fn), data, Some(&bytes))
+        self.add_ref_raw(name, target, &transform, Some(&bytes))
     }
 
     /// Attaches opaque descriptor bytes to an already-registered member of this service.
@@ -1235,23 +1289,6 @@ impl Export {
         self.set_descriptor(name, &control.encode())
     }
 
-    /// Open broadcast channel that both the owner and other plugins can publish to / subscribe to.
-    pub fn event(&self, name: &str) -> Result<Event> {
-        let c_name = c_str(name);
-        let handle = unsafe { (self.0.api().add_event)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("event '{name}'")).map(Event::from_raw)
-    }
-
-    /// Creates event `name` on this service and subscribes to it as owner.
-    pub fn on<F>(&self, name: &str, f: F) -> Result<Event>
-    where
-        F: Fn(u32, &str, &[u8]) + Send + Sync + 'static,
-    {
-        let event = self.event(name)?;
-        event.subscribe_sourced(f)?;
-        Ok(event)
-    }
-
     /// Defines a named single-chain extension hook on this service.
     pub fn hook(&self, name: &str) -> Result<Hook> {
         let c_name = c_str(name);
@@ -1267,8 +1304,7 @@ impl Export {
         H::check(handle, format!("hook '{name}'")).map(HookRef).map(Hook)
     }
 
-    /// Current change counter for this exported service (bumped on state, hook, and event
-    /// membership mutations).
+    /// Current change counter for this exported service (bumped on state and hook mutations).
     pub fn change_seq(&self) -> u64 {
         unsafe { (self.0.api().export_wait_changed)(self.0 .0, 0, 0) }
     }
@@ -1289,67 +1325,6 @@ impl Export {
     }
 }
 
-fn run_codec<F: Fn(&[u8]) -> Option<Vec<u8>>>(
-    f: &F,
-    data: &[u8],
-    write_out: abi::WriteBytesFn,
-    write_data: *mut c_void,
-) -> i32 {
-    match f(data) {
-        Some(mapped) => {
-            unsafe { write_out(write_data, mapped.as_ptr(), mapped.len()) };
-            1
-        }
-        None => 0,
-    }
-}
-
-fn codec_single<E>(owner: H, encode: E) -> (abi::CodecFn, *mut c_void)
-where
-    E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-{
-    unsafe extern "C" fn call<E: Fn(&[u8]) -> Option<Vec<u8>>>(
-        user_data: *mut c_void,
-        data: *const u8,
-        len: usize,
-        write_out: abi::WriteBytesFn,
-        write_data: *mut c_void,
-    ) -> i32 {
-        guard(user_data, 0, |f: &E| run_codec(f, slice(data, len), write_out, write_data))
-    }
-    (call::<E>, leak(owner, encode))
-}
-
-fn codec_pair<E, D>(owner: H, encode: E, decode: D) -> (abi::CodecFn, abi::CodecFn, *mut c_void)
-where
-    E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-    D: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-{
-    unsafe extern "C" fn call_enc<E: Fn(&[u8]) -> Option<Vec<u8>>, D>(
-        user_data: *mut c_void,
-        data: *const u8,
-        len: usize,
-        write_out: abi::WriteBytesFn,
-        write_data: *mut c_void,
-    ) -> i32 {
-        guard(user_data, 0, |(enc, _): &(E, D)| {
-            run_codec(enc, slice(data, len), write_out, write_data)
-        })
-    }
-    unsafe extern "C" fn call_dec<E, D: Fn(&[u8]) -> Option<Vec<u8>>>(
-        user_data: *mut c_void,
-        data: *const u8,
-        len: usize,
-        write_out: abi::WriteBytesFn,
-        write_data: *mut c_void,
-    ) -> i32 {
-        guard(user_data, 0, |(_, dec): &(E, D)| {
-            run_codec(dec, slice(data, len), write_out, write_data)
-        })
-    }
-    (call_enc::<E, D>, call_dec::<E, D>, leak(owner, (encode, decode)))
-}
-
 struct StateInner(H);
 
 impl Drop for StateInner {
@@ -1358,8 +1333,10 @@ impl Drop for StateInner {
     }
 }
 
-/// A value written on a connection. Stays until changed or [`Self::release`]d; that of a labelled
-/// [`Interface::writer`] also goes when its last clone is dropped.
+/// A multi-source state slot with core-executed merging and async updates.
+///
+/// Unlabelled handles from [`Interface::state`] or [`Export::state`] stay open until the plugin stops;
+/// dropping the last clone of a labelled [`Interface::state_as`] closes its connection and removes its source.
 #[must_use]
 #[derive(Clone)]
 pub struct State(Arc<StateInner>);
@@ -1374,122 +1351,132 @@ impl State {
         self.0 .0 .0 == other.0 .0 .0
     }
 
-    /// Sets this connection's value and returns a monotonic revision (> 0).
+    /// Sets this connection's source, synchronously recomputes `value`, and queues subscriber updates.
+    /// Returns a monotonic revision (> 0).
     pub fn set(&self, data: &[u8]) -> u64 {
         unsafe { (self.0 .0.api().state_set)(self.0 .0 .0, data.as_ptr(), data.len()) }
     }
 
-    /// Withdraws this connection's value so lower-priority connections can take over.
+    /// Removes this connection's source, recomputes `value`, and notifies subscribers.
     pub fn release(&self) {
         unsafe { (self.0 .0.api().state_release)(self.0 .0 .0) }
     }
 
-    /// What all connections have set, highest-priority connection first.
-    pub fn for_each(&self, f: impl FnMut(&[u8])) {
-        unsafe extern "C" fn call<F: FnMut(&[u8])>(
+    /// Reads the synchronously merged `value` without allocating (`None` if no sources exist).
+    pub fn value<R>(&self, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+        unsafe extern "C" fn call<F: FnOnce(Option<&[u8]>) -> R, R>(
             user_data: *mut c_void,
             data: *const u8,
             len: usize,
         ) {
-            (*(user_data as *mut Visitor<F>)).visit(|f| f(slice(data, len)))
+            (*(user_data as *mut Visitor<(Option<F>, Option<R>)>)).visit(|(func, out)| {
+                if let Some(f) = func.take() {
+                    let val = if data.is_null() { None } else { Some(slice(data, len)) };
+                    *out = Some(f(val));
+                }
+            });
         }
-        fn thunk<F: FnMut(&[u8])>(_: &Visitor<F>) -> abi::DataFn {
-            call::<F>
+        fn thunk<F: FnOnce(Option<&[u8]>) -> R, R>(
+            _: &Visitor<(Option<F>, Option<R>)>,
+        ) -> abi::ValueFn {
+            call::<F, R>
         }
-        let mut visitor = Visitor::new(f);
+        let mut visitor = Visitor::new((Some(f), None));
         let cb = thunk(&visitor);
         let user_data = &mut visitor as *mut _ as *mut c_void;
-        unsafe { (self.0 .0.api().state_for_each)(self.0 .0 .0, Some(cb), user_data) }
+        unsafe { (self.0 .0.api().state_value)(self.0 .0 .0, Some(cb), user_data) };
+        let out = visitor.f.1.take();
         visitor.finish();
+        out.expect("state_value did not invoke callback")
     }
 
-    /// What all connections have set, with `(plugin_id, conn_id, label, rev, data)`, highest first.
-    pub fn for_each_connection(&self, f: impl FnMut(u32, u64, &str, u64, &[u8])) {
-        unsafe extern "C" fn call<F: FnMut(u32, u64, &str, u64, &[u8])>(
+    /// Enumerates all active sources, highest priority first, before returning.
+    pub fn sources(&self, f: impl FnMut(StateSource<'_>)) {
+        unsafe extern "C" fn call<F: FnMut(StateSource<'_>)>(
             user_data: *mut c_void,
-            source: u32,
+            plugin_id: u32,
+            plugin_name: abi::Str,
             conn: u64,
             label: abi::Str,
             rev: u64,
+            changed_rev: u64,
             data: *const u8,
             len: usize,
         ) {
+            let plugin_name = match plugin_name.is_null() {
+                true => "",
+                false => CStr::from_ptr(plugin_name).to_str().unwrap_or_default(),
+            };
             let label = match label.is_null() {
                 true => "",
                 false => CStr::from_ptr(label).to_str().unwrap_or_default(),
             };
-            (*(user_data as *mut Visitor<F>))
-                .visit(|f| f(source, conn, label, rev, slice(data, len)))
+            (*(user_data as *mut Visitor<F>)).visit(|f| {
+                f(StateSource {
+                    plugin_id,
+                    plugin_name,
+                    conn,
+                    label,
+                    rev,
+                    changed_rev,
+                    data: slice(data, len),
+                })
+            });
         }
-        fn thunk<F: FnMut(u32, u64, &str, u64, &[u8])>(_: &Visitor<F>) -> abi::SourceDataFn {
+        fn thunk<F: FnMut(StateSource<'_>)>(_: &Visitor<F>) -> abi::SourceFn {
             call::<F>
         }
         let mut visitor = Visitor::new(f);
         let cb = thunk(&visitor);
         let user_data = &mut visitor as *mut _ as *mut c_void;
-        unsafe { (self.0 .0.api().state_for_each_source)(self.0 .0 .0, Some(cb), user_data) }
+        unsafe { (self.0 .0.api().state_sources)(self.0 .0 .0, Some(cb), user_data) };
         visitor.finish();
     }
-}
 
-struct EventInner(H);
-
-impl Drop for EventInner {
-    fn drop(&mut self) {
-        unsafe { (self.0.api().event_close)(self.0 .0) }
-    }
-}
-
-/// An asynchronous event channel on an [`Interface`]. Dropping the last clone of a labelled
-/// [`Interface::publisher`] closes the connection; unlabelled [`Interface::event`] and
-/// [`Export::event`] stay until the plugin stops.
-#[derive(Clone)]
-pub struct Event(Arc<EventInner>);
-
-impl Event {
-    fn from_raw(h: H) -> Self {
-        Self(Arc::new(EventInner(h)))
-    }
-
-    /// Whether both are the same handle.
-    pub fn is_same(&self, other: &Event) -> bool {
-        self.0 .0 .0 == other.0 .0 .0
-    }
-
-    /// Lock-free check: returns `true` if at least one plugin subscribed to this event.
+    /// Lock-free check: returns `true` if at least one plugin subscribed to this state.
     pub fn has_subscribers(&self) -> bool {
-        unsafe { (self.0 .0.api().event_has_subscribers)(self.0 .0 .0) != 0 }
+        unsafe { (self.0 .0.api().state_has_subscribers)(self.0 .0 .0) != 0 }
     }
 
-    /// Publishes `data` to all subscribers and returns how many it was delivered to.
-    pub fn publish(&self, data: &[u8]) -> usize {
-        unsafe { (self.0 .0.api().publish)(self.0 .0 .0, data.as_ptr(), data.len()) }
-    }
-
-    pub fn subscribe<F: Fn(&[u8]) + Send + Sync + 'static>(&self, f: F) -> Result<()> {
-        self.subscribe_sourced(move |_sender, _label, data| f(data))
-    }
-
-    pub fn subscribe_sourced<F: Fn(u32, &str, &[u8]) + Send + Sync + 'static>(
-        &self,
-        f: F,
-    ) -> Result<()> {
-        unsafe extern "C" fn call<F: Fn(u32, &str, &[u8])>(
+    /// Subscribes to asynchronous updates onto this plugin's queue.
+    /// If `replay` is `true`, first delivers one update per currently active source.
+    pub fn subscribe<F>(&self, replay: bool, f: F) -> Result<()>
+    where
+        F: Fn(StateUpdate<'_>) + Send + Sync + 'static,
+    {
+        unsafe extern "C" fn call<F: Fn(StateUpdate<'_>)>(
             user_data: *mut c_void,
-            sender: u32,
+            source_id: u32,
+            source_name: abi::Str,
             label: abi::Str,
             data: *const u8,
-            len: usize,
+            data_len: usize,
+            value: *const u8,
+            value_len: usize,
+            changed: i32,
         ) {
+            let source_name = match source_name.is_null() {
+                true => "",
+                false => CStr::from_ptr(source_name).to_str().unwrap_or_default(),
+            };
             let label = match label.is_null() {
                 true => "",
                 false => CStr::from_ptr(label).to_str().unwrap_or_default(),
             };
-            guard(user_data, (), |f: &F| f(sender, label, slice(data, len)));
+            let data = if data.is_null() { None } else { Some(slice(data, data_len)) };
+            let value = if value.is_null() { None } else { Some(slice(value, value_len)) };
+            guard(user_data, (), |f: &F| {
+                f(StateUpdate {
+                    source: (source_id, source_name, label),
+                    data,
+                    value,
+                    changed: changed != 0,
+                })
+            });
         }
-        let cb = self.0 .0.api().event_subscribe_sourced;
-        match unsafe { cb(self.0 .0 .0, Some(call::<F>), leak(self.0 .0, f)) } {
-            hr if hr < 0 => err("failed to subscribe to event"),
+        let cb = self.0 .0.api().state_subscribe;
+        match unsafe { cb(self.0 .0 .0, i32::from(replay), Some(call::<F>), leak(self.0 .0, f)) } {
+            hr if hr < 0 => err("failed to subscribe to state"),
             _ => Ok(()),
         }
     }
