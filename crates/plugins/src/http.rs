@@ -93,7 +93,7 @@ impl Plugin for Http {
         listen_state.set(bound_addr.to_string().as_bytes());
         let request_hook = export.hook("request")?;
 
-        let engine = Arc::new(Engine::new(ctx, bound_addr, request_hook));
+        let engine = Arc::new(Engine::new(ctx, bound_addr, settings.allow_remote, request_hook));
         engine.sync_topology();
 
         let stop_engine = Arc::clone(&engine);
@@ -149,6 +149,8 @@ struct SseClient {
 struct Engine {
     ctx: Ctx,
     bound_addr: SocketAddr,
+    /// Whether other hosts may reach it; otherwise only requests addressed to this PC count.
+    allow_remote: bool,
     request_hook: Hook,
     stopping: AtomicBool,
     next_id: AtomicU64,
@@ -160,10 +162,11 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(ctx: Ctx, bound_addr: SocketAddr, request_hook: Hook) -> Self {
+    fn new(ctx: Ctx, bound_addr: SocketAddr, allow_remote: bool, request_hook: Hook) -> Self {
         Self {
             ctx,
             bound_addr,
+            allow_remote,
             request_hook,
             stopping: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
@@ -603,8 +606,8 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
         return;
     };
 
-    if req.method == "OPTIONS" {
-        write_response(&mut stream, 204, "No Content", "text/plain", &[]);
+    if let Err(why) = check_origin(&req, engine.allow_remote) {
+        write_json(&mut stream, 403, &json!({ "error": why }));
         return;
     }
 
@@ -714,6 +717,42 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
     write_json(&mut stream, 404, &json!({ "error": format!("not found: {}", req.path) }));
 }
 
+/// Web pages of other sites must neither read the bus (card numbers are on it) nor press buttons,
+/// whether through CORS or by DNS rebinding a name of theirs to this PC. So the API grants no
+/// CORS at all, browsers may only call it from its own pages, and unless other hosts are allowed,
+/// requests must be addressed to this PC by name. Clients that are not browsers send no `Origin`.
+fn check_origin(req: &HttpRequest, allow_remote: bool) -> std::result::Result<(), &'static str> {
+    let header = |name: &str| req.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+    let host = header("host").unwrap_or("");
+    if !allow_remote && !is_local_host(host) {
+        return Err("requests must be addressed to localhost");
+    }
+    if let Some(site) = header("sec-fetch-site") {
+        if site != "same-origin" && site != "none" {
+            return Err("cross-site requests are not allowed");
+        }
+    }
+    if let Some(origin) = header("origin") {
+        let same = origin
+            .strip_prefix("http://")
+            .is_some_and(|authority| authority.eq_ignore_ascii_case(host));
+        if !same {
+            return Err("cross-origin requests are not allowed");
+        }
+    }
+    Ok(())
+}
+
+/// Whether `host` (a `Host` header: name or address, maybe with a port) names this PC.
+fn is_local_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn serve_sse(engine: Arc<Engine>, mut stream: TcpStream, query: &str) {
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -724,7 +763,7 @@ fn serve_sse(engine: Arc<Engine>, mut stream: TcpStream, query: &str) {
     let filters = parse_filters(query);
     let replay = query_param(query, "replay").as_deref() != Some("0");
 
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
         return;
     }
@@ -875,7 +914,7 @@ fn write_json(stream: &mut TcpStream, status: u16, value: &Value) {
 
 fn write_response(stream: &mut TcpStream, status: u16, reason: &str, ctype: &str, body: &[u8]) {
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -1212,6 +1251,32 @@ mod tests {
     use crate::host::Context;
     use crate::loader::{builtin_spec, collect_builtin};
     use bus::PluginOrder;
+
+    #[test]
+    fn only_its_own_pages_and_local_names_get_through() {
+        let req = |headers: &[(&str, &str)]| super::HttpRequest {
+            method: "POST".into(),
+            target: "/api/controls/io4/coin".into(),
+            path: "/api/controls/io4/coin".into(),
+            query: String::new(),
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: Vec::new(),
+        };
+        let ok =
+            |headers: &[(&str, &str)], remote| super::check_origin(&req(headers), remote).is_ok();
+        // Clients that are not browsers, and the API's own pages.
+        assert!(ok(&[("host", "127.0.0.1:48080")], false));
+        assert!(ok(&[("host", "localhost:48080"), ("origin", "http://localhost:48080")], false));
+        assert!(ok(&[("host", "[::1]:48080"), ("sec-fetch-site", "same-origin")], false));
+        // Other sites, directly or by rebinding a name of theirs to this PC.
+        assert!(!ok(&[("host", "127.0.0.1:48080"), ("origin", "https://evil.example")], false));
+        assert!(!ok(&[("host", "127.0.0.1:48080"), ("sec-fetch-site", "cross-site")], false));
+        assert!(!ok(&[("host", "evil.example:48080")], false));
+        assert!(!ok(&[], false));
+        // Opened up to other hosts on purpose: any name, still no other sites.
+        assert!(ok(&[("host", "cabinet.lan:48080")], true));
+        assert!(!ok(&[("host", "cabinet.lan:48080"), ("origin", "http://evil.example")], true));
+    }
 
     use super::*;
 
