@@ -2493,7 +2493,11 @@ mod tests {
                 let sdk_dev = ctx
                     .register_transport(
                         "io4",
-                        &srs_plugin::device::Transport::Hid { path: r"\\?\hid#io4".into() },
+                        &srs_plugin::device::Transport::Hid {
+                            path: r"\\?\hid#io4".into(),
+                            report_len: 64,
+                            period_us: 1000,
+                        },
                     )
                     .unwrap();
                 let bus_dev = bus.find_device("io4").unwrap();

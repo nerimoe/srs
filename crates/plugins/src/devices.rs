@@ -14,9 +14,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use srs_plugin::srs::Srs;
 use srs_plugin::device::{Declared, Transport};
 use srs_plugin::settings::{Config, Setting, Settings};
+use srs_plugin::srs::Srs;
 use srs_plugin::{Ctx, Flow, MergeMode, Plugin, Result, State, Update};
 use winhook::dprintf;
 
@@ -145,7 +145,10 @@ impl Config for Disabled {
 fn common() -> Vec<(&'static str, Option<Transport>)> {
     let serial = |port| Transport::Serial { port, baud_rate: 115200, throttle_async_read: false };
     vec![
-        ("io4", Some(Transport::Hid { path: r"$io4\vid_0ca3".into() })),
+        (
+            "io4",
+            Some(Transport::Hid { path: r"$io4\vid_0ca3".into(), report_len: 64, period_us: 1000 }),
+        ),
         ("nfc", Some(serial(1))),
         ("vfd", Some(serial(2))),
         ("nusec", Some(Transport::Ioctl { path: r"\??\FddDriver".into() })),

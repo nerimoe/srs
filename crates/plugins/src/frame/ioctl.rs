@@ -90,9 +90,6 @@ impl RawDevice for Ioctls {
 
 pub const HWMON: &[(u32, &str)] = &[((0x8000 << 16) | (1 << 14) | (0x800 << 2), "get_cpu_temp")];
 
-/// Not real IOCTLs, but what the hook DLL asks on behalf of Windows
-pub const NET: &[(u32, &str)] = &[(0x01, "dns_resolve"), (0x02, "get_netenv")];
-
 const fn nusec_ioctl(function: u32, access: u32) -> u32 {
     (0x22 << 16) | (access << 14) | (function << 2)
 }

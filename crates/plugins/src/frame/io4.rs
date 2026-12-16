@@ -1,19 +1,14 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use srs_sega as builtin;
 use srs_plugin::command::Dispatcher;
 use srs_plugin::device::{Device, MirrorEvent, MirrorKind, MirrorSpec, RawDevice};
 use srs_plugin::State;
+use srs_sega as builtin;
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, E_FAIL, S_OK,
-};
-use winhook::iobuf::failed;
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, E_FAIL, S_OK};
 use winhook::{dprintf, hr_from_win32};
 
-const IOCTL_HID_SET_OUTPUT_REPORT: u32 = (0x0B << 16) | (101 << 2) | 1;
-const IOCTL_HID_GET_INPUT_REPORT: u32 = (0x0B << 16) | (104 << 2) | 2;
 const IOCTL_HID_GET_MANUFACTURER_STRING: u32 = (0x0B << 16) | (110 << 2) | 2;
 const IOCTL_HID_GET_PRODUCT_STRING: u32 = (0x0B << 16) | (111 << 2) | 2;
 
@@ -261,22 +256,13 @@ impl RawDevice for Board {
     }
 
     fn on_ioctl(&self, code: u32, input: &[u8], out: &mut [u8]) -> Option<Result<usize, HRESULT>> {
-        match code {
-            IOCTL_HID_GET_INPUT_REPORT => None,
-            IOCTL_HID_SET_OUTPUT_REPORT => Some(match self.write_report(input) {
-                hr if failed(hr) => Err(hr),
-                _ => Ok(0),
-            }),
-            _ => {
-                let answer = self.commands.dispatch(0, code, input, out, 0, true);
-                if !answer.answered {
-                    return Some(Err(hr_from_win32(ERROR_INVALID_FUNCTION)));
-                }
-                if answer.status != 0 {
-                    return Some(Err(hr_from_win32(answer.status)));
-                }
-                Some(Ok(answer.len))
-            }
+        let answer = self.commands.dispatch(0, code, input, out, 0, true);
+        if !answer.answered {
+            return None;
         }
+        if answer.status != 0 {
+            return Some(Err(hr_from_win32(answer.status)));
+        }
+        Some(Ok(answer.len))
     }
 }

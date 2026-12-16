@@ -946,8 +946,8 @@ unsafe extern "C" fn register_transport(
     id: *const c_char,
     kind: u32,
     path: *const c_char,
-    port: u32,
-    baud: u32,
+    param0: u32,
+    param1: u32,
     flags: u32,
 ) -> *mut Handle {
     let ctx = live!(CtxObject, ctx);
@@ -958,11 +958,15 @@ unsafe extern "C" fn register_transport(
     let transport = match kind {
         TRANSPORT_VIRTUAL => Transport::Virtual,
         TRANSPORT_SERIAL => Transport::Serial {
-            port,
-            baud_rate: baud,
+            port: param0,
+            baud_rate: param1,
             throttle_async_read: flags & TRANSPORT_FLAG_THROTTLE_ASYNC_READ != 0,
         },
-        TRANSPORT_HID => Transport::Hid { path: text(path).to_string() },
+        TRANSPORT_HID => Transport::Hid {
+            path: text(path).to_string(),
+            report_len: param0,
+            period_us: param1,
+        },
         TRANSPORT_IOCTL => Transport::Ioctl { path: text(path).to_string() },
         TRANSPORT_NET => Transport::Net,
         _ => return std::ptr::null_mut(),

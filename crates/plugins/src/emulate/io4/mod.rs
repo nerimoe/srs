@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
-use srs_sega as builtin;
 use srs_plugin::command::{Handlers, Request};
 use srs_plugin::control::Control;
 use srs_plugin::{config, Ctx, Export, Flow, Hook, MergeMode, RefTransform, Result, State};
+use srs_sega as builtin;
 
 use super::Emulator;
 
@@ -650,7 +650,11 @@ mod tests {
         let sdk_dev = frame_ctx
             .register_transport(
                 "io4",
-                &srs_plugin::device::Transport::Hid { path: r"\\?\hid#io4".into() },
+                &srs_plugin::device::Transport::Hid {
+                    path: r"\\?\hid#io4".into(),
+                    report_len: 64,
+                    period_us: 1000,
+                },
             )
             .unwrap();
         let bus_dev = t.bus.find_device("io4").unwrap();

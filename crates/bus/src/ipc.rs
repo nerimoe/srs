@@ -952,11 +952,13 @@ fn encode_hello(bus: &Bus) -> Vec<u8> {
                 out.extend_from_slice(&baud_rate.to_le_bytes());
                 out.push(u8::from(*throttle_async_read));
             }
-            Transport::Hid { path } => {
+            Transport::Hid { path, report_len, period_us } => {
                 out.push(2);
                 let pb = path.as_bytes();
                 out.extend_from_slice(&(pb.len() as u16).to_le_bytes());
                 out.extend_from_slice(pb);
+                out.extend_from_slice(&report_len.to_le_bytes());
+                out.extend_from_slice(&period_us.to_le_bytes());
             }
             Transport::Ioctl { path } => {
                 out.push(3);
@@ -1549,15 +1551,20 @@ fn decode_hello(mut data: &[u8]) -> Option<Vec<DeviceSummary>> {
                 data = &data[9..];
                 Transport::Serial { port, baud_rate, throttle_async_read }
             }
-            2 | 3 => {
+            2 => {
+                let plen = le_u16(data, 0)? as usize;
+                let path = std::str::from_utf8(data.get(2..2 + plen)?).ok()?.to_string();
+                let rest = data.get(2 + plen..)?;
+                let report_len = le_u32(rest, 0)?;
+                let period_us = le_u32(rest, 4)?;
+                data = &rest[8..];
+                Transport::Hid { path, report_len, period_us }
+            }
+            3 => {
                 let plen = le_u16(data, 0)? as usize;
                 let path = std::str::from_utf8(data.get(2..2 + plen)?).ok()?.to_string();
                 data = &data[2 + plen..];
-                if kind == 2 {
-                    Transport::Hid { path }
-                } else {
-                    Transport::Ioctl { path }
-                }
+                Transport::Ioctl { path }
             }
             4 => Transport::Net,
             _ => return None,
@@ -2028,7 +2035,8 @@ mod tests {
 
         let spec = ShmMirrorSpec::compile(&MirrorSpec::hid_read()).unwrap();
         let data = [0x01u8, 0x02, 0x03];
-        let mut slots: [Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS] = [None; MAX_MIRROR_SLOTS];
+        let mut slots: [Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS] =
+            [None; MAX_MIRROR_SLOTS];
         slots[0] = Some((spec, &data));
 
         client.set_open(true, true, &slots);

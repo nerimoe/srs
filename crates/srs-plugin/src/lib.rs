@@ -574,10 +574,7 @@ impl Ctx {
     }
 
     /// Runs `f` when the settings have changed. Without this, the plugin starts again.
-    pub fn on_update(
-        &self,
-        f: impl Fn() -> Result<Update> + Send + Sync + 'static,
-    ) -> Result<()> {
+    pub fn on_update(&self, f: impl Fn() -> Result<Update> + Send + Sync + 'static) -> Result<()> {
         unsafe extern "C" fn call<F: Fn() -> Result<Update>>(user_data: *mut c_void) -> HResult {
             match guard(user_data, Ok(Update::Restart), |f: &F| f()) {
                 Ok(Update::Applied) => abi::S_OK,
@@ -627,7 +624,9 @@ impl Ctx {
                 *baud_rate,
                 if *throttle_async_read { abi::TRANSPORT_FLAG_THROTTLE_ASYNC_READ } else { 0 },
             ),
-            Transport::Hid { path } => (abi::TRANSPORT_HID, Some(c_str(path)), 0, 0, 0),
+            Transport::Hid { path, report_len, period_us } => {
+                (abi::TRANSPORT_HID, Some(c_str(path)), *report_len, *period_us, 0)
+            }
             Transport::Ioctl { path } => (abi::TRANSPORT_IOCTL, Some(c_str(path)), 0, 0, 0),
             Transport::Net => (abi::TRANSPORT_NET, None, 0, 0, 0),
         };

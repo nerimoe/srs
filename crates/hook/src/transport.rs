@@ -132,11 +132,6 @@ const HID_GUID: GUID = GUID {
 const IOCTL_HID_SET_OUTPUT_REPORT: u32 = (0x0B << 16) | (101 << 2) | 1;
 const IOCTL_HID_GET_INPUT_REPORT: u32 = (0x0B << 16) | (104 << 2) | 2;
 
-const OP_DNS_RESOLVE: u32 = 0x01;
-const OP_GET_NETENV: u32 = 0x02;
-const NET_STATUS_PASSTHROUGH: u32 = 1;
-const NETENV_LEN: usize = 23;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetenvOverride {
     pub local_ip: Ipv4Addr,
@@ -146,15 +141,39 @@ pub struct NetenvOverride {
     pub mac: [u8; 6],
 }
 
-fn decode_netenv(data: &[u8]) -> Option<NetenvOverride> {
-    if data.len() != NETENV_LEN {
-        return None;
-    }
-    let ip = |o: usize| Ipv4Addr::new(data[o], data[o + 1], data[o + 2], data[o + 3]);
-    let broadcast = (data[12] != 0).then(|| ip(13));
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
     let mut mac = [0u8; 6];
-    mac.copy_from_slice(&data[17..23]);
-    Some(NetenvOverride { local_ip: ip(0), router_ip: ip(4), subnet: ip(8), broadcast, mac })
+    let mut parts = s.split(':');
+    for slot in &mut mac {
+        *slot = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(mac)
+}
+
+fn decode_netenv(text: &str) -> Option<NetenvOverride> {
+    let mut local_ip = None;
+    let mut router_ip = None;
+    let mut subnet = None;
+    let mut broadcast = None;
+    let mut mac = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k {
+            "local" => local_ip = v.parse().ok(),
+            "router" => router_ip = v.parse().ok(),
+            "subnet" => subnet = v.parse().ok(),
+            "broadcast" => broadcast = v.parse().ok(),
+            "mac" => mac = parse_mac(v),
+            _ => {}
+        }
+    }
+    Some(NetenvOverride {
+        local_ip: local_ip?,
+        router_ip: router_ip?,
+        subnet: subnet?,
+        broadcast,
+        mac: mac?,
+    })
 }
 
 fn raw_ioctl(raw: &dyn RawDevice, irp: &mut Irp) -> Option<HRESULT> {
@@ -436,6 +455,9 @@ impl Latest {
 /// is not [`STALE`] if `srs.exe` is held up.
 struct HidProxy {
     path: String,
+    report_len: usize,
+    period: Duration,
+    early_slack: Duration,
     fd: usize,
     raw: Arc<dyn RawDevice>,
     reads: Mutex<mpsc::Sender<PendingRead>>,
@@ -450,23 +472,28 @@ struct HidProxy {
 /// How old the latest report may be. Beyond that the device counts as gone, as the game should
 /// learn.
 const STALE: Duration = Duration::from_secs(3);
-/// Target cadence between completed HID input reports.
-const HID_PERIOD: Duration = Duration::from_millis(1);
-/// Slack (`< HID_PERIOD`) so 1 kHz callers waking early hit synchronous SHM without breaking the 1 kHz cap.
-const SHM_EARLY_SLACK: Duration = Duration::from_micros(800);
 /// How long a normal read waits for an in-flight fresh fetch before falling back to cache.
 const FRESH_WAIT: Duration = Duration::from_millis(4);
 /// How long a read waits for a report that knows of the last write, before it takes the latest.
 const AFTER_WRITE: Duration = Duration::from_millis(20);
-/// What a HID report may hold, here and for the games of SEGA.
-const REPORT_MAX: usize = 64;
 
 impl HidProxy {
-    fn new(path: String, raw: Arc<dyn RawDevice>) -> Result<Arc<Self>, HRESULT> {
+    fn new(
+        path: String,
+        report_len: u32,
+        period_us: u32,
+        raw: Arc<dyn RawDevice>,
+    ) -> Result<Arc<Self>, HRESULT> {
         let fd = iohook_open_nul_fd()? as usize;
+        let report_len = (report_len as usize).max(1);
+        let period = Duration::from_micros(u64::from(period_us));
+        let early_slack = period * 4 / 5;
         let (tx, rx) = mpsc::channel();
         let proxy = Arc::new(Self {
             path: path.clone(),
+            report_len,
+            period,
+            early_slack,
             fd,
             raw,
             reads: Mutex::new(tx),
@@ -496,9 +523,19 @@ impl HidProxy {
         }
     }
 
+    fn with_report_buf<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        if self.report_len <= 256 {
+            let mut buf = [0u8; 256];
+            f(&mut buf[..self.report_len])
+        } else {
+            let mut buf = vec![0u8; self.report_len];
+            f(&mut buf)
+        }
+    }
+
     /// Fetches fresh reports from `srs.exe` on demand as reads arrive.
     fn fetch(&self) {
-        let mut report = vec![0u8; REPORT_MAX];
+        let mut report = vec![0u8; self.report_len];
         loop {
             let (target_seq, gen, fetch_session) = {
                 let mut latest = self.latest.lock().unwrap();
@@ -508,7 +545,7 @@ impl HidProxy {
                 latest.in_flight_since = Some(Instant::now());
                 (latest.want_seq, latest.write_gen, self.session.load(Ordering::Acquire))
             };
-            report.resize(REPORT_MAX, 0);
+            report.resize(self.report_len, 0);
             let asked = Instant::now();
             let got = self.raw.on_read(&mut report);
             let took = asked.elapsed();
@@ -607,16 +644,20 @@ impl HidProxy {
         }
         let mut due_guard = self.next_due.lock().unwrap();
         let now = Instant::now();
-        if let Some(due) = *due_guard {
-            if now + SHM_EARLY_SLACK < due {
-                return None;
+        if !self.period.is_zero() {
+            if let Some(due) = *due_guard {
+                if now + self.early_slack < due {
+                    return None;
+                }
             }
         }
         let n = self.try_read_snapshot(out)?;
-        *due_guard = Some(match *due_guard {
-            Some(due) if due + HID_PERIOD > now => due + HID_PERIOD,
-            _ => now + HID_PERIOD,
-        });
+        if !self.period.is_zero() {
+            *due_guard = Some(match *due_guard {
+                Some(due) if due + self.period > now => due + self.period,
+                _ => now + self.period,
+            });
+        }
         Some(n)
     }
 
@@ -624,14 +665,17 @@ impl HidProxy {
         let session = self.session.load(Ordering::Acquire);
         let gen = self.shm_write_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let hr = self.raw.on_write(data);
-        let mut probe = [0u8; REPORT_MAX];
-        let shm_caught_up = self.raw.read_mirror(MirrorQuery::HidRead, &mut probe, gen, STALE);
+        let shm_caught_up = self.with_report_buf(|probe| {
+            self.raw
+                .read_mirror(MirrorQuery::HidRead, probe, gen, STALE)
+                .map(|n| probe[..n].to_vec())
+        });
         let mut latest = self.latest.lock().unwrap();
         latest.write_gen += 1;
         match shm_caught_up {
-            Some(n) if self.session.load(Ordering::Acquire) == session => {
+            Some(bytes) if self.session.load(Ordering::Acquire) == session => {
                 let rwg = latest.write_gen;
-                latest.record(&probe[..n], rwg);
+                latest.record(&bytes, rwg);
             }
             _ => latest.want_seq += 1,
         }
@@ -641,28 +685,29 @@ impl HidProxy {
 
     fn complete_read(&self, read: PendingRead) {
         // As often as a real device has a report, phase-locked via high-resolution deadline wait.
-        let due = *self.next_due.lock().unwrap();
-        if let Some(due) = due {
-            wait_timer::sleep_until(due);
-        }
-        {
+        if !self.period.is_zero() {
+            let due = *self.next_due.lock().unwrap();
+            if let Some(due) = due {
+                wait_timer::sleep_until(due);
+            }
             let mut due_guard = self.next_due.lock().unwrap();
             let after_sleep = Instant::now();
             *due_guard = Some(match *due_guard {
-                Some(due) if due + HID_PERIOD > after_sleep => due + HID_PERIOD,
-                _ => after_sleep + HID_PERIOD,
+                Some(due) if due + self.period > after_sleep => due + self.period,
+                _ => after_sleep + self.period,
             });
         }
 
         let current = || self.session.load(Ordering::Acquire) == read.session;
-        let mut stack_buf = [0u8; REPORT_MAX];
         let mut heap_report = Vec::new();
         let result = if current() {
-            if let Some(n) = self.try_read_snapshot(&mut stack_buf) {
-                Ok(&stack_buf[..n])
-            } else {
-                self.wait_report(current, &mut heap_report).map(|()| heap_report.as_slice())
-            }
+            self.with_report_buf(|stack_buf| {
+                if let Some(n) = self.try_read_snapshot(stack_buf) {
+                    Ok(stack_buf[..n].to_vec())
+                } else {
+                    self.wait_report(current, &mut heap_report).map(|()| heap_report)
+                }
+            })
         } else {
             Err(hr_from_win32(ERROR_OPERATION_ABORTED))
         };
@@ -690,9 +735,11 @@ impl HidProxy {
     fn handle_read(&self, irp: &mut Irp) -> HRESULT {
         let session = self.session.load(Ordering::Acquire);
         if irp.ovl.is_null() {
-            let mut stack_buf = [0u8; REPORT_MAX];
-            if let Some(n) = self.try_read_snapshot(&mut stack_buf) {
-                return unsafe { irp.write_read_bytes(&stack_buf[..n.min(irp.read_len)]) };
+            if let Some(hr) = self.with_report_buf(|stack_buf| {
+                self.try_read_snapshot(stack_buf)
+                    .map(|n| unsafe { irp.write_read_bytes(&stack_buf[..n.min(irp.read_len)]) })
+            }) {
+                return hr;
             }
             let current = || self.session.load(Ordering::Acquire) == session;
             let mut report = Vec::new();
@@ -703,9 +750,11 @@ impl HidProxy {
                 Err(hr) => hr,
             };
         }
-        let mut stack_buf = [0u8; REPORT_MAX];
-        if let Some(n) = self.try_sync_shm_read(&mut stack_buf) {
-            return unsafe { irp.write_read_bytes(&stack_buf[..n.min(irp.read_len)]) };
+        if let Some(hr) = self.with_report_buf(|stack_buf| {
+            self.try_sync_shm_read(stack_buf)
+                .map(|n| unsafe { irp.write_read_bytes(&stack_buf[..n.min(irp.read_len)]) })
+        }) {
+            return hr;
         }
         unsafe {
             (*irp.ovl).Internal = STATUS_PENDING_USIZE;
@@ -780,23 +829,35 @@ impl HidProxy {
 }
 
 fn resolve_dns(raw: &dyn RawDevice, host: &str) -> DnsDecision {
-    let mut out = [0u8; 256];
-    match raw.on_ioctl(OP_DNS_RESOLVE, host.as_bytes(), &mut out) {
-        Ok(0) => DnsDecision::Block,
-        Ok(n) => match std::str::from_utf8(&out[..n]) {
-            Ok(target) => DnsDecision::Redirect(target.to_string()),
-            Err(_) => DnsDecision::Fallback,
-        },
-        Err(hr) if hr == hr_from_win32(NET_STATUS_PASSTHROUGH) => DnsDecision::Passthrough,
+    let mut req = Vec::with_capacity(4 + host.len());
+    req.extend_from_slice(b"dns\0");
+    req.extend_from_slice(host.as_bytes());
+    let mut out = [0u8; 272];
+    match raw.on_ioctl(0, &req, &mut out) {
+        Ok(n) => {
+            let resp = &out[..n];
+            if let Some(target) = resp.strip_prefix(b"redirect\0") {
+                match std::str::from_utf8(target) {
+                    Ok(t) => DnsDecision::Redirect(t.to_string()),
+                    Err(_) => DnsDecision::Fallback,
+                }
+            } else if resp == b"block" {
+                DnsDecision::Block
+            } else if resp == b"passthrough" {
+                DnsDecision::Passthrough
+            } else {
+                DnsDecision::Fallback
+            }
+        }
         Err(_) => DnsDecision::Fallback,
     }
 }
 
 fn query_netenv(raw: &dyn RawDevice) -> Option<NetenvOverride> {
-    let mut out = [0u8; NETENV_LEN];
-    match raw.on_ioctl(OP_GET_NETENV, &[], &mut out) {
-        Ok(n) => decode_netenv(&out[..n]),
-        Err(_) => None,
+    let mut out = [0u8; 256];
+    match raw.on_ioctl(0, b"netenv", &mut out) {
+        Ok(n @ 1..) => std::str::from_utf8(&out[..n]).ok().and_then(decode_netenv),
+        _ => None,
     }
 }
 
@@ -832,8 +893,8 @@ pub fn init(client: &Client) -> Result<Option<NetenvOverride>, HRESULT> {
                 serials.push(SerialProxy::new(*port, *baud_rate, *throttle_async_read, endpoint)?);
                 dprintf!("Transport: hooked COM{port} for '{}'\n", dev.id);
             }
-            Transport::Hid { path } => {
-                hids.push(HidProxy::new(path.clone(), endpoint)?);
+            Transport::Hid { path, report_len, period_us } => {
+                hids.push(HidProxy::new(path.clone(), *report_len, *period_us, endpoint)?);
                 dprintf!("Transport: hooked HID '{path}' for '{}'\n", dev.id);
             }
             Transport::Ioctl { path } => {
@@ -892,21 +953,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hid_wait_report_returns_fresh_without_stalling() {
-        struct MockRaw;
-        impl RawDevice for MockRaw {
-            fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
-                out[0] = 0x01;
-                Ok(REPORT_MAX)
-            }
-        }
+    const TEST_HID_REPORT_LEN: usize = 64;
+    const TEST_HID_PERIOD: Duration = Duration::from_millis(1);
 
+    fn mock_hid_proxy(raw: Arc<dyn RawDevice>, report_len: usize, period_us: u32) -> HidProxy {
         let (tx, _rx) = mpsc::channel();
-        let proxy = Arc::new(HidProxy {
+        let period = Duration::from_micros(u64::from(period_us));
+        HidProxy {
             path: String::new(),
+            report_len,
+            period,
+            early_slack: period * 4 / 5,
             fd: 0,
-            raw: Arc::new(MockRaw),
+            raw,
             reads: Mutex::new(tx),
             pending: AtomicUsize::new(0),
             session: AtomicU32::new(0),
@@ -914,7 +973,20 @@ mod tests {
             next_due: Mutex::new(None),
             latest: Mutex::default(),
             fresh: Condvar::new(),
-        });
+        }
+    }
+
+    #[test]
+    fn hid_wait_report_returns_fresh_without_stalling() {
+        struct MockRaw;
+        impl RawDevice for MockRaw {
+            fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+                out[0] = 0x01;
+                Ok(out.len())
+            }
+        }
+
+        let proxy = Arc::new(mock_hid_proxy(Arc::new(MockRaw), TEST_HID_REPORT_LEN, 1000));
         let fetcher = proxy.clone();
         std::thread::spawn(move || fetcher.fetch());
 
@@ -929,11 +1001,11 @@ mod tests {
             }
             let after = Instant::now();
             next_due = Some(match next_due {
-                Some(due) if due + HID_PERIOD > after => due + HID_PERIOD,
-                _ => after + HID_PERIOD,
+                Some(due) if due + TEST_HID_PERIOD > after => due + TEST_HID_PERIOD,
+                _ => after + TEST_HID_PERIOD,
             });
             proxy.wait_report(|| true, &mut report).unwrap();
-            assert_eq!(report.len(), REPORT_MAX);
+            assert_eq!(report.len(), TEST_HID_REPORT_LEN);
         }
         let elapsed = start.elapsed();
         assert!(
@@ -957,39 +1029,28 @@ mod tests {
             ) -> Option<usize> {
                 if !matches!(query, MirrorQuery::HidRead)
                     || self.cur_gen.load(Ordering::Acquire) < min_write_gen
-                    || out.len() < REPORT_MAX
+                    || out.len() < TEST_HID_REPORT_LEN
                 {
                     return None;
                 }
                 out[0] = 0x01;
-                Some(REPORT_MAX)
+                Some(TEST_HID_REPORT_LEN)
             }
         }
 
-        let (tx, _rx) = mpsc::channel();
         let raw = Arc::new(ShmMockRaw { cur_gen: AtomicU64::new(1) });
-        let proxy = HidProxy {
-            path: String::new(),
-            fd: 0,
-            raw: raw.clone(),
-            reads: Mutex::new(tx),
-            pending: AtomicUsize::new(0),
-            session: AtomicU32::new(0),
-            shm_write_gen: AtomicU64::new(1),
-            next_due: Mutex::new(None),
-            latest: Mutex::default(),
-            fresh: Condvar::new(),
-        };
+        let proxy = mock_hid_proxy(raw.clone(), TEST_HID_REPORT_LEN, 1000);
+        proxy.shm_write_gen.store(1, Ordering::Release);
 
-        let mut buf = [0u8; REPORT_MAX];
-        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(REPORT_MAX));
+        let mut buf = [0u8; TEST_HID_REPORT_LEN];
+        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(TEST_HID_REPORT_LEN));
         assert_eq!(buf[0], 0x01);
         // Immediate back-to-back poll stays hardware-capped below 1 kHz.
         assert_eq!(proxy.try_sync_shm_read(&mut buf), None);
 
-        // Once within SHM_EARLY_SLACK of due (or past due), sync SHM read succeeds.
+        // Once within early_slack of due (or past due), sync SHM read succeeds.
         wait_timer::high_res_sleep(Duration::from_millis(1));
-        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(REPORT_MAX));
+        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(TEST_HID_REPORT_LEN));
 
         // Never overtake in-flight async reads.
         wait_timer::high_res_sleep(Duration::from_millis(1));
@@ -1001,7 +1062,7 @@ mod tests {
         proxy.shm_write_gen.store(2, Ordering::Release);
         assert_eq!(proxy.try_sync_shm_read(&mut buf), None);
         raw.cur_gen.store(2, Ordering::Release);
-        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(REPORT_MAX));
+        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(TEST_HID_REPORT_LEN));
     }
 
     #[test]
@@ -1009,7 +1070,7 @@ mod tests {
         let start = Instant::now();
         let mut due = start;
         for _ in 0..10 {
-            due += HID_PERIOD;
+            due += TEST_HID_PERIOD;
             wait_timer::sleep_until(due);
         }
         let elapsed = start.elapsed();
@@ -1034,35 +1095,23 @@ mod tests {
             ) -> Option<usize> {
                 if !matches!(query, MirrorQuery::HidRead)
                     || !self.shm_active.load(Ordering::Acquire)
-                    || out.len() < REPORT_MAX
+                    || out.len() < TEST_HID_REPORT_LEN
                 {
                     return None;
                 }
                 out[0] = 0x01;
                 out[29] = 0x5A;
-                Some(REPORT_MAX)
+                Some(TEST_HID_REPORT_LEN)
             }
         }
 
-        let (tx, _rx) = mpsc::channel();
         let raw = Arc::new(ReloadingRaw { shm_active: std::sync::atomic::AtomicBool::new(true) });
-        let proxy = Arc::new(HidProxy {
-            path: String::new(),
-            fd: 0,
-            raw: raw.clone(),
-            reads: Mutex::new(tx),
-            pending: AtomicUsize::new(0),
-            session: AtomicU32::new(0),
-            shm_write_gen: AtomicU64::new(0),
-            next_due: Mutex::new(None),
-            latest: Mutex::default(),
-            fresh: Condvar::new(),
-        });
+        let proxy = Arc::new(mock_hid_proxy(raw.clone(), TEST_HID_REPORT_LEN, 1000));
         let fetcher = proxy.clone();
         std::thread::spawn(move || fetcher.fetch());
 
-        let mut buf = [0u8; REPORT_MAX];
-        assert_eq!(proxy.try_read_snapshot(&mut buf), Some(REPORT_MAX));
+        let mut buf = [0u8; TEST_HID_REPORT_LEN];
+        assert_eq!(proxy.try_read_snapshot(&mut buf), Some(TEST_HID_REPORT_LEN));
         assert_eq!(buf[29], 0x5A);
 
         // Simulate `devices` / `frame.io4` temporarily unclaiming while restarting (`on_read` -> 0).
@@ -1073,9 +1122,91 @@ mod tests {
         let start = Instant::now();
         proxy.wait_report(|| true, &mut report).unwrap();
         let elapsed = start.elapsed();
-        assert_eq!(report.len(), REPORT_MAX);
+        assert_eq!(report.len(), TEST_HID_REPORT_LEN);
         assert_eq!(report[29], 0x5A);
         assert!(elapsed < Duration::from_millis(50), "fallback stalled for {elapsed:?}");
+    }
+
+    #[test]
+    fn hid_proxy_uses_declared_report_len_and_period() {
+        struct CustomRaw;
+        impl RawDevice for CustomRaw {
+            fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+                out.fill(0x3C);
+                Ok(out.len())
+            }
+            fn read_mirror(
+                &self,
+                query: MirrorQuery<'_>,
+                out: &mut [u8],
+                _min_write_gen: u64,
+                _max_age: Duration,
+            ) -> Option<usize> {
+                if !matches!(query, MirrorQuery::HidRead) {
+                    return None;
+                }
+                out.fill(0x7E);
+                Some(out.len())
+            }
+        }
+
+        // Custom report length (16) and unpaced SHM reads (period_us = 0).
+        let unpaced = mock_hid_proxy(Arc::new(CustomRaw), 16, 0);
+        let mut buf = [0u8; 16];
+        assert_eq!(unpaced.try_sync_shm_read(&mut buf), Some(16));
+        assert!(buf.iter().all(|&b| b == 0x7E));
+        // With period_us == 0, immediate back-to-back sync reads are not rate-limited.
+        assert_eq!(unpaced.try_sync_shm_read(&mut buf), Some(16));
+
+        // Non-64 report size on async fetch path.
+        let sized = Arc::new(mock_hid_proxy(Arc::new(CustomRaw), 16, 2000));
+        assert_eq!(sized.early_slack, Duration::from_micros(1600));
+        let fetcher = sized.clone();
+        std::thread::spawn(move || fetcher.fetch());
+        let mut report = Vec::new();
+        sized.wait_report(|| true, &mut report).unwrap();
+        assert_eq!(report.len(), 16);
+        assert!(report.iter().all(|&b| b == 0x3C));
+    }
+
+    #[test]
+    fn net_transport_decodes_generic_dns_and_netenv_responses() {
+        struct MockNetRaw;
+        impl RawDevice for MockNetRaw {
+            fn on_ioctl(&self, code: u32, data: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+                assert_eq!(code, 0);
+                let resp: &[u8] = if let Some(host) = data.strip_prefix(b"dns\0") {
+                    match host {
+                        b"a.example" => b"redirect\0127.0.0.10",
+                        b"b.example" => b"block",
+                        b"c.example" => b"passthrough",
+                        _ => b"fallback",
+                    }
+                } else if data == b"netenv" {
+                    b"local=192.168.1.50\nrouter=192.168.1.1\nsubnet=255.255.255.0\nbroadcast=192.168.1.255\nmac=00:11:22:33:44:55\n"
+                } else {
+                    return Err(E_FAIL);
+                };
+                out[..resp.len()].copy_from_slice(resp);
+                Ok(resp.len())
+            }
+        }
+
+        let raw = MockNetRaw;
+        assert_eq!(resolve_dns(&raw, "a.example"), DnsDecision::Redirect("127.0.0.10".into()));
+        assert_eq!(resolve_dns(&raw, "b.example"), DnsDecision::Block);
+        assert_eq!(resolve_dns(&raw, "c.example"), DnsDecision::Passthrough);
+        assert_eq!(resolve_dns(&raw, "d.example"), DnsDecision::Fallback);
+        assert_eq!(
+            query_netenv(&raw),
+            Some(NetenvOverride {
+                local_ip: Ipv4Addr::new(192, 168, 1, 50),
+                router_ip: Ipv4Addr::new(192, 168, 1, 1),
+                subnet: Ipv4Addr::new(255, 255, 255, 0),
+                broadcast: Some(Ipv4Addr::new(192, 168, 1, 255)),
+                mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            })
+        );
     }
 
     #[test]

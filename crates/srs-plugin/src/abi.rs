@@ -390,13 +390,14 @@ pub struct Api {
     /// its plugin and returns its ID (`NOBODY` if none).
     pub hook_detach_stuck: unsafe extern "C" fn(hook: H, min_age_ms: u32) -> u32,
 
+    /// `Serial`: `param0 = port`, `param1 = baud`; `Hid`: `param0 = report_len`, `param1 = period_us`.
     pub register_transport: unsafe extern "C" fn(
         ctx: H,
         id: Str,
         kind: u32,
         path: Str,
-        port: u32,
-        baud: u32,
+        param0: u32,
+        param1: u32,
         flags: u32,
     ) -> H,
     /// `devices` is the interface of the `devices` service. Runs its `resolve` hook first.
