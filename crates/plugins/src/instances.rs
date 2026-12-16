@@ -1087,7 +1087,18 @@ mod tests {
             let host = Host::new(bus, crate::Core { config: config.clone(), ..Default::default() });
             host.start();
             let context = host.context();
-            let before = registrations(context);
+            // Threads of plugins write their first values a little after they start (the
+            // snapshot of io4, for one), so take what is there once nothing changes any more.
+            let mut before = registrations(context);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+                let now = registrations(context);
+                if now == before {
+                    break;
+                }
+                before = now;
+            }
             let names = context.instances.running();
             assert!(
                 names.len() >= 12 && before.iter().any(|(what, _)| what == "dev.nfc"),
