@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,7 @@ struct LiveControl {
 #[derive(Default)]
 struct ControlsState {
     next_gen: AtomicU64,
+    dirty: AtomicBool,
     watched_services: Mutex<BTreeSet<String>>,
     live_services: Mutex<HashMap<String, (u64, Interface)>>,
     controls: Mutex<BTreeMap<String, LiveControl>>,
@@ -170,6 +171,7 @@ impl Cabinet {
                 let _ = self.ctx.when_service(svc, move |scope_ctx, iface| {
                     let gen = state.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     state.live_services.lock().unwrap().insert(svc_name.clone(), (gen, iface));
+                    state.dirty.store(true, Ordering::Release);
 
                     let stop_state = Arc::clone(&state);
                     let stop_svc = svc_name.clone();
@@ -184,6 +186,7 @@ impl Cabinet {
                             .lock()
                             .unwrap()
                             .retain(|_, c| !(c.service == stop_svc && c.svc_gen == gen));
+                        stop_state.dirty.store(true, Ordering::Release);
                     });
                     Ok(())
                 });
@@ -340,7 +343,8 @@ struct Server {
 impl Server {
     fn step(&mut self) {
         let seq = self.cabinet.ctx.graph().topology_seq();
-        if seq != self.topo_seq {
+        let dirty = self.cabinet.state.dirty.swap(false, Ordering::AcqRel);
+        if seq != self.topo_seq || dirty {
             self.topo_seq = seq;
             self.cabinet.sync_controls();
         }

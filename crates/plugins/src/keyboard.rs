@@ -11,9 +11,9 @@
 //! `nfc.scan`. Hardware services (`io4`, `slider`) never get default bindings.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN};
@@ -31,6 +31,8 @@ pub const ALL: [fn(&mut Registrar<'_>); 1] = [register::<Keyboard>];
 
 /// How hard a key presses a `Pressure` control (e.g. CHUNITHM slider columns).
 const PRESSURE: u8 = 128;
+/// Delay after the last topology/config change before warning about unmatched user bindings.
+const UNMATCHED_SETTLE_DELAY: Duration = Duration::from_millis(250);
 
 /// Built-in default bindings keyed by full `<service>.<member>` control ID.
 const PRESETS: &[(&str, &str)] = &[
@@ -247,6 +249,18 @@ struct LiveService {
 /// Bindings by `(full_id, label)`: service generation, kind, handle.
 type Bound = BTreeMap<(String, String), (u64, BoundKind, BoundHandle)>;
 
+struct WakeState {
+    rebuild: bool,
+    unmatched_pending: bool,
+    last_change: Instant,
+}
+
+enum CoordAction {
+    Stop,
+    Rebuild,
+    CheckUnmatched,
+}
+
 struct Coordinator {
     ctx: Ctx,
     config: Mutex<KeyboardConfig>,
@@ -255,10 +269,13 @@ struct Coordinator {
     watched_services: Mutex<BTreeSet<String>>,
     /// Keyed by `(full_id, label)` so unchanged connections keep their exact bus handle.
     bound: Mutex<Bound>,
+    rebuild_lock: Mutex<()>,
+    unmatched_user_ids: Mutex<Vec<String>>,
     warned_unmatched: Mutex<BTreeSet<String>>,
     snapshot: RwLock<Arc<Snapshot>>,
     snapshot_gen: AtomicU64,
-    wake: (Mutex<bool>, Condvar),
+    rebuilds: Arc<AtomicUsize>,
+    wake: (Mutex<WakeState>, Condvar),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -269,7 +286,7 @@ enum BoundKind {
 }
 
 impl Coordinator {
-    fn new(ctx: Ctx, config: KeyboardConfig) -> Self {
+    fn new(ctx: Ctx, config: KeyboardConfig, rebuilds: Arc<AtomicUsize>) -> Self {
         Self {
             ctx,
             config: Mutex::new(config),
@@ -277,15 +294,39 @@ impl Coordinator {
             service_gen: AtomicU64::new(0),
             watched_services: Mutex::default(),
             bound: Mutex::default(),
+            rebuild_lock: Mutex::default(),
+            unmatched_user_ids: Mutex::default(),
             warned_unmatched: Mutex::default(),
             snapshot: RwLock::new(Arc::default()),
             snapshot_gen: AtomicU64::new(0),
-            wake: (Mutex::new(false), Condvar::new()),
+            rebuilds,
+            wake: (
+                Mutex::new(WakeState {
+                    rebuild: false,
+                    unmatched_pending: false,
+                    last_change: Instant::now(),
+                }),
+                Condvar::new(),
+            ),
         }
     }
 
     fn signal_rebuild(&self) {
-        *self.wake.0.lock().unwrap() = true;
+        let mut wake = self.wake.0.lock().unwrap();
+        wake.rebuild = true;
+        wake.last_change = Instant::now();
+        self.wake.1.notify_all();
+    }
+
+    fn arm_unmatched_check(&self) {
+        let mut wake = self.wake.0.lock().unwrap();
+        wake.unmatched_pending = true;
+        wake.last_change = Instant::now();
+        self.wake.1.notify_all();
+    }
+
+    fn signal_wake(&self) {
+        let _guard = self.wake.0.lock().unwrap();
         self.wake.1.notify_all();
     }
 
@@ -320,7 +361,7 @@ impl Coordinator {
                 on_stop_coord.drop_service_bindings(&stop_svc, gen);
             });
 
-            coord.rebuild(false);
+            coord.rebuild();
             Ok(())
         });
     }
@@ -362,7 +403,9 @@ impl Coordinator {
     }
 
     /// Reconciles live Graph members and `live_services` with active config bindings.
-    fn rebuild(self: &Arc<Self>, check_unmatched: bool) {
+    fn rebuild(self: &Arc<Self>) {
+        let _rebuild_guard = self.rebuild_lock.lock().unwrap();
+        self.rebuilds.fetch_add(1, Ordering::Relaxed);
         let config = self.config.lock().unwrap().clone();
         if !config.enable {
             let mut bound = self.bound.lock().unwrap();
@@ -370,6 +413,8 @@ impl Coordinator {
                 bound.clear();
                 self.publish_snapshot(&bound);
             }
+            self.unmatched_user_ids.lock().unwrap().clear();
+            self.wake.0.lock().unwrap().unmatched_pending = false;
             return;
         }
 
@@ -490,15 +535,33 @@ impl Coordinator {
                 }
             }
         }
-        if check_unmatched
-            && !unmatched_user_ids.is_empty()
-            && !self.ctx.wait_for_changes(Duration::from_millis(1))
-        {
-            let mut warned = self.warned_unmatched.lock().unwrap();
-            for id in unmatched_user_ids {
-                if warned.insert(id.clone()) {
-                    self.ctx.log(format!("no control matches '{id}'"));
-                }
+        let has_unwarned = {
+            let warned = self.warned_unmatched.lock().unwrap();
+            unmatched_user_ids.iter().any(|id| !warned.contains(id))
+        };
+        *self.unmatched_user_ids.lock().unwrap() = unmatched_user_ids;
+        let mut wake = self.wake.0.lock().unwrap();
+        if has_unwarned {
+            wake.unmatched_pending = true;
+            wake.last_change = Instant::now();
+            self.wake.1.notify_all();
+        } else {
+            wake.unmatched_pending = false;
+        }
+    }
+
+    fn warn_unmatched(&self) {
+        if self.wake.0.lock().unwrap().rebuild {
+            return;
+        }
+        let unmatched = self.unmatched_user_ids.lock().unwrap().clone();
+        if unmatched.is_empty() {
+            return;
+        }
+        let mut warned = self.warned_unmatched.lock().unwrap();
+        for id in unmatched {
+            if warned.insert(id.clone()) {
+                self.ctx.log(format!("no control matches '{id}'"));
             }
         }
     }
@@ -560,42 +623,87 @@ impl Plugin for Keyboard {
     type Uses = ();
 
     fn start(ctx: Ctx, config: KeyboardConfig, (): ()) -> Result<Self> {
-        Coordinator::log_invalid(ctx, &config.invalid);
-        let coord = Arc::new(Coordinator::new(ctx, config));
-        let stopped = Arc::new(AtomicBool::new(false));
-        coord.rebuild(false);
+        Self::start_with_counter(ctx, config, Arc::new(AtomicUsize::new(0)))
+    }
 
-        // Topology watcher: wakes coordinator immediately whenever services, members, or refs change.
+    fn update(&mut self, ctx: Ctx, config: KeyboardConfig) -> Result<Update> {
+        Coordinator::log_invalid(ctx, &config.invalid);
+        *self.coord.config.lock().unwrap() = config;
+        self.coord.warned_unmatched.lock().unwrap().clear();
+        self.coord.rebuild();
+        Ok(Update::Applied)
+    }
+}
+
+impl Keyboard {
+    fn start_with_counter(
+        ctx: Ctx,
+        config: KeyboardConfig,
+        rebuilds: Arc<AtomicUsize>,
+    ) -> Result<Self> {
+        Coordinator::log_invalid(ctx, &config.invalid);
+        let coord = Arc::new(Coordinator::new(ctx, config, rebuilds));
+        let stopped = Arc::new(AtomicBool::new(false));
+        coord.rebuild();
+
+        // Topology watcher: wakes coordinator only when services, members, refs, or connections change.
         let topo_coord = Arc::clone(&coord);
         let topo_stop = Arc::clone(&stopped);
         ctx.spawn("topology", move |stop| {
             let graph = ctx.graph();
             let mut seen = graph.topology_seq();
             while !stop.is_set() {
-                seen = graph.wait_changed(seen, Duration::from_millis(500));
+                let next = graph.wait_changed(seen, Duration::from_secs(60));
                 if stop.is_set() || topo_stop.load(Ordering::Acquire) {
                     break;
                 }
-                topo_coord.signal_rebuild();
+                if next != seen {
+                    seen = next;
+                    topo_coord.signal_rebuild();
+                }
             }
         })?;
 
-        // Coordinator thread: applies topology / setting rebuilds and warns once plugins settle.
+        // Coordinator thread: rebuilds only when signalled, and warns once after changes settle.
         let run_coord = Arc::clone(&coord);
         let run_stop = Arc::clone(&stopped);
         ctx.spawn("coord", move |stop| {
             while !stop.is_set() && !run_stop.load(Ordering::Acquire) {
-                let _ = ctx.wait_for_changes(Duration::from_millis(500));
-                run_coord.rebuild(true);
-                let guard = run_coord.wake.0.lock().unwrap();
-                let (mut guard, _) = run_coord
-                    .wake
-                    .1
-                    .wait_timeout_while(guard, Duration::from_millis(250), |w| {
-                        !*w && !stop.is_set()
-                    })
-                    .unwrap();
-                *guard = false;
+                let action = {
+                    let mut guard = run_coord.wake.0.lock().unwrap();
+                    loop {
+                        if stop.is_set() || run_stop.load(Ordering::Acquire) {
+                            break CoordAction::Stop;
+                        }
+                        if guard.rebuild {
+                            guard.rebuild = false;
+                            break CoordAction::Rebuild;
+                        }
+                        if guard.unmatched_pending {
+                            let due = guard.last_change + UNMATCHED_SETTLE_DELAY;
+                            let now = Instant::now();
+                            if now >= due {
+                                guard.unmatched_pending = false;
+                                break CoordAction::CheckUnmatched;
+                            }
+                            let (g, _) = run_coord.wake.1.wait_timeout(guard, due - now).unwrap();
+                            guard = g;
+                            continue;
+                        }
+                        guard = run_coord.wake.1.wait(guard).unwrap();
+                    }
+                };
+                match action {
+                    CoordAction::Stop => break,
+                    CoordAction::Rebuild => run_coord.rebuild(),
+                    CoordAction::CheckUnmatched => {
+                        if ctx.wait_for_changes(Duration::from_millis(500)) {
+                            run_coord.arm_unmatched_check();
+                            continue;
+                        }
+                        run_coord.warn_unmatched();
+                    }
+                }
             }
         })?;
 
@@ -662,19 +770,10 @@ impl Plugin for Keyboard {
         let wake_coord = Arc::clone(&coord);
         ctx.on_stop(move || {
             stop_flag.store(true, Ordering::Release);
-            wake_coord.signal_rebuild();
+            wake_coord.signal_wake();
         });
 
         Ok(Self { coord })
-    }
-
-    fn update(&mut self, ctx: Ctx, config: KeyboardConfig) -> Result<Update> {
-        Coordinator::log_invalid(ctx, &config.invalid);
-        *self.coord.config.lock().unwrap() = config;
-        self.coord.warned_unmatched.lock().unwrap().clear();
-        self.coord.rebuild(false);
-        self.coord.signal_rebuild();
-        Ok(Update::Applied)
     }
 }
 
@@ -1028,5 +1127,81 @@ mod tests {
             .any(|c| c.via_service == "io4" && c.via_member == "switch.0.2" && c.label == "Space"));
 
         context.instances.stop_all(context);
+    }
+
+    #[test]
+    fn idle_keyboard_does_not_rebuild_periodically() {
+        let bus: &'static bus::Bus = Box::leak(Box::default());
+        let doc = TomlDoc::parse(
+            "[keyboard]\n\"io4.switch.0.2\" = \"Space\"\n\"missing.control\" = \"A\"\n",
+        );
+        let context: &'static Context =
+            Box::leak(Box::new(Context::new(bus, Arc::new(doc), "SDHD")));
+
+        let io4_spec = builtin_spec(|reg| {
+            reg.name("mock.io4").provides("io4").on_init(|ctx| {
+                let exp = ctx.provide("io4")?;
+                let sw = exp.state("switch.0.2")?;
+                exp.describe("switch.0.2", &srs_plugin::control::Control::button().advanced())?;
+                ctx.on_stop(move || drop(sw));
+                Ok(())
+            });
+        });
+
+        let rebuilds = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&rebuilds);
+        let mut kbd_spec = collect_builtin(PluginOrder::builtin(10, 0), register::<Keyboard>);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        extern "C" fn init_counted(
+            data: *mut std::ffi::c_void,
+            ctx: *mut srs_plugin::abi::Handle,
+        ) -> srs_plugin::abi::HResult {
+            unsafe {
+                let state = &*(data as *const (
+                    Arc<AtomicUsize>,
+                    Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+                ));
+                let rebuilds = Arc::clone(&state.0);
+                let tx = Arc::clone(&state.1);
+                srs_plugin::run_init(ctx, move |ctx| {
+                    let config = KeyboardConfig::read(&ctx.settings());
+                    let kbd = Keyboard::start_with_counter(ctx, config, rebuilds)?;
+                    ctx.on_stop(move || drop(kbd));
+                    if let Some(tx) = tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                })
+            }
+        }
+        let user_data = Box::into_raw(Box::new((counter, tx)));
+        kbd_spec.init = init_counted;
+        kbd_spec.init_data = crate::host::UserData(user_data.cast());
+
+        context.instances.add([io4_spec, kbd_spec]);
+        context.instances.configure_quietly(context);
+
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if bus.connections().iter().any(|c| {
+                c.via_service == "io4" && c.via_member == "switch.0.2" && c.label == "Space"
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Let any single no-op topology wakeup from our own writer open + unmatched settle finish.
+        std::thread::sleep(Duration::from_millis(350));
+        let settled_count = rebuilds.load(Ordering::SeqCst);
+        assert!(settled_count <= 4, "unexpected startup rebuild count: {settled_count}");
+
+        // Idle for longer than the old 250ms/500ms polling intervals: zero additional rebuilds.
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(rebuilds.load(Ordering::SeqCst), settled_count);
+
+        context.instances.stop_all(context);
+        unsafe { drop(Box::from_raw(user_data)) };
     }
 }
