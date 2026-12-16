@@ -44,6 +44,8 @@ use crate::{
 /// answer.
 pub const OP_OPEN: u32 = 0xFFFF_FF01;
 pub const OP_CLOSE: u32 = 0xFFFF_FF02;
+pub(crate) const OP_MIRROR_DROPPED: u32 = 0xFFFF_FF03;
+pub(crate) const CMD_HANDLED_MIRRORED: u32 = 2;
 
 /// A device with commands. Its name is that of the service of its built-in emulation.
 pub trait HasCommands: 'static {
@@ -237,6 +239,10 @@ where
         _: *mut std::ffi::c_void,
     ) -> i32 {
         let Some(raw) = command_in(slice(input, input_len)) else { return abi::HOOK_CONTINUE };
+        if raw.handled == CMD_HANDLED_MIRRORED {
+            let flow = guard(user_data, None, |f: &F| Some(f(&mut Request::new(raw, NOBODY))));
+            return flow.unwrap_or(Flow::Continue) as i32;
+        }
         let owner: H = (*(user_data as *const Callback<F>)).owner;
         let me = (owner.api().plugin_id)(owner.0);
         // Somebody before us may have an answer, which stays unless we have one.
@@ -389,6 +395,7 @@ pub struct CommandRecord<'a> {
     pub addr: u32,
     pub status: u32,
     pub answered: bool,
+    pub mirrored: bool,
     pub request: &'a [u8],
     pub reply: &'a [u8],
 }
@@ -398,12 +405,14 @@ impl<'a> CommandRecord<'a> {
         let word = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
         let request_len = u16::from_le_bytes(data.get(17..19)?.try_into().ok()?) as usize;
         let (request, reply) = data[19..].split_at_checked(request_len)?;
+        let flags = data[16];
         Some(Self {
             opcode: word(0)?,
             unit: word(4)?,
             addr: word(8)?,
             status: word(12)?,
-            answered: data[16] != 0,
+            answered: (flags & 1) != 0,
+            mirrored: (flags & 2) != 0,
             request,
             reply,
         })
@@ -415,7 +424,7 @@ impl<'a> CommandRecord<'a> {
         for word in [self.opcode, self.unit, self.addr, self.status] {
             out.extend_from_slice(&word.to_le_bytes());
         }
-        out.push(self.answered as u8);
+        out.push((self.answered as u8) | ((self.mirrored as u8) << 1));
         out.extend_from_slice(&(request.len() as u16).to_le_bytes());
         out.extend_from_slice(request);
         out.extend_from_slice(self.reply);
@@ -513,6 +522,74 @@ impl Dispatcher {
         self.dispatch_at(unit, 0, opcode, data, out, status, reply)
     }
 
+    fn command_label(&self, addr: u32, opcode: u32) -> String {
+        let name = match self.names.iter().find(|(op, _)| *op == opcode) {
+            Some((_, name)) => name.to_string(),
+            None => format!("0x{opcode:02x}"),
+        };
+        match addr {
+            0 => name,
+            addr => format!("{name}@{addr:02x}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_command(
+        &self,
+        unit: u32,
+        addr: u32,
+        opcode: u32,
+        data: &[u8],
+        out: &[u8],
+        status: u32,
+        answered: bool,
+        mirrored: bool,
+    ) {
+        let name = self.command_label(addr, opcode);
+        match (answered, mirrored) {
+            (true, false) => {
+                self.ctx.log(format!("{name}[{unit}] {data:02x?} -> status={status} {out:02x?}"))
+            }
+            (true, true) => self
+                .ctx
+                .log(format!("{name}[{unit}] {data:02x?} -> [mirror] status={status} {out:02x?}")),
+            (false, _) => self.ctx.log(format!("{name}[{unit}] {data:02x?} -> nobody answers")),
+        }
+    }
+
+    /// Records a command answered locally by the game-side SHM mirror onto `mux.<dev>.commands`
+    /// and `SRS_LOG_COMMANDS` asynchronously without blocking or re-running handlers.
+    pub fn record_mirrored(
+        &self,
+        unit: u32,
+        addr: u32,
+        opcode: u32,
+        data: &[u8],
+        out: &[u8],
+        status: u32,
+    ) {
+        let mut raw = raw_command(unit, addr, opcode, data, &mut [], status, !out.is_empty());
+        raw.out = out.as_ptr().cast_mut();
+        raw.out_cap = out.len();
+        raw.out_len = out.len();
+        raw.handled = CMD_HANDLED_MIRRORED;
+        run(&self.commands, NOBODY, &mut raw);
+        if log_commands() {
+            self.log_command(unit, addr, opcode, data, out, status, true, true);
+        }
+    }
+
+    /// Reports overflow drops from the SHM mirror event ring.
+    pub fn record_mirror_overflow(&self, delta: u64, total: u64) {
+        if delta > 0 {
+            self.ctx.log(format!("mirror ring overflowed: dropped {delta} events (total {total})"));
+        }
+        let payload = total.to_le_bytes();
+        let mut raw = raw_command(0, 0, OP_MIRROR_DROPPED, &payload, &mut [], 0, false);
+        raw.handled = CMD_HANDLED_MIRRORED;
+        run(&self.commands, NOBODY, &mut raw);
+    }
+
     /// The same, for the board at `addr` on the line, as the protocol says.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_at(
@@ -531,32 +608,24 @@ impl Dispatcher {
         if !answer.answered && self.ctx.wait_for_changes(TIMEOUT.saturating_sub(start.elapsed())) {
             answer = self.ask(unit, addr, opcode, data, out, status, reply);
         }
-        let name = || {
-            let name = match self.names.iter().find(|(op, _)| *op == opcode) {
-                Some((_, name)) => name.to_string(),
-                None => format!("0x{opcode:02x}"),
-            };
-            match addr {
-                0 => name,
-                addr => format!("{name}@{addr:02x}"),
-            }
-        };
         // Games give up on devices that keep them waiting.
         let took = start.elapsed();
         let waits = self.wait.filter(|w| (w.addr, w.opcode) == (addr, opcode));
         if took > SLOW + waits.map_or(Duration::ZERO, |w| w.within) {
-            self.ctx.log(format!("{}[{unit}] took {} ms", name(), took.as_millis()));
+            let name = self.command_label(addr, opcode);
+            self.ctx.log(format!("{name}[{unit}] took {} ms", took.as_millis()));
         }
         if log_commands() {
-            let name = name();
-            match answer.answered {
-                true => self.ctx.log(format!(
-                    "{name}[{unit}] {data:02x?} -> status={} {:02x?}",
-                    answer.status,
-                    &out[..answer.len]
-                )),
-                false => self.ctx.log(format!("{name}[{unit}] {data:02x?} -> nobody answers")),
-            }
+            self.log_command(
+                unit,
+                addr,
+                opcode,
+                data,
+                &out[..answer.len],
+                answer.status,
+                answer.answered,
+                false,
+            );
         }
         answer
     }

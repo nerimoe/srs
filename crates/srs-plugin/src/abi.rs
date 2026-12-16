@@ -62,6 +62,8 @@ pub const WIRE_SG: u32 = 1;
 pub const WIRE_LED15070: u32 = 2;
 pub const WIRE_SLIDER: u32 = 3;
 
+pub const MIRROR_EVENT_FLAG_WRITE_BEHIND: u32 = 1 << 0;
+
 /// First byte of a setting's value, and what kind of setting it is. Followed by 1 byte (0 or 1), 8
 /// bytes LE, UTF-8, and for lists by each item as `u32` LE length and value.
 pub const VALUE_BOOL: u8 = 1;
@@ -133,6 +135,22 @@ pub struct CRawDevice {
             *mut usize,
         ) -> HResult,
     >,
+    pub on_mirror_event: Option<unsafe extern "C" fn(*mut c_void, *const CMirrorEvent)>,
+    pub on_mirror_overflow: Option<unsafe extern "C" fn(*mut c_void, u64, u64)>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CMirrorEvent {
+    pub struct_size: u32,
+    pub kind: u32,
+    pub code: u32,
+    pub flags: u32,
+    pub slot_name: Str,
+    pub req: *const u8,
+    pub req_len: usize,
+    pub reply: *const u8,
+    pub reply_len: usize,
 }
 
 #[repr(C)]
@@ -520,6 +538,7 @@ mod tests {
             ("pub struct CTransform {", "typedef struct srs_transform {"),
             ("pub struct CMirrorPatch {", "typedef struct srs_mirror_patch {"),
             ("pub struct CMirrorSpec {", "typedef struct srs_mirror_spec {"),
+            ("pub struct CMirrorEvent {", "typedef struct srs_mirror_event {"),
         ] {
             let names = fields(rust, rust_start, rust_name);
             assert!(names.len() > 1, "{rust_start}");
@@ -541,6 +560,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [384, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [384, 88, 72, 96, 32, 56]));
     }
 }

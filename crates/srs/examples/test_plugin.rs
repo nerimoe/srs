@@ -8,10 +8,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
-use srs_plugin::builtin::{Card, Nfc};
+use srs_plugin::builtin::{Card, Io4, Nfc};
 use srs_plugin::command::Mux;
 use srs_plugin::device::{Devices, RawDevice};
-use srs_plugin::{config, export, Ctx, Plugin, Result};
+use srs_plugin::{config, export, Ctx, Import, Plugin, Result};
 
 const TEST_IOCTL: u32 = 0x8000_2000;
 
@@ -21,6 +21,7 @@ config! {
         present_card: bool = false,
         panic_in: String = "",
         io4_answer_byte: u64 = 0,
+        log_io4: bool = false,
     }
 }
 
@@ -105,6 +106,15 @@ impl Plugin for TestPlugin {
                 report[0] = 0x01;
                 report[34] = answer_byte;
                 frame.state("answer.poll")?.set(&report);
+                Ok(())
+            })?;
+        }
+
+        if config.log_io4 {
+            ctx.when_service("mux.io4", move |_, svc| {
+                Mux::<Io4>::new(svc)?.on_done(move |rec| {
+                    ctx.log(format!("io4_done: op=0x{:02x} mirrored={}", rec.opcode, rec.mirrored));
+                })?;
                 Ok(())
             })?;
         }

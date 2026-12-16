@@ -2574,16 +2574,19 @@ mod tests {
         .unwrap();
         assert_eq!(u16::from_le_bytes([snap[29], snap[30]]), 1 << 2);
 
-        // 3. Explicitly naming `mux.io4.commands` disables snapshots; closing WS restores them.
+        // 3. Subscribing to `mux.io4.commands` keeps snapshots enabled (served asynchronously via ring).
         ws.send_json(&json!({ "op": "subscribe", "ids": ["mux.io4.commands"], "req": 3 }));
         let _ = ws.read_until(|v| v["type"] == "result" && v["req"] == 3);
-        wait_snapshot(&sink, |s| s.is_none());
+        let (_, snap_state) = http_request(addr, "GET", "/api/states/frame.io4/snapshot", None);
+        assert_eq!(snap_state["value"]["bytes"], json!([1]), "snapshot must remain enabled");
 
-        ws.close();
+        ws.send_json(&json!({ "op": "set", "id": "mai2.p1_button1", "value": 0, "req": 4 }));
+        let _ = ws.read_until(|v| v["type"] == "result" && v["req"] == 4);
         let snap =
             wait_snapshot(&sink, |s| s.is_some_and(|b| u16::from_le_bytes([b[29], b[30]]) == 0))
                 .unwrap();
         assert_eq!(u16::from_le_bytes([snap[29], snap[30]]), 0);
+        ws.close();
         let (_, snap_state) = http_request(addr, "GET", "/api/states/frame.io4/answer.poll", None);
         assert_eq!(snap_state["value"]["bytes"].as_array().unwrap().len(), 64);
 

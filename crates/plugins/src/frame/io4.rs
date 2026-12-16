@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use srs_plugin::builtin;
 use srs_plugin::command::Dispatcher;
-use srs_plugin::device::{Device, MirrorSpec, RawDevice};
+use srs_plugin::device::{Device, MirrorEvent, MirrorKind, MirrorSpec, RawDevice};
 use srs_plugin::State;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{
@@ -70,6 +70,14 @@ impl RawDevice for RawBoard {
     fn on_ioctl(&self, code: u32, input: &[u8], out: &mut [u8]) -> Option<Result<usize, HRESULT>> {
         self.0.on_ioctl(code, input, out)
     }
+
+    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
+        self.0.on_mirror_event(event);
+    }
+
+    fn on_mirror_overflow(&self, delta: u64, total: u64) {
+        self.0.on_mirror_overflow(delta, total);
+    }
 }
 
 impl Board {
@@ -109,15 +117,14 @@ impl Board {
     }
 
     fn publish_snapshot_bytes(&self, report: &[u8]) {
-        if self.snapshot_enabled.load(Ordering::Acquire) && !self.commands.logs_commands() {
+        if self.snapshot_enabled.load(Ordering::Acquire) {
             self.answer_poll.set(report);
         }
     }
 
     fn on_snapshot(&self, enabled: bool) {
-        let allow = enabled && !self.commands.logs_commands();
-        self.snapshot_enabled.store(allow, Ordering::Release);
-        if allow {
+        self.snapshot_enabled.store(enabled, Ordering::Release);
+        if enabled {
             self.refresh_snapshot();
         } else {
             self.clear_snapshot();
@@ -125,19 +132,30 @@ impl Board {
     }
 
     fn refresh_snapshot(&self) {
-        if !self.snapshot_enabled.load(Ordering::Acquire) || self.commands.logs_commands() {
+        if !self.snapshot_enabled.load(Ordering::Acquire) {
             self.clear_snapshot();
             return;
         }
         let mut buf = self.poll_buf.lock().unwrap();
         match self.poll_slice(&mut buf[..]) {
             Ok(true) => {
-                if self.snapshot_enabled.load(Ordering::Acquire) && !self.commands.logs_commands() {
+                if self.snapshot_enabled.load(Ordering::Acquire) {
                     self.answer_poll.set(&buf[..REPORT_LEN]);
                 }
             }
             _ => self.clear_snapshot(),
         }
+    }
+
+    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
+        if event.kind == MirrorKind::HidRead && event.slot_name == "poll" {
+            let status = [self.system_status.load(Ordering::Relaxed)];
+            self.commands.record_mirrored(0, 0, OP_POLL, &status, event.reply, 0);
+        }
+    }
+
+    fn on_mirror_overflow(&self, delta: u64, total: u64) {
+        self.commands.record_mirror_overflow(delta, total);
     }
 
     #[cfg(test)]

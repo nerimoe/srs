@@ -10,6 +10,20 @@ pub const MIRROR_KEY_MAX: usize = 32;
 pub const MIRROR_PATCH_MAX: usize = 4;
 pub const MIRROR_SPEC_WORDS: usize = 11;
 
+pub const MIRROR_RING_CAP: usize = 512;
+
+/// One locally-answered mirror or write-behind event drained asynchronously by `srs.exe`.
+#[derive(Clone, Copy, Debug)]
+pub struct MirrorEvent<'a> {
+    pub slot_idx: usize,
+    pub slot_name: &'a str,
+    pub kind: MirrorKind,
+    pub code: u32,
+    pub write_behind: bool,
+    pub req: &'a [u8],
+    pub reply: &'a [u8],
+}
+
 /// Request/response transport mode for a mirrored slot.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -284,6 +298,7 @@ pub fn matches_key(spec: &ShmMirrorSpec, req: &[u8]) -> bool {
     true
 }
 
+#[cfg(test)]
 /// Applies `spec`'s declarative byte patches from `unframed_req` onto `body` and encodes with `codec`.
 pub fn format_reply(
     spec: &ShmMirrorSpec,
@@ -291,12 +306,24 @@ pub fn format_reply(
     raw_value: &[u8],
     out: &mut [u8],
 ) -> Option<usize> {
-    let mut body = [0u8; MIRROR_MAX_LEN];
-    if raw_value.len() > body.len() {
+    let mut unframed = [0u8; MIRROR_MAX_LEN];
+    format_reply_into(spec, unframed_req, raw_value, out, &mut unframed).map(|(enc_len, _)| enc_len)
+}
+
+/// Applies patches from `unframed_req` onto `raw_value`, writes the patched unframed reply into
+/// `unframed_out`, encodes into wire `out`, and returns `(encoded_len, unframed_len)`.
+pub fn format_reply_into(
+    spec: &ShmMirrorSpec,
+    unframed_req: &[u8],
+    raw_value: &[u8],
+    out: &mut [u8],
+    unframed_out: &mut [u8; MIRROR_MAX_LEN],
+) -> Option<(usize, usize)> {
+    if raw_value.len() > unframed_out.len() {
         return None;
     }
     let body_len = raw_value.len();
-    body[..body_len].copy_from_slice(raw_value);
+    unframed_out[..body_len].copy_from_slice(raw_value);
     let patches = (spec.copy_count as usize).min(MIRROR_PATCH_MAX);
     for i in 0..patches {
         let src = spec.copy_src[i] as usize;
@@ -305,9 +332,10 @@ pub fn format_reply(
         if src.checked_add(len)? > unframed_req.len() || dst.checked_add(len)? > body_len {
             return None;
         }
-        body[dst..dst + len].copy_from_slice(&unframed_req[src..src + len]);
+        unframed_out[dst..dst + len].copy_from_slice(&unframed_req[src..src + len]);
     }
-    encode_reply(spec.codec(), &body[..body_len], out)
+    let enc_len = encode_reply(spec.codec(), &unframed_out[..body_len], out)?;
+    Some((enc_len, body_len))
 }
 
 pub fn encode_reply(codec: WireCodec, body: &[u8], out: &mut [u8]) -> Option<usize> {

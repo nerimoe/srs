@@ -25,8 +25,8 @@ pub use interface::{
     StateSource, StateUpdate, StateUpdateFn, Subscription,
 };
 pub use mirror::{
-    CopyPatch, MirrorKind, MirrorQuery, MirrorSpec, ShmMirrorSpec, WireCodec, MAX_MIRROR_SLOTS,
-    MIRROR_MAX_LEN,
+    CopyPatch, MirrorEvent, MirrorKind, MirrorQuery, MirrorSpec, ShmMirrorSpec, WireCodec,
+    MAX_MIRROR_SLOTS, MIRROR_MAX_LEN,
 };
 pub use plugin::{Entered, HandleToken, Plugin, PluginOrder};
 

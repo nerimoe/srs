@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -5,7 +6,9 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
 
 use crate::interface::{State, StateMirror};
-use crate::mirror::{MirrorQuery, MirrorSpec, ShmMirrorSpec, MAX_MIRROR_SLOTS};
+use crate::mirror::{
+    MirrorEvent, MirrorKind, MirrorQuery, MirrorSpec, ShmMirrorSpec, MAX_MIRROR_SLOTS,
+};
 use crate::plugin::{Entered, Plugin};
 
 /// Raw Win32 I/O handler for a claimed OS transport.
@@ -37,6 +40,10 @@ pub trait RawDevice: Send + Sync {
     ) -> Option<usize> {
         None
     }
+    /// Delivers a locally-answered mirror read or write-behind event drained from SHM.
+    fn on_mirror_event(&self, _event: &MirrorEvent<'_>) {}
+    /// Reports ring-buffer overflow drops (`delta` new drops, `total` cumulative for this device).
+    fn on_mirror_overflow(&self, _delta: u64, _total: u64) {}
 }
 
 /// The plugin behind a device, which does not stop while this exists.
@@ -177,6 +184,7 @@ pub struct Device {
     claims: RwLock<Vec<(Arc<Plugin>, Arc<dyn RawDevice>)>>,
     // Lock order invariant: always lock `mirrors` BEFORE `claims` and BEFORE any `MirrorSink`.
     mirrors: RwLock<MirrorState>,
+    overflow_total: AtomicU64,
 }
 
 impl Device {
@@ -186,6 +194,7 @@ impl Device {
             transport: RwLock::new(transport),
             claims: RwLock::default(),
             mirrors: RwLock::default(),
+            overflow_total: AtomicU64::new(0),
         }
     }
 
@@ -469,6 +478,53 @@ impl Device {
             .iter()
             .find(|e| Arc::ptr_eq(&e.owner, &winner) && e.name == name && e.valid)
             .map(|e| e.latest.clone())
+    }
+
+    /// Dispatches one drained SHM ring event to the currently claiming `RawDevice`.
+    pub(crate) fn dispatch_mirror_event(
+        &self,
+        slot_idx: usize,
+        kind: MirrorKind,
+        code: u32,
+        write_behind: bool,
+        req: &[u8],
+        reply: &[u8],
+    ) {
+        let mut name_buf = [0u8; 64];
+        let mut name_len = 0usize;
+        {
+            let m = self.mirrors.read().unwrap();
+            if let Some(w) = self.winner_plugin() {
+                let w_ptr = Arc::as_ptr(&w) as usize;
+                if let Some(entry) = m
+                    .entries
+                    .iter()
+                    .find(|e| Arc::as_ptr(&e.owner) as usize == w_ptr && e.slot_idx == slot_idx)
+                {
+                    let b = entry.name.as_bytes();
+                    name_len = b.len().min(name_buf.len());
+                    name_buf[..name_len].copy_from_slice(&b[..name_len]);
+                }
+            }
+        }
+        let Some(raw) = self.raw() else {
+            return;
+        };
+        let slot_name = std::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
+        let event = MirrorEvent { slot_idx, slot_name, kind, code, write_behind, req, reply };
+        raw.on_mirror_event(&event);
+    }
+
+    /// Accumulates and reports mirror ring overflow drops to the currently claiming `RawDevice`.
+    pub(crate) fn dispatch_mirror_overflow(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let total = self.overflow_total.fetch_add(delta, Ordering::Relaxed).saturating_add(delta);
+        let Some(raw) = self.raw() else {
+            return;
+        };
+        raw.on_mirror_overflow(delta, total);
     }
 
     /// True when at least one live plugin has claimed this raw transport.

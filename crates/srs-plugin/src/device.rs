@@ -5,10 +5,21 @@
 //! this module only when claiming raw OS transports (to speak raw protocol bytes or bridge real
 //! hardware) or declaring cabinet devices.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 
-use crate::abi::{self, CMirrorPatch, CMirrorSpec, CRawDevice, HResult};
+use crate::abi::{self, CMirrorEvent, CMirrorPatch, CMirrorSpec, CRawDevice, HResult};
 use crate::{c_str, err, guard, leak, slice, Flow, HookCtx, Import, Interface, Result, State, H};
+
+/// One locally-answered mirror read or write-behind event drained from game shared memory.
+#[derive(Clone, Copy, Debug)]
+pub struct MirrorEvent<'a> {
+    pub kind: MirrorKind,
+    pub code: u32,
+    pub write_behind: bool,
+    pub slot_name: &'a str,
+    pub req: &'a [u8],
+    pub reply: &'a [u8],
+}
 
 /// Replaces a device, including its command parser.
 pub trait RawDevice: Send + Sync + 'static {
@@ -29,6 +40,10 @@ pub trait RawDevice: Send + Sync + 'static {
     ) -> Option<std::result::Result<usize, HResult>> {
         None
     }
+    /// Called asynchronously when the hook answers a request from a mirror or emits a write-behind.
+    fn on_mirror_event(&self, _event: &MirrorEvent<'_>) {}
+    /// Called asynchronously when the hook's shared-memory mirror event ring overflows.
+    fn on_mirror_overflow(&self, _delta: u64, _total: u64) {}
 }
 
 /// Handle to the `devices` service (cabinet device registry & alias resolver).
@@ -292,6 +307,44 @@ impl Device {
                 None => abi::S_FALSE,
             }
         }
+        unsafe extern "C" fn mirror_event<R: RawDevice>(
+            user_data: *mut c_void,
+            ev: *const CMirrorEvent,
+        ) {
+            if ev.is_null() {
+                return;
+            }
+            let ev = &*ev;
+            let kind = match ev.kind {
+                abi::MIRROR_HID_READ => MirrorKind::HidRead,
+                abi::MIRROR_IOCTL => MirrorKind::Ioctl,
+                abi::MIRROR_SERIAL_REQ_REPLY => MirrorKind::SerialReqReply,
+                abi::MIRROR_SERIAL_STREAM => MirrorKind::SerialStream,
+                abi::MIRROR_WRITE_BEHIND => MirrorKind::WriteBehind,
+                _ => MirrorKind::None,
+            };
+            let slot_name = if ev.slot_name.is_null() {
+                ""
+            } else {
+                CStr::from_ptr(ev.slot_name).to_str().unwrap_or("")
+            };
+            let event = MirrorEvent {
+                kind,
+                code: ev.code,
+                write_behind: (ev.flags & abi::MIRROR_EVENT_FLAG_WRITE_BEHIND) != 0,
+                slot_name,
+                req: slice(ev.req, ev.req_len),
+                reply: slice(ev.reply, ev.reply_len),
+            };
+            guard(user_data, (), |raw: &R| raw.on_mirror_event(&event));
+        }
+        unsafe extern "C" fn mirror_overflow<R: RawDevice>(
+            user_data: *mut c_void,
+            delta: u64,
+            total: u64,
+        ) {
+            guard(user_data, (), |raw: &R| raw.on_mirror_overflow(delta, total));
+        }
         let raw = CRawDevice {
             struct_size: std::mem::size_of::<CRawDevice>() as u32,
             user_data: leak(self.0, raw),
@@ -300,6 +353,8 @@ impl Device {
             on_write: Some(write::<R>),
             on_read: Some(read::<R>),
             on_ioctl: Some(ioctl::<R>),
+            on_mirror_event: Some(mirror_event::<R>),
+            on_mirror_overflow: Some(mirror_overflow::<R>),
         };
         match unsafe { (self.0.api().claim_device)(self.0 .0, &raw) } {
             hr if hr < 0 => err("this device cannot be claimed"),

@@ -100,6 +100,8 @@
 #define SRS_WIRE_LED15070 2
 #define SRS_WIRE_SLIDER   3
 
+#define SRS_MIRROR_EVENT_FLAG_WRITE_BEHIND (1u << 0)
+
 /* First byte of a setting's value, and what kind of setting it is */
 #define SRS_VALUE_ANY  0 /* Only for describing settings */
 #define SRS_VALUE_BOOL 1 /* 1 byte */
@@ -183,6 +185,18 @@ struct srs_command {
     size_t out_len;
 };
 
+typedef struct srs_mirror_event {
+    uint32_t struct_size;
+    uint32_t kind;      /* SRS_MIRROR_* */
+    uint32_t code;      /* IOCTL code or 0 */
+    uint32_t flags;     /* SRS_MIRROR_EVENT_FLAG_* */
+    const char *slot_name;
+    const uint8_t *req;
+    size_t req_len;
+    const uint8_t *reply;
+    size_t reply_len;
+} srs_mirror_event;
+
 /* Raw access to a device, below its command parser. Unused callbacks may be NULL. */
 typedef struct srs_raw_device {
     uint32_t struct_size;
@@ -197,6 +211,8 @@ typedef struct srs_raw_device {
     /* Return S_FALSE for the usual behavior. */
     HRESULT (*on_ioctl)(void *user_data, uint32_t code, const uint8_t *data, size_t len,
                         uint8_t *out, size_t out_cap, size_t *out_len);
+    void (*on_mirror_event)(void *user_data, const srs_mirror_event *event);
+    void (*on_mirror_overflow)(void *user_data, uint64_t delta, uint64_t total);
 } srs_raw_device;
 
 typedef void (*srs_write_bytes_fn)(void *user_data, const uint8_t *data, size_t len);

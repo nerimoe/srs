@@ -10,15 +10,16 @@ use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
     Bus, Connection, CopyPatch, DeviceRef, HandleToken, Hook, HookBuf, HookFlow, HookOutcome,
-    Interface, Member, MergeMode, MirrorKind, MirrorSpec, Plugin, RawDevice, RefTransform, State,
-    StateSource, StateUpdate, Transport, WireCodec,
+    Interface, Member, MergeMode, MirrorEvent, MirrorKind, MirrorSpec, Plugin, RawDevice,
+    RefTransform, State, StateSource, StateUpdate, Transport, WireCodec,
 };
 use srs_plugin::abi::{
-    Api, CBitMap, CMirrorSpec, CRawDevice, CTransform, ConnectionEnumFn, DropFn, Handle, HookFn,
-    InitFn, LoaderFn, MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, UpdateFn,
-    ValueFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP,
-    MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE, MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM,
-    MIRROR_WRITE_BEHIND, NOBODY, TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
+    Api, CBitMap, CMirrorEvent, CMirrorSpec, CRawDevice, CTransform, ConnectionEnumFn, DropFn,
+    Handle, HookFn, InitFn, LoaderFn, MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn,
+    UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP,
+    MIRROR_EVENT_FLAG_WRITE_BEHIND, MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE,
+    MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM, MIRROR_WRITE_BEHIND, NOBODY,
+    TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
     TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_NET,
     TRANSPORT_SERIAL, TRANSPORT_VIRTUAL, WIRE_LED15070, WIRE_RAW, WIRE_SG, WIRE_SLIDER,
 };
@@ -1365,6 +1366,42 @@ impl RawDevice for Raw {
             _ => Ok(n.min(cap)),
         }
     }
+
+    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
+        let Some(f) = self.0.on_mirror_event else {
+            return;
+        };
+        let mut name_buf = [0u8; 65];
+        let n = event.slot_name.len().min(64);
+        name_buf[..n].copy_from_slice(&event.slot_name.as_bytes()[..n]);
+        name_buf[n] = 0;
+        let kind = match event.kind {
+            MirrorKind::None => MIRROR_NONE,
+            MirrorKind::HidRead => MIRROR_HID_READ,
+            MirrorKind::Ioctl => MIRROR_IOCTL,
+            MirrorKind::SerialReqReply => MIRROR_SERIAL_REQ_REPLY,
+            MirrorKind::SerialStream => MIRROR_SERIAL_STREAM,
+            MirrorKind::WriteBehind => MIRROR_WRITE_BEHIND,
+        };
+        let ev = CMirrorEvent {
+            struct_size: std::mem::size_of::<CMirrorEvent>() as u32,
+            kind,
+            code: event.code,
+            flags: if event.write_behind { MIRROR_EVENT_FLAG_WRITE_BEHIND } else { 0 },
+            slot_name: name_buf.as_ptr().cast(),
+            req: event.req.as_ptr(),
+            req_len: event.req.len(),
+            reply: event.reply.as_ptr(),
+            reply_len: event.reply.len(),
+        };
+        unsafe { f(self.0.user_data, &ev) };
+    }
+
+    fn on_mirror_overflow(&self, delta: u64, total: u64) {
+        if let Some(f) = self.0.on_mirror_overflow {
+            unsafe { f(self.0.user_data, delta, total) };
+        }
+    }
 }
 
 /// Runs plugins written with the SDK against a bus of their own.
@@ -1709,15 +1746,33 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         last.on_done(move |r| {
-            let record =
-                (r.opcode, r.unit, r.status, r.answered, r.request.to_vec(), r.reply.to_vec());
+            let record = (
+                r.opcode,
+                r.unit,
+                r.status,
+                r.answered,
+                r.mirrored,
+                r.request.to_vec(),
+                r.reply.to_vec(),
+            );
             let _ = tx.send(record);
         })
         .unwrap();
         ask(1, &[1, 2, 3]);
-        assert_eq!(rx.recv().unwrap(), (1, 7, 5, true, vec![1, 2, 3], vec![1, 2]));
+        assert_eq!(rx.recv().unwrap(), (1, 7, 5, true, false, vec![1, 2, 3], vec![1, 2]));
         ask(3, &[]);
-        assert_eq!(rx.recv().unwrap(), (3, 7, 1, false, vec![], vec![]));
+        assert_eq!(rx.recv().unwrap(), (3, 7, 1, false, false, vec![], vec![]));
+        let mirror_rec = CommandRecord {
+            opcode: 0xFE,
+            unit: 0,
+            addr: 0,
+            status: 0,
+            answered: true,
+            mirrored: true,
+            request: &[0x30],
+            reply: &[0x01, 0x02],
+        };
+        assert_eq!(CommandRecord::from_bytes(&mirror_rec.to_bytes()), Some(mirror_rec));
         assert_eq!(CommandRecord::from_bytes(&[0; 14]), None);
     }
 

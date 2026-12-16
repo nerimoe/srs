@@ -405,6 +405,19 @@ fn fake_game_io4_mirror_and_fallback() {
 
 #[test]
 #[ignore]
+fn fake_game_io4_mirror_observe() {
+    let io4 = open_device(r"$io4\vid_0ca3");
+    write_bytes(&io4, &[0x10, 0x01]);
+    std::thread::sleep(Duration::from_millis(30));
+    for _ in 0..5 {
+        let r = poll_io4(&io4);
+        assert_eq!(r[33], 0x30, "unexpected io4 report: {r:02x?}");
+    }
+    std::thread::sleep(Duration::from_millis(30));
+}
+
+#[test]
+#[ignore]
 fn fake_game_unhooked() {
     // When game_hook = false, the hook DLL is not loaded so virtual devices do not exist.
     let w = to_wide(r"$io4\vid_0ca3");
@@ -828,4 +841,33 @@ fn io4_mirror_state_overrides_and_falls_back_over_ipc() {
     let log = dir.run("fake_game_io4_mirror_and_fallback");
     assert!(log.contains("test_plugin has stopped"), "{log}");
     assert!(log.contains("emulate.io4 has stopped"), "{log}");
+}
+
+#[test]
+fn io4_mirror_observes_commands_and_logs_without_disabling_fast_path() {
+    let dir = TestDir::new("io4_mirror_obs");
+    dir.install_test_plugin();
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[emulate.io4]\nenable = true\n\n[test_plugin]\nlog_io4 = true\n"
+    ));
+    let out = Command::new(srs_exe())
+        .current_dir(&dir.0)
+        .env("SRS_PLUGINS", dir.0.join("plugins"))
+        .env("SRS_LOG_STDERR", "1")
+        .env("SRS_LOG_COMMANDS", "1")
+        .env("SRS_UPDATE", "0")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "fake_game_io4_mirror_observe", "--nocapture"])
+        .output()
+        .expect("run srs.exe");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "srs.exe failed ({:?})\nstderr:\n{stderr}", out.status.code());
+    assert!(
+        stderr.contains("frame.io4: poll[0]") && stderr.contains("[mirror]"),
+        "expected [mirror] SRS_LOG_COMMANDS output:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("test_plugin: io4_done: op=0x100 mirrored=true"),
+        "expected mirrored CommandRecord on mux.io4.commands:\n{stderr}"
+    );
 }

@@ -5,6 +5,7 @@
 //! fields are fixed-size little-endian integers so 32-bit and 64-bit processes speak the same
 //! protocol.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -44,8 +45,8 @@ use winhook::dprintf;
 
 use crate::device::{Claimed, Device, MirrorSink, RawDevice, Transport};
 use crate::mirror::{
-    decode_request, format_reply, matches_key, MirrorKind, MirrorQuery, ShmMirrorSpec, WireCodec,
-    MAX_MIRROR_SLOTS, MIRROR_MAX_LEN, MIRROR_SPEC_WORDS, MIRROR_WORDS,
+    decode_request, format_reply_into, matches_key, MirrorKind, MirrorQuery, ShmMirrorSpec,
+    WireCodec, MAX_MIRROR_SLOTS, MIRROR_MAX_LEN, MIRROR_RING_CAP, MIRROR_SPEC_WORDS, MIRROR_WORDS,
 };
 use crate::Bus;
 
@@ -70,7 +71,34 @@ fn qpc_freq() -> i64 {
     })
 }
 
-const MIRROR_SHM_MAGIC: u64 = 0x5352_534D_4952_5231;
+const MIRROR_SHM_MAGIC: u64 = 0x5352_534D_4952_5232;
+const MIRROR_EVENT_FLAG_WRITE_BEHIND: u8 = 1 << 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MirrorEventShm {
+    slot_idx: u8,
+    kind: u8,
+    flags: u8,
+    _pad: u8,
+    code: u32,
+    req_len: u16,
+    reply_len: u16,
+    _pad2: u32,
+    req: [u8; MIRROR_MAX_LEN],
+    reply: [u8; MIRROR_MAX_LEN],
+}
+
+const _: () = assert!(std::mem::size_of::<MirrorEventShm>() == 528);
+
+/// SPSC ring slots inside shared memory.
+///
+/// Safety invariant: slots in `[ring_head .. ring_tail)` belong to the server consumer; slots in
+/// `[ring_tail .. ring_head + MIRROR_RING_CAP)` belong to the hook producer (serialized by
+/// `RemoteRaw::ring_lock`). Releases on `ring_tail` / `ring_head` publish writes and frees.
+#[repr(transparent)]
+struct RingSlots([UnsafeCell<MirrorEventShm>; MIRROR_RING_CAP]);
+unsafe impl Sync for RingSlots {}
 
 #[repr(C)]
 struct MirrorSlotShm {
@@ -91,9 +119,15 @@ struct MirrorShm {
     magic: AtomicU64,
     qpc_freq: AtomicI64,
     slots: [MirrorSlotShm; MAX_MIRROR_SLOTS],
+    ring_head: AtomicU64,
+    ring_tail: AtomicU64,
+    ring_dropped: AtomicU64,
+    ring_events: RingSlots,
 }
 
-const _: () = assert!(std::mem::size_of::<MirrorShm>() == 16 + 384 * MAX_MIRROR_SLOTS);
+const _: () = assert!(
+    std::mem::size_of::<MirrorShm>() == 16 + 384 * MAX_MIRROR_SLOTS + 24 + 528 * MIRROR_RING_CAP
+);
 
 impl MirrorSlotShm {
     fn publish(&self, spec: &ShmMirrorSpec, data: &[u8], write_gen: u64, now_qpc: i64, freq: i64) {
@@ -204,6 +238,7 @@ impl MirrorSlotShm {
 impl MirrorShm {
     fn read_query(
         &self,
+        ring_lock: Option<&Mutex<()>>,
         query: MirrorQuery<'_>,
         out: &mut [u8],
         min_write_gen: u64,
@@ -214,9 +249,10 @@ impl MirrorShm {
         }
         let mut raw_buf = [0u8; MIRROR_MAX_LEN];
         let mut req_buf = [0u8; MIRROR_MAX_LEN];
+        let mut unframed_reply = [0u8; MIRROR_MAX_LEN];
         let mut cached_codec: Option<(WireCodec, Option<usize>)> = None;
 
-        for slot in &self.slots {
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
             if slot.seq.load(Ordering::Acquire) == 0 || slot.active.load(Ordering::Relaxed) == 0 {
                 continue;
             }
@@ -253,10 +289,61 @@ impl MirrorShm {
                 _ => None,
             };
             if let Some(req) = matched_req {
-                return format_reply(&spec, req, &raw_buf[..len], out);
+                let (enc_len, unframed_len) =
+                    format_reply_into(&spec, req, &raw_buf[..len], out, &mut unframed_reply)?;
+                if let Some(lock) = ring_lock {
+                    let _guard = lock.lock().unwrap();
+                    self.push_event(
+                        slot_idx,
+                        spec.kind(),
+                        spec.code,
+                        spec.kind() == MirrorKind::WriteBehind,
+                        req,
+                        &unframed_reply[..unframed_len],
+                    );
+                }
+                return Some(enc_len);
             }
         }
         None
+    }
+
+    fn push_event(
+        &self,
+        slot_idx: usize,
+        kind: MirrorKind,
+        code: u32,
+        write_behind: bool,
+        req: &[u8],
+        reply: &[u8],
+    ) {
+        let tail = self.ring_tail.load(Ordering::Relaxed);
+        let head = self.ring_head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= MIRROR_RING_CAP as u64 {
+            self.ring_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let idx = (tail as usize) % MIRROR_RING_CAP;
+        let rlen = req.len().min(MIRROR_MAX_LEN);
+        let plen = reply.len().min(MIRROR_MAX_LEN);
+        unsafe {
+            let dst = self.ring_events.0[idx].get();
+            (*dst).slot_idx = slot_idx as u8;
+            (*dst).kind = kind as u8;
+            (*dst).flags = if write_behind { MIRROR_EVENT_FLAG_WRITE_BEHIND } else { 0 };
+            (*dst)._pad = 0;
+            (*dst).code = code;
+            (*dst).req_len = rlen as u16;
+            (*dst).reply_len = plen as u16;
+            (*dst)._pad2 = 0;
+            if rlen > 0 {
+                ptr::copy_nonoverlapping(req.as_ptr(), (*dst).req.as_mut_ptr(), rlen);
+            }
+            if plen > 0 {
+                ptr::copy_nonoverlapping(reply.as_ptr(), (*dst).reply.as_mut_ptr(), plen);
+            }
+        }
+        self.ring_tail.store(tail.wrapping_add(1), Ordering::Release);
     }
 }
 
@@ -307,12 +394,13 @@ impl MappedMirror {
 
     fn open(name: &str) -> Result<Self, String> {
         let name_w = to_wide(name);
-        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name_w.as_ptr()) };
+        let handle =
+            unsafe { OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, 0, name_w.as_ptr()) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return Err(format!("OpenFileMappingW failed: {}", unsafe { GetLastError() }));
         }
         let size = std::mem::size_of::<MirrorShm>();
-        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, size) };
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size) };
         if view.Value.is_null() {
             let err = unsafe { GetLastError() };
             unsafe { CloseHandle(handle) };
@@ -804,7 +892,7 @@ fn serve_connection(
                 return;
             }
             let cs = shm.map(|shm| {
-                let cs = Arc::new(ClientMirror::new(shm));
+                let cs = Arc::new(ClientMirror::new(shm, Arc::downgrade(&device)));
                 device.attach_mirror_sink(Arc::downgrade(&cs) as Weak<dyn MirrorSink>);
                 hub.register(&cs);
                 cs
@@ -926,20 +1014,81 @@ struct MirrorClientState {
 /// Lock order: never lock `ClientMirror::state` before `Device::mirrors` or `Device::claims`.
 struct ClientMirror {
     shm: MappedMirror,
+    device: Weak<Device>,
     state: Mutex<MirrorClientState>,
+    drain_lock: Mutex<()>,
+    last_dropped: AtomicU64,
 }
 
 impl ClientMirror {
-    fn new(shm: MappedMirror) -> Self {
+    fn new(shm: MappedMirror, device: Weak<Device>) -> Self {
         Self {
             shm,
+            device,
             state: Mutex::new(MirrorClientState {
                 open: false,
                 active: false,
                 in_write: false,
                 write_gen: 0,
             }),
+            drain_lock: Mutex::new(()),
+            last_dropped: AtomicU64::new(0),
         }
+    }
+
+    /// Drains locally-answered read/write-behind events and overflow drops from SHM.
+    /// Returns `true` if a full batch was processed and more events may still be pending.
+    fn drain(&self) -> bool {
+        let shm = self.shm.shm();
+        if shm.magic.load(Ordering::Acquire) != MIRROR_SHM_MAGIC {
+            return false;
+        }
+        let _guard = self.drain_lock.lock().unwrap();
+        let Some(device) = self.device.upgrade() else {
+            // Device is gone; still advance head so hook stays unblocked.
+            let tail = shm.ring_tail.load(Ordering::Acquire);
+            shm.ring_head.store(tail, Ordering::Release);
+            return false;
+        };
+
+        let mut drained = 0usize;
+        let mut head = shm.ring_head.load(Ordering::Relaxed);
+        let tail = shm.ring_tail.load(Ordering::Acquire);
+        let available = tail.wrapping_sub(head) as usize;
+        if available > 0 {
+            let take = available.min(MIRROR_RING_CAP);
+            for _ in 0..take {
+                let idx = (head as usize) % MIRROR_RING_CAP;
+                let ev = unsafe { *shm.ring_events.0[idx].get() };
+                head = head.wrapping_add(1);
+                let kind = MirrorKind::from_u8(ev.kind).unwrap_or(MirrorKind::None);
+                let write_behind = (ev.flags & MIRROR_EVENT_FLAG_WRITE_BEHIND) != 0;
+                let rlen = (ev.req_len as usize).min(MIRROR_MAX_LEN);
+                let plen = (ev.reply_len as usize).min(MIRROR_MAX_LEN);
+                device.dispatch_mirror_event(
+                    ev.slot_idx as usize,
+                    kind,
+                    ev.code,
+                    write_behind,
+                    &ev.req[..rlen],
+                    &ev.reply[..plen],
+                );
+                drained += 1;
+            }
+            shm.ring_head.store(head, Ordering::Release);
+        }
+
+        let dropped = shm.ring_dropped.load(Ordering::Acquire);
+        let prev = self.last_dropped.load(Ordering::Relaxed);
+        if dropped > prev
+            && self
+                .last_dropped
+                .compare_exchange(prev, dropped, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            device.dispatch_mirror_overflow(dropped - prev);
+        }
+        drained >= MIRROR_RING_CAP && head != shm.ring_tail.load(Ordering::Acquire)
     }
 
     fn apply_slot_locked(
@@ -1078,19 +1227,44 @@ impl MirrorHub {
     }
 
     fn run(&self) {
-        let mut sinks = self.sinks.lock().unwrap();
+        let mut last_touch = Instant::now();
         while !self.stopped.load(Ordering::Acquire) {
+            let mut more = false;
+            let do_touch = last_touch.elapsed() >= Duration::from_millis(500);
+            if do_touch {
+                last_touch = Instant::now();
+            }
             let now = qpc_now();
             let freq = qpc_freq();
-            sinks.retain(|weak| {
-                let Some(cs) = weak.upgrade() else {
-                    return false;
-                };
-                cs.touch(now, freq);
-                true
-            });
-            let (guard, _) = self.wake.wait_timeout(sinks, Duration::from_millis(500)).unwrap();
-            sinks = guard;
+            let mut active_mirrors = Vec::new();
+            {
+                let mut sinks = self.sinks.lock().unwrap();
+                sinks.retain(|weak| {
+                    let Some(cs) = weak.upgrade() else {
+                        return false;
+                    };
+                    active_mirrors.push(cs);
+                    true
+                });
+            }
+            for cs in &active_mirrors {
+                if do_touch {
+                    cs.touch(now, freq);
+                }
+                more |= cs.drain();
+            }
+            if more {
+                continue;
+            }
+            let timeout = if active_mirrors.is_empty() {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(2)
+            };
+            let sinks = self.sinks.lock().unwrap();
+            if !self.stopped.load(Ordering::Acquire) {
+                let _ = self.wake.wait_timeout(sinks, timeout);
+            }
         }
     }
 }
@@ -1100,6 +1274,7 @@ struct DeactivateGuard(Option<Arc<ClientMirror>>);
 impl Drop for DeactivateGuard {
     fn drop(&mut self) {
         if let Some(cs) = self.0.take() {
+            cs.drain();
             cs.deactivate();
         }
     }
@@ -1140,6 +1315,7 @@ fn serve_device(
             MSG_RAW_CLOSE => {
                 handler.open = false;
                 if let Some(cs) = &cs {
+                    cs.drain();
                     cs.deactivate();
                 }
                 if let Some(raw) = raw {
@@ -1148,6 +1324,9 @@ fn serve_device(
                 write_message(pipe.0, &[0]).is_ok()
             }
             MSG_RAW_WRITE => {
+                if let Some(cs) = &cs {
+                    cs.drain();
+                }
                 let pre_rev = cs.as_ref().map(|cs| {
                     device.with_mirrors(|_, rev, _| {
                         cs.begin_write();
@@ -1322,7 +1501,7 @@ impl Client {
         } else {
             None
         };
-        Ok(Arc::new(RemoteRaw { pipe: Arc::new(Mutex::new(pipe)), shm }))
+        Ok(Arc::new(RemoteRaw { pipe: Arc::new(Mutex::new(pipe)), shm, ring_lock: Mutex::new(()) }))
     }
 }
 
@@ -1367,6 +1546,7 @@ fn decode_hello(mut data: &[u8]) -> Option<Vec<DeviceSummary>> {
 struct RemoteRaw {
     pipe: Arc<Mutex<PipeHandle>>,
     shm: Option<MappedMirror>,
+    ring_lock: Mutex<()>,
 }
 
 impl RawDevice for RemoteRaw {
@@ -1457,7 +1637,13 @@ impl RawDevice for RemoteRaw {
         min_write_gen: u64,
         max_age: Duration,
     ) -> Option<usize> {
-        self.shm.as_ref()?.shm().read_query(query, out, min_write_gen, max_age)
+        self.shm.as_ref()?.shm().read_query(
+            Some(&self.ring_lock),
+            query,
+            out,
+            min_write_gen,
+            max_age,
+        )
     }
 }
 
@@ -1466,28 +1652,25 @@ mod tests {
     use super::*;
     use crate::mirror::MirrorSpec;
 
-    fn empty_slot() -> MirrorSlotShm {
-        MirrorSlotShm {
-            seq: AtomicU64::new(0),
-            write_gen: AtomicU64::new(0),
-            updated_qpc: AtomicI64::new(0),
-            qpc_freq: AtomicI64::new(0),
-            active: AtomicU32::new(0),
-            len: AtomicU32::new(0),
-            spec: std::array::from_fn(|_| AtomicU64::new(0)),
-            data: std::array::from_fn(|_| AtomicU64::new(0)),
-        }
+    fn alloc_test_shm() -> Box<MirrorShm> {
+        let layout = std::alloc::Layout::new::<MirrorShm>();
+        // Safety: all fields of MirrorShm are atomics / repr(C) scalars where all-zeros is valid.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut MirrorShm };
+        assert!(!ptr.is_null());
+        let shm = unsafe { Box::from_raw(ptr) };
+        shm.magic.store(MIRROR_SHM_MAGIC, Ordering::Release);
+        shm.qpc_freq.store(qpc_freq(), Ordering::Release);
+        shm
     }
 
     #[test]
     fn mirror_roundtrip_write_gen_active_stale_and_keyed_patch() {
-        let shm = MirrorShm {
-            magic: AtomicU64::new(MIRROR_SHM_MAGIC),
-            qpc_freq: AtomicI64::new(qpc_freq()),
-            slots: std::array::from_fn(|_| empty_slot()),
-        };
+        let shm = alloc_test_shm();
         let mut out = [0u8; 64];
-        assert_eq!(shm.read_query(MirrorQuery::HidRead, &mut out, 0, Duration::from_secs(3)), None);
+        assert_eq!(
+            shm.read_query(None, MirrorQuery::HidRead, &mut out, 0, Duration::from_secs(3)),
+            None
+        );
 
         let freq = qpc_freq();
         let now = qpc_now();
@@ -1500,27 +1683,36 @@ mod tests {
         let hid_spec = ShmMirrorSpec::compile(&MirrorSpec::hid_read()).unwrap();
         shm.slots[0].publish(&hid_spec, &report, 3, now, freq);
         assert_eq!(
-            shm.read_query(MirrorQuery::HidRead, &mut out, 3, Duration::from_secs(3)),
+            shm.read_query(None, MirrorQuery::HidRead, &mut out, 3, Duration::from_secs(3)),
             Some(64)
         );
         assert_eq!(out, report);
 
-        assert_eq!(shm.read_query(MirrorQuery::HidRead, &mut out, 4, Duration::from_secs(3)), None);
         assert_eq!(
-            shm.read_query(MirrorQuery::HidRead, &mut out, 2, Duration::from_secs(3)),
+            shm.read_query(None, MirrorQuery::HidRead, &mut out, 4, Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(
+            shm.read_query(None, MirrorQuery::HidRead, &mut out, 2, Duration::from_secs(3)),
             Some(64)
         );
 
         // Expired mirror older than `max_age` must fall back.
         shm.slots[0].publish(&hid_spec, &report, 4, now - 4 * freq, freq);
-        assert_eq!(shm.read_query(MirrorQuery::HidRead, &mut out, 4, Duration::from_secs(3)), None);
+        assert_eq!(
+            shm.read_query(None, MirrorQuery::HidRead, &mut out, 4, Duration::from_secs(3)),
+            None
+        );
 
         // Fresh publish followed by heartbeat touch refreshes age without rewriting data.
         shm.slots[0].publish(&hid_spec, &report, 5, now - 4 * freq, freq);
-        assert_eq!(shm.read_query(MirrorQuery::HidRead, &mut out, 5, Duration::from_secs(3)), None);
+        assert_eq!(
+            shm.read_query(None, MirrorQuery::HidRead, &mut out, 5, Duration::from_secs(3)),
+            None
+        );
         shm.slots[0].touch(qpc_now(), freq);
         assert_eq!(
-            shm.read_query(MirrorQuery::HidRead, &mut out, 5, Duration::from_secs(3)),
+            shm.read_query(None, MirrorQuery::HidRead, &mut out, 5, Duration::from_secs(3)),
             Some(64)
         );
 
@@ -1530,6 +1722,7 @@ mod tests {
         let mut ioctl_out = [0u8; 8];
         assert_eq!(
             shm.read_query(
+                None,
                 MirrorQuery::Ioctl { code: 0x8000_6000, input: &[] },
                 &mut ioctl_out,
                 0,
@@ -1542,6 +1735,77 @@ mod tests {
         // Deactivation must reject reads and prevent touch from reviving it.
         shm.slots[0].deactivate();
         shm.slots[0].touch(qpc_now(), freq);
-        assert_eq!(shm.read_query(MirrorQuery::HidRead, &mut out, 5, Duration::from_secs(3)), None);
+        assert_eq!(
+            shm.read_query(None, MirrorQuery::HidRead, &mut out, 5, Duration::from_secs(3)),
+            None
+        );
+    }
+
+    #[test]
+    fn read_event_ring_records_hits_and_counts_overflows() {
+        let sec = UserSecurity::current_user().unwrap();
+        let (name, server_map) = MappedMirror::create(&sec).unwrap();
+        let client_map = MappedMirror::open(&name).unwrap();
+
+        let freq = qpc_freq();
+        let now = qpc_now();
+        let hid_spec = ShmMirrorSpec::compile(&MirrorSpec::hid_read()).unwrap();
+        let mut report = [0u8; 64];
+        report[0] = 0x01;
+        report[1] = 0x55;
+        server_map.shm().slots[0].publish(&hid_spec, &report, 0, now, freq);
+
+        let ring_lock = Mutex::new(());
+        let mut out = [0u8; 64];
+        // Fill ring completely, then push 7 extra events to force overflow.
+        for i in 0..(MIRROR_RING_CAP + 7) {
+            report[2] = i as u8;
+            if i < MIRROR_RING_CAP {
+                server_map.shm().slots[0].publish(&hid_spec, &report, 0, now, freq);
+            }
+            assert_eq!(
+                client_map.shm().read_query(
+                    Some(&ring_lock),
+                    MirrorQuery::HidRead,
+                    &mut out,
+                    0,
+                    Duration::from_secs(3),
+                ),
+                Some(64)
+            );
+        }
+
+        let shm = server_map.shm();
+        assert_eq!(shm.ring_dropped.load(Ordering::Acquire), 7);
+        assert_eq!(shm.ring_tail.load(Ordering::Acquire), MIRROR_RING_CAP as u64);
+        assert_eq!(shm.ring_head.load(Ordering::Acquire), 0);
+
+        // Drain all buffered events and verify ring space opens up again.
+        let mut head = shm.ring_head.load(Ordering::Relaxed);
+        let tail = shm.ring_tail.load(Ordering::Acquire);
+        assert_eq!(tail - head, MIRROR_RING_CAP as u64);
+        for i in 0..MIRROR_RING_CAP {
+            let ev = unsafe { *shm.ring_events.0[(head as usize) % MIRROR_RING_CAP].get() };
+            assert_eq!(ev.slot_idx, 0);
+            assert_eq!(ev.kind, MirrorKind::HidRead as u8);
+            assert_eq!(ev.reply_len as usize, 64);
+            assert_eq!(ev.reply[2], i as u8);
+            head += 1;
+        }
+        shm.ring_head.store(head, Ordering::Release);
+
+        // Next read records cleanly into freed ring slot without incrementing dropped.
+        assert_eq!(
+            client_map.shm().read_query(
+                Some(&ring_lock),
+                MirrorQuery::HidRead,
+                &mut out,
+                0,
+                Duration::from_secs(3),
+            ),
+            Some(64)
+        );
+        assert_eq!(shm.ring_tail.load(Ordering::Acquire), MIRROR_RING_CAP as u64 + 1);
+        assert_eq!(shm.ring_dropped.load(Ordering::Acquire), 7);
     }
 }

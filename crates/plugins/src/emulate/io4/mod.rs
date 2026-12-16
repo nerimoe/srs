@@ -694,27 +694,36 @@ mod tests {
                 .unwrap();
         assert_eq!(words(&snap, 29)[0], (1 << 2) | (1 << 5));
 
-        // While snapshots are disabled by `mux`, the per-read path still runs `io4.frame`.
+        // External `mux.io4.on_done` subscriber keeps snapshots enabled while still observing live commands.
         let (p_done, ctx_done) = t.external_plugin_with("ext.done", &[], &["mux.io4"]);
-        Mux::<Io4>::new(ctx_done.service("mux.io4").unwrap()).unwrap().on_done(|_| {}).unwrap();
-        wait_snapshot(&sink, |s| s.is_none());
+        let done_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done_hits_cb = Arc::clone(&done_hits);
+        Mux::<Io4>::new(ctx_done.service("mux.io4").unwrap())
+            .unwrap()
+            .on_done(move |_| {
+                done_hits_cb.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+        let snap = wait_snapshot(&sink, |s| s.is_some()).unwrap();
+        assert_eq!(words(&snap, 29)[0], (1 << 2) | (1 << 5));
         let mut report = [0u8; 64];
         assert_eq!(raw.on_read(&mut report), Ok(64));
         assert_eq!(words(&report, 29)[0], (1 << 2) | (1 << 5));
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while done_hits.load(Ordering::Relaxed) < 1 {
+            assert!(Instant::now() < deadline, "on_done did not receive live command");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(t.bus.remove_plugin(&p_done));
-        wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == ((1 << 2) | (1 << 5))));
+        let snap =
+            wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == ((1 << 2) | (1 << 5))))
+                .unwrap();
+        assert_eq!(words(&snap, 29)[0], (1 << 2) | (1 << 5));
 
         assert!(t.bus.remove_plugin(&p_frame));
         let snap =
             wait_snapshot(&sink, |s| s.is_some_and(|b| words(b, 29)[0] == (1 << 2))).unwrap();
         assert_eq!(words(&snap, 29)[0], 1 << 2);
-
-        // 3. External `mux.io4.on_done` subscriber disables snapshots; unloading restores them.
-        let (p_done, ctx_done) = t.external_plugin_with("ext.done", &[], &["mux.io4"]);
-        Mux::<Io4>::new(ctx_done.service("mux.io4").unwrap()).unwrap().on_done(|_| {}).unwrap();
-        wait_snapshot(&sink, |s| s.is_none());
-        assert!(t.bus.remove_plugin(&p_done));
-        wait_snapshot(&sink, |s| s.is_some());
 
         // 4. External `mux.io4.on_reply` hook disables snapshots; unloading restores them.
         let (p_rep, ctx_rep) = t.external_plugin_with("ext.reply", &[], &["mux.io4"]);

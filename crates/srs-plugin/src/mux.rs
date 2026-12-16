@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::abi::{CCommand, NOBODY};
 use crate::command::{
-    log_commands, raw_command, run, CommandRecord, Commands, Wait, OP_CLOSE, OP_OPEN,
+    raw_command, run, CommandRecord, Commands, Wait, CMD_HANDLED_MIRRORED, OP_CLOSE,
+    OP_MIRROR_DROPPED, OP_OPEN,
 };
 use crate::{
     panic_message, slice, Ctx, Export, Flow, Hook, MergeMode, Result, State, THREAD_TIMEOUT,
@@ -44,6 +45,8 @@ pub fn serve_mux_waiting(
 ) -> Result<()> {
     let svc = ctx.provide(service)?;
     let worker = Arc::new(Worker::default());
+    let dropped = svc.state("commands.dropped", MergeMode::Latest)?;
+    dropped.set(&0u64.to_le_bytes());
     let mux = Arc::new(Multiplexer {
         ctx,
         svc,
@@ -52,6 +55,7 @@ pub fn serve_mux_waiting(
         command: svc.hook("command")?,
         reply: svc.hook("reply")?,
         log: svc.state("commands", MergeMode::Latest)?,
+        dropped,
         holders: Mutex::default(),
         kept: Mutex::default(),
         snapshot_requested: AtomicBool::new(false),
@@ -123,6 +127,7 @@ struct Multiplexer {
     command: Hook,
     reply: Hook,
     log: State,
+    dropped: State,
     /// By unit and address: holding the card reader does not hold its LED board.
     holders: Mutex<BTreeMap<(u32, u32), u32>>,
     /// By unit, address and opcode
@@ -208,8 +213,6 @@ impl Multiplexer {
         self.snapshot_requested.load(Ordering::Acquire)
             && self.command.len() == 1
             && self.reply.is_empty()
-            && !self.log.has_subscribers()
-            && !log_commands()
             && self.holders.lock().unwrap().is_empty()
     }
 
@@ -260,8 +263,26 @@ impl Multiplexer {
         }
     }
 
-    /// Runs on the thread of the game.
+    /// Runs on the thread of the game (or mirror drainer for async mirrored observations).
     fn answer(self: &Arc<Self>, raw: &mut CCommand) {
+        if raw.handled == CMD_HANDLED_MIRRORED {
+            if raw.opcode == OP_MIRROR_DROPPED {
+                self.dropped.set(unsafe { slice(raw.data, raw.len) });
+            } else if self.log.has_subscribers() {
+                let record = CommandRecord {
+                    opcode: raw.opcode,
+                    unit: raw.unit,
+                    addr: raw.addr,
+                    status: raw.status,
+                    answered: true,
+                    mirrored: true,
+                    request: unsafe { slice(raw.data, raw.len) },
+                    reply: unsafe { slice(raw.out, raw.out_len) },
+                };
+                self.log.set(&record.to_bytes());
+            }
+            return;
+        }
         let deadline = Instant::now() + TIMEOUT;
         if self.ask(raw, deadline) {
             self.remember(raw);
@@ -518,6 +539,7 @@ impl Multiplexer {
                 addr: raw.addr,
                 status: raw.status,
                 answered: raw.handled != 0,
+                mirrored: false,
                 request: unsafe { slice(raw.data, raw.len) },
                 reply: unsafe { slice(raw.out, raw.out_len) },
             };
