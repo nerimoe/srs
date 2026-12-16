@@ -72,7 +72,8 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
             slider.on_lights(move |leds| {
                 let colors = padded(leds.as_flattened(), SLIDER_BYTES);
                 io.call("slider_set_leds", &mut [Arg::In(&colors)]);
-            })
+            })?;
+            Ok(())
         })?;
     }
 
@@ -83,7 +84,8 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
             boards.on_updated(move |board, leds| {
                 let colors = padded(leds.as_flattened(), BOARD_BYTES);
                 io.call("led_set_colors", &mut [Arg::Int(board.into()), Arg::In(&colors)]);
-            })
+            })?;
+            Ok(())
         })?;
     }
 

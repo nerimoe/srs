@@ -13,11 +13,12 @@ use bus::{
     Member, MergeMode, Plugin, RawDevice, RefTransform, State, StateSource, StateUpdate, Transport,
 };
 use srs_plugin::abi::{
-    Api, CBitMap, CRawDevice, CTransform, ConnectionEnumFn, Handle, HookFn, InitFn, LoaderFn,
-    MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn, WriteBytesFn,
-    ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP, NOBODY, TRANSFORM_BIT_REMAP,
-    TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT, TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID,
-    TRANSPORT_IOCTL, TRANSPORT_NET, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
+    Api, CBitMap, CRawDevice, CTransform, ConnectionEnumFn, DropFn, Handle, HookFn, InitFn,
+    LoaderFn, MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn,
+    WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP, NOBODY,
+    TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
+    TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_NET,
+    TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -143,7 +144,6 @@ static API: Api = Api {
     state_sources,
     state_subscribe,
     state_has_subscribers,
-    state_subscribe_scoped,
     state_unsubscribe,
     add_ref,
     set_descriptor,
@@ -346,8 +346,7 @@ struct StateObject {
     closable: bool,
 }
 
-/// Owns a bus child scope for one cancellable subscription; dropping it unsubscribes on the bus.
-/// Ends the subscription when the last clone of the handle's object goes.
+/// Owns a bus subscription; dropping it unsubscribes on the bus.
 type SubscriptionObject = Arc<bus::Subscription>;
 
 /// The plugin's own, unlabelled handle on `state` (see [`StateObject`]).
@@ -444,14 +443,26 @@ unsafe fn decode_transform(raw: *const CTransform) -> RefTransform {
     }
 }
 
-fn state_update_callback(cb: StateUpdateFn, user_data: *mut c_void) -> bus::StateUpdateFn {
-    let user_data = UserData(user_data);
+struct UserDataBox {
+    user_data: UserData,
+    drop_fn: Mutex<Option<DropFn>>,
+}
+
+impl Drop for UserDataBox {
+    fn drop(&mut self) {
+        if let Some(f) = self.drop_fn.get_mut().unwrap().take() {
+            unsafe { f(self.user_data.get()) };
+        }
+    }
+}
+
+fn state_update_callback(cb: StateUpdateFn, cleanup: Arc<UserDataBox>) -> bus::StateUpdateFn {
     Arc::new(move |u: StateUpdate<'_>| {
         let (dp, dl) = opt_bytes_ptr(u.data);
         let (vp, vl) = opt_bytes_ptr(u.value);
         unsafe {
             cb(
-                user_data.get(),
+                cleanup.user_data.get(),
                 u.plugin_id,
                 u.plugin_name.as_ptr(),
                 u.label.as_ptr(),
@@ -860,37 +871,31 @@ unsafe extern "C" fn state_subscribe(
     replay: i32,
     cb: Option<StateUpdateFn>,
     user_data: *mut c_void,
-) -> HRESULT {
-    let Some(cb) = cb else {
-        return E_INVALIDARG;
-    };
-    let state = live!(StateObject, state, E_HANDLE);
-    result(state.inner.state.subscribe(
-        state.plugin,
-        replay != 0,
-        state_update_callback(cb, user_data),
-    ))
-}
-
-unsafe extern "C" fn state_has_subscribers(state: *mut Handle) -> i32 {
-    live!(StateObject, state).inner.state.has_subscribers() as i32
-}
-
-unsafe extern "C" fn state_subscribe_scoped(
-    state: *mut Handle,
-    replay: i32,
-    cb: Option<StateUpdateFn>,
-    user_data: *mut c_void,
+    drop_user_data: Option<DropFn>,
 ) -> *mut Handle {
     let Some(cb) = cb else {
         return std::ptr::null_mut();
     };
     let state = live!(StateObject, state);
-    let callback = state_update_callback(cb, user_data);
-    match state.inner.state.subscription(state.plugin, replay != 0, callback) {
-        Some(subscription) => make(state.plugin, Arc::new(subscription)),
-        None => std::ptr::null_mut(),
+    let cleanup = Arc::new(UserDataBox {
+        user_data: UserData(user_data),
+        drop_fn: Mutex::new(drop_user_data),
+    });
+    let callback = state_update_callback(cb, Arc::clone(&cleanup));
+    match state.inner.state.subscribe(state.plugin, replay != 0, callback) {
+        Some(subscription) => {
+            drop(cleanup);
+            make(state.plugin, Arc::new(subscription))
+        }
+        None => {
+            *cleanup.drop_fn.lock().unwrap() = None;
+            std::ptr::null_mut()
+        }
     }
+}
+
+unsafe extern "C" fn state_has_subscribers(state: *mut Handle) -> i32 {
+    live!(StateObject, state).inner.state.has_subscribers() as i32
 }
 
 unsafe extern "C" fn state_unsubscribe(sub: *mut Handle) {
@@ -2254,9 +2259,16 @@ mod tests {
     }
 
     #[test]
-    fn scoped_subscription_unsubscribes_and_drops_handle_bookkeeping() {
-        use srs_plugin::MergeMode;
+    fn subscribe_drop_keeps_alive_cancel_ends_and_frees_user_data_safely() {
+        use srs_plugin::{MergeMode, Subscription};
         use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
 
         let t = TestBus::new("", "");
         let (_owner, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
@@ -2268,29 +2280,146 @@ mod tests {
         let st = svc.state("slot").unwrap();
         let baseline = user.owned_handle_count();
 
+        // 1. Dropping Subscription does NOT cancel; stopping the plugin ends it and frees once.
         let hits = Arc::new(AtomicUsize::new(0));
-        let hits_cb = Arc::clone(&hits);
-        let sub = st
-            .subscribe_scoped(false, move |_| {
-                hits_cb.fetch_add(1, Ordering::Relaxed);
-            })
-            .unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let hits = Arc::clone(&hits);
+            let guard = DropCounter(Arc::clone(&drops));
+            let sub = st
+                .subscribe(false, move |_| {
+                    let _ = &guard;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                })
+                .unwrap();
+            let _ = sub;
+        }
         assert!(slot.has_subscribers());
         assert!(user.owned_handle_count() > baseline);
-
         slot.set(&[1]);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while hits.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+        user.flush();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // 2. Over many subscribe/cancel cycles, bookkeeping returns to baseline and drops == cycles.
+        let (user2, user2_ctx) = t.plugin_with("user2", &[], &["svc"]);
+        let st2 = user2_ctx.service("svc").unwrap().state("slot").unwrap();
+        let base2 = user2.owned_handle_count();
+        let cycle_drops = Arc::new(AtomicUsize::new(0));
+        let cycle_hits = Arc::new(AtomicUsize::new(0));
+        for round in 0..200u8 {
+            let guard = DropCounter(Arc::clone(&cycle_drops));
+            let hits = Arc::clone(&cycle_hits);
+            let sub = st2
+                .subscribe(false, move |_| {
+                    let _ = &guard;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                })
+                .unwrap();
+            assert!(user2.owned_handle_count() > base2);
+            slot.set(&[round]);
+            user2.flush();
+            sub.cancel();
+            assert_eq!(user2.owned_handle_count(), base2);
+            assert_eq!(cycle_drops.load(Ordering::SeqCst), round as usize + 1);
         }
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(cycle_hits.load(Ordering::SeqCst), 200);
 
-        drop(sub);
+        // 3. Cancel waits for a callback running on another thread and frees once it finishes.
+        let state = Arc::new(AtomicUsize::new(0));
+        let state_cb = Arc::clone(&state);
+        let wait_drops = Arc::new(AtomicUsize::new(0));
+        let wait_guard = DropCounter(Arc::clone(&wait_drops));
+        let sub = st2
+            .subscribe(false, move |_| {
+                let _ = &wait_guard;
+                state_cb.store(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(80));
+                state_cb.store(2, Ordering::SeqCst);
+            })
+            .unwrap();
+        slot.set(&[3]);
+        while state.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        sub.cancel();
+        assert_eq!(state.load(Ordering::SeqCst), 2);
+        assert_eq!(wait_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(user2.owned_handle_count(), base2);
+
+        // 4. Cancel from inside the callback is safe and frees only after callback returns.
+        let self_drops = Arc::new(AtomicUsize::new(0));
+        let self_guard = DropCounter(Arc::clone(&self_drops));
+        let sub_slot: Arc<Mutex<Option<Subscription>>> = Arc::new(Mutex::new(None));
+        let sub_slot_cb = Arc::clone(&sub_slot);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let drops_in_cb = Arc::clone(&self_drops);
+        let sub = st2
+            .subscribe(false, move |_| {
+                let _ = &self_guard;
+                if let Some(sub) = sub_slot_cb.lock().unwrap().take() {
+                    sub.cancel();
+                }
+                let _ = tx.send(drops_in_cb.load(Ordering::SeqCst));
+            })
+            .unwrap();
+        *sub_slot.lock().unwrap() = Some(sub);
+        slot.set(&[4]);
+        assert_eq!(rx.recv().unwrap(), 0, "user data must stay alive until callback returns");
+        user2.flush();
+        assert_eq!(self_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(user2.owned_handle_count(), base2);
+
+        // 5. Raw C ABI drop_user_data is called once at plugin stop (without cancel) and 0 times
+        //    if state_subscribe fails.
+        unsafe extern "C" fn noop_cb(
+            _: *mut c_void,
+            _: u32,
+            _: *const c_char,
+            _: *const c_char,
+            _: *const u8,
+            _: usize,
+            _: *const u8,
+            _: usize,
+            _: i32,
+        ) {
+        }
+        struct RawDropCheck(Arc<AtomicUsize>);
+        let raw_counter = Arc::new(AtomicUsize::new(0));
+        unsafe extern "C" fn inc_drop(ud: *mut c_void) {
+            let b = Box::from_raw(ud as *mut RawDropCheck);
+            b.0.fetch_add(1, Ordering::SeqCst);
+        }
+        let raw_iface = unsafe {
+            std::mem::transmute::<srs_plugin::Interface, *mut Handle>(
+                user2_ctx.service("svc").unwrap(),
+            )
+        };
+        let c_slot = CString::new("slot").unwrap();
+        let raw_st = unsafe { (API.open_state)(raw_iface, c_slot.as_ptr(), c"".as_ptr()) };
+        assert!(!raw_st.is_null());
+        let ud = Box::into_raw(Box::new(RawDropCheck(Arc::clone(&raw_counter)))).cast::<c_void>();
+        let raw_sub =
+            unsafe { (API.state_subscribe)(raw_st, 0, Some(noop_cb), ud, Some(inc_drop)) };
+        assert!(!raw_sub.is_null());
+
+        // Stop both plugins without cancelling the remaining dropped & raw subscriptions.
+        assert!(t.bus.remove_plugin(&user));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(user.owned_handle_count(), 0);
+
+        assert!(t.bus.remove_plugin(&user2));
+        assert_eq!(raw_counter.load(Ordering::SeqCst), 1);
         assert!(!slot.has_subscribers());
-        assert_eq!(user.owned_handle_count(), baseline);
 
-        slot.set(&[2]);
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        // Calling state_subscribe after plugin stop returns null without invoking drop_user_data.
+        let fail_counter = Arc::new(AtomicUsize::new(0));
+        let fail_ud =
+            Box::into_raw(Box::new(RawDropCheck(Arc::clone(&fail_counter)))).cast::<c_void>();
+        let failed_sub =
+            unsafe { (API.state_subscribe)(raw_st, 0, Some(noop_cb), fail_ud, Some(inc_drop)) };
+        assert!(failed_sub.is_null());
+        assert_eq!(fail_counter.load(Ordering::SeqCst), 0);
+        unsafe { drop(Box::from_raw(fail_ud as *mut RawDropCheck)) };
     }
 }

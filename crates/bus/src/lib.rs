@@ -788,7 +788,7 @@ mod tests {
         for round in 0..200u8 {
             let count = seen.clone();
             let sub = state
-                .subscription(
+                .subscribe(
                     &watcher,
                     false,
                     Arc::new(move |_| _ = count.fetch_add(1, Ordering::Relaxed)),
@@ -803,19 +803,25 @@ mod tests {
         assert_eq!(seen.load(Ordering::Relaxed), 200);
         assert_eq!(watcher.owned_handle_count(), baseline);
 
-        // What is still queued when it ends is not delivered.
+        // What is still queued when it ends is not delivered, and callback is dropped at once.
         let count = seen.clone();
+        let sentinel = Arc::new(());
+        let held = sentinel.clone();
         let sub = state
-            .subscription(
+            .subscribe(
                 &watcher,
                 false,
-                Arc::new(move |_| _ = count.fetch_add(1, Ordering::Relaxed)),
+                Arc::new(move |_| {
+                    let _ = &held;
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
             )
             .unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         watcher.post(move || _ = rx.recv()); // hold the queue
         state.set_with(&conn, &[1]);
         drop(sub);
+        assert_eq!(Arc::strong_count(&sentinel), 1, "callback dropped immediately despite queue");
         tx.send(()).unwrap();
         watcher.flush();
         assert_eq!(seen.load(Ordering::Relaxed), 200);
@@ -824,7 +830,7 @@ mod tests {
         let busy = Arc::new(AtomicUsize::new(0));
         let inside = busy.clone();
         let sub = state
-            .subscription(
+            .subscribe(
                 &watcher,
                 false,
                 Arc::new(move |_| {
@@ -840,6 +846,30 @@ mod tests {
         }
         drop(sub);
         assert_eq!(busy.load(Ordering::SeqCst), 2);
+
+        // Dropping from inside the callback itself does not deadlock and drops data only on return.
+        let inner_sentinel = Arc::new(());
+        let inner_held = inner_sentinel.clone();
+        let slot: Arc<Mutex<Option<Subscription>>> = Arc::new(Mutex::new(None));
+        let slot_cb = slot.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let sub = state
+            .subscribe(
+                &watcher,
+                false,
+                Arc::new(move |_| {
+                    let sub = slot_cb.lock().unwrap().take();
+                    drop(sub);
+                    let alive_inside = Arc::strong_count(&inner_held) > 1;
+                    let _ = done_tx.send(alive_inside);
+                }),
+            )
+            .unwrap();
+        *slot.lock().unwrap() = Some(sub);
+        state.set_with(&conn, &[3]);
+        assert!(done_rx.recv().unwrap(), "data must stay alive until callback returns");
+        watcher.flush();
+        assert_eq!(Arc::strong_count(&inner_sentinel), 1);
     }
 
     #[test]
@@ -942,20 +972,22 @@ mod tests {
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
-        assert!(state.subscribe(
-            &sub,
-            true,
-            Arc::new(move |u| {
-                log.lock().unwrap().push((
-                    u.plugin_id,
-                    u.plugin_name.to_str().unwrap().to_string(),
-                    u.label.to_str().unwrap().to_string(),
-                    u.data.map(<[u8]>::to_vec),
-                    u.value.map(<[u8]>::to_vec),
-                    u.changed,
-                ));
-            }),
-        ));
+        let _sub = state
+            .subscribe(
+                &sub,
+                true,
+                Arc::new(move |u| {
+                    log.lock().unwrap().push((
+                        u.plugin_id,
+                        u.plugin_name.to_str().unwrap().to_string(),
+                        u.label.to_str().unwrap().to_string(),
+                        u.data.map(<[u8]>::to_vec),
+                        u.value.map(<[u8]>::to_vec),
+                        u.changed,
+                    ));
+                }),
+            )
+            .unwrap();
 
         // Repeated identical set still delivers with changed = false.
         state.set_with(&c_w, &[1]);
@@ -1031,10 +1063,11 @@ mod tests {
         svc.add("s", Member::State(state.clone()));
         let (release, wait) = mpsc::channel::<()>();
         let wait = Mutex::new(wait);
-        state.subscribe(&stuck, false, Arc::new(move |_| _ = wait.lock().unwrap().recv()));
+        let _s1 =
+            state.subscribe(&stuck, false, Arc::new(move |_| _ = wait.lock().unwrap().recv()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
-        state.subscribe(
+        let _s2 = state.subscribe(
             &fine,
             false,
             Arc::new(move |u| log.lock().unwrap().push(u.data.unwrap()[0])),
@@ -1139,7 +1172,7 @@ mod tests {
             }),
         );
         let held = sentinel.clone();
-        state.subscribe(&a, false, Arc::new(move |_| _ = &held));
+        let _sub = state.subscribe(&a, false, Arc::new(move |_| _ = &held)).unwrap();
         bus.register_device_of(&a, "dev", Transport::Net);
         bus.device(&a, "dev").unwrap().claim(&a, Arc::new(DummyRaw));
         bus.provide_service(&a, "own").unwrap();
@@ -1167,7 +1200,7 @@ mod tests {
 
         // Too late for all of this.
         hook.attach(&a, Arc::new(|_| HookFlow::Stop));
-        state.subscribe(&a, false, Arc::new(|_| {}));
+        assert!(state.subscribe(&a, false, Arc::new(|_| {})).is_none());
         assert!(bus.connect_state(&a, &svc, "state", "").is_none());
         assert!(hook.is_empty() && !state.has_subscribers() && !a.on_stop(|| true));
         assert!(bus.add_plugin("a", "a").is_some());
@@ -1196,6 +1229,44 @@ mod tests {
         assert!(!bus.remove_plugin(&a));
         drop(release);
         call.join().unwrap();
+    }
+
+    #[test]
+    fn hanging_subscribers_do_not_deadlock_remove_plugin() {
+        let bus = Bus::default();
+        let [owner, a] = ["owner", "a"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&owner, "svc").unwrap();
+        let state = Arc::new(State::new(MergeMode::Latest));
+        svc.add("s", Member::State(state.clone()));
+        let (_, conn) = bus.connect_state(&owner, &svc, "s", "").unwrap();
+
+        let (entered, in_sub) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let sentinel = Arc::new(());
+        let held = sentinel.clone();
+        let sub = state
+            .subscribe(
+                &a,
+                false,
+                Arc::new(move |_| {
+                    let _held = &held;
+                    entered.send(()).unwrap();
+                    let _ = wait.lock().unwrap().recv();
+                }),
+            )
+            .unwrap();
+        state.set_with(&conn, &[1]);
+        in_sub.recv().unwrap();
+
+        assert!(!bus.remove_plugin(&a));
+        assert!(!state.has_subscribers());
+        drop(sub);
+        assert_eq!(Arc::strong_count(&sentinel), 2, "hung callback keeps its data alive");
+        drop(release);
+        while Arc::strong_count(&sentinel) > 1 {
+            std::thread::yield_now();
+        }
     }
 
     #[test]

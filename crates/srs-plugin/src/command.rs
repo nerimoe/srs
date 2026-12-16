@@ -37,7 +37,7 @@ use crate::mux::TIMEOUT;
 pub use crate::mux::{serve_mux, serve_mux_waiting};
 use crate::{
     err, guard, leak, slice, Callback, Ctx, Export, Flow, Hook, HookRef, Import, Interface,
-    MergeMode, Result, State, H,
+    MergeMode, Result, State, Subscription, H,
 };
 
 /// The game has opened the device. Like [`OP_CLOSE`], the same for all devices, and there is nothing to
@@ -201,7 +201,10 @@ impl Handlers {
     }
 
     /// Every command along with its reply, afterwards
-    pub fn on_done(&self, f: impl Fn(CommandRecord<'_>) + Send + Sync + 'static) -> Result<()> {
+    pub fn on_done(
+        &self,
+        f: impl Fn(CommandRecord<'_>) + Send + Sync + 'static,
+    ) -> Result<Subscription> {
         self.log.subscribe(false, move |u| {
             let Some(data) = u.data else { return };
             if let Some(record) = CommandRecord::from_bytes(data) {
@@ -474,7 +477,7 @@ impl Dispatcher {
 
     /// Registers a handler invoked when upstream mux availability for fast device snapshots
     /// changes or a refresh is requested.
-    pub fn on_snapshot(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
+    pub fn on_snapshot(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<Subscription> {
         self.export.state("snapshot", MergeMode::Latest)?.subscribe(false, move |u| {
             if let Some(data) = u.data {
                 f(data.first().copied().unwrap_or(0) != 0);

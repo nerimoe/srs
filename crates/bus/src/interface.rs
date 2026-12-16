@@ -509,7 +509,8 @@ impl ChangeWatch {
     }
 }
 
-/// A subscription that ends when dropped, see [`State::subscription`].
+/// A subscription that ends when dropped, see [`State::subscribe`].
+#[must_use = "dropping a bus::Subscription immediately unsubscribes"]
 pub struct Subscription {
     state: Arc<State>,
     id: u64,
@@ -520,9 +521,13 @@ pub struct Subscription {
 
 impl Drop for Subscription {
     /// Once this returns, the callback runs no more and is not running, unless it is the one
-    /// dropping it, so that whatever it uses may go.
+    /// dropping it or the plugin hung while stopping, so that whatever it uses may go.
     fn drop(&mut self) {
-        self.gate.close();
+        if self.plugin.is_hung() {
+            self.gate.stop();
+        } else {
+            self.gate.close();
+        }
         if let Some(token) = self.token.take() {
             self.plugin.disown_handle(token);
         }
@@ -530,22 +535,27 @@ impl Drop for Subscription {
     }
 }
 
-/// Whether a subscription still delivers, and whether its callback is running, and where.
-#[derive(Default)]
+/// Whether a subscription still delivers, whether its callback is running and where, and the
+/// callback itself so it can be dropped as soon as no call can run.
 struct Gate {
-    /// `(closed, the thread running the callback)`
-    state: Mutex<(bool, Option<std::thread::ThreadId>)>,
+    /// `(closed, the thread running the callback, the callback)`
+    state: Mutex<(bool, Option<std::thread::ThreadId>, Option<StateUpdateFn>)>,
     left: Condvar,
 }
 
 impl Gate {
-    fn enter(&self) -> bool {
+    fn new(callback: StateUpdateFn) -> Self {
+        Self { state: Mutex::new((false, None, Some(callback))), left: Condvar::new() }
+    }
+
+    fn enter(&self) -> Option<StateUpdateFn> {
         let mut state = self.state.lock().unwrap();
         if state.0 {
-            return false;
+            return None;
         }
+        let cb = state.2.clone()?;
         state.1 = Some(std::thread::current().id());
-        true
+        Some(cb)
     }
 
     fn leave(&self) {
@@ -553,14 +563,33 @@ impl Gate {
         self.left.notify_all();
     }
 
-    /// Stops deliveries, and waits for one running on another thread.
+    /// Stops deliveries, waits for one running on another thread, and drops the callback.
     fn close(&self) {
         let me = std::thread::current().id();
-        let mut state = self.state.lock().unwrap();
-        state.0 = true;
-        while state.1.is_some_and(|running| running != me) {
-            state = self.left.wait(state).unwrap();
-        }
+        let cb = {
+            let mut state = self.state.lock().unwrap();
+            state.0 = true;
+            while state.1.is_some_and(|running| running != me) {
+                state = self.left.wait(state).unwrap();
+            }
+            state.2.take()
+        };
+        drop(cb);
+    }
+
+    /// Used on plugin stop after `wait_until_idle`: stops deliveries and drops the callback if
+    /// idle (leaves it alive if a callback hung past `STOP_TIMEOUT`).
+    fn stop(&self) {
+        let cb = {
+            let mut state = self.state.lock().unwrap();
+            state.0 = true;
+            if state.1.is_none() {
+                state.2.take()
+            } else {
+                None
+            }
+        };
+        drop(cb);
     }
 }
 
@@ -826,7 +855,9 @@ impl State {
         }
     }
 
-    /// Subscribes `plugin` to asynchronous updates on this state.
+    /// Subscribes `plugin` to asynchronous updates on this state. Ends when the returned
+    /// [`Subscription`] is dropped, or when `plugin` stops. Updates still queued for it then are
+    /// not delivered.
     ///
     /// If `replay` is `true`, first delivers one update per existing source (with the current
     /// merged value snapshot). Every `set` is delivered even when `changed` is `false`.
@@ -835,28 +866,16 @@ impl State {
         plugin: &Arc<Plugin>,
         replay: bool,
         callback: StateUpdateFn,
-    ) -> bool {
-        let Some((owner, sub_id)) = self.add_subscriber(plugin, replay, callback) else {
-            return false;
-        };
-        plugin.own(move || owner.unsubscribe(sub_id));
-        true
-    }
-
-    /// Same as [`Self::subscribe`], but ends when the returned [`Subscription`] is dropped, or
-    /// when `plugin` stops. Updates still queued for it then are not delivered.
-    pub fn subscription(
-        self: &Arc<Self>,
-        plugin: &Arc<Plugin>,
-        replay: bool,
-        callback: StateUpdateFn,
     ) -> Option<Subscription> {
-        let gate = Arc::new(Gate::default());
+        let gate = Arc::new(Gate::new(callback));
         let open = gate.clone();
         let callback: StateUpdateFn = Arc::new(move |u: StateUpdate<'_>| {
-            if open.enter() {
+            if let Some(cb) = open.enter() {
                 let _left = Leave(&open);
-                callback(u);
+                {
+                    let cb = cb;
+                    cb(u);
+                }
             }
         });
         let (state, id) = self.add_subscriber(plugin, replay, callback)?;
@@ -864,7 +883,7 @@ impl State {
         // Bookkeeping that the subscription takes back when it ends first, so that a plugin
         // subscribing and unsubscribing all the time does not pile it up.
         let token = plugin.own_handle(move || {
-            closing.close();
+            closing.stop();
             owner.unsubscribe(id);
         });
         Some(Subscription { state, id, gate, plugin: plugin.clone(), token })

@@ -1325,7 +1325,8 @@ mod tests {
                         events.lock().unwrap().push(format!("+{what}"));
                         let gone = events.clone();
                         ctx.on_stop(move || gone.lock().unwrap().push(format!("-{what}")));
-                        svc.state("event")?.subscribe(false, |_| {})
+                        svc.state("event")?.subscribe(false, |_| {})?;
+                        Ok(())
                     }
                 };
                 let (one, two, inner) = (part("one"), part("two"), part("inner"));

@@ -152,8 +152,16 @@ struct WsClient {
 struct BusSubscription {
     service: String,
     generation: u64,
-    _sub: Subscription,
+    sub: Option<Subscription>,
     clients: BTreeSet<u64>,
+}
+
+impl Drop for BusSubscription {
+    fn drop(&mut self) {
+        if let Some(sub) = self.sub.take() {
+            sub.cancel();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -436,14 +444,16 @@ impl Engine {
                         BusSubscription {
                             service,
                             generation,
-                            _sub: sub,
+                            sub: Some(sub),
                             clients: BTreeSet::new(),
                         },
                     );
                 }
             }
         }
-        drop(extras);
+        for sub in extras {
+            sub.cancel();
+        }
     }
 
     /// Reconciles active client subscriptions whenever services or members change.
@@ -787,7 +797,7 @@ fn subscribe_state(engine: &Arc<Engine>, info: &MemberInfo, state: &State) -> Op
     let id = info.id();
     let control = info.control();
     state
-        .subscribe_scoped(false, move |u| {
+        .subscribe(false, move |u| {
             if eng.stopping.load(Ordering::Acquire) {
                 return;
             }

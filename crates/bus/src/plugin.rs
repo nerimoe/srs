@@ -96,6 +96,7 @@ pub struct Plugin {
     /// What the user knows it as: the DLL.
     pub file: String,
     gate: AtomicUsize,
+    hung: AtomicBool,
     pub(crate) conn_cleanup: AtomicBool,
     pub(crate) topo_wakeup: AtomicBool,
     idle: (Mutex<()>, Condvar),
@@ -113,6 +114,7 @@ impl Plugin {
             c_name: CString::new(name).unwrap_or_default(),
             file: file.to_string(),
             gate: AtomicUsize::new(0),
+            hung: AtomicBool::new(false),
             conn_cleanup: AtomicBool::new(false),
             topo_wakeup: AtomicBool::new(false),
             idle: Default::default(),
@@ -130,6 +132,11 @@ impl Plugin {
     /// False as soon as it begins to stop.
     pub fn alive(&self) -> bool {
         self.gate.load(Ordering::Acquire) & CLOSED == 0
+    }
+
+    /// True if `stop` timed out waiting for a hanging callback.
+    pub(crate) fn is_hung(&self) -> bool {
+        self.hung.load(Ordering::Acquire)
     }
 
     /// Has to be held during every call into the plugin. `None` if it is stopping, so that there
@@ -234,6 +241,7 @@ impl Plugin {
             }
         } else {
             dprintf!("Plugins: WARNING: {} does not stop, one of its callbacks hangs\n", self.file);
+            self.hung.store(true, Ordering::Release);
             self.owned.lock().unwrap().stop = None;
         }
         let handles = self.owned.lock().unwrap().handles.take();

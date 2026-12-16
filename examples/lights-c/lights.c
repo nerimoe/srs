@@ -88,9 +88,9 @@ static HRESULT init(void *user_data, srs_ctx *ctx)
     if (led == NULL || detected == NULL || removed == NULL) {
         return E_FAIL;
     }
-    srs_state_subscribe(led, 0, on_led, NULL);
-    srs_state_subscribe(detected, 0, on_card, "card detected");
-    srs_state_subscribe(removed, 0, on_card, "card removed");
+    srs_state_subscribe(led, 0, on_led, NULL, NULL);
+    srs_state_subscribe(detected, 0, on_card, "card detected", NULL);
+    srs_state_subscribe(removed, 0, on_card, "card removed", NULL);
     srs_on_command(mux, on_command, version);
 
     return S_OK;

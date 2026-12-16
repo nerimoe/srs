@@ -207,6 +207,9 @@ pub type StopFn = unsafe extern "C" fn(user_data: *mut c_void) -> HResult;
 /// The settings have changed. `S_OK` if the plugin has applied them, `S_FALSE` to start it again.
 pub type UpdateFn = unsafe extern "C" fn(user_data: *mut c_void) -> HResult;
 
+/// Optional destructor called once when a subscription ends (`state_unsubscribe` or plugin stop).
+pub type DropFn = unsafe extern "C" fn(user_data: *mut c_void);
+
 /// Hook handler callback. Returns `HOOK_CONTINUE` or `HOOK_STOP`.
 /// To replace the flowing payload, call `write_out(write_ctx, ptr, len)` before returning.
 pub type HookFn = unsafe extern "C" fn(
@@ -254,14 +257,9 @@ pub struct Api {
         replay: i32,
         cb: Option<StateUpdateFn>,
         user_data: *mut c_void,
-    ) -> HResult,
-    pub state_has_subscribers: unsafe extern "C" fn(state: H) -> i32,
-    pub state_subscribe_scoped: unsafe extern "C" fn(
-        state: H,
-        replay: i32,
-        cb: Option<StateUpdateFn>,
-        user_data: *mut c_void,
+        drop_user_data: Option<DropFn>,
     ) -> H,
+    pub state_has_subscribers: unsafe extern "C" fn(state: H) -> i32,
     pub state_unsubscribe: unsafe extern "C" fn(sub: H),
 
     pub add_ref: unsafe extern "C" fn(
@@ -501,6 +499,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [392, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [384, 88, 56, 96, 32, 56]));
     }
 }

@@ -214,6 +214,9 @@ typedef struct srs_setting {
 /* The settings have changed. S_OK if the plugin has applied them, S_FALSE to start it again. */
 typedef HRESULT (*srs_update_fn)(void *user_data);
 
+/* Optional destructor called once when a subscription ends (`srs_state_unsubscribe` or plugin stop). */
+typedef void (*srs_drop_fn)(void *user_data);
+
 /* Registration-phase vtable passed to `srs_plugin_register` and `srs_loader_fn`. */
 typedef struct srs_registrar {
     uint32_t struct_size;
@@ -259,10 +262,10 @@ struct srs_api {
     void (*state_release)(srs_state *);
     int32_t (*state_value)(srs_state *, srs_value_fn, void *user_data);
     void (*state_sources)(srs_state *, srs_source_fn, void *user_data);
-    HRESULT (*state_subscribe)(srs_state *, int32_t replay, srs_state_update_fn, void *user_data);
+    srs_subscription *(*state_subscribe)(
+            srs_state *, int32_t replay, srs_state_update_fn, void *user_data,
+            srs_drop_fn drop_user_data);
     int32_t (*state_has_subscribers)(srs_state *);
-    srs_subscription *(*state_subscribe_scoped)(
-            srs_state *, int32_t replay, srs_state_update_fn, void *user_data);
     void (*state_unsubscribe)(srs_subscription *);
 
     HRESULT (*add_ref)(
@@ -418,11 +421,15 @@ static inline void srs_state_sources(srs_state *state, srs_source_fn callback, v
     state->api->state_sources(state, callback, user_data);
 }
 
-/* Subscribes to asynchronous updates on `state` (`replay != 0` first replays existing sources). */
-static inline HRESULT srs_state_subscribe(
-        srs_state *state, int replay, srs_state_update_fn callback, void *user_data)
+/* Subscribes to asynchronous updates on `state` (`replay != 0` first replays existing sources).
+   `drop_user_data` (optional, may be NULL) is called once when the subscription ends
+   (`srs_state_unsubscribe` or plugin stop), after no callback can still run. */
+static inline srs_subscription *srs_state_subscribe(
+        srs_state *state, int replay, srs_state_update_fn callback, void *user_data,
+        srs_drop_fn drop_user_data)
 {
-    return state->api->state_subscribe(state, replay != 0, callback, user_data);
+    return state->api->state_subscribe(
+            state, replay != 0, callback, user_data, drop_user_data);
 }
 
 static inline int srs_state_has_subscribers(srs_state *state)
@@ -430,14 +437,8 @@ static inline int srs_state_has_subscribers(srs_state *state)
     return state->api->state_has_subscribers(state) != 0;
 }
 
-/* Subscribes to asynchronous updates and returns a handle that stops delivering when unsubscribed. */
-static inline srs_subscription *srs_state_subscribe_scoped(
-        srs_state *state, int replay, srs_state_update_fn callback, void *user_data)
-{
-    return state->api->state_subscribe_scoped(state, replay != 0, callback, user_data);
-}
-
-/* Stops and frees a scoped state subscription created by `srs_state_subscribe_scoped`. */
+/* Stops and frees a state subscription created by `srs_state_subscribe`. Safe to call from
+   inside the callback itself (`drop_user_data` runs once the callback returns). */
 static inline void srs_state_unsubscribe(srs_subscription *sub)
 {
     if (sub) {

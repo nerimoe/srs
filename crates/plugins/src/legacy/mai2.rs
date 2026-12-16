@@ -81,7 +81,8 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                 let lamps = [a & 0x20, a & 0x04, b & 0x80, b & 0x40];
                 let state = (0..4).filter(|&i| lamps[i] != 0).fold(0, |s, i| s | 1 << i);
                 io.call("led_cam_set", &mut [Arg::Int(state)]);
-            })
+            })?;
+            Ok(())
         })?;
     }
     if io.has("led_billboard_set") {
@@ -96,7 +97,8 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                 for (board, rgb) in [(0, [r1, g1, b1]), (1, [r2, g2, b2])] {
                     io.call("led_billboard_set", &mut [Arg::Int(board), Arg::In(&rgb)]);
                 }
-            })
+            })?;
+            Ok(())
         })?;
     }
 
