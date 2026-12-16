@@ -29,6 +29,10 @@ pub trait RawDevice: Send + Sync + 'static {
     fn on_close(&self) {}
     /// Bytes the game wrote (io4: one OUT report).
     fn on_write(&self, data: &[u8]) -> HResult;
+    /// Asynchronous ordered write-behind packet (defaults to [`Self::on_write`]).
+    fn on_write_behind(&self, data: &[u8]) -> HResult {
+        self.on_write(data)
+    }
     /// Bytes for the game (io4: one IN report). Must not block: return 0 if there are none yet.
     fn on_read(&self, out: &mut [u8]) -> std::result::Result<usize, HResult>;
     /// `None` for the usual behavior.
@@ -261,6 +265,13 @@ impl Device {
         ) -> HResult {
             guard(user_data, abi::E_FAIL, |raw: &R| raw.on_write(slice(data, len)))
         }
+        unsafe extern "C" fn write_behind<R: RawDevice>(
+            user_data: *mut c_void,
+            data: *const u8,
+            len: usize,
+        ) -> HResult {
+            guard(user_data, abi::E_FAIL, |raw: &R| raw.on_write_behind(slice(data, len)))
+        }
         unsafe fn finish(
             result: std::result::Result<usize, HResult>,
             out_len: *mut usize,
@@ -355,6 +366,7 @@ impl Device {
             on_ioctl: Some(ioctl::<R>),
             on_mirror_event: Some(mirror_event::<R>),
             on_mirror_overflow: Some(mirror_overflow::<R>),
+            on_write_behind: Some(write_behind::<R>),
         };
         match unsafe { (self.0.api().claim_device)(self.0 .0, &raw) } {
             hr if hr < 0 => err("this device cannot be claimed"),

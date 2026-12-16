@@ -298,18 +298,7 @@ impl Emulator for Io4Board {
             has_last_switches: AtomicBool::new(false),
         };
 
-        let snapshots = commands.snapshot_publisher();
-        ctx.spawn("snapshot", move |stop| {
-            while !stop.is_set() && !iface.is_stopping() {
-                let seq = iface.change_seq();
-                snapshots.publish();
-                if stop.is_set() || iface.is_stopping() {
-                    break;
-                }
-                let _ = iface.wait_changed(seq, std::time::Duration::from_millis(50));
-            }
-            snapshots.clear();
-        })?;
+        super::spawn_snapshot_watcher(ctx, iface, &commands)?;
 
         commands.on_command(move |cmd| {
             match cmd.opcode {

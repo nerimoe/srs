@@ -536,7 +536,12 @@ impl Dispatcher {
     /// Registers a handler invoked when upstream mux availability for fast device snapshots
     /// changes or a refresh is requested.
     pub fn on_snapshot(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<Subscription> {
-        self.export.state("snapshot", MergeMode::Latest)?.subscribe(false, move |u| {
+        let iface = self.export.as_interface();
+        let state = self
+            .export
+            .state("snapshot", MergeMode::Latest)
+            .or_else(|_| iface.state("snapshot"))?;
+        state.subscribe(false, move |u| {
             if let Some(data) = u.data {
                 f(data.first().copied().unwrap_or(0) != 0);
             }

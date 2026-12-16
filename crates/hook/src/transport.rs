@@ -181,6 +181,7 @@ struct SerialProxy {
     raw: Arc<dyn RawDevice>,
     uart: Mutex<VirtualUart>,
     next_read: Mutex<Option<Instant>>,
+    last_stream: Mutex<Option<Instant>>,
 }
 
 impl SerialProxy {
@@ -199,6 +200,7 @@ impl SerialProxy {
             raw,
             uart: Mutex::new(uart),
             next_read: Mutex::new(None),
+            last_stream: Mutex::new(None),
         })
     }
 
@@ -232,19 +234,47 @@ impl SerialProxy {
         }
 
         if irp.op == IrpOp::Write {
-            let data = unsafe { irp.read_write_bytes() }.to_vec();
+            let data = unsafe { irp.read_write_bytes() };
+            let mut reply_buf = [0u8; bus::MIRROR_MAX_LEN];
+            if data.len() <= bus::MIRROR_MAX_LEN {
+                if let Some(ack_len) = self.raw.write_behind(data, &mut reply_buf, STALE) {
+                    irp.write_pos = irp.write_len;
+                    if ack_len > 0 {
+                        self.uart.lock().unwrap().readable.extend(&reply_buf[..ack_len]);
+                    }
+                    return S_OK;
+                }
+                if let Some(rep_len) = self.raw.read_mirror(
+                    MirrorQuery::SerialReq { raw_write: data },
+                    &mut reply_buf,
+                    0,
+                    STALE,
+                ) {
+                    irp.write_pos = irp.write_len;
+                    if rep_len > 0 {
+                        self.uart.lock().unwrap().readable.extend(&reply_buf[..rep_len]);
+                    }
+                    return S_OK;
+                }
+            }
+            let data = data.to_vec();
             irp.write_pos = irp.write_len;
+            *self.last_stream.lock().unwrap() = None;
             return self.raw.on_write(&data);
         }
         match irp.op {
             IrpOp::Open => {
                 *self.next_read.lock().unwrap() = None;
+                *self.last_stream.lock().unwrap() = None;
                 let hr = self.raw.on_open();
                 if failed(hr) {
                     return hr;
                 }
             }
-            IrpOp::Close => self.raw.on_close(),
+            IrpOp::Close => {
+                *self.last_stream.lock().unwrap() = None;
+                self.raw.on_close();
+            }
             IrpOp::Ioctl => {
                 if let Some(hr) = raw_ioctl(&*self.raw, irp) {
                     return hr;
@@ -255,10 +285,27 @@ impl SerialProxy {
         let wants_data = irp.op == IrpOp::Read
             || irp.op == IrpOp::Ioctl && irp.ioctl == IOCTL_SERIAL_GET_COMMSTATUS;
         if wants_data && self.uart.lock().unwrap().readable.is_empty() {
+            let since_last_us = self
+                .last_stream
+                .lock()
+                .unwrap()
+                .map_or(u32::MAX, |t| t.elapsed().as_micros().min(u32::MAX as u128) as u32);
             let mut buf = [0; 512];
-            match self.raw.on_read(&mut buf) {
-                Ok(n) => self.uart.lock().unwrap().readable.extend(&buf[..n]),
-                Err(hr) => return hr,
+            match self.raw.read_mirror(
+                MirrorQuery::SerialStream { since_last_us },
+                &mut buf,
+                0,
+                STALE,
+            ) {
+                Some(n @ 1..) => {
+                    *self.last_stream.lock().unwrap() = Some(Instant::now());
+                    self.uart.lock().unwrap().readable.extend(&buf[..n]);
+                }
+                Some(0) => {}
+                None => match self.raw.on_read(&mut buf) {
+                    Ok(n) => self.uart.lock().unwrap().readable.extend(&buf[..n]),
+                    Err(hr) => return hr,
+                },
             }
         }
         self.uart.lock().unwrap().handle_irp(irp)
@@ -297,6 +344,18 @@ impl IoctlProxy {
                 S_OK
             }
             IrpOp::Ioctl => {
+                let input = unsafe { irp.read_write_bytes() };
+                if irp.read_len <= bus::MIRROR_MAX_LEN {
+                    let mut out = [0u8; bus::MIRROR_MAX_LEN];
+                    if let Some(n) = self.raw.read_mirror(
+                        MirrorQuery::Ioctl { code: irp.ioctl, input },
+                        &mut out[..irp.read_len],
+                        0,
+                        STALE,
+                    ) {
+                        return unsafe { irp.write_read_bytes(&out[..n]) };
+                    }
+                }
                 raw_ioctl(&*self.raw, irp).unwrap_or_else(|| hr_from_win32(ERROR_INVALID_FUNCTION))
             }
             _ => hr_from_win32(ERROR_INVALID_FUNCTION),

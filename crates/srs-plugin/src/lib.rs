@@ -1202,6 +1202,11 @@ impl Interface {
 pub struct Export(H);
 
 impl Export {
+    /// Views this exported service as a readable/subscribable [`Interface`].
+    pub fn as_interface(&self) -> Interface {
+        Interface(self.0)
+    }
+
     /// Reference target pointing to `member` on this exported service.
     pub fn target<'a>(&self, member: &'a str) -> MemberRef<'a> {
         MemberRef { service: self.0, member }

@@ -169,7 +169,9 @@ impl Emulator for Led15093 {
     type Device = builtin::Led15093;
     type Config = Settings;
 
-    fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
+    fn init(ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
+        let _ = iface.state("refresh", MergeMode::Latest)?;
+        super::spawn_snapshot_watcher(ctx, iface, &commands)?;
         handle_state(
             commands,
             Boards {

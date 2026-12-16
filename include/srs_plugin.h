@@ -213,6 +213,7 @@ typedef struct srs_raw_device {
                         uint8_t *out, size_t out_cap, size_t *out_len);
     void (*on_mirror_event)(void *user_data, const srs_mirror_event *event);
     void (*on_mirror_overflow)(void *user_data, uint64_t delta, uint64_t total);
+    HRESULT (*on_write_behind)(void *user_data, const uint8_t *data, size_t len);
 } srs_raw_device;
 
 typedef void (*srs_write_bytes_fn)(void *user_data, const uint8_t *data, size_t len);

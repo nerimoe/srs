@@ -2,11 +2,11 @@
 //! commands and answers. They know how a device is spoken to, but not what any command does.
 
 mod io4;
-mod ioctl;
+pub(crate) mod ioctl;
 pub mod led15070;
 pub mod led15093;
-mod nfc;
-mod sg;
+pub(crate) mod nfc;
+pub(crate) mod sg;
 pub mod slider;
 mod vfd;
 
@@ -18,7 +18,7 @@ use srs_plugin::plugin::register;
 use srs_plugin::{Ctx, Plugin, Registrar, Result};
 
 #[cfg(test)]
-pub use {io4::Board as Io4Board, nfc::Reader, vfd::Display};
+pub(crate) use {io4::Board as Io4Board, nfc::Reader, vfd::Display};
 
 /// How to speak to a device. Becomes a plugin as [`FrameParser`].
 pub trait Parser: 'static {
@@ -77,13 +77,13 @@ macro_rules! parsers {
 }
 
 parsers! {
-    Hwmon: "hwmon", ioctl::HWMON, ioctl::Ioctls, |c, _, _| Ok(ioctl::Ioctls(c));
+    Hwmon: "hwmon", ioctl::HWMON, ioctl::Ioctls, |c, d, _| ioctl::Ioctls::hwmon(c, d);
     Io4: "io4", io4::COMMANDS, io4::RawBoard, |c, d, _| io4::Board::attach(c, d);
-    Led15070: "led15070", led15070::COMMANDS, led15070::Board, |c, _, u| Ok(led15070::Board::new(c, u)), units: true;
-    Led15093: "led15093", led15093::COMMANDS, led15093::Board, |c, _, u| Ok(led15093::Board::new(c, u)), units: true;
-    Net: "net", ioctl::NET, ioctl::Ioctls, |c, _, _| Ok(ioctl::Ioctls(c));
-    Nfc: "nfc", nfc::COMMANDS, nfc::Reader, |c, _, _| Ok(nfc::Reader::new(c.waits(srs_plugin::builtin::Nfc::WAIT_FOR_CARD)));
-    Nusec: "nusec", ioctl::NUSEC, ioctl::Ioctls, |c, _, _| Ok(ioctl::Ioctls(c));
-    Slider: "slider", slider::COMMANDS, slider::Slider, |c, _, _| Ok(slider::Slider::new(c));
+    Led15070: "led15070", led15070::COMMANDS, led15070::RawBoard, |c, d, u| led15070::Board::attach(c, d, u), units: true;
+    Led15093: "led15093", led15093::COMMANDS, led15093::RawBoard, |c, d, u| led15093::Board::attach(c, d, u), units: true;
+    Net: "net", ioctl::NET, ioctl::Ioctls, |c, _, _| Ok(ioctl::Ioctls::new(c));
+    Nfc: "nfc", nfc::COMMANDS, nfc::RawReader, |c, d, _| nfc::Reader::attach(c.waits(srs_plugin::builtin::Nfc::WAIT_FOR_CARD), d);
+    Nusec: "nusec", ioctl::NUSEC, ioctl::Ioctls, |c, _, _| Ok(ioctl::Ioctls::new(c));
+    Slider: "slider", slider::COMMANDS, slider::RawSlider, |c, d, _| slider::Slider::attach(c, d);
     Vfd: "vfd", vfd::COMMANDS, vfd::Display, |c, _, _| Ok(vfd::Display::new(c));
 }

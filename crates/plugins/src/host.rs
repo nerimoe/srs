@@ -1349,6 +1349,14 @@ impl RawDevice for Raw {
         self.0.on_write.map_or(S_OK, |f| unsafe { f(user_data, data.as_ptr(), data.len()) })
     }
 
+    fn on_write_behind(&self, data: &[u8]) -> HRESULT {
+        let user_data = self.0.user_data;
+        match self.0.on_write_behind {
+            Some(f) => unsafe { f(user_data, data.as_ptr(), data.len()) },
+            None => self.on_write(data),
+        }
+    }
+
     fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
         let Some(f) = self.0.on_read else {
             return Ok(0);

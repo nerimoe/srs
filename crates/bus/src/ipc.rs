@@ -9,7 +9,7 @@ use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows_sys::core::HRESULT;
@@ -285,7 +285,14 @@ impl MirrorShm {
                         None
                     }
                 }
-                (MirrorQuery::SerialStream, MirrorKind::SerialStream) if len > 0 => Some(&[]),
+                (MirrorQuery::SerialStream { since_last_us }, MirrorKind::SerialStream)
+                    if len > 0 =>
+                {
+                    if since_last_us < spec.code {
+                        return Some(0);
+                    }
+                    Some(&[])
+                }
                 _ => None,
             };
             if let Some(req) = matched_req {
@@ -435,6 +442,7 @@ const MSG_RAW_CLOSE: u8 = 12;
 const MSG_RAW_WRITE: u8 = 13;
 const MSG_RAW_READ: u8 = 14;
 const MSG_RAW_IOCTL: u8 = 15;
+const MSG_RAW_WRITE_BEHIND: u8 = 16;
 
 // Flags in `MSG_DISPATCH` reply header.
 
@@ -1341,6 +1349,10 @@ fn serve_device(
                 }
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
             }
+            MSG_RAW_WRITE_BEHIND => {
+                let hr = raw.as_ref().map_or(S_OK, |r| r.on_write_behind(&req[1..]));
+                write_message(pipe.0, &hr.to_le_bytes()).is_ok()
+            }
             MSG_RAW_READ => handle_raw_read(pipe.0, raw, &req[1..], &mut reply_buf),
             MSG_RAW_IOCTL => handle_raw_ioctl(pipe.0, raw, &req[1..], &mut reply_buf),
             _ => false,
@@ -1501,7 +1513,12 @@ impl Client {
         } else {
             None
         };
-        Ok(Arc::new(RemoteRaw { pipe: Arc::new(Mutex::new(pipe)), shm, ring_lock: Mutex::new(()) }))
+        Ok(Arc::new(RemoteRaw {
+            pipe: Arc::new(Mutex::new(pipe)),
+            shm,
+            ring_lock: Mutex::new(()),
+            wb_tx: Mutex::new(None),
+        }))
     }
 }
 
@@ -1543,14 +1560,71 @@ fn decode_hello(mut data: &[u8]) -> Option<Vec<DeviceSummary>> {
     Some(devices)
 }
 
+enum WriteBehindJob {
+    Write(Vec<u8>),
+    Flush(mpsc::Sender<()>),
+}
+
 struct RemoteRaw {
     pipe: Arc<Mutex<PipeHandle>>,
     shm: Option<MappedMirror>,
     ring_lock: Mutex<()>,
+    wb_tx: Mutex<Option<mpsc::Sender<WriteBehindJob>>>,
+}
+
+impl RemoteRaw {
+    fn ensure_wb_sender(&self) -> mpsc::Sender<WriteBehindJob> {
+        let mut guard = self.wb_tx.lock().unwrap();
+        if let Some(tx) = &*guard {
+            return tx.clone();
+        }
+        let (tx, rx) = mpsc::channel();
+        let pipe = Arc::clone(&self.pipe);
+        std::thread::Builder::new()
+            .name("srs-wb".into())
+            .spawn(move || {
+                for job in rx {
+                    match job {
+                        WriteBehindJob::Write(data) => {
+                            let pipe = pipe.lock().unwrap();
+                            let mut stack = [0u8; INLINE_BUF];
+                            let total = 1 + data.len();
+                            let _ = if total <= stack.len() {
+                                stack[0] = MSG_RAW_WRITE_BEHIND;
+                                stack[1..total].copy_from_slice(&data);
+                                transact_message(pipe.0, &stack[..total])
+                            } else {
+                                let mut req = Vec::with_capacity(total);
+                                req.push(MSG_RAW_WRITE_BEHIND);
+                                req.extend_from_slice(&data);
+                                transact_message(pipe.0, &req)
+                            };
+                        }
+                        WriteBehindJob::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .expect("spawn write-behind worker");
+        *guard = Some(tx.clone());
+        tx
+    }
+
+    fn flush_write_behind(&self) {
+        let tx = self.wb_tx.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let (done_tx, done_rx) = mpsc::channel();
+            if tx.send(WriteBehindJob::Flush(done_tx)).is_ok() {
+                let _ = done_rx.recv();
+            }
+        }
+    }
 }
 
 impl RawDevice for RemoteRaw {
     fn on_open(&self) -> HRESULT {
+        self.flush_write_behind();
         let pipe = self.pipe.lock().unwrap();
         transact_message(pipe.0, &[MSG_RAW_OPEN])
             .ok()
@@ -1559,11 +1633,13 @@ impl RawDevice for RemoteRaw {
     }
 
     fn on_close(&self) {
+        self.flush_write_behind();
         let pipe = self.pipe.lock().unwrap();
         let _ = transact_message(pipe.0, &[MSG_RAW_CLOSE]);
     }
 
     fn on_write(&self, data: &[u8]) -> HRESULT {
+        self.flush_write_behind();
         let mut stack = [0u8; INLINE_BUF];
         let total = 1 + data.len();
         let pipe = self.pipe.lock().unwrap();
@@ -1581,6 +1657,7 @@ impl RawDevice for RemoteRaw {
     }
 
     fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+        self.flush_write_behind();
         let mut req = [0u8; 5];
         req[0] = MSG_RAW_READ;
         req[1..5].copy_from_slice(&(out.len() as u32).to_le_bytes());
@@ -1599,6 +1676,7 @@ impl RawDevice for RemoteRaw {
     }
 
     fn on_ioctl(&self, code: u32, data: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+        self.flush_write_behind();
         let mut stack = [0u8; INLINE_BUF];
         let total = 9 + data.len();
         let pipe = self.pipe.lock().unwrap();
@@ -1644,6 +1722,20 @@ impl RawDevice for RemoteRaw {
             min_write_gen,
             max_age,
         )
+    }
+
+    fn write_behind(&self, data: &[u8], out: &mut [u8], max_age: Duration) -> Option<usize> {
+        let shm = self.shm.as_ref()?.shm();
+        let ack_len = shm.read_query(
+            Some(&self.ring_lock),
+            MirrorQuery::WriteBehind { raw_write: data },
+            out,
+            0,
+            max_age,
+        )?;
+        let tx = self.ensure_wb_sender();
+        let _ = tx.send(WriteBehindJob::Write(data.to_vec()));
+        Some(ack_len)
     }
 }
 
@@ -1807,5 +1899,85 @@ mod tests {
         );
         assert_eq!(shm.ring_tail.load(Ordering::Acquire), MIRROR_RING_CAP as u64 + 1);
         assert_eq!(shm.ring_dropped.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn serial_stream_rate_limits_and_write_behind_records_events() {
+        let sec = UserSecurity::current_user().unwrap();
+        let (name, server_map) = MappedMirror::create(&sec).unwrap();
+        let client_map = MappedMirror::open(&name).unwrap();
+        let freq = qpc_freq();
+        let now = qpc_now();
+
+        let stream_spec =
+            ShmMirrorSpec::compile(&MirrorSpec::serial_stream(WireCodec::Slider, 1000)).unwrap();
+        let mut scan_body = [0u8; 35];
+        scan_body[0] = 0xFF;
+        scan_body[1] = 0x01;
+        scan_body[2] = 32;
+        scan_body[3] = 0xAA;
+        server_map.shm().slots[0].publish(&stream_spec, &scan_body, 0, now, freq);
+
+        let ring_lock = Mutex::new(());
+        let mut out = [0u8; 128];
+        // Within <1000us, stream reports 0 without falling back or emitting ring events.
+        assert_eq!(
+            client_map.shm().read_query(
+                Some(&ring_lock),
+                MirrorQuery::SerialStream { since_last_us: 200 },
+                &mut out,
+                0,
+                Duration::from_secs(3),
+            ),
+            Some(0)
+        );
+        assert_eq!(server_map.shm().ring_tail.load(Ordering::Acquire), 0);
+
+        // At >=1000us, framed report is emitted and recorded once.
+        let n = client_map
+            .shm()
+            .read_query(
+                Some(&ring_lock),
+                MirrorQuery::SerialStream { since_last_us: 1000 },
+                &mut out,
+                0,
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert_eq!(out[0], 0xFF);
+        assert_eq!(out[1], 0x01);
+        assert!(n > 35);
+        assert_eq!(server_map.shm().ring_tail.load(Ordering::Acquire), 1);
+
+        // Write-behind with patched LED15070 acknowledgement.
+        let wb_spec = ShmMirrorSpec::compile(
+            &MirrorSpec::write_behind(
+                WireCodec::Led15070,
+                &[0xE0, 0x00, 0x00, 0x00, 0x30],
+                &[0xFF, 0x00, 0x00, 0x00, 0xF0],
+            )
+            .with_patch(4, 5, 1),
+        )
+        .unwrap();
+        let ack_template = [0xE0, 0x01, 0x11, 0x03, 0x01, 0x00, 0x01];
+        server_map.shm().slots[1].publish(&wb_spec, &ack_template, 0, now, freq);
+        // Raw wire LED15070 0x31 command: E0 11 01 05 31 00 01 02 03 checksum(0x4E)
+        let req = [0xE0, 0x11, 0x01, 0x05, 0x31, 0x00, 0x01, 0x02, 0x03, 0x4E];
+        let ack_len = client_map
+            .shm()
+            .read_query(
+                Some(&ring_lock),
+                MirrorQuery::WriteBehind { raw_write: &req },
+                &mut out,
+                0,
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert_eq!(&out[..ack_len], &[0xE0, 0x01, 0x11, 0x03, 0x01, 0x31, 0x01, 0x48]);
+        assert_eq!(server_map.shm().ring_tail.load(Ordering::Acquire), 2);
+        let ev = unsafe { *server_map.shm().ring_events.0[1].get() };
+        assert_ne!(ev.flags & MIRROR_EVENT_FLAG_WRITE_BEHIND, 0);
+        assert_eq!(ev.req[4], 0x31);
+        assert_eq!(ev.reply[5], 0x31);
     }
 }

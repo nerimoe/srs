@@ -255,7 +255,7 @@ pub enum MirrorQuery<'a> {
     HidRead,
     Ioctl { code: u32, input: &'a [u8] },
     SerialReq { raw_write: &'a [u8] },
-    SerialStream,
+    SerialStream { since_last_us: u32 },
     WriteBehind { raw_write: &'a [u8] },
 }
 
@@ -319,6 +319,9 @@ pub fn format_reply_into(
     out: &mut [u8],
     unframed_out: &mut [u8; MIRROR_MAX_LEN],
 ) -> Option<(usize, usize)> {
+    if raw_value.is_empty() && spec.kind() == MirrorKind::WriteBehind {
+        return Some((0, 0));
+    }
     if raw_value.len() > unframed_out.len() {
         return None;
     }

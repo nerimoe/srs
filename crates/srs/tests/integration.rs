@@ -466,6 +466,126 @@ fn fake_game_io4_mux_chain_and_per_read_opt_out() {
 
 #[test]
 #[ignore]
+fn fake_game_device_mirrors_sdez() {
+    // 1. hwmon IOCTL query answered via SHM mirror (`0x8000_6000`).
+    let hwmon = open_device(r"\\.\sghwmonitor");
+    const GET_CPU_TEMP: u32 = (0x8000 << 16) | (1 << 14) | (0x800 << 2);
+    for _ in 0..3 {
+        assert_eq!(ioctl_bytes(&hwmon, GET_CPU_TEMP, &[], 4), 52u32.to_le_bytes());
+    }
+
+    // 2. NFC start_polling -> idle card_detect (with SG sequence patching including 0xE0/0xD0),
+    //    plus LED RGB write-behind (`0x08`, `0x81`).
+    let nfc = open_device(r"\\.\COM1");
+    assert_eq!(nfc_cmd(&nfc, 0x40, &[]).0, 0);
+    // Give async snapshot watcher 20ms to publish `card_detect` & `led_*` mirror slots.
+    std::thread::sleep(Duration::from_millis(30));
+    for seq in [7u8, 0xD0, 0xE0] {
+        write_bytes(&nfc, &sg_encode(0, seq, 0x42, &[]));
+        let raw = read_bytes(&nfc, 64);
+        assert_eq!(sg_decode_full(&raw), (0, seq, 0x42, 0, vec![0]));
+    }
+    write_bytes(&nfc, &sg_encode(8, 1, 0x81, &[10, 20, 30]));
+
+    // 3. LED15070 reset (sync, enables acks) -> 0x31 write-behind returns patched ack immediately.
+    let led0 = open_device(r"\\.\COM21");
+    let led_req = |op: u8, payload: &[u8]| -> Vec<u8> {
+        let mut body = vec![0x11, 0x01, payload.len() as u8 + 1, op];
+        body.extend_from_slice(payload);
+        let sum: u8 = body.iter().fold(0, |a, &b| a.wrapping_add(b));
+        let mut wire = vec![0xE0];
+        for b in body.into_iter().chain([sum]) {
+            push_esc(&mut wire, b);
+        }
+        wire
+    };
+    write_bytes(&led0, &led_req(0x10, &[]));
+    let _reset_ack = read_bytes(&led0, 64);
+    write_bytes(&led0, &led_req(0x31, &[0, 1, 2, 3]));
+    let ack = read_bytes(&led0, 64);
+    assert_eq!(ack[..8], [0xE0, 0x01, 0x11, 0x03, 0x01, 0x31, 0x01, 0x48]);
+    // Subsequent synchronous `get_board_status` (0xF1) flushes write-behind before running on srs.
+    write_bytes(&led0, &led_req(0xF1, &[]));
+    let st = read_bytes(&led0, 64);
+    assert_eq!(st[5], 0xF1);
+    std::thread::sleep(Duration::from_millis(30));
+}
+
+#[test]
+#[ignore]
+fn fake_game_device_mirrors_sdhd() {
+    let slider_req = |op: u8, payload: &[u8]| -> Vec<u8> {
+        let mut wire = vec![0xFF];
+        let mut sum = 0xFFu8;
+        for &b in [op, payload.len() as u8].iter().chain(payload) {
+            sum = sum.wrapping_add(b);
+            if b == 0xFF || b == 0xFD {
+                wire.push(0xFD);
+                wire.push(b.wrapping_sub(1));
+            } else {
+                wire.push(b);
+            }
+        }
+        let chk = sum.wrapping_neg();
+        if chk == 0xFF || chk == 0xFD {
+            wire.push(0xFD);
+            wire.push(chk.wrapping_sub(1));
+        } else {
+            wire.push(chk);
+        }
+        wire
+    };
+
+    // 1. Slider scan-mode streaming + 0x02 set_led write-behind.
+    let slider = open_device(r"\\.\COM1");
+    write_bytes(&slider, &slider_req(0x03, &[])); // scan_start
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let report = loop {
+        std::thread::sleep(Duration::from_millis(2));
+        let r = read_bytes(&slider, 128);
+        if !r.is_empty() {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "never received slider stream report");
+    };
+    assert_eq!((report[0], report[1], report[2]), (0xFF, 0x01, 32));
+    write_bytes(&slider, &slider_req(0x02, &[0x28; 97]));
+
+    // 2. LED15093 set_imm_led write-behind (`0x82`).
+    let led = open_device(r"\\.\COM20");
+    let mut body = vec![0x02, 0x01, 7, 0x82, 1, 2, 3, 4, 5, 6];
+    let sum: u8 = body.iter().fold(0, |a, &b| a.wrapping_add(b));
+    body.push(sum);
+    let mut wire = vec![0xE0];
+    for b in body {
+        push_esc(&mut wire, b);
+    }
+    write_bytes(&led, &wire);
+    let ack = read_bytes(&led, 64);
+    assert_eq!(ack[..7], [0xE0, 0x01, 0x02, 0x03, 0x01, 0x82, 0x01]);
+    std::thread::sleep(Duration::from_millis(30));
+}
+
+fn sg_decode_full(raw: &[u8]) -> (u8, u8, u8, u8, Vec<u8>) {
+    assert_eq!(raw.first().copied(), Some(0xE0), "missing SG sync: {raw:02x?}");
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < raw.len() {
+        if raw[i] == 0xD0 {
+            out.push(raw[i + 1].wrapping_add(1));
+            i += 2;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    assert!(out.len() >= 7, "short SG reply: {out:02x?}");
+    let dlen = out[5] as usize;
+    (out[1], out[2], out[3], out[4], out[6..6 + dlen].to_vec())
+}
+
+#[test]
+#[ignore]
 fn fake_game_unhooked() {
     // When game_hook = false, the hook DLL is not loaded so virtual devices do not exist.
     let w = to_wide(r"$io4\vid_0ca3");
@@ -931,4 +1051,44 @@ fn io4_mux_chain_mirrors_and_per_read_opt_out_work_end_to_end() {
     let log = dir.run("fake_game_io4_mux_chain_and_per_read_opt_out");
     assert!(log.contains("Plugins: test_plugin starts again with new settings"), "{log}");
     assert!(log.contains("test_plugin: cleaned up"), "{log}");
+}
+
+#[test]
+fn other_device_mirrors_and_write_behind_work_end_to_end() {
+    let run_logged = |name: &str, cfg: &str, game: &str| -> String {
+        let dir = TestDir::new(name);
+        dir.write_config(cfg);
+        let out = Command::new(srs_exe())
+            .current_dir(&dir.0)
+            .env("SRS_PLUGINS", dir.0.join("plugins"))
+            .env("SRS_LOG_STDERR", "1")
+            .env("SRS_LOG_COMMANDS", "1")
+            .env("SRS_UPDATE", "0")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", game, "--nocapture"])
+            .output()
+            .expect("run srs.exe");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{game} failed ({:?})\nstderr:\n{stderr}", out.status.code());
+        stderr
+    };
+
+    let sdez = run_logged("dev_mirrors_sdez", BASE_CONFIG, "fake_game_device_mirrors_sdez");
+    assert!(sdez.contains("frame.hwmon: get_cpu_temp[0] [] -> [mirror]"), "{sdez}");
+    assert!(sdez.contains("frame.nfc: card_detect[0] [] -> [mirror] status=0 [00]"), "{sdez}");
+    assert!(sdez.contains("frame.nfc: led_rgb@08[0] [0a, 14, 1e] -> [mirror]"), "{sdez}");
+    assert!(sdez.contains("frame.led15070: set_normal_8bit[0]"), "{sdez}");
+    assert!(sdez.contains("[mirror]"), "{sdez}");
+
+    let sdhd_cfg = format!(
+        "{}\n[devices.nfc]\nenable = false\n",
+        BASE_CONFIG.replace(
+            "game_id = \"SDEZ\"\nplatform_id = \"ACA1\"",
+            "game_id = \"SDHD\"\nplatform_id = \"ACA2\"",
+        )
+    );
+    let sdhd = run_logged("dev_mirrors_sdhd", &sdhd_cfg, "fake_game_device_mirrors_sdhd");
+    assert!(sdhd.contains("frame.slider: report[0] [] -> [mirror]"), "{sdhd}");
+    assert!(sdhd.contains("frame.slider: set_led[0]"), "{sdhd}");
+    assert!(sdhd.contains("frame.led15093: set_imm_led[0]"), "{sdhd}");
 }

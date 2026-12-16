@@ -137,6 +137,7 @@ pub struct CRawDevice {
     >,
     pub on_mirror_event: Option<unsafe extern "C" fn(*mut c_void, *const CMirrorEvent)>,
     pub on_mirror_overflow: Option<unsafe extern "C" fn(*mut c_void, u64, u64)>,
+    pub on_write_behind: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> HResult>,
 }
 
 #[repr(C)]
@@ -562,6 +563,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [392, 88, 72, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [392, 88, 80, 96, 32, 56]));
     }
 }

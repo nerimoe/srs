@@ -20,6 +20,10 @@ pub trait RawDevice: Send + Sync {
     fn on_write(&self, _data: &[u8]) -> HRESULT {
         S_OK
     }
+    /// Handles an asynchronous write-behind packet sent over IPC in FIFO order.
+    fn on_write_behind(&self, data: &[u8]) -> HRESULT {
+        self.on_write(data)
+    }
     /// Must not block: return 0 when there is nothing to read.
     fn on_read(&self, _out: &mut [u8]) -> Result<usize, HRESULT> {
         Ok(0)
@@ -38,6 +42,11 @@ pub trait RawDevice: Send + Sync {
         _min_write_gen: u64,
         _max_age: Duration,
     ) -> Option<usize> {
+        None
+    }
+    /// Checks if `data` matches an active [`MirrorKind::WriteBehind`] slot, records the event +
+    /// formats any fixed acknowledgement into `out`, and enqueues the write asynchronously in order.
+    fn write_behind(&self, _data: &[u8], _out: &mut [u8], _max_age: Duration) -> Option<usize> {
         None
     }
     /// Delivers a locally-answered mirror read or write-behind event drained from SHM.
