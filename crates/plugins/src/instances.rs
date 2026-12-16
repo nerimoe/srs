@@ -11,7 +11,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -243,7 +242,6 @@ pub struct Instances {
     /// Held while something starts or stops, as that happens one at a time.
     busy: Mutex<()>,
     wake: (Mutex<bool>, Condvar),
-    declared_published: AtomicBool,
 }
 
 impl Instances {
@@ -352,30 +350,7 @@ impl Instances {
             }
         }
         self.report(context);
-        self.refresh_declared(context);
-    }
-
-    pub fn publish_declared(&self, context: &Context) {
-        self.declared_published.store(true, Ordering::Release);
-        let language = config::language(&context.doc().get_str("srs.language", ""));
-        crate::core::settings_declared(context.bus, &self.declared(language));
-    }
-
-    fn refresh_declared(&self, context: &Context) {
-        if !self.declared_published.load(Ordering::Acquire) {
-            return;
-        }
-        let unset =
-            context.bus.service("srs").and_then(|s| s.member("srs.settings.declared")).is_some_and(
-                |m| match m {
-                    bus::Member::State(s) => s.with_value(|v| v.is_none()),
-                    bus::Member::Hook(_) => false,
-                },
-            );
-        if unset {
-            let language = config::language(&context.doc().get_str("srs.language", ""));
-            crate::core::settings_declared(context.bus, &self.declared(language));
-        }
+        context.notify_settled();
     }
 
     fn running_as(&self, plugin: &Arc<Plugin>) -> Option<usize> {

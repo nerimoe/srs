@@ -61,6 +61,7 @@ pub struct Context {
     pub game_id: RwLock<&'static CStr>,
     pub loaders: Mutex<Vec<Loader>>,
     pub instances: Instances,
+    on_settled: Mutex<Option<Arc<dyn Fn(&Context) + Send + Sync>>>,
 }
 
 impl Context {
@@ -73,6 +74,18 @@ impl Context {
             game_id: RwLock::new(c_game),
             loaders: Mutex::default(),
             instances: Instances::default(),
+            on_settled: Mutex::default(),
+        }
+    }
+
+    pub fn set_on_settled(&self, f: impl Fn(&Context) + Send + Sync + 'static) {
+        *self.on_settled.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    pub(crate) fn notify_settled(&self) {
+        let cb = self.on_settled.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb(self);
         }
     }
 

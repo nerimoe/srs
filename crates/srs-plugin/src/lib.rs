@@ -567,7 +567,7 @@ impl Ctx {
     }
 
     /// Runs `f` when the settings have changed. Without this, the plugin starts again.
-    pub(crate) fn on_update(
+    pub fn on_update(
         &self,
         f: impl Fn() -> Result<Update> + Send + Sync + 'static,
     ) -> Result<()> {

@@ -23,7 +23,7 @@ use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::config::{Level, Setting, Text, SECTION};
-use crate::core::{self, Core};
+use crate::core::{self, Core, CoreBridge};
 use crate::exports::{inspect, Dll};
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
@@ -507,16 +507,23 @@ fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
 pub struct Host {
     context: &'static Context,
     config: &'static Path,
+    bridge: &'static Arc<CoreBridge>,
 }
 
 impl Host {
     /// Reads the settings. Plugins wait for [`Self::start`].
     pub fn new(bus: &'static Bus, core: Core) -> Self {
         let config: &'static Path = Box::leak(core.config.clone().into_boxed_path());
-        core::set(core);
+        let bridge: &'static Arc<CoreBridge> =
+            Box::leak(Box::new(Arc::new(CoreBridge::new(core))));
         let context: &'static Context =
             Box::leak(Box::new(Context::new(bus, Arc::new(TomlDoc::default()), "")));
-        let host = Self { context, config };
+        let settled_bridge = Arc::clone(bridge);
+        context.set_on_settled(move |ctx| {
+            let lang = config::language(&ctx.doc().get_str("srs.language", ""));
+            settled_bridge.settings_declared(&ctx.instances.declared(lang));
+        });
+        let host = Self { context, config, bridge };
         host.read();
         host
     }
@@ -538,11 +545,21 @@ impl Host {
         TomlDoc::from_entries(values)
     }
 
+    /// Lets plugins tell a process with the hook what it needs to know, before it asks.
+    pub fn handshake(&self) {
+        self.bridge.handshake();
+    }
+
+    /// Tells plugins that a process with the hook has read its settings.
+    pub fn hook_ready(&self) {
+        self.bridge.hook_ready();
+    }
+
     /// What a process with the hook gets: the settings of `srs`, and what plugins say of the
     /// cabinet, such as its DIP switches.
     pub fn hook_settings(&self) -> TomlDoc {
         let values = self.context.instances.settings_of(self.context, "srs").unwrap_or_default();
-        TomlDoc::from_entries(core::hook_settings(self.context.bus, values))
+        TomlDoc::from_entries(self.bridge.hook_settings(values))
     }
 
     pub fn game_id(&self) -> String {
@@ -555,9 +572,15 @@ impl Host {
         let context = self.context;
         // Whoever waits for plugins, such as the game, waits for all of them.
         let _changing = context.bus.changing();
-        let (mut plugins, unknown) = scan(core::plugins(&self.doc().get_str("srs.plugins", "")));
+        let (mut plugins, unknown) =
+            scan(self.bridge.plugins_dir(&self.doc().get_str("srs.plugins", "")));
         for (position, register) in builtin().enumerate() {
-            plugins.push(collect_builtin(PluginOrder::builtin(0, position), register));
+            let spec = if position == 0 {
+                core::spec(PluginOrder::builtin(0, position), Arc::clone(self.bridge))
+            } else {
+                collect_builtin(PluginOrder::builtin(0, position), register)
+            };
+            plugins.push(spec);
         }
 
         let stamp = || std::fs::metadata(self.config).and_then(|m| m.modified()).ok();
@@ -579,7 +602,6 @@ impl Host {
             dprintf!("Plugins: {file} is not used: it is not a plugin\n");
         }
 
-        context.instances.publish_declared(context);
         context.bus.log_handlers();
         instances::watch(context, self.config.to_path_buf());
     }

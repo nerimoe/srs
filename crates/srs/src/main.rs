@@ -264,7 +264,7 @@ fn main() {
     if args.describe {
         host.start();
         // What plugins say when the game connects belongs to it, too.
-        plugins::core::handshake(bus);
+        host.handshake();
         print!("{}", bus.describe());
         host.stop();
         winhook::log::flush();
@@ -275,10 +275,10 @@ fn main() {
     #[cfg(windows)]
     let _timer_period = TimerPeriod::new();
     let handshake = bus::ipc::Handshake {
-        hello: Arc::new(move || plugins::core::handshake(bus)),
+        hello: Arc::new(move || host.handshake()),
         // Hooks get the settings of `srs`, which are for them, and what plugins say of the cabinet.
         config: Arc::new(move || host.hook_settings().to_bytes()),
-        used_keys: Arc::new(move |_| plugins::core::hook_ready(bus)),
+        used_keys: Arc::new(move |_| host.hook_ready()),
     };
     let server = bus::ipc::Server::start(bus, handshake).unwrap_or_else(|e| {
         fail(format!("cannot start IPC server: {e}"));

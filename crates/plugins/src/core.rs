@@ -17,16 +17,15 @@
 //!   switch 1, which is on.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
 
-use bus::{Bus, Member};
-use srs_plugin::settings::Section;
-use srs_plugin::{config, Ctx, MergeMode, Plugin, Result, State, Update};
+use srs_plugin::settings::{Config as _, Section};
+use srs_plugin::{config, Ctx, Hook, MergeMode, Plugin, Result, State, Update};
 use winhook::dprintf;
 use winhook::toml::TomlValue;
 
 use crate::config;
-use crate::instances::Declared;
+use crate::instances::{Declared, Spec};
 
 /// What srs.exe was started with.
 #[derive(Clone, Default)]
@@ -50,113 +49,117 @@ pub struct Core {
     pub exit: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
 
-static CORE: OnceLock<Core> = OnceLock::new();
-
 /// The name of the folder of plugins. Not `plugins`, which MelonLoader and others have, too.
 pub const PLUGINS: &str = "srs_plugins";
 
+/// The DIP switches there are.
+pub const DIPSW: u8 = 8;
+
+static HOOKS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
 /// Where plugins are: `SRS_PLUGINS`, else `setting` (`[srs] plugins`), else next to srs.exe.
-pub(crate) fn plugins(setting: &str) -> PathBuf {
+pub(crate) fn plugins(core: &Core, setting: &str) -> PathBuf {
     if let Some(dir) = std::env::var_os("SRS_PLUGINS") {
         return dir.into();
     }
     if !setting.trim().is_empty() {
         return setting.trim().into();
     }
-    match CORE.get().map(|c| c.plugins.clone()).filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => dir,
-        None => PLUGINS.into(),
+    if !core.plugins.as_os_str().is_empty() {
+        return core.plugins.clone();
     }
+    PLUGINS.into()
 }
 
 /// The x86 hook, which also hosts x86 DLLs of segatools.
 pub(crate) fn x86_hook() -> Option<PathBuf> {
-    let hooks = CORE.get()?.hooks.iter();
-    let mut x86 =
-        hooks.filter(|hook| winhook::pe::Arch::of_dll(hook) == Some(winhook::pe::Arch::X86));
-    x86.next().map(PathBuf::from)
-}
-
-/// Called once, before plugins start.
-pub(crate) fn set(core: Core) {
-    let _ = CORE.set(core);
-}
-
-fn set_state(bus: &Bus, member: &str, data: &[u8]) {
-    type Entry = (usize, &'static str, Arc<bus::State>, Arc<bus::Connection>);
-    static CONNS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    let Some(iface) = bus.service("srs") else { return };
-    let bus_key = (bus as *const Bus) as usize;
-    let mut conns = CONNS.lock().unwrap();
-    conns.retain(|(_, _, _, c)| c.is_alive());
-    if let Some((_, _, state, conn)) = conns
+    let hooks = HOOKS.read().unwrap();
+    hooks
         .iter()
-        .find(|(k, m, _, c)| *k == bus_key && *m == member && Arc::ptr_eq(&c.plugin, &iface.owner))
-    {
-        state.set_with(conn, data);
-        return;
-    }
-    if let Some((state, conn)) = bus.connect_state(&iface.owner, &iface, member, "") {
-        state.set_with(&conn, data);
-        let static_member: &'static str = match member {
-            "srs.hook.ready" => "srs.hook.ready",
-            "srs.settings.declared" => "srs.settings.declared",
-            other => Box::leak(other.to_string().into_boxed_str()),
-        };
-        conns.push((bus_key, static_member, state, conn));
+        .find(|hook| winhook::pe::Arch::of_dll(hook) == Some(winhook::pe::Arch::X86))
+        .map(PathBuf::from)
+}
+
+pub(crate) fn set_hooks(hooks: &[String]) {
+    if !hooks.is_empty() {
+        *HOOKS.write().unwrap() = hooks.to_vec();
     }
 }
 
-/// The DIP switches there are.
-pub const DIPSW: u8 = 8;
-
-/// Lets plugins tell a process with the hook what it needs to know, before it asks.
-pub fn handshake(bus: &Bus) {
-    if let Some(Member::Hook(hook)) = bus.service("srs").and_then(|srs| srs.member("handshake")) {
-        hook.run(&[]);
-    }
+struct SrsHandles {
+    hook_ready: State,
+    settings_declared: State,
+    handshake: Hook,
+    dipsw: Vec<State>,
 }
 
-/// What a process with the hook gets: the settings of `srs`, and what plugins say of the cabinet.
-pub fn hook_settings(bus: &Bus, mut settings: config::Values) -> config::Values {
-    let srs = bus.service("srs");
-    for n in 1..=DIPSW {
-        let state = srs.as_ref().and_then(|srs| srs.member(&format!("dipsw.{n}")));
-        let Some(Member::State(state)) = state else { continue };
-        state.with_value(|value| {
-            if let Some(value) = value {
-                let on = value.first().is_some_and(|&b| b != 0);
-                settings.insert(format!("system.dipsw{n}"), TomlValue::Bool(on));
+/// Bridge between the host and the running `srs` plugin's SDK handles.
+pub(crate) struct CoreBridge {
+    core: Core,
+    handles: Mutex<Option<SrsHandles>>,
+}
+
+impl CoreBridge {
+    pub(crate) fn new(core: Core) -> Self {
+        set_hooks(&core.hooks);
+        Self { core, handles: Mutex::default() }
+    }
+
+    pub(crate) fn plugins_dir(&self, setting: &str) -> PathBuf {
+        plugins(&self.core, setting)
+    }
+
+    /// Lets plugins tell a process with the hook what it needs to know, before it asks.
+    pub(crate) fn handshake(&self) {
+        let hook = self.handles.lock().unwrap().as_ref().map(|h| h.handshake);
+        if let Some(hook) = hook {
+            hook.run(&[]);
+        }
+    }
+
+    /// What a process with the hook gets: the settings of `srs`, and what plugins say of the
+    /// cabinet.
+    pub(crate) fn hook_settings(&self, mut settings: config::Values) -> config::Values {
+        let dipsw = self.handles.lock().unwrap().as_ref().map(|h| h.dipsw.clone());
+        if let Some(dipsw) = dipsw {
+            for (idx, state) in dipsw.iter().enumerate() {
+                state.value(|value| {
+                    if let Some(value) = value {
+                        let on = value.first().is_some_and(|&b| b != 0);
+                        settings.insert(format!("system.dipsw{}", idx + 1), TomlValue::Bool(on));
+                    }
+                });
             }
+        }
+        settings
+    }
+
+    /// Tells plugins that a process with the hook has read its settings.
+    pub(crate) fn hook_ready(&self) {
+        let state = self.handles.lock().unwrap().as_ref().map(|h| h.hook_ready.clone());
+        if let Some(state) = state {
+            state.set(&[]);
+        }
+    }
+
+    /// Tells plugins, such as `auto`, what running plugins say about their settings: what they are
+    /// called and what they do, in `lang`, and their defaults.
+    pub(crate) fn settings_declared(&self, declared: &[Declared]) {
+        let state = self.handles.lock().unwrap().as_ref().map(|h| h.settings_declared.clone());
+        let Some(state) = state else { return };
+        let items = declared.iter().map(|item| match item {
+            Declared::Setting { key, value, comment } => TomlValue::Array(vec![
+                TomlValue::Str(key.clone()),
+                value.clone(),
+                TomlValue::Str(comment.clone()),
+            ]),
+            Declared::Section { table, comment } => TomlValue::Array(vec![
+                TomlValue::Str(table.clone()),
+                TomlValue::Str(comment.clone()),
+            ]),
         });
+        state.set(&TomlValue::Array(items.collect()).encode());
     }
-    settings
-}
-
-/// Tells plugins that a process with the hook has read its settings.
-pub fn hook_ready(bus: &Bus) {
-    let Some(iface) = bus.service("srs") else { return };
-    if let Some(Member::State(state)) = iface.member("srs.hook.ready") {
-        if state.has_subscribers() {
-            set_state(bus, "srs.hook.ready", &[]);
-        }
-    }
-}
-
-/// Tells plugins, such as `auto`, what running plugins say about their settings: what they are
-/// called and what they do, in `lang`, and their defaults.
-pub(crate) fn settings_declared(bus: &Bus, declared: &[Declared]) {
-    let items = declared.iter().map(|item| match item {
-        Declared::Setting { key, value, comment } => TomlValue::Array(vec![
-            TomlValue::Str(key.clone()),
-            value.clone(),
-            TomlValue::Str(comment.clone()),
-        ]),
-        Declared::Section { table, comment } => {
-            TomlValue::Array(vec![TomlValue::Str(table.clone()), TomlValue::Str(comment.clone())])
-        }
-    });
-    set_state(bus, "srs.settings.declared", &TomlValue::Array(items.collect()).encode());
 }
 
 config! {
@@ -646,30 +649,31 @@ pub struct Srs {
     language: State,
     #[allow(dead_code)]
     states: Vec<State>,
+    bridge: Option<Arc<CoreBridge>>,
 }
 
-impl Plugin for Srs {
-    const NAME: &'static str = "srs";
-    const PROVIDES: &'static [&'static str] = &["srs"];
-    type Config = Settings;
-    type Uses = ();
-
-    /// The hook gets its settings when a game process starts, and the others don't change.
-    fn update(&mut self, _: Ctx, settings: Settings) -> Result<Update> {
-        self.language.set(config::language(&settings.language).as_bytes());
-        dprintf!("srs: new [srs.*] settings apply to game processes that start from now on\n");
-        Ok(Update::Applied)
+impl Drop for Srs {
+    fn drop(&mut self) {
+        if let Some(bridge) = &self.bridge {
+            *bridge.handles.lock().unwrap() = None;
+        }
     }
+}
 
-    fn start(ctx: Ctx, settings: Settings, (): ()) -> Result<Self> {
-        let core = CORE.get().cloned().unwrap_or_default();
+impl Srs {
+    fn start_with(
+        ctx: Ctx,
+        settings: Settings,
+        bridge: Option<Arc<CoreBridge>>,
+    ) -> Result<Self> {
+        let core = bridge.as_ref().map(|b| b.core.clone()).unwrap_or_default();
         let svc = ctx.provide("srs")?;
         let language = svc.state("language", MergeMode::Highest)?;
         language.set(config::language(&settings.language).as_bytes());
         let mut states = Vec::new();
         for (name, val) in [
             ("config", core.config.to_string_lossy().as_bytes().to_vec()),
-            ("plugins", plugins(&settings.plugins).to_string_lossy().as_bytes().to_vec()),
+            ("plugins", plugins(&core, &settings.plugins).to_string_lossy().as_bytes().to_vec()),
             (
                 "version",
                 if core.version.is_empty() { env!("CARGO_PKG_VERSION") } else { &core.version }
@@ -687,11 +691,12 @@ impl Plugin for Srs {
             st.set(&val);
             states.push(st);
         }
-        let _ = svc.state("srs.hook.ready", MergeMode::Latest)?;
-        let _ = svc.state("srs.settings.declared", MergeMode::Latest)?;
-        svc.hook("handshake")?;
+        let hook_ready = svc.state("srs.hook.ready", MergeMode::Latest)?;
+        let settings_declared = svc.state("srs.settings.declared", MergeMode::Latest)?;
+        let handshake = svc.hook("handshake")?;
+        let mut dipsw = Vec::with_capacity(DIPSW as usize);
         for n in 1..=DIPSW {
-            let _ = svc.state(&format!("dipsw.{n}"), MergeMode::Highest)?;
+            dipsw.push(svc.state(&format!("dipsw.{n}"), MergeMode::Highest)?);
         }
         svc.state("exit", MergeMode::Latest)?.subscribe(false, move |u| {
             let Some(data) = u.data else { return };
@@ -701,6 +706,81 @@ impl Plugin for Srs {
                 None => dprintf!("srs: asked to exit with {code}, but nobody listens\n"),
             }
         })?;
-        Ok(Self { language, states })
+        if let Some(bridge) = &bridge {
+            *bridge.handles.lock().unwrap() =
+                Some(SrsHandles { hook_ready, settings_declared, handshake, dipsw });
+        }
+        Ok(Self { language, states, bridge })
+    }
+}
+
+pub(crate) fn spec(order: bus::PluginOrder, bridge: Arc<CoreBridge>) -> Spec {
+    crate::loader::collect_builtin(order, |reg| {
+        srs_plugin::plugin::register::<Srs>(reg);
+        reg.on_init(move |ctx| {
+            let running: Arc<Mutex<Option<Srs>>> = Arc::default();
+            let last = Arc::clone(&running);
+            ctx.on_stop(move || drop(last.lock().unwrap().take()));
+            let plugin =
+                Srs::start_with(ctx, Settings::read(&ctx.settings()), Some(Arc::clone(&bridge)))?;
+            *running.lock().unwrap() = Some(plugin);
+            ctx.on_update(move || match running.lock().unwrap().as_mut() {
+                Some(plugin) => plugin.update(ctx, Settings::read(&ctx.settings())),
+                None => Ok(Update::Restart),
+            })
+        });
+    })
+}
+
+impl Plugin for Srs {
+    const NAME: &'static str = "srs";
+    const PROVIDES: &'static [&'static str] = &["srs"];
+    type Config = Settings;
+    type Uses = ();
+
+    /// The hook gets its settings when a game process starts, and the others don't change.
+    fn update(&mut self, _: Ctx, settings: Settings) -> Result<Update> {
+        self.language.set(config::language(&settings.language).as_bytes());
+        dprintf!("srs: new [srs.*] settings apply to game processes that start from now on\n");
+        Ok(Update::Applied)
+    }
+
+    fn start(ctx: Ctx, settings: Settings, (): ()) -> Result<Self> {
+        Self::start_with(ctx, settings, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bus::{Bus, Member};
+
+    #[test]
+    fn hook_ready_sets_state_unconditionally_and_bridge_clears_on_stop() {
+        let dir = std::env::temp_dir().join(format!("srs_core_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("srs.toml");
+        std::fs::write(&cfg, "").unwrap();
+
+        let bus: &'static Bus = Box::leak(Box::default());
+        let host = crate::Host::new(bus, Core { config: cfg, ..Default::default() });
+        let ctx = host.context();
+        let bridge = CoreBridge::new(Core::default());
+        let bridge = Arc::new(bridge);
+        ctx.instances.add([spec(bus::PluginOrder::builtin(0, 0), Arc::clone(&bridge))]);
+        ctx.instances.configure_quietly(ctx);
+
+        // No subscriber is attached yet; hook_ready must still set the State unconditionally.
+        bridge.hook_ready();
+        let ready = match bus.service("srs").unwrap().member("srs.hook.ready").unwrap() {
+            Member::State(s) => s,
+            Member::Hook(_) => panic!("expected State"),
+        };
+        assert!(!ready.has_subscribers());
+        assert_eq!(ready.value_bytes().as_deref(), Some(&[][..]));
+
+        ctx.instances.stop_all(ctx);
+        assert!(bridge.handles.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

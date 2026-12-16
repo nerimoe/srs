@@ -123,10 +123,54 @@ impl Plugin for Auto {
             let lang = crate::config::language(&srs.language().unwrap_or_default());
             warn_if_icf_missing(&cwd, &config_path, found.is_some(), lang);
         }
+        let seen = std::sync::Mutex::new(None::<(
+            BTreeMap<String, (TomlValue, String)>,
+            BTreeMap<String, String>,
+            String,
+        )>);
         srs.state("srs.settings.declared")?.subscribe(true, move |u| {
             let Some(data) = u.data else { return };
             let declared = Declared::decode(data);
             let lang = srs.language().unwrap_or_default();
+            let should_refresh = {
+                let mut guard = seen.lock().unwrap();
+                match &mut *guard {
+                    None => {
+                        *guard = Some((
+                            declared
+                                .settings
+                                .iter()
+                                .map(|(k, v, c)| (k.clone(), (v.clone(), c.clone())))
+                                .collect(),
+                            declared.sections.clone(),
+                            lang.clone(),
+                        ));
+                        true
+                    }
+                    Some((seen_settings, seen_sections, seen_lang)) => {
+                        let mut changed = *seen_lang != lang;
+                        if changed {
+                            *seen_lang = lang.clone();
+                        }
+                        for (k, v, c) in &declared.settings {
+                            if seen_settings.get(k) != Some(&(v.clone(), c.clone())) {
+                                seen_settings.insert(k.clone(), (v.clone(), c.clone()));
+                                changed = true;
+                            }
+                        }
+                        for (t, c) in &declared.sections {
+                            if seen_sections.get(t) != Some(c) {
+                                seen_sections.insert(t.clone(), c.clone());
+                                changed = true;
+                            }
+                        }
+                        changed
+                    }
+                }
+            };
+            if !should_refresh {
+                return;
+            }
             let note = import.as_ref().map(|import| import.note(&lang));
             let _ = refresh(&config_path, &declared, &lang, note.as_deref());
         })?;
@@ -207,7 +251,14 @@ fn may_change(doc: &TomlDoc) -> bool {
 }
 
 fn write(path: &Path, text: &str, what: &str) -> bool {
-    match std::fs::write(path, text) {
+    let tmp = path.with_extension("toml.tmp");
+    let res = std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .or_else(|_| {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(path, text)
+        });
+    match res {
         Ok(()) => {
             dprintf!("Auto: {what} {}\n", path.display());
             true
@@ -1247,12 +1298,142 @@ mod tests {
                 && en_missing.contains("No ICF1 / ICF2 found")
         );
         let en_invalid = icf_hint(&abs_amfs, crate::icf::IcfStatus::Invalid, "en").unwrap();
-        assert!(
-            en_invalid.contains(&dir_str)
+        assert!(en_invalid.contains(&dir_str)
                 && en_invalid.contains("4105")
-                && en_invalid.contains("corrupted")
-        );
+                && en_invalid.contains("corrupted"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_is_idempotent_across_repeated_and_shrinking_declared_updates() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        srs_plugin::config! {
+            struct Demo1Cfg {
+                #[name(en = "X")]
+                #[doc(en = "Demo setting")]
+                x: i64 = 1,
+            }
+        }
+        struct Demo1;
+        impl Plugin for Demo1 {
+            const NAME: &'static str = "demo";
+            type Config = Demo1Cfg;
+            type Uses = ();
+            fn start(_: Ctx, _: Demo1Cfg, (): ()) -> Result<Self> {
+                Ok(Self)
+            }
+        }
+
+        srs_plugin::config! {
+            struct Demo2Cfg {
+                #[name(en = "Y")]
+                #[doc(en = "Second setting")]
+                y: bool = true,
+            }
+        }
+        struct Demo2;
+        impl Plugin for Demo2 {
+            const NAME: &'static str = "demo2";
+            type Config = Demo2Cfg;
+            type Uses = ();
+            fn start(_: Ctx, _: Demo2Cfg, (): ()) -> Result<Self> {
+                Ok(Self)
+            }
+        }
+
+        let dir = temp_dir("auto-idempotent");
+        let cfg = dir.join("srs.toml");
+        std::fs::write(&cfg, "[demo]\nx = 2\n").unwrap();
+
+        let bus: &'static bus::Bus = Box::leak(Box::default());
+        let core = crate::Core {
+            config: cfg.clone(),
+            plugins: dir.join("plugins"),
+            ..std::default::Default::default()
+        };
+        let host = crate::Host::new(bus, core.clone());
+        let ctx = host.context();
+
+        let bridge = std::sync::Arc::new(crate::core::CoreBridge::new(core));
+        let settled_bridge = std::sync::Arc::clone(&bridge);
+        ctx.set_on_settled(move |c| {
+            let lang = crate::config::language(&c.doc().get_str("srs.language", ""));
+            settled_bridge.settings_declared(&c.instances.declared(lang));
+        });
+
+        let demo = crate::loader::collect_builtin(
+            bus::PluginOrder::builtin(0, 1),
+            srs_plugin::plugin::register::<Demo1>,
+        );
+        let auto = crate::loader::collect_builtin(
+            bus::PluginOrder::builtin(0, 2),
+            srs_plugin::plugin::register::<Auto>,
+        );
+        ctx.instances.add([
+            crate::core::spec(bus::PluginOrder::builtin(0, 0), std::sync::Arc::clone(&bridge)),
+            demo,
+            auto,
+        ]);
+        ctx.instances.configure_quietly(ctx);
+
+        let wait_contains = |needle: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let text = std::fs::read_to_string(&cfg).unwrap();
+                if text.contains(needle) {
+                    return text;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for '{needle}' in:\n{text}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let initial = wait_contains("# Demo setting");
+        assert!(initial.contains("x = 2"), "{initial}");
+
+        // Overwrite with an un-alphabetized key pair; disabling `demo` must NOT rewrite the file.
+        let edited = initial.replace("\nx = 2\n", "\nx = 2\nenable = false\n");
+        std::fs::write(&cfg, &edited).unwrap();
+        ctx.set_doc(std::sync::Arc::new(TomlDoc::parse(&edited)));
+        ctx.instances.configure_quietly(ctx);
+
+        let (tx, rx) = mpsc::channel();
+        let watcher = bus.add_plugin("watcher", "").unwrap();
+        let _sub = bus
+            .service("srs")
+            .unwrap()
+            .member("srs.settings.declared")
+            .and_then(|m| match m {
+                bus::Member::State(s) => Some(s),
+                _ => None,
+            })
+            .unwrap()
+            .subscribe(
+                &watcher,
+                false,
+                std::sync::Arc::new(move |_| {
+                    let _ = tx.send(());
+                }),
+            );
+        // Re-publishing identical declared content is a no-op.
+        bridge.settings_declared(&ctx.instances.declared("en"));
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), edited);
+
+        // Adding a new plugin triggers an update while preserving `x = 2\nenable = false`.
+        let demo2 = crate::loader::collect_builtin(
+            bus::PluginOrder::builtin(0, 3),
+            srs_plugin::plugin::register::<Demo2>,
+        );
+        ctx.instances.add([demo2]);
+        ctx.instances.configure_quietly(ctx);
+        let updated = wait_contains("# Second setting");
+        assert!(updated.contains("x = 2") && updated.contains("enable = false"), "{updated}");
+
+        bus.remove_plugin(&watcher);
+        ctx.instances.stop_all(ctx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
