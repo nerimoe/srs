@@ -2651,4 +2651,65 @@ mod tests {
             vec![("cmd", true), ("rep", true), ("cmd", false), ("rep", false)]
         );
     }
+
+    #[test]
+    fn mirror_telemetry_uses_dedicated_states_leaving_commands_hook_clean() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let t = TestBus::new("", "");
+        let disp = Dispatcher::provide(t.plugin_with("frame", &["frame.x"], &[]).1, "frame.x", &[])
+            .unwrap();
+        let (_mux_plugin, mux) = t.plugin_with("mux", &["mux.x"], &["frame.x"]);
+        serve_mux(mux, "mux.x", Commands::new(mux.service("frame.x").unwrap()).unwrap()).unwrap();
+
+        let (_obs, obs_ctx) = t.plugin_with("obs", &[], &["mux.x"]);
+        let handlers = Handlers::new(obs_ctx.service("mux.x").unwrap()).unwrap();
+        let command_calls = Arc::new(AtomicUsize::new(0));
+        let cmd_calls = Arc::clone(&command_calls);
+        handlers
+            .on_command(move |_| {
+                cmd_calls.fetch_add(1, Ordering::SeqCst);
+                SdkFlow::Continue
+            })
+            .unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _sub = handlers
+            .on_done(move |r| {
+                let _ = done_tx.send((
+                    r.opcode,
+                    r.unit,
+                    r.addr,
+                    r.status,
+                    r.answered,
+                    r.mirrored,
+                    r.request.to_vec(),
+                    r.reply.to_vec(),
+                ));
+            })
+            .unwrap();
+
+        let (drop_tx, drop_rx) = std::sync::mpsc::channel();
+        let _drop_sub = obs_ctx
+            .service("mux.x")
+            .unwrap()
+            .state("commands.dropped")
+            .unwrap()
+            .subscribe(false, move |u| {
+                if let Some(bytes) = u.data.and_then(|d| <[u8; 8]>::try_from(d).ok()) {
+                    let _ = drop_tx.send(u64::from_le_bytes(bytes));
+                }
+            })
+            .unwrap();
+
+        disp.record_mirrored(2, 0x08, 0x30, &[1, 2], &[3, 4], 7);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (0x30, 2, 0x08, 7, true, true, vec![1, 2], vec![3, 4])
+        );
+
+        disp.record_mirror_overflow(5, 5);
+        assert_eq!(drop_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 5);
+        assert_eq!(command_calls.load(Ordering::SeqCst), 0);
+    }
 }

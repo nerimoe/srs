@@ -465,16 +465,27 @@ impl<'a> CommandRecord<'a> {
         })
     }
 
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    pub fn encode_into_slice(&self, out: &mut [u8]) -> Option<usize> {
         let request = &self.request[..self.request.len().min(u16::MAX as usize)];
-        out.reserve(19 + request.len() + self.reply.len());
-        for word in [self.opcode, self.unit, self.addr, self.status] {
-            out.extend_from_slice(&word.to_le_bytes());
+        let need = 19 + request.len() + self.reply.len();
+        if out.len() < need {
+            return None;
         }
-        out.push((self.answered as u8) | ((self.mirrored as u8) << 1));
-        out.extend_from_slice(&(request.len() as u16).to_le_bytes());
-        out.extend_from_slice(request);
-        out.extend_from_slice(self.reply);
+        for (i, word) in [self.opcode, self.unit, self.addr, self.status].into_iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        out[16] = (self.answered as u8) | ((self.mirrored as u8) << 1);
+        out[17..19].copy_from_slice(&(request.len() as u16).to_le_bytes());
+        out[19..19 + request.len()].copy_from_slice(request);
+        out[19 + request.len()..need].copy_from_slice(self.reply);
+        Some(need)
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let base = out.len();
+        let need = 19 + self.request.len().min(u16::MAX as usize) + self.reply.len();
+        out.resize(base + need, 0);
+        self.encode_into_slice(&mut out[base..]);
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -640,18 +651,8 @@ impl Dispatcher {
                 request: data,
                 reply: out,
             };
-            let req = &data[..data.len().min(u16::MAX as usize)];
-            let need = 19 + req.len() + out.len();
-            if need <= 544 {
-                let mut buf = [0u8; 544];
-                buf[0..4].copy_from_slice(&opcode.to_le_bytes());
-                buf[4..8].copy_from_slice(&unit.to_le_bytes());
-                buf[8..12].copy_from_slice(&addr.to_le_bytes());
-                buf[12..16].copy_from_slice(&status.to_le_bytes());
-                buf[16] = 1 | 2;
-                buf[17..19].copy_from_slice(&(req.len() as u16).to_le_bytes());
-                buf[19..19 + req.len()].copy_from_slice(req);
-                buf[19 + req.len()..need].copy_from_slice(out);
+            let mut buf = [0u8; 544];
+            if let Some(need) = record.encode_into_slice(&mut buf) {
                 self.mirrored.set(&buf[..need]);
             } else {
                 self.mirrored.set(&record.to_bytes());
