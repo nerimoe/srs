@@ -20,7 +20,7 @@ use serde_json::{Map, Value as Json};
 
 use std::sync::{Arc, Mutex};
 
-use srs_plugin::builtin::{DipSwitch, Srs};
+use srs_plugin::srs::{DipSwitch, Srs};
 use srs_plugin::device::{Devices, Transport};
 use srs_plugin::{config, Ctx, Flow, MergeMode, Plugin, Result, State, Update, When};
 use winhook::dprintf;

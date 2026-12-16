@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use srs_plugin::builtin::{Card, Nfc};
+use srs_sega::{Card, Nfc};
 use srs_plugin::{config, export, Ctx, MergeMode, Plugin, Result, State, Stop};
 
 config! {

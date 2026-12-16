@@ -10,7 +10,7 @@ use bus::{ChecksumKind, EscapeMode, FramingMode, WireFraming};
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::S_OK;
 
-use srs_plugin::builtin;
+use srs_sega as builtin;
 use srs_plugin::command::Dispatcher;
 use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice};
 use srs_plugin::{Result as PluginResult, State};

@@ -3,8 +3,11 @@
 //! ```no_run
 //! use std::time::Duration;
 //!
-//! use srs_plugin::builtin::{Card, Nfc};
-//! use srs_plugin::{config, export, Ctx, Plugin, Result};
+//! use srs_plugin::{config, export, service, Ctx, MergeMode, Plugin, Result};
+//!
+//! service! {
+//!     pub struct MyReader("nfc");
+//! }
 //!
 //! config! {
 //!     /// What is in [example] of srs.toml
@@ -20,45 +23,49 @@
 //! impl Plugin for Example {
 //!     const NAME: &'static str = "example";
 //!     type Config = Settings;
-//!     type Uses = Nfc;
+//!     type Uses = MyReader;
 //!
-//!     fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
+//!     fn start(ctx: Ctx, config: Settings, reader: MyReader) -> Result<Self> {
 //!         // Subscribers run asynchronously on a thread of this plugin's own.
-//!         nfc.on_led_changed(|r, g, b| println!("{r} {g} {b}"))?;
+//!         reader.state("nfc.led.changed")?.subscribe(false, |u| {
+//!             if let Some(&[r, g, b]) = u.data {
+//!                 println!("{r} {g} {b}");
+//!             }
+//!         })?;
 //!         ctx.spawn("reader", move |stop| {
 //!             println!("waiting for cards on {}", config.port);
 //!             while stop.sleep(Duration::from_millis(50)) {
-//!                 // Put a card on the reader asynchronously; built-in emulation answers the game.
-//!                 nfc.set_card(Some(Card::aime([0; 10])));
+//!                 let _ = reader.state("card").map(|s| s.set(&[0]));
 //!             }
 //!         })?;
+//!         let _ = MergeMode::Highest;
 //!         Ok(Self)
 //!     }
 //! }
 //! # fn main() {}
 //! ```
 //!
-//! Prefer the asynchronous [`builtin`] and [`games`] services (`State`): they run on
-//! your plugin's own thread and cannot block the game or other plugins. Use [`command`]
-//! (`Mux`, `Frame`) or [`device`] (`Devices`, `RawDevice`) only when you need to answer protocol
-//! commands synchronously or replace a device at the byte level.
+//! Prefer asynchronous `State` services: they run on your plugin's own thread and cannot block
+//! the game or other plugins. Use [`command`] (`Mux`, `Frame`) or [`device`] (`Devices`,
+//! `RawDevice`) only when you need to answer protocol commands synchronously or replace a device at
+//! the byte level. Typed wrappers for SEGA arcade devices and games live in `srs-sega`.
 //!
 //! What a plugin registers is undone when it stops, so it can be stopped and started at any time.
 //! Threads have to be started with [`Ctx::spawn`] for that; everything else goes into the `Drop`
 //! of the plugin, or into [`Ctx::on_stop`].
 
 pub mod abi;
-pub mod builtin;
 pub mod command;
 pub mod control;
 pub mod device;
-pub mod games;
 pub mod graph;
 mod mux;
 pub mod plugin;
 pub mod settings;
+pub mod srs;
 
 pub use plugin::{Plugin, Update};
+pub use srs::{DipSwitch, Srs};
 
 use std::any::Any;
 use std::ffi::{c_char, c_void, CStr, CString};

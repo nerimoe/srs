@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use srs_plugin::builtin::Srs;
+use srs_plugin::srs::Srs;
 
 use crate::segatools;
 use srs_plugin::{config, Ctx, Plugin, Result, Update};

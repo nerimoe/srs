@@ -113,7 +113,7 @@ parsers! {
     Led15070: "led15070", led15070::COMMANDS, led15070::RawBoard, |c, d, u| led15070::Board::attach(c, d, u), units: true;
     Led15093: "led15093", led15093::COMMANDS, led15093::RawBoard, |c, d, u| led15093::Board::attach(c, d, u), units: true;
     Net: "net", ioctl::NET, ioctl::Ioctls, |c, _, _| Ok(ioctl::Ioctls::new(c));
-    Nfc: "nfc", nfc::COMMANDS, nfc::RawReader, |c, d, _| nfc::Reader::attach(c.waits(srs_plugin::builtin::Nfc::WAIT_FOR_CARD), d);
+    Nfc: "nfc", nfc::COMMANDS, nfc::RawReader, |c, d, _| nfc::Reader::attach(c.waits(srs_sega::Nfc::WAIT_FOR_CARD), d);
     Nusec: "nusec", ioctl::NUSEC, ioctl::Ioctls, |c, _, _| Ok(ioctl::Ioctls::new(c));
     Slider: "slider", slider::COMMANDS, slider::RawSlider, |c, d, _| slider::Slider::attach(c, d);
     Vfd: "vfd", vfd::COMMANDS, vfd::Display, |c, _, _| Ok(vfd::Display::new(c));

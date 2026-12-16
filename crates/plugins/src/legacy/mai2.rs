@@ -1,6 +1,6 @@
 use dllhost::Arg;
-use srs_plugin::builtin::{Button, Io4};
-use srs_plugin::games::{ButtonMask, Mai2};
+use srs_sega::games::{ButtonMask, Mai2};
+use srs_sega::{Button, Io4};
 use srs_plugin::{Ctx, Result};
 
 use super::Io;

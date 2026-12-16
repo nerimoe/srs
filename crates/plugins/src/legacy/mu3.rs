@@ -1,8 +1,8 @@
 //! `mu3io` DLLs of O.N.G.E.K.I.: buttons, menu, side and lever.
 
 use dllhost::Arg;
-use srs_plugin::builtin::{Button, Io4};
-use srs_plugin::games::{ButtonMask, Lever, Mu3};
+use srs_sega::games::{ButtonMask, Lever, Mu3};
+use srs_sega::{Button, Io4};
 use srs_plugin::{Ctx, Result};
 
 use super::Io;

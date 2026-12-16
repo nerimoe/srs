@@ -1,7 +1,7 @@
 //! Built-in `net` service: lets plugins inject/override DNS rules, hook dynamic DNS resolution,
 //! customize virtual LAN parameters, or replace the entire `net` service via `provides: ["net"]`.
 
-use srs_plugin::builtin;
+use srs_sega as builtin;
 use srs_plugin::command::Handlers;
 use srs_plugin::{Ctx, Export, Flow, Hook, MergeMode, Result, State};
 

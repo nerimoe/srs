@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 
-use srs_plugin::builtin;
+use srs_sega as builtin;
 use srs_plugin::command::{Handlers, Request};
 use srs_plugin::control::Control;
 use srs_plugin::{config, Ctx, Export, Flow, Hook, MergeMode, RefTransform, Result, State};
@@ -377,7 +377,7 @@ mod tests {
 
     use windows_sys::Win32::Foundation::E_FAIL;
 
-    use srs_plugin::builtin::Io4;
+    use srs_sega::Io4;
 
     use super::*;
     use crate::emulate::test::Rig;
@@ -487,7 +487,7 @@ mod tests {
         _sw.set(true);
         // Extension plugin hooks `frame` and ORs switch(0, 4) into the assembled report
         io4.on_hook("frame", |h| {
-            let mut frame = srs_plugin::builtin::Io4Frame::from_slice(h.data()).unwrap();
+            let mut frame = srs_sega::Io4Frame::from_slice(h.data()).unwrap();
             let mut sw = frame.switches();
             sw[0] |= 1 << 4;
             frame.set_switches(sw);
@@ -704,7 +704,7 @@ mod tests {
             .service("io4")
             .unwrap()
             .on_hook("frame", move |h| {
-                let mut frame = srs_plugin::builtin::Io4Frame::from_slice(h.data()).unwrap();
+                let mut frame = srs_sega::Io4Frame::from_slice(h.data()).unwrap();
                 let mut sw = frame.switches();
                 sw[0] |= extra_cb.load(Ordering::Acquire);
                 frame.set_switches(sw);

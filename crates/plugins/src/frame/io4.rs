@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use srs_plugin::builtin;
+use srs_sega as builtin;
 use srs_plugin::command::Dispatcher;
 use srs_plugin::device::{Device, MirrorEvent, MirrorKind, MirrorSpec, RawDevice};
 use srs_plugin::State;

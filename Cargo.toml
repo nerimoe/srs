@@ -6,6 +6,7 @@ members = [
     "crates/platform",
     "crates/bus",
     "crates/srs-plugin",
+    "crates/srs-sega",
     "crates/plugins",
     "crates/hook",
     "crates/dllhost",
@@ -67,6 +68,7 @@ platform = { path = "crates/platform" }
 plugins = { path = "crates/plugins" }
 bus = { path = "crates/bus" }
 srs-plugin = { path = "crates/srs-plugin" }
+srs-sega = { path = "crates/srs-sega" }
 dllhost = { path = "crates/dllhost" }
 
 [profile.release]

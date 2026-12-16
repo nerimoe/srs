@@ -46,6 +46,7 @@ name = "net-router"
 version = "0.1.0"
 dependencies = [
  "srs-plugin",
+ "srs-sega",
 ]
 
 [[package]]
@@ -53,6 +54,7 @@ name = "network-card"
 version = "0.1.0"
 dependencies = [
  "srs-plugin",
+ "srs-sega",
 ]
 
 [[package]]
@@ -60,6 +62,7 @@ name = "nfc-monitor"
 version = "0.1.0"
 dependencies = [
  "srs-plugin",
+ "srs-sega",
 ]
 
 [[package]]
@@ -78,6 +81,7 @@ dependencies = [
  "dllhost",
  "serde_json",
  "srs-plugin",
+ "srs-sega",
  "windows-sys",
  "winhook",
 ]
@@ -157,6 +161,7 @@ dependencies = [
  "bus",
  "plugins",
  "srs-plugin",
+ "srs-sega",
  "windows-sys",
  "winhook",
 ]
@@ -164,6 +169,13 @@ dependencies = [
 [[package]]
 name = "srs-plugin"
 version = "0.1.0"
+
+[[package]]
+name = "srs-sega"
+version = "0.1.0"
+dependencies = [
+ "srs-plugin",
+]
 
 [[package]]
 name = "syn"
@@ -267,6 +279,7 @@ name = "wled-lights"
 version = "0.1.0"
 dependencies = [
  "srs-plugin",
+ "srs-sega",
 ]
 
 [[package]]
@@ -274,6 +287,7 @@ name = "xbox-controller"
 version = "0.1.0"
 dependencies = [
  "srs-plugin",
+ "srs-sega",
  "windows-sys",
 ]
 

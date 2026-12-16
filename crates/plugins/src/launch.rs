@@ -43,7 +43,7 @@ use windows_sys::Win32::System::Threading::{
     INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
-use srs_plugin::builtin::Srs;
+use srs_plugin::srs::Srs;
 use srs_plugin::{config, Ctx, MergeMode, Plugin, Result, State, Stop, Update};
 use winhook::dprintf;
 use winhook::inject::{inject_dll, run_to_entry, Arch};

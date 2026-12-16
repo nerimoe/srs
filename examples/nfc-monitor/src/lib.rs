@@ -3,7 +3,7 @@
 //!   without bypassing built-in `nfc`, virtual card `State("card")`, or LED/card broadcasts.
 //! - Subscribes to `nfc.card.detected`, `nfc.led.changed`, and the raw command stream.
 
-use srs_plugin::builtin::Nfc;
+use srs_sega::Nfc;
 use srs_plugin::command::Mux;
 use srs_plugin::{config, export, Ctx, Flow, Plugin, Result};
 

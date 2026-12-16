@@ -1,9 +1,9 @@
-//! Typed wrappers and wire types for built-in services (`nfc`, `io4`, `vfd`).
+//! Typed wrappers and wire types for SEGA device services (`nfc`, `io4`, `vfd`, `slider`, ...).
 
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
-use crate::{Flow, Import, Interface, Result, State, Subscription};
+use srs_plugin::{Error, Import, Interface, Result, State, Subscription};
 
 /// Wire type byte for ISO 14443-A / MIFARE cards (matching SEGA `kDETECT_CARDTYPE_14443A`).
 pub const CARD_TYPE_MIFARE: u8 = 0x10;
@@ -190,13 +190,13 @@ impl Nfc {
     /// The address of the LED board of the card reader on its line, see [`Request::addr`]: its
     /// commands are those from 0x80 on. Those of the reader itself are at 0.
     ///
-    /// [`Request::addr`]: crate::command::Request::addr
+    /// [`Request::addr`]: srs_plugin::command::Request::addr
     pub const LED_BOARD: u32 = 0x08;
 
     /// CARD_DETECT, with which the game waits for a card: there is none yet as long as it says
     /// so. A second at most, as `SEGA_FASTREAD_TIMEOUT_MS` of the HINATA firmware is 1.8 seconds,
     /// but the game gives up after 2.
-    pub const WAIT_FOR_CARD: crate::command::Wait = crate::command::Wait {
+    pub const WAIT_FOR_CARD: srs_plugin::command::Wait = srs_plugin::command::Wait {
         addr: 0,
         opcode: 0x42,
         nothing: &[0],
@@ -383,7 +383,7 @@ impl Io4 {
             coin.set(&[chute, a, b]);
             Ok(())
         } else {
-            crate::err("no subscriber for 'coin'")
+            Err(Error("no subscriber for 'coin'".into()))
         }
     }
 
@@ -483,7 +483,7 @@ impl Io4Frame {
     }
 }
 
-crate::service! {
+srs_plugin::service! {
     /// DNS and the virtual LAN. See docs/plugins.md for what it has, and for the payloads.
     pub struct Net("net");
     /// The display that shows texts. See [`VfdState`].
@@ -500,7 +500,7 @@ crate::service! {
     pub struct Hwmon("hwmon");
 }
 
-crate::commands! {
+srs_plugin::commands! {
     Hwmon = "hwmon",
     Io4 = "io4",
     Led15070 = "led15070",
@@ -667,128 +667,6 @@ impl VfdState {
     pub fn split_from(data: &[u8]) -> Option<(Self, &[u8])> {
         let rest = data.get(24..)?;
         Some((unsafe { std::ptr::read_unaligned(data.as_ptr().cast()) }, rest))
-    }
-}
-
-/// What srs itself offers (`"srs"`): what it was started with, and a way to end it.
-#[derive(Clone, Copy)]
-pub struct Srs {
-    pub interface: Interface,
-}
-
-impl Deref for Srs {
-    type Target = Interface;
-    fn deref(&self) -> &Interface {
-        &self.interface
-    }
-}
-
-impl Import for Srs {
-    const INTERFACE: &'static str = "srs";
-    fn new(interface: Interface) -> Result<Self> {
-        Ok(Self { interface })
-    }
-}
-
-impl Srs {
-    fn text(&self, state: &str) -> Result<String> {
-        Ok(self.interface.state(state)?.value(|data| {
-            data.map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
-        }))
-    }
-
-    /// The path of `srs.toml`.
-    pub fn config(&self) -> Result<String> {
-        self.text("config")
-    }
-
-    /// The path of the plugins folder.
-    pub fn plugins(&self) -> Result<String> {
-        self.text("plugins")
-    }
-
-    /// The version of srs, e.g. `0.1.0`.
-    pub fn version(&self) -> Result<String> {
-        self.text("version")
-    }
-
-    /// The git commit srs was built from, if known.
-    pub fn commit(&self) -> Result<String> {
-        self.text("commit")
-    }
-
-    /// What to start, if it was given on the command line of srs. Empty otherwise.
-    pub fn command(&self) -> Result<String> {
-        self.text("command")
-    }
-
-    /// The DLLs that connect a process to srs, one for each kind of process (x64 and x86).
-    pub fn hooks(&self) -> Result<Vec<String>> {
-        Ok(self.text("hooks")?.lines().map(String::from).collect())
-    }
-
-    /// More DLLs for every process, from the command line of srs.
-    pub fn dlls(&self) -> Result<Vec<String>> {
-        Ok(self.text("dlls")?.lines().map(String::from).collect())
-    }
-
-    /// The language of what srs writes to the config, e.g. `zh`.
-    pub fn language(&self) -> Result<String> {
-        self.text("language")
-    }
-
-    /// Whether srs was asked for debug output.
-    pub fn debug(&self) -> Result<bool> {
-        Ok(self.text("debug")? == "1")
-    }
-
-    /// Whether srs only says what plugins say (`srs.exe --describe`), so that nothing is to start.
-    pub fn describing(&self) -> Result<bool> {
-        Ok(self.text("describe")? == "1")
-    }
-
-    /// Ends srs, with `code` for whoever started it.
-    pub fn exit(&self, code: u32) -> Result<()> {
-        let state = self.interface.state("exit")?;
-        if state.has_subscribers() {
-            state.set(&code.to_le_bytes());
-            Ok(())
-        } else {
-            crate::err("no subscriber for 'exit'")
-        }
-    }
-
-    /// Fired when a process with the hook has read its settings.
-    pub fn on_hook_ready(&self, f: impl Fn() + Send + Sync + 'static) -> Result<Subscription> {
-        self.interface.state("srs.hook.ready")?.subscribe(false, move |u| {
-            if u.data.is_some() {
-                f();
-            }
-        })
-    }
-
-    /// Runs when a process with the hook connects, before it learns its devices and settings.
-    pub fn on_handshake(&self, f: impl Fn() + Send + Sync + 'static) -> Result<()> {
-        self.interface.hook("handshake")?.attach(move |_| {
-            f();
-            Flow::Continue
-        })
-    }
-
-    /// DIP switch `n` (1 to 8) of the cabinet. The hook reads it when the game starts.
-    pub fn dipsw(&self, n: u8) -> Result<DipSwitch> {
-        self.interface.state(&format!("dipsw.{n}")).map(DipSwitch)
-    }
-}
-
-/// A DIP switch of the cabinet, see [`Srs::dipsw`].
-#[must_use]
-#[derive(Clone)]
-pub struct DipSwitch(pub State);
-
-impl DipSwitch {
-    pub fn set(&self, on: bool) {
-        self.0.set(&[u8::from(on)]);
     }
 }
 

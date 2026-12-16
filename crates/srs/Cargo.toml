@@ -21,3 +21,4 @@ plugins.workspace = true
 
 [dev-dependencies]
 srs-plugin.workspace = true
+srs-sega.workspace = true

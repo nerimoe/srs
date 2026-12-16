@@ -24,14 +24,14 @@ The bus exposes **two primitives** — **State** and **Hook** (`Event` was unifi
 
 A panic in a callback of a Rust plugin is logged once and then treated as `Flow::Continue` (an error for raw devices); a panic in `start` means the plugin is not used. This needs unwinding, so don't build plugins with `panic = "abort"`.
 
-Prefer the asynchronous high-level services in `srs_plugin::builtin` and `srs_plugin::games`: writing a `State` (e.g. `nfc.set_card`, `io4.switch`, `mai2.p1_button`) and subscribing to `State`s (e.g. `nfc.on_led_changed`, `io4.on_button_changed`) run asynchronously on your plugin's own thread, so slow hardware or network calls in one plugin can never stall the game or other plugins.
+Prefer the asynchronous high-level services in `srs-sega` (`srs_sega::devices` and `srs_sega::games`): writing a `State` (e.g. `nfc.set_card`, `io4.switch`, `mai2.p1_button`) and subscribing to `State`s (e.g. `nfc.on_led_changed`, `io4.on_button_changed`) run asynchronously on your plugin's own thread, so slow hardware or network calls in one plugin can never stall the game or other plugins.
 
 ## Writing a Plugin in Rust
 
 ```rust
 use std::time::Duration;
 
-use srs_plugin::builtin::{Card, Nfc};
+use srs_sega::{Card, Nfc};
 use srs_plugin::{config, export, Ctx, Plugin, Result};
 
 config! {
@@ -68,7 +68,7 @@ impl Plugin for MyPlugin {
 ```
 
 - **`Config`**: the settings, see below. `()` for none.
-- **`Uses`**: the services it needs, as a type or a tuple of up to four: `Nfc`, `(Mai2, Io4)`. `()` for none. `builtin` and `games` have types for the built-in ones; `srs_plugin::service!` makes one for any other.
+- **`Uses`**: the services it needs, as a type or a tuple of up to four: `Nfc`, `(Mai2, Io4)`. `()` for none. `srs-sega` has types for the SEGA device and game ones (`srs_plugin::srs::Srs` / `srs_plugin::device::Devices` for core ones); `srs_plugin::service!` makes one for any other.
 - **`PROVIDES`**: the services it offers, opened with `ctx.provide("name")` in `start`. Only their provider can add states, references, and hooks to them.
 - **`GAMES`**, **`MIN_SRS`**, **`VERSION`**: where it runs.
 - **`RESIDENT`**: for plugins that cannot start over, e.g. because of global state. They run until srs ends, and cannot use services except in `ctx.when`.
@@ -201,7 +201,7 @@ devices ──── frame.nfc ──── mux.nfc ─┬─ emulate.nfc ──
 
 | What you want | Use | What it means |
 |---|---|---|
-| Put a card on the reader, press a button, subscribe to state updates | `builtin::Nfc`, `builtin::Io4`, ... | Asynchronous; works along with everybody else |
+| Put a card on the reader, press a button, subscribe to state updates | `srs_sega::{Nfc, Io4, ...}` | Asynchronous; works along with everybody else |
 | Answer some of the commands, or change a reply | `command::Mux<Nfc>` | Synchronous; side by side with the built-in emulation, which gets what you don't want |
 | Answer all commands alone | `command::Frame<Nfc>`, `claim` | Synchronous; `mux.nfc` and all that depends on it stop until you do |
 | Speak to the game in bytes | `device::Devices`, `claim` | `frame.nfc` and all that depends on it stop |
@@ -256,7 +256,7 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
-| `srs` | `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks`, `dlls`, `debug`, `language`; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the hook reads when the game starts; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings. Use `builtin::Srs` (`dipsw(n)`, `on_handshake`) | `exit`, `srs.hook.ready`, `srs.settings.declared` |
+| `srs` | `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks`, `dlls`, `debug`, `language`; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the hook reads when the game starts; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings. Use `srs_plugin::Srs` (`dipsw(n)`, `on_handshake`) | `exit`, `srs.hook.ready`, `srs.settings.declared` |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `update` | — *(replaceable via `provide("update")`; checks `[update] url` in the background and replaces `srs.exe` for the next launch)* | — |
 | `http` | *(off by default; `[http] enable = true`, `listen = "127.0.0.1:48080"`, `allow_remote = false`)* `State`: `listen`; `Hook`: `request` (receives HTTP/1.1 request bytes, return `Flow::Stop` with full HTTP response bytes for custom routes outside `/api/*`). Read-only REST (`/api/graph`, `/api/states`) + single RFC 6455 WebSocket (`/api/ws`) with client-driven ref-counted subscriptions and socket-scoped control inputs. No CORS: browsers may only call or upgrade it from its own pages (`Origin` / `Sec-Fetch-Site` checked), and without `allow_remote` the `Host` must be localhost or a loopback address | — |
@@ -324,7 +324,7 @@ When `[http] enable = true`, the built-in `http` plugin exposes a read-only loca
 
 ## Payloads
 
-Everything is little endian and without padding unless noted. The Rust SDK has types for most of these in `srs_plugin::builtin`.
+Everything is little endian and without padding unless noted. The `srs-sega` crate has types for most of these.
 
 **Card** (`State("card")` and `Hook("emulate")` of `nfc`):
 
@@ -381,7 +381,7 @@ Defining a hook (`Export::hook` / `Export::exclusive_hook`, or `srs_add_hook`) r
 | `led15070.gs.updated` | Board `u8`, R, G, B, fade speed (0 = at once) for each of 32 LEDs |
 | `led15093.updated` | Board `u8`, R, G, B for each LED the game has sent, up to 66 |
 | `slider.lights` | B, R, G for each LED of the slider from the right, as the game sends them (96 bytes, of which 31 LEDs are used) |
-| `vfd.state.changed` | 24-byte state, see `VfdState` in [builtin.rs](../crates/srs-plugin/src/builtin.rs) |
+| `vfd.state.changed` | 24-byte state, see `VfdState` in [devices.rs](../crates/srs-sega/src/devices.rs) |
 | `vfd.text.written` | The same state, then the text in the encoding the state names |
 | `vfd.image.drawn` | x `u16`, first line `u8`, width `u16`, last line `u8`, pixels. **Big endian** |
 | `nusec.play_count.added` | added `u32`, total `u32` |

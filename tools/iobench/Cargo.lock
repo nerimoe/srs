@@ -24,6 +24,7 @@ version = "0.1.0"
 dependencies = [
  "shared",
  "srs-plugin",
+ "srs-sega",
 ]
 
 [[package]]
@@ -44,6 +45,13 @@ dependencies = [
 [[package]]
 name = "srs-plugin"
 version = "0.1.0"
+
+[[package]]
+name = "srs-sega"
+version = "0.1.0"
+dependencies = [
+ "srs-plugin",
+]
 
 [[package]]
 name = "windows-sys"

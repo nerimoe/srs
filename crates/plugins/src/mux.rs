@@ -4,7 +4,7 @@
 
 use std::marker::PhantomData;
 
-use srs_plugin::builtin::{Hwmon, Io4, Led15070, Led15093, Net, Nfc, Nusec, Slider, Vfd};
+use srs_sega::{Hwmon, Io4, Led15070, Led15093, Net, Nfc, Nusec, Slider, Vfd};
 use srs_plugin::command::{serve_mux, serve_mux_waiting, Frame, HasCommands};
 use srs_plugin::plugin::register;
 use srs_plugin::{config, Ctx, Plugin, Registrar, Result};

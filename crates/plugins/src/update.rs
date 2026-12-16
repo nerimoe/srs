@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use srs_plugin::builtin::Srs;
+use srs_plugin::srs::Srs;
 use srs_plugin::{config, Ctx, Plugin, Result, Stop, Update as PluginUpdate};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,

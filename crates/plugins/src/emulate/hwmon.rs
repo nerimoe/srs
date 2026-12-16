@@ -1,4 +1,4 @@
-use srs_plugin::builtin;
+use srs_sega as builtin;
 use srs_plugin::command::Handlers;
 use srs_plugin::{Ctx, Export, Flow, MergeMode, Result};
 

@@ -5,8 +5,8 @@ use shared::{
     measure_sleep_1ms_us, precise_sleep_us, qpc_now, NamedEvent, ShmHandle, FIXED_AIME_ID,
     FIXED_MIFARE_UID, LED_MAGIC_BYTE, LED_SLOTS,
 };
-use srs_plugin::builtin::{Card, Nfc, Slider, SLIDER_CELLS};
-use srs_plugin::games::{Chusan, Mai2};
+use srs_sega::games::{Chusan, Mai2};
+use srs_sega::{Card, Nfc, Slider, SLIDER_CELLS};
 use srs_plugin::{export, Ctx, Error, Plugin, Result};
 
 struct BenchState {

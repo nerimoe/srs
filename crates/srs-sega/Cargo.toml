@@ -1,0 +1,8 @@
+[package]
+name = "srs-sega"
+description = "SEGA arcade device and game service wrappers for srs plugins"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+srs-plugin.workspace = true

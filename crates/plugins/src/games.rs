@@ -10,7 +10,8 @@
 //!
 //! CHUNITHM comes in two kinds of cabinet, `[game.chusan] cabinet`, which tell all of that apart.
 
-use srs_plugin::builtin::{Adc, DipSwitch, Io4, Slider, Srs, SLIDER_COLUMNS};
+use srs_plugin::srs::{DipSwitch, Srs};
+use srs_sega::{Adc, Io4, Slider, SLIDER_COLUMNS};
 use srs_plugin::control::Control;
 use srs_plugin::device::{Devices, Transport};
 use srs_plugin::plugin::register;
@@ -478,9 +479,9 @@ fn adc_to_lever(adc: u16) -> i16 {
 
 #[cfg(test)]
 mod tests {
-    use srs_plugin::builtin::Io4;
     use srs_plugin::control::{ControlKind, Level};
-    use srs_plugin::games::{Chuni, Chusan, Mai2, Mu3};
+    use srs_sega::games::{Chuni, Chusan, Mai2, Mu3};
+    use srs_sega::Io4;
 
     use super::*;
     use crate::host::test::TestBus;
@@ -625,7 +626,7 @@ mod tests {
 
         let (_, user) = t.plugin_with("user", &[], &["chusan"]);
         let chusan = user.service_as::<Chusan>().unwrap();
-        let mut cells = [0u8; srs_plugin::builtin::SLIDER_CELLS];
+        let mut cells = [0u8; srs_sega::SLIDER_CELLS];
         cells[5] = 200;
         let _touch = chusan.touch().unwrap();
         _touch.set(&cells);

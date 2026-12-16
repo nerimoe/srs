@@ -3,8 +3,9 @@
 //! Each game plugin provides a global service (`mai2`, `mu3`, `chusan`, `chuni`) whose states are
 //! mapped directly onto `io4` hardware channels under the calling plugin's own priority.
 
-use crate::builtin::Button;
-use crate::{Import, Interface, Result, State};
+use srs_plugin::{Import, Interface, Result, State};
+
+use crate::devices::Button;
 
 /// Atomic bitmask of all buttons/IR sensors of a cabinet, ordered by its button table.
 #[must_use]
@@ -134,13 +135,13 @@ impl Chusan {
         self.interface.state("buttons").map(ButtonMask)
     }
 
-    /// The slider, as [`crate::builtin::Slider::touch`].
+    /// The slider, as [`crate::Slider::touch`].
     pub fn touch(&self) -> Result<State> {
         self.interface.state("touch")
     }
 
     /// Column `1..=16` of the slider from the left (`slider.<n>`), as
-    /// [`crate::builtin::Slider::column`].
+    /// [`crate::Slider::column`].
     pub fn slider(&self, column: u8) -> Result<State> {
         self.interface.state(&format!("slider.{column}"))
     }

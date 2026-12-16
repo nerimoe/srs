@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use srs_plugin::builtin::Card;
+use srs_sega::Card;
 use srs_plugin::{config, Ctx};
 
 config! {

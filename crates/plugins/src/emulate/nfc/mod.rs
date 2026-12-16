@@ -1,7 +1,7 @@
 mod card;
 mod card_file;
 
-use srs_plugin::builtin::{Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFARE};
+use srs_sega::{Card, CardEvent, Nfc, CARD_TYPE_FELICA, CARD_TYPE_MIFARE};
 use srs_plugin::command::{Handlers, Request};
 use srs_plugin::control::Control;
 use srs_plugin::settings::Section;

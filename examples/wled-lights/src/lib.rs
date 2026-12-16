@@ -18,7 +18,7 @@ use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use srs_plugin::builtin::Led15070;
+use srs_sega::Led15070;
 use srs_plugin::{config, export, Ctx, Error, Plugin, Result, Update};
 
 /// WLED goes back to its own effects if it does not hear from us for this many seconds.

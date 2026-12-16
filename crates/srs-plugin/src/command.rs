@@ -1,6 +1,6 @@
 //! Advanced synchronous protocol command layer (`frame.<device>`, `mux.<device>`).
 //!
-//! Prefer the asynchronous [`crate::builtin`] and [`crate::games`] services (`State`): they
+//! Prefer asynchronous `State` services (such as `srs-sega`'s wrappers): they
 //! run on your plugin's own thread and cannot stall the game or other plugins. Passive observers
 //! should use [`Handlers::on_done`] (subscribes to a `State`), which cannot stall anyone.
 //!

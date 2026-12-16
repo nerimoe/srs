@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use srs_plugin::builtin::Srs;
+use srs_plugin::srs::Srs;
 use srs_plugin::device::{Declared, Transport};
 use srs_plugin::settings::{Config, Setting, Settings};
 use srs_plugin::{Ctx, Flow, MergeMode, Plugin, Result, State, Update};
