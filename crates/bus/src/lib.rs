@@ -1,8 +1,9 @@
 //! Connects plugins with raw OS devices and with each other.
 //!
 //! Raw `Device`s represent OS transports (`Serial`, `Hid`, `Ioctl`, `Net`) that plugins can
-//! `claim`. Declarative `State`, middleware `Hook`s, and async `Event`s live on global `Service`
-//! (`Interface`) objects. Nothing in here knows what any of it means.
+//! `claim`. Two primitives live on global `Service` (`Interface`) objects: multi-source `State`
+//! (with core-executed merge modes and async subscriptions) and middleware `Hook`s. Nothing in here
+//! knows what any of it means.
 
 mod device;
 mod interface;
@@ -18,9 +19,9 @@ use winhook::dprintf;
 
 pub use device::{Claimed, Device, RawDevice, SnapshotSink, Transport};
 pub use interface::{
-    ChangeWatch, CodecFn, Connection, ConnectionInfo, DataFn, Event, Hook, HookBuf, HookFlow,
-    HookFn, HookOutcome, Interface, Member, MemberInfo, MemberKind, RefCodec, ServiceInfo,
-    SourcedDataFn, State,
+    ChangeWatch, Connection, ConnectionInfo, Hook, HookBuf, HookFlow, HookFn, HookOutcome,
+    Interface, Member, MemberInfo, MemberKind, MergeMode, RefTransform, ServiceInfo, State,
+    StateSource, StateUpdate, StateUpdateFn,
 };
 pub use plugin::{Entered, HandleToken, Plugin, PluginOrder};
 
@@ -342,40 +343,6 @@ impl Bus {
         }
     }
 
-    fn register_connection(
-        &self,
-        plugin: &Arc<Plugin>,
-        via_service: &str,
-        via_member: &str,
-        label: &str,
-        state_root: Option<Arc<State>>,
-    ) -> Option<Arc<Connection>> {
-        if !plugin.alive() {
-            return None;
-        }
-        self.ensure_connection_cleanup(plugin);
-        let id = self.next_connection.fetch_add(1, Ordering::Relaxed) + 1;
-        let conn = Arc::new(Connection::new(
-            id,
-            plugin.clone(),
-            via_service.to_string(),
-            via_member.to_string(),
-            label.to_string(),
-            state_root,
-            Arc::downgrade(&self.connections),
-            Arc::downgrade(&self.topology),
-        ));
-        {
-            let mut conns = self.connections.write().unwrap();
-            if !plugin.alive() {
-                return None;
-            }
-            conns.push(conn.clone());
-        }
-        self.topology.notify();
-        Some(conn)
-    }
-
     /// Opens a writer connection on `interface`'s state `name`. Every call creates a distinct
     /// connection whose row and registration vanish when closed/dropped or when `plugin` stops.
     pub fn connect_state(
@@ -388,24 +355,30 @@ impl Bus {
         let Some(Member::State(state)) = interface.member(name) else {
             return None;
         };
-        let conn =
-            self.register_connection(plugin, &interface.name, name, label, Some(state.root()))?;
-        Some((state, conn))
-    }
-
-    /// Opens a publisher connection on `interface`'s event `name`.
-    pub fn connect_event(
-        &self,
-        plugin: &Arc<Plugin>,
-        interface: &Interface,
-        name: &str,
-        label: &str,
-    ) -> Option<(Arc<Event>, Arc<Connection>)> {
-        let Some(Member::Event(event)) = interface.member(name) else {
+        if !plugin.alive() {
             return None;
-        };
-        let conn = self.register_connection(plugin, &interface.name, name, label, None)?;
-        Some((event, conn))
+        }
+        self.ensure_connection_cleanup(plugin);
+        let id = self.next_connection.fetch_add(1, Ordering::Relaxed) + 1;
+        let conn = Arc::new(Connection::new(
+            id,
+            plugin.clone(),
+            interface.name.clone(),
+            name.to_string(),
+            label.to_string(),
+            state.root(),
+            Arc::downgrade(&self.connections),
+            Arc::downgrade(&self.topology),
+        ));
+        {
+            let mut conns = self.connections.write().unwrap();
+            if !plugin.alive() {
+                return None;
+            }
+            conns.push(conn.clone());
+        }
+        self.topology.notify();
+        Some((state, conn))
     }
 
     pub fn topology_seq(&self) -> u64 {
@@ -457,7 +430,7 @@ impl Bus {
         }
     }
 
-    /// Lists all active writer/publisher connections on the bus.
+    /// Lists all active writer connections on the bus.
     pub fn connections(&self) -> Vec<ConnectionInfo> {
         self.connections.read().unwrap().iter().filter(|c| c.is_alive()).map(|c| c.info()).collect()
     }
@@ -480,15 +453,13 @@ impl Bus {
             let mut printed_conns = HashSet::new();
             for (state_name, state) in svc.states() {
                 if let Some((target_svc, target_member)) = state.ref_target() {
-                    let codec = match state.codec_owner() {
-                        Some((_, owner)) if !state.is_readable() => {
-                            format!(" (write-only, codec: {owner})")
-                        }
-                        Some((_, owner)) => format!(" (codec: {owner})"),
-                        None => String::new(),
+                    let xform = match state.transform() {
+                        Some(RefTransform::BitRemap { .. }) => " (bit-remap)",
+                        Some(RefTransform::IntConvert { .. }) => " (int-convert)",
+                        _ => "",
                     };
                     lines.push_str(&format!(
-                        "  {state_name} -> {target_svc}.{target_member}{codec}\n"
+                        "  {state_name} -> {target_svc}.{target_member}{xform}\n"
                     ));
                     continue;
                 }
@@ -504,20 +475,6 @@ impl Bus {
                     for line in shown {
                         lines.push_str(&format!("    {line}\n"));
                     }
-                }
-            }
-            for (event_name, event) in svc.events() {
-                if let Some((target_svc, target_member)) = event.ref_target() {
-                    let codec = match event.codec_owner() {
-                        Some((_, owner)) if !event.is_readable() => {
-                            format!(" (write-only, codec: {owner})")
-                        }
-                        Some((_, owner)) => format!(" (codec: {owner})"),
-                        None => String::new(),
-                    };
-                    lines.push_str(&format!(
-                        "  event {event_name} -> {target_svc}.{target_member}{codec}\n"
-                    ));
                 }
             }
             for conn in connections.iter().filter(|c| c.via_service == name) {
@@ -742,26 +699,76 @@ mod tests {
     }
 
     #[test]
-    fn state_prefers_the_plugin_loaded_last() {
+    fn state_merge_modes_compute_value_synchronously() {
         let bus = Bus::default();
-        let [a, b] = ["a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
-        let svc = bus.provide_service(&a, "svc").unwrap();
-        let state = Arc::new(State::default());
-        svc.add("slot", Member::State(state.clone()));
-        let values = || state.values().iter().map(|v| v[0]).collect::<Vec<_>>();
-        let (_, ca) = bus.connect_state(&a, &svc, "slot", "").unwrap();
-        let (_, cb) = bus.connect_state(&b, &svc, "slot", "").unwrap();
-        let rev_b = state.set_with(&cb, &[2]);
-        let rev_a = state.set_with(&ca, &[1]);
-        assert!(rev_b > 0 && rev_a > rev_b);
-        assert_eq!(values(), [2, 1]);
-        let entries: Vec<_> =
-            state.entries().into_iter().map(|(src, rev, d)| (src, rev, d[0])).collect();
-        assert_eq!(entries, [(b.id as u32, rev_b, 2), (a.id as u32, rev_a, 1)]);
-        cb.close();
-        assert_eq!(values(), [1]);
-        bus.remove_plugin(&a);
-        assert!(values().is_empty());
+        let [low, high] = ["low", "high"]
+            .map(|n| bus.add_plugin_ordered(n, n, PluginOrder::external(if n == "high" { 10 } else { 0 }, 0)).unwrap());
+        let svc = bus.provide_service(&low, "svc").unwrap();
+
+        // 1. Highest (default)
+        let st_hi = Arc::new(State::new(MergeMode::Highest));
+        svc.add("hi", Member::State(st_hi.clone()));
+        let (_, c_lo) = bus.connect_state(&low, &svc, "hi", "").unwrap();
+        let (_, c_hi) = bus.connect_state(&high, &svc, "hi", "").unwrap();
+        assert_eq!(st_hi.value_bytes(), None);
+        st_hi.set_with(&c_lo, &[1]);
+        assert_eq!(st_hi.value_bytes(), Some(vec![1]));
+        st_hi.set_with(&c_hi, &[2]);
+        assert_eq!(st_hi.value_bytes(), Some(vec![2]));
+        c_hi.close();
+        assert_eq!(st_hi.value_bytes(), Some(vec![1]));
+        c_lo.close();
+        assert_eq!(st_hi.value_bytes(), None);
+
+        // 2. Or
+        let st_or = Arc::new(State::new(MergeMode::Or));
+        svc.add("or", Member::State(st_or.clone()));
+        let (_, c1) = bus.connect_state(&low, &svc, "or", "a").unwrap();
+        let (_, c2) = bus.connect_state(&high, &svc, "or", "b").unwrap();
+        st_or.set_with(&c1, &[0x01, 0x10]);
+        st_or.set_with(&c2, &[0x04, 0x20]);
+        assert_eq!(st_or.value_bytes(), Some(vec![0x05, 0x30]));
+        st_or.remove_connection(c1.id);
+        assert_eq!(st_or.value_bytes(), Some(vec![0x04, 0x20]));
+
+        // 3. Max
+        let st_max = Arc::new(State::new(MergeMode::Max));
+        svc.add("max", Member::State(st_max.clone()));
+        let (_, c1) = bus.connect_state(&low, &svc, "max", "a").unwrap();
+        let (_, c2) = bus.connect_state(&high, &svc, "max", "b").unwrap();
+        st_max.set_with(&c1, &[10, 200]);
+        st_max.set_with(&c2, &[50, 100]);
+        assert_eq!(st_max.value_bytes(), Some(vec![50, 200]));
+
+        // 4. Latest (by changed_rev, so repeating identical bytes does not steal Latest)
+        let st_lat = Arc::new(State::new(MergeMode::Latest));
+        svc.add("lat", Member::State(st_lat.clone()));
+        let (_, c_lo) = bus.connect_state(&low, &svc, "lat", "lo").unwrap();
+        let (_, c_hi) = bus.connect_state(&high, &svc, "lat", "hi").unwrap();
+        st_lat.set_with(&c_lo, &[1]);
+        st_lat.set_with(&c_hi, &[9]);
+        assert_eq!(st_lat.value_bytes(), Some(vec![9]));
+        st_lat.set_with(&c_lo, &[2]);
+        assert_eq!(st_lat.value_bytes(), Some(vec![2]));
+        // High repeats `[9]` unchanged: changed_rev stays old, so `low`'s `[2]` remains Latest.
+        st_lat.set_with(&c_hi, &[9]);
+        st_lat.set_with(&c_hi, &[9]);
+        assert_eq!(st_lat.value_bytes(), Some(vec![2]));
+        st_lat.set_with(&c_hi, &[8]);
+        assert_eq!(st_lat.value_bytes(), Some(vec![8]));
+        st_lat.remove_connection(c_hi.id);
+        assert_eq!(st_lat.value_bytes(), Some(vec![2]));
+
+        // 5. Keyed
+        let st_key = Arc::new(State::new(MergeMode::Keyed));
+        svc.add("key", Member::State(st_key.clone()));
+        let (_, c_lo) = bus.connect_state(&low, &svc, "key", "").unwrap();
+        let (_, c_hi) = bus.connect_state(&high, &svc, "key", "").unwrap();
+        st_key.set_with(&c_lo, b"a = 1\nb = 2\n");
+        st_key.set_with(&c_hi, b"b = 99\nc = 3\n");
+        assert_eq!(st_key.value_bytes(), Some(b"a = 1\nb = 99\nc = 3".to_vec()));
+        c_hi.close();
+        assert_eq!(st_key.value_bytes(), Some(b"a = 1\nb = 2".to_vec()));
     }
 
     #[test]
@@ -778,8 +785,8 @@ mod tests {
         state.set_with(&c2, &[2]);
 
         let mut rows = Vec::new();
-        state.for_each_connection(|pid, cid, label, _, data| {
-            rows.push((pid, cid, label.to_string(), data[0]));
+        state.for_each_source(|src| {
+            rows.push((src.plugin_id, src.conn_id, src.label.to_str().unwrap().to_string(), src.data[0]));
         });
         assert_eq!(
             rows,
@@ -792,131 +799,108 @@ mod tests {
 
         // Closing one connection removes only its row and connection.
         c2.close();
-        assert_eq!(state.values().iter().map(|v| v[0]).collect::<Vec<_>>(), [1]);
+        assert_eq!(state.value_bytes(), Some(vec![1]));
         assert_eq!(bus.connections().len(), 1);
         assert_eq!(bus.connections()[0].label, "W");
 
         c1.close();
-        assert!(state.values().is_empty());
+        assert_eq!(state.value_bytes(), None);
         assert!(bus.connections().is_empty());
     }
 
     #[test]
-    fn ref_state_preserves_caller_priority_and_bidirectional_codec() {
+    fn ref_transforms_encode_and_decode_both_ways_and_preserve_priority() {
         let bus = Bus::default();
         let [_base, game, raw_plug, high_plug] =
             ["builtin", "game", "raw", "high"].map(|n| bus.add_plugin(n, n).unwrap());
         let raw_svc = bus.provide_service(&raw_plug, "raw_svc").unwrap();
-        let target = Arc::new(State::default());
-        raw_svc.add("slot", Member::State(target.clone()));
+        let adc = Arc::new(State::new(MergeMode::Latest));
+        let switches = Arc::new(State::new(MergeMode::Or));
+        raw_svc.add("adc", Member::State(adc.clone()));
+        raw_svc.add("switches", Member::State(switches.clone()));
 
         let game_svc = bus.provide_service(&game, "game_svc").unwrap();
-        let bidir = Arc::new(State::reference(
-            target.clone(),
-            Some(RefCodec {
-                owner: game.clone(),
-                encode: Some(Arc::new(|d| Some(vec![d[0].wrapping_add(10)]))),
-                decode: Some(Arc::new(|d| Some(vec![d[0].wrapping_sub(10)]))),
-            }),
+        let lever = Arc::new(State::reference(
+            adc.clone(),
+            RefTransform::IntConvert { offset: 32768, invert: true },
         ));
-        let write_only = Arc::new(State::reference(
-            target.clone(),
-            Some(RefCodec {
-                owner: game.clone(),
-                encode: Some(Arc::new(|d| Some(vec![d[0].wrapping_add(100)]))),
-                decode: None,
-            }),
+        let buttons = Arc::new(State::reference(
+            switches.clone(),
+            RefTransform::BitRemap {
+                src_len: 4,
+                dst_len: 4,
+                pairs: Arc::from([(0, 2), (1, 16)]),
+            },
         ));
-        game_svc.add("bidir", Member::State(bidir.clone()));
-        game_svc.add("wo", Member::State(write_only.clone()));
+        game_svc.add("lever", Member::State(lever.clone()));
+        game_svc.add("buttons", Member::State(buttons.clone()));
 
-        let (_, c_raw) = bus.connect_state(&raw_plug, &raw_svc, "slot", "raw").unwrap();
-        let (_, c_high) = bus.connect_state(&high_plug, &game_svc, "bidir", "B").unwrap();
-        target.set_with(&c_raw, &[15]);
-        bidir.set_with(&c_high, &[7]);
+        let (_, c_raw) = bus.connect_state(&raw_plug, &raw_svc, "adc", "raw").unwrap();
+        let (_, c_high) = bus.connect_state(&high_plug, &game_svc, "lever", "LS").unwrap();
+        adc.set_with(&c_raw, &0x1111u16.to_le_bytes());
+        lever.set_with(&c_high, &i16::MIN.to_le_bytes());
+        assert_eq!(adc.value_bytes(), Some(0xFFFFu16.to_le_bytes().to_vec()));
+        assert_eq!(lever.value_bytes(), Some(i16::MIN.to_le_bytes().to_vec()));
 
-        let entries: Vec<_> = target.entries().into_iter().map(|(src, _, d)| (src, d[0])).collect();
-        assert_eq!(entries, [(high_plug.id as u32, 17), (raw_plug.id as u32, 15)]);
-        // Reading through bidirectional ref decodes both rows.
-        let decoded: Vec<_> = bidir.entries().into_iter().map(|(src, _, d)| (src, d[0])).collect();
-        assert_eq!(decoded, [(high_plug.id as u32, 7), (raw_plug.id as u32, 5)]);
-        // Write-only ref yields no values and reports readable=false.
-        assert!(!write_only.is_readable());
-        assert!(write_only.entries().is_empty());
-
-        let members = bus.members(Some("game_svc"));
-        assert_eq!(members[0].ref_target, Some(("raw_svc".to_string(), "slot".to_string())));
-        assert!(members[0].readable);
-        assert!(!members[1].readable);
+        lever.set_with(&c_high, &100i16.to_le_bytes());
+        assert_eq!(adc.value_bytes(), Some((0x7FFFu16 - 100).to_le_bytes().to_vec()));
+        assert_eq!(lever.value_bytes(), Some(100i16.to_le_bytes().to_vec()));
 
         c_high.close();
-        let entries: Vec<_> = target.entries().into_iter().map(|(src, _, d)| (src, d[0])).collect();
-        assert_eq!(entries, [(raw_plug.id as u32, 15)]);
+        assert_eq!(adc.value_bytes(), Some(0x1111u16.to_le_bytes().to_vec()));
+
+        let (_, c_btn) = bus.connect_state(&high_plug, &game_svc, "buttons", "pad").unwrap();
+        buttons.set_with(&c_btn, &0b11u32.to_le_bytes());
+        let expected_sw = ((1u32 << 2) | (1u32 << 16)).to_le_bytes().to_vec();
+        assert_eq!(switches.value_bytes(), Some(expected_sw));
+        assert_eq!(buttons.value_bytes(), Some(0b11u32.to_le_bytes().to_vec()));
     }
 
     #[test]
-    fn event_ref_preserves_caller_identity_and_label_and_decodes() {
+    fn state_subscribe_delivers_every_set_replay_and_release_asynchronously() {
         let bus = Bus::default();
-        let [base, game, caller, sub_raw, sub_ref] =
-            ["base", "game", "caller", "sub_raw", "sub_ref"].map(|n| bus.add_plugin(n, n).unwrap());
-        let io4 = bus.provide_service(&base, "io4").unwrap();
-        let root_event = Arc::new(Event::default());
-        assert_eq!(root_event.publish(&[]), 0);
-        io4.add("coin", Member::Event(root_event.clone()));
+        let [owner, writer, sub] = ["owner", "writer", "sub"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&owner, "svc").unwrap();
+        let state = Arc::new(State::new(MergeMode::Latest));
+        svc.add("coin", Member::State(state.clone()));
 
-        let root_seen = Arc::new(Mutex::new(Vec::new()));
-        let log = root_seen.clone();
-        assert!(root_event.subscribe_sourced(
-            &sub_raw,
-            Arc::new(move |sender, label, data| {
-                log.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
+        let (_, c_w) = bus.connect_state(&writer, &svc, "coin", "F3").unwrap();
+        state.set_with(&c_w, &[1]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        assert!(state.subscribe(
+            &sub,
+            true,
+            Arc::new(move |u| {
+                log.lock().unwrap().push((
+                    u.plugin_id,
+                    u.plugin_name.to_str().unwrap().to_string(),
+                    u.label.to_str().unwrap().to_string(),
+                    u.data.map(<[u8]>::to_vec),
+                    u.value.map(<[u8]>::to_vec),
+                    u.changed,
+                ));
             }),
         ));
 
-        let mai2 = bus.provide_service(&game, "mai2").unwrap();
-        let ref_event = Arc::new(Event::reference(
-            root_event,
-            Some(RefCodec {
-                owner: game.clone(),
-                encode: Some(Arc::new(|d| {
-                    Some(if d.is_empty() { vec![0, 1, 0] } else { d.to_vec() })
-                })),
-                decode: Some(Arc::new(|d| match *d {
-                    [0, n, 0] if n > 0 => Some(vec![n]),
-                    _ => None,
-                })),
-            }),
-        ));
-        mai2.add("coin", Member::Event(ref_event.clone()));
-
-        let ref_seen = Arc::new(Mutex::new(Vec::new()));
-        let log = ref_seen.clone();
-        assert!(ref_event.subscribe_sourced(
-            &sub_ref,
-            Arc::new(move |sender, label, data| {
-                log.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
-            }),
-        ));
-
-        let (handle, conn) = bus.connect_event(&caller, &mai2, "coin", "F3").unwrap();
-        assert_eq!(handle.publish_with(&conn, &[]), 2);
-        // Message dropped by decode returning None does not reach `sub_ref`.
-        assert_eq!(handle.publish_with(&conn, &[1, 9, 0]), 2);
-        sub_raw.flush();
-        sub_ref.flush();
+        // Repeated identical set still delivers with changed = false.
+        state.set_with(&c_w, &[1]);
+        // Changed set delivers with changed = true.
+        state.set_with(&c_w, &[2]);
+        // Close / release delivers data = None, value = None, changed = true.
+        c_w.close();
+        sub.flush();
 
         assert_eq!(
-            *root_seen.lock().unwrap(),
+            *seen.lock().unwrap(),
             vec![
-                (caller.id as u32, "F3".to_string(), vec![0, 1, 0]),
-                (caller.id as u32, "F3".to_string(), vec![1, 9, 0]),
+                (writer.id as u32, "writer".into(), "F3".into(), Some(vec![1]), Some(vec![1]), true),
+                (writer.id as u32, "writer".into(), "F3".into(), Some(vec![1]), Some(vec![1]), false),
+                (writer.id as u32, "writer".into(), "F3".into(), Some(vec![2]), Some(vec![2]), true),
+                (writer.id as u32, "writer".into(), "F3".into(), None, None, true),
             ]
         );
-        assert_eq!(*ref_seen.lock().unwrap(), vec![(caller.id as u32, "F3".to_string(), vec![1])]);
-        assert!(bus.describe().contains("event coin -> io4.coin (codec: game)"));
-        assert!(bus.describe().contains("conn coin <- caller [F3]"));
-        conn.close();
-        assert!(!bus.describe().contains("conn coin <- caller [F3]"));
     }
 
     #[test]
@@ -946,16 +930,24 @@ mod tests {
     #[test]
     fn a_stuck_subscriber_blocks_nobody_else() {
         let bus = Bus::default();
-        let [stuck, fine] = ["stuck", "fine"].map(|n| bus.add_plugin(n, n).unwrap());
-        let event = Arc::new(Event::default());
+        let [owner, stuck, fine] =
+            ["owner", "stuck", "fine"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&owner, "svc").unwrap();
+        let state = Arc::new(State::new(MergeMode::Latest));
+        svc.add("s", Member::State(state.clone()));
         let (release, wait) = mpsc::channel::<()>();
         let wait = Mutex::new(wait);
-        event.subscribe(&stuck, Arc::new(move |_| _ = wait.lock().unwrap().recv()));
+        state.subscribe(&stuck, false, Arc::new(move |_| _ = wait.lock().unwrap().recv()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
-        event.subscribe(&fine, Arc::new(move |data| log.lock().unwrap().push(data[0])));
+        state.subscribe(
+            &fine,
+            false,
+            Arc::new(move |u| log.lock().unwrap().push(u.data.unwrap()[0])),
+        );
+        let (_, conn) = bus.connect_state(&owner, &svc, "s", "").unwrap();
         for i in 0..5 {
-            event.publish(&[i]);
+            state.set_with(&conn, &[i]);
         }
         fine.flush();
         assert_eq!(*seen.lock().unwrap(), [0, 1, 2, 3, 4]);
@@ -1032,33 +1024,13 @@ mod tests {
     }
 
     #[test]
-    fn open_event_tracks_sender_id() {
-        let bus = Bus::default();
-        let [a, b] = ["a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
-        let event = Arc::new(Event::default());
-        assert!(!event.has_subscribers());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        event.subscribe_sourced(
-            &a,
-            Arc::new(move |sender, _label, data| {
-                log.lock().unwrap().push((sender, data.to_vec()));
-            }),
-        );
-        assert!(event.has_subscribers());
-        assert_eq!(event.publish_from(b.id as u32, "lbl", b"hi"), 1);
-        a.flush();
-        assert_eq!(*seen.lock().unwrap(), vec![(b.id as u32, b"hi".to_vec())]);
-    }
-
-    #[test]
     fn stopping_waits_for_calls_and_takes_everything_along() {
         let bus = Bus::default();
         let [base, a] = ["base", "a"].map(|n| bus.add_plugin(n, n).unwrap());
         let svc = bus.provide_service(&base, "svc").unwrap();
-        let (hook, event) = (Arc::new(Hook::default()), Arc::new(Event::default()));
+        let (hook, state) = (Arc::new(Hook::default()), Arc::new(State::default()));
         svc.add("hook", Member::Hook(hook.clone()));
-        svc.add("event", Member::Event(event.clone()));
+        svc.add("state", Member::State(state.clone()));
 
         let (entered, in_hook) = mpsc::channel();
         let sentinel = Arc::new(());
@@ -1073,11 +1045,11 @@ mod tests {
             }),
         );
         let held = sentinel.clone();
-        event.subscribe(&a, Arc::new(move |_| _ = &held));
+        state.subscribe(&a, false, Arc::new(move |_| _ = &held));
         bus.register_device_of(&a, "dev", Transport::Net);
         bus.device(&a, "dev").unwrap().claim(&a, Arc::new(DummyRaw));
         bus.provide_service(&a, "own").unwrap();
-        assert_eq!(bus.registrations().iter().filter(|(_, p)| p.name == "a").count(), 4);
+        assert_eq!(bus.registrations().iter().filter(|(_, p)| p.name == "a").count(), 3);
 
         let order = Arc::new(Mutex::new(Vec::new()));
         for i in 0..2 {
@@ -1101,9 +1073,9 @@ mod tests {
 
         // Too late for all of this.
         hook.attach(&a, Arc::new(|_| HookFlow::Stop));
-        event.subscribe(&a, Arc::new(|_| {}));
-        assert!(bus.connect_state(&a, &svc, "lines", "").is_none());
-        assert!(hook.is_empty() && !event.has_subscribers() && !a.on_stop(|| true));
+        state.subscribe(&a, false, Arc::new(|_| {}));
+        assert!(bus.connect_state(&a, &svc, "state", "").is_none());
+        assert!(hook.is_empty() && !state.has_subscribers() && !a.on_stop(|| true));
         assert!(bus.add_plugin("a", "a").is_some());
     }
 
@@ -1158,8 +1130,10 @@ mod tests {
         state.set_with(&c_b, &[1]);
         state.set_with(&c_l, &[2]);
         state.set_with(&c_h, &[3]);
-        let vals: Vec<u8> = state.values().iter().map(|v| v[0]).collect();
+        let mut vals = Vec::new();
+        state.for_each_source(|src| vals.push(src.data[0]));
         assert_eq!(vals, [3, 2, 1]);
+        assert_eq!(state.value_bytes(), Some(vec![3]));
 
         // Hook ordering: ext_high > ext_low > builtin_late
         let hook = Arc::new(Hook::default());

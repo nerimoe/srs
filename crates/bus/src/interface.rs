@@ -1,11 +1,10 @@
-//! What plugins offer each other. An interface has three kinds of members:
+//! What plugins offer each other. An interface has two kinds of members:
 //!
-//! - state: others set it, the owner reads the latest values whenever it likes
-//! - event: any plugin with the handle can publish, anyone can subscribe
+//! - state: multi-source merged state with core-executed merge modes and async change subscriptions
 //! - hook: single ordered chain (`Flow::Continue` / `Flow::Stop`), ordered by plugin priority. Of an
 //!   exclusive one, only the first handler is ever called
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
@@ -34,6 +33,11 @@ fn should_warn(last_ms: &AtomicU64) -> bool {
     last_ms.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }
 
+fn empty_bytes() -> Arc<[u8]> {
+    static EMPTY: OnceLock<Arc<[u8]>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::from(&[][..])).clone()
+}
+
 /// Removes everything of `plugin` from a copy-on-write list.
 pub(crate) fn without<T: Clone>(
     list: &[T],
@@ -43,18 +47,121 @@ pub(crate) fn without<T: Clone>(
     list.iter().filter(|e| !std::ptr::eq(Arc::as_ptr(owner(e)), plugin)).cloned().collect()
 }
 
-pub type DataFn = Arc<dyn Fn(&[u8]) + Send + Sync>;
-pub type SourcedDataFn = Arc<dyn Fn(u32, &str, &[u8]) + Send + Sync>;
-pub type CodecFn = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
-type RawConnectionFn<'a> = dyn FnMut(u32, u64, &CStr, u64, &[u8]) + 'a;
 pub type HookFn = Arc<dyn Fn(&mut HookBuf<'_>) -> HookFlow + Send + Sync>;
 
-/// Optional codec owned by the plugin creating a [`State`] or [`Event`] reference.
-#[derive(Clone)]
-pub struct RefCodec {
-    pub owner: Arc<Plugin>,
-    pub encode: Option<CodecFn>,
-    pub decode: Option<CodecFn>,
+/// How multiple connection sources of a [`State`] are merged into its value by the core.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeMode {
+    /// Highest-priority plugin first, breaking ties by newest connection.
+    #[default]
+    Highest = 0,
+    /// Bitwise OR across all sources.
+    Or = 1,
+    /// Bytewise maximum across all sources.
+    Max = 2,
+    /// Source whose data last actually changed (`changed_rev`), ties broken by highest priority.
+    Latest = 3,
+    /// Text lines merged by their first whitespace-separated token, highest priority wins per key.
+    Keyed = 4,
+}
+
+impl MergeMode {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Highest),
+            1 => Some(Self::Or),
+            2 => Some(Self::Max),
+            3 => Some(Self::Latest),
+            4 => Some(Self::Keyed),
+            _ => None,
+        }
+    }
+}
+
+/// Declarative transform executed by the core on a [`State`] reference.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RefTransform {
+    #[default]
+    Identity,
+    /// Maps individual bits between little-endian bitmaps of `src_len` and `dst_len` bytes (`1..=8`).
+    BitRemap { src_len: u8, dst_len: u8, pairs: Arc<[(u8, u8)]> },
+    /// Converts `i16` LE (`self`) <-> `u16` LE (`target`): `u16 = (i16 as i32 + offset)`, then `!` if `invert`.
+    IntConvert { offset: i32, invert: bool },
+}
+
+impl RefTransform {
+    pub fn encode<'a>(&self, data: &'a [u8], scratch: &'a mut [u8; 8]) -> Option<&'a [u8]> {
+        match self {
+            Self::Identity => Some(data),
+            Self::BitRemap { src_len, dst_len, pairs } => {
+                let (s_len, d_len) = (*src_len as usize, *dst_len as usize);
+                if !(1..=8).contains(&s_len) || !(1..=8).contains(&d_len) || data.len() != s_len {
+                    return None;
+                }
+                let mut src = 0u64;
+                for (i, &b) in data.iter().enumerate() {
+                    src |= u64::from(b) << (i * 8);
+                }
+                let mut dst = 0u64;
+                for &(from, to) in pairs.iter() {
+                    if (from as usize) < s_len * 8
+                        && (to as usize) < d_len * 8
+                        && (src & (1u64 << from)) != 0
+                    {
+                        dst |= 1u64 << to;
+                    }
+                }
+                scratch[..d_len].copy_from_slice(&dst.to_le_bytes()[..d_len]);
+                Some(&scratch[..d_len])
+            }
+            Self::IntConvert { offset, invert } => {
+                let &[a, b] = data else { return None };
+                let val = i16::from_le_bytes([a, b]) as i32;
+                let shifted = val.checked_add(*offset)?.clamp(0, u16::MAX as i32) as u16;
+                let out = if *invert { !shifted } else { shifted };
+                scratch[..2].copy_from_slice(&out.to_le_bytes());
+                Some(&scratch[..2])
+            }
+        }
+    }
+
+    pub fn decode<'a>(&self, data: &'a [u8], scratch: &'a mut [u8; 8]) -> Option<&'a [u8]> {
+        match self {
+            Self::Identity => Some(data),
+            Self::BitRemap { src_len, dst_len, pairs } => {
+                let (s_len, d_len) = (*src_len as usize, *dst_len as usize);
+                if !(1..=8).contains(&s_len) || !(1..=8).contains(&d_len) || data.len() != d_len {
+                    return None;
+                }
+                let mut dst = 0u64;
+                for (i, &b) in data.iter().enumerate() {
+                    dst |= u64::from(b) << (i * 8);
+                }
+                let mut src = 0u64;
+                for &(from, to) in pairs.iter() {
+                    if (from as usize) < s_len * 8
+                        && (to as usize) < d_len * 8
+                        && (dst & (1u64 << to)) != 0
+                    {
+                        src |= 1u64 << from;
+                    }
+                }
+                scratch[..s_len].copy_from_slice(&src.to_le_bytes()[..s_len]);
+                Some(&scratch[..s_len])
+            }
+            Self::IntConvert { offset, invert } => {
+                let &[a, b] = data else { return None };
+                let raw = u16::from_le_bytes([a, b]);
+                let uninverted = if *invert { !raw } else { raw };
+                let val = (uninverted as i32)
+                    .checked_sub(*offset)?
+                    .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                scratch[..2].copy_from_slice(&val.to_le_bytes());
+                Some(&scratch[..2])
+            }
+        }
+    }
 }
 
 /// Kind of a member offered on a service [`Interface`].
@@ -62,8 +169,7 @@ pub struct RefCodec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberKind {
     State = 0,
-    Event = 1,
-    Hook = 2,
+    Hook = 1,
 }
 
 /// Metadata for a live service on the bus.
@@ -74,19 +180,19 @@ pub struct ServiceInfo {
     pub provider_name: String,
 }
 
-/// Metadata for a member on a service, including ref edge, readability, and opaque descriptor.
+/// Metadata for a member on a service, including merge mode, ref edge, transform, and descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberInfo {
     pub service: String,
     pub name: String,
     pub kind: MemberKind,
+    pub merge_mode: Option<MergeMode>,
     pub ref_target: Option<(String, String)>,
-    pub codec_owner: Option<(u32, String)>,
-    pub readable: bool,
+    pub transform: Option<RefTransform>,
     pub descriptor: Arc<[u8]>,
 }
 
-/// Metadata for an active writer/publisher connection on the bus.
+/// Metadata for an active writer connection on the bus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionInfo {
     pub id: u64,
@@ -97,7 +203,33 @@ pub struct ConnectionInfo {
     pub label: String,
 }
 
-/// An active writer (for [`State`]) or publisher (for [`Event`]) handle registered on the bus.
+/// Snapshot of a single source row passed to [`State::for_each_source`].
+pub struct StateSource<'a> {
+    pub plugin_id: u32,
+    pub plugin_name: &'a CStr,
+    pub label: &'a CStr,
+    pub conn_id: u64,
+    pub rev: u64,
+    pub changed_rev: u64,
+    pub data: &'a [u8],
+}
+
+/// Asynchronous state change notification delivered to subscribers on their own plugin queue.
+pub struct StateUpdate<'a> {
+    pub plugin_id: u32,
+    pub plugin_name: &'a CStr,
+    pub label: &'a CStr,
+    /// `Some(bytes)` on `set`, `None` on `release` / connection close / plugin stop.
+    pub data: Option<&'a [u8]>,
+    /// Merged state value right after this update (a consistent snapshot).
+    pub value: Option<&'a [u8]>,
+    /// `true` if the merged `value` changed as a result of this update.
+    pub changed: bool,
+}
+
+pub type StateUpdateFn = Arc<dyn Fn(StateUpdate<'_>) + Send + Sync>;
+
+/// An active writer handle registered on the bus for a [`State`].
 pub struct Connection {
     pub id: u64,
     pub plugin: Arc<Plugin>,
@@ -105,7 +237,7 @@ pub struct Connection {
     pub via_member: String,
     pub label: String,
     pub c_label: CString,
-    state_root: Option<Arc<State>>,
+    state_root: Arc<State>,
     alive: AtomicBool,
     bus_connections: Weak<RwLock<Vec<Arc<Connection>>>>,
     topology: Weak<ChangeWatch>,
@@ -119,7 +251,7 @@ impl Connection {
         via_service: String,
         via_member: String,
         label: String,
-        state_root: Option<Arc<State>>,
+        state_root: Arc<State>,
         bus_connections: Weak<RwLock<Vec<Arc<Connection>>>>,
         topology: Weak<ChangeWatch>,
     ) -> Self {
@@ -147,9 +279,7 @@ impl Connection {
         if !self.alive.swap(false, Ordering::AcqRel) {
             return;
         }
-        if let Some(root) = &self.state_root {
-            root.remove_connection(self.id);
-        }
+        self.state_root.remove_connection(self.id);
         if let Some(conns) = self.bus_connections.upgrade() {
             conns.write().unwrap().retain(|c| c.id != self.id);
         }
@@ -170,29 +300,161 @@ impl Connection {
     }
 }
 
-type Entry = (Arc<Connection>, u64, Arc<[u8]>);
-
-struct StateStore {
-    next_rev: u64,
-    /// Highest-priority plugin first, breaking ties by newest connection. Replaced as a whole on
-    /// every change, so readers only clone an `Arc` and never allocate.
-    entries: Arc<[Entry]>,
+#[derive(Clone)]
+struct Entry {
+    conn: Arc<Connection>,
+    rev: u64,
+    changed_rev: u64,
+    data: Arc<[u8]>,
 }
 
-impl Default for StateStore {
-    fn default() -> Self {
-        Self { next_rev: 0, entries: Arc::from(Vec::new()) }
+#[derive(Clone)]
+struct Subscriber {
+    id: u64,
+    plugin: Arc<Plugin>,
+    callback: StateUpdateFn,
+}
+
+struct StateInner {
+    mode: MergeMode,
+    next_rev: u64,
+    next_sub_id: u64,
+    /// Highest-priority plugin first, breaking ties by newest connection.
+    entries: Vec<Entry>,
+    /// Cached immutable slice of `entries` for lock-free iteration in `for_each_source`.
+    entries_cache: Option<Arc<[Entry]>>,
+    /// Synchronously recomputed merge result.
+    value: Option<Arc<[u8]>>,
+    subs: Vec<Subscriber>,
+}
+
+impl StateInner {
+    fn new(mode: MergeMode) -> Self {
+        Self {
+            mode,
+            next_rev: 0,
+            next_sub_id: 0,
+            entries: Vec::new(),
+            entries_cache: None,
+            value: None,
+            subs: Vec::new(),
+        }
+    }
+
+    fn entries_snapshot(&mut self) -> Arc<[Entry]> {
+        if let Some(cache) = &self.entries_cache {
+            return cache.clone();
+        }
+        let arc: Arc<[Entry]> = self.entries.as_slice().into();
+        self.entries_cache = Some(arc.clone());
+        arc
+    }
+
+    fn recompute(&mut self) -> bool {
+        let next = merge_entries(self.mode, &self.entries);
+        let changed = self.value.as_deref() != next.as_deref();
+        self.value = next;
+        changed
+    }
+
+    fn post_update(
+        &self,
+        conn: &Connection,
+        data: Option<Arc<[u8]>>,
+        value: Option<Arc<[u8]>>,
+        changed: bool,
+    ) {
+        if self.subs.is_empty() {
+            return;
+        }
+        let plugin_id = conn.plugin.id as u32;
+        let plugin_name = conn.plugin.c_name.clone();
+        let label = conn.c_label.clone();
+        for sub in &self.subs {
+            if !sub.plugin.alive() {
+                continue;
+            }
+            let (plugin_name, label) = (plugin_name.clone(), label.clone());
+            let (data, value, callback) = (data.clone(), value.clone(), sub.callback.clone());
+            sub.plugin.post(move || {
+                callback(StateUpdate {
+                    plugin_id,
+                    plugin_name: &plugin_name,
+                    label: &label,
+                    data: data.as_deref(),
+                    value: value.as_deref(),
+                    changed,
+                });
+            });
+        }
     }
 }
 
-impl StateStore {
-    /// Replaces the entry of `conn_id`, or removes it.
-    fn replace(&mut self, conn_id: u64, entry: Option<Entry>) {
-        let mut entries: Vec<Entry> =
-            self.entries.iter().filter(|(c, _, _)| c.id != conn_id).cloned().collect();
-        entries.extend(entry);
-        entries.sort_by_key(|(c, _, _)| std::cmp::Reverse((c.plugin.priority_key(), c.id)));
-        self.entries = entries.into();
+fn merge_entries(mode: MergeMode, entries: &[Entry]) -> Option<Arc<[u8]>> {
+    if entries.is_empty() {
+        return None;
+    }
+    match mode {
+        MergeMode::Highest => Some(entries[0].data.clone()),
+        MergeMode::Latest => {
+            let mut best = &entries[0];
+            for e in &entries[1..] {
+                if e.changed_rev > best.changed_rev {
+                    best = e;
+                }
+            }
+            Some(best.data.clone())
+        }
+        MergeMode::Or => {
+            if entries.len() == 1 {
+                return Some(entries[0].data.clone());
+            }
+            let max_len = entries.iter().map(|e| e.data.len()).max().unwrap_or(0);
+            let mut out = vec![0u8; max_len];
+            for e in entries {
+                for (dst, &src) in out.iter_mut().zip(e.data.iter()) {
+                    *dst |= src;
+                }
+            }
+            Some(out.into())
+        }
+        MergeMode::Max => {
+            if entries.len() == 1 {
+                return Some(entries[0].data.clone());
+            }
+            let max_len = entries.iter().map(|e| e.data.len()).max().unwrap_or(0);
+            let mut out = vec![0u8; max_len];
+            for e in entries {
+                for (dst, &src) in out.iter_mut().zip(e.data.iter()) {
+                    *dst = (*dst).max(src);
+                }
+            }
+            Some(out.into())
+        }
+        MergeMode::Keyed => {
+            let mut seen = HashSet::new();
+            let mut merged: BTreeMap<&str, &str> = BTreeMap::new();
+            for e in entries {
+                let Ok(text) = std::str::from_utf8(&e.data) else { continue };
+                for raw_line in text.lines() {
+                    let trimmed = raw_line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Some(key) = trimmed.split_whitespace().next() else {
+                        continue;
+                    };
+                    if seen.insert(key) {
+                        merged.insert(key, trimmed);
+                    }
+                }
+            }
+            if merged.is_empty() {
+                return Some(empty_bytes());
+            }
+            let out: Vec<&str> = merged.into_values().collect();
+            Some(out.join("\n").into_bytes().into())
+        }
     }
 }
 
@@ -248,11 +510,19 @@ impl ChangeWatch {
 }
 
 enum StateKind {
-    Owned { store: Mutex<StateStore>, entry_count: AtomicUsize, watch: OnceLock<Arc<ChangeWatch>> },
-    Ref { target: Arc<State>, codec: Option<RefCodec> },
+    Owned {
+        inner: Mutex<StateInner>,
+        entry_count: AtomicUsize,
+        sub_count: AtomicUsize,
+        watch: OnceLock<Arc<ChangeWatch>>,
+    },
+    Ref {
+        target: Arc<State>,
+        transform: RefTransform,
+    },
 }
 
-/// Per-connection state slot, or a transparent reference onto another state.
+/// Multi-source state slot with core-executed merging and async subscriptions, or a reference onto another state.
 pub struct State {
     location: OnceLock<(String, String)>,
     kind: StateKind,
@@ -260,22 +530,27 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self {
-            location: OnceLock::new(),
-            kind: StateKind::Owned {
-                store: Mutex::default(),
-                entry_count: AtomicUsize::new(0),
-                watch: OnceLock::new(),
-            },
-        }
+        Self::new(MergeMode::default())
     }
 }
 
 impl State {
-    /// Creates a reference onto `target`. Writes and releases act as the original caller's
-    /// connection on the root state, preserving priority and connection identity.
-    pub fn reference(target: Arc<State>, codec: Option<RefCodec>) -> Self {
-        Self { location: OnceLock::new(), kind: StateKind::Ref { target, codec } }
+    pub fn new(mode: MergeMode) -> Self {
+        Self {
+            location: OnceLock::new(),
+            kind: StateKind::Owned {
+                inner: Mutex::new(StateInner::new(mode)),
+                entry_count: AtomicUsize::new(0),
+                sub_count: AtomicUsize::new(0),
+                watch: OnceLock::new(),
+            },
+        }
+    }
+
+    /// Creates a reference onto `target` with a declarative [`RefTransform`].
+    /// Writes and releases act as the original caller's connection on the root state.
+    pub fn reference(target: Arc<State>, transform: RefTransform) -> Self {
+        Self { location: OnceLock::new(), kind: StateKind::Ref { target, transform } }
     }
 
     pub(crate) fn set_location(&self, service: &str, member: &str) {
@@ -292,14 +567,10 @@ impl State {
         }
     }
 
-    pub fn is_readable(&self) -> bool {
+    pub fn merge_mode(&self) -> MergeMode {
         match &self.kind {
-            StateKind::Owned { .. } => true,
-            StateKind::Ref { target, codec } => {
-                let own_ok =
-                    codec.as_ref().is_none_or(|c| c.decode.is_some() || c.encode.is_none());
-                own_ok && target.is_readable()
-            }
+            StateKind::Owned { inner, .. } => inner.lock().unwrap().mode,
+            StateKind::Ref { target, .. } => target.merge_mode(),
         }
     }
 
@@ -310,12 +581,10 @@ impl State {
         }
     }
 
-    pub fn codec_owner(&self) -> Option<(u32, String)> {
+    pub fn transform(&self) -> Option<&RefTransform> {
         match &self.kind {
             StateKind::Owned { .. } => None,
-            StateKind::Ref { codec, .. } => {
-                codec.as_ref().map(|c| (c.owner.id as u32, c.owner.name.clone()))
-            }
+            StateKind::Ref { transform, .. } => Some(transform),
         }
     }
 
@@ -328,23 +597,60 @@ impl State {
         cur
     }
 
-    /// Stores `data` under `conn` and returns a monotonic revision (> 0), or 0 if rejected.
+    /// Lock-free check: `true` if at least one plugin is currently subscribed.
+    pub fn has_subscribers(&self) -> bool {
+        match &self.kind {
+            StateKind::Owned { sub_count, .. } => sub_count.load(Ordering::Relaxed) > 0,
+            StateKind::Ref { target, .. } => target.has_subscribers(),
+        }
+    }
+
+    /// Stores `data` under `conn`, synchronously recomputes `value`, and queues notifications
+    /// asynchronously if there are subscribers. Returns monotonic revision (> 0), or 0 if rejected.
     pub fn set_with(&self, conn: &Arc<Connection>, data: &[u8]) -> u64 {
         if !conn.is_alive() {
             return 0;
         }
         match &self.kind {
-            StateKind::Owned { store, entry_count, watch } => {
+            StateKind::Owned { inner, entry_count, watch, .. } => {
                 let rev = {
-                    let mut store = store.lock().unwrap();
-                    // Checked under the lock: a stopping plugin/connection removes its row after.
+                    let mut guard = inner.lock().unwrap();
                     if !conn.is_alive() {
                         return 0;
                     }
-                    store.next_rev = store.next_rev.wrapping_add(1).max(1);
-                    let rev = store.next_rev;
-                    store.replace(conn.id, Some((conn.clone(), rev, data.into())));
-                    entry_count.store(store.entries.len(), Ordering::Release);
+                    guard.next_rev = guard.next_rev.wrapping_add(1).max(1);
+                    let rev = guard.next_rev;
+                    guard.entries_cache = None;
+                    let (arc_data, needs_recompute) = if let Some(pos) =
+                        guard.entries.iter().position(|e| e.conn.id == conn.id)
+                    {
+                        let entry = &mut guard.entries[pos];
+                        entry.rev = rev;
+                        let changed_data = &*entry.data != data;
+                        if changed_data {
+                            entry.changed_rev = rev;
+                            entry.data = if data.is_empty() { empty_bytes() } else { data.into() };
+                        }
+                        (entry.data.clone(), changed_data)
+                    } else {
+                        let bytes: Arc<[u8]> =
+                            if data.is_empty() { empty_bytes() } else { data.into() };
+                        let inserted = bytes.clone();
+                        guard.entries.push(Entry {
+                            conn: conn.clone(),
+                            rev,
+                            changed_rev: rev,
+                            data: bytes,
+                        });
+                        guard.entries.sort_by_key(|e| {
+                            std::cmp::Reverse((e.conn.plugin.priority_key(), e.conn.id))
+                        });
+                        (inserted, true)
+                    };
+                    entry_count.store(guard.entries.len(), Ordering::Release);
+                    let changed = if needs_recompute { guard.recompute() } else { false };
+                    let value = guard.value.clone();
+                    guard.post_update(conn, Some(arc_data), value, changed);
                     rev
                 };
                 if let Some(w) = watch.get() {
@@ -352,339 +658,274 @@ impl State {
                 }
                 rev
             }
-            StateKind::Ref { target, codec } => match codec {
-                Some(codec) if codec.encode.is_some() => {
-                    let encode = codec.encode.as_ref().unwrap();
-                    let encoded = codec.owner.enter().and_then(|_entered| encode(data));
-                    encoded.map_or(0, |encoded| target.set_with(conn, &encoded))
+            StateKind::Ref { target, transform } => {
+                let mut scratch = [0u8; 8];
+                match transform.encode(data, &mut scratch) {
+                    Some(encoded) => target.set_with(conn, encoded),
+                    None => 0,
                 }
-                _ => target.set_with(conn, data),
-            },
+            }
         }
     }
 
-    /// Withdraws the row of `conn_id` from the root state without closing the connection handle.
+    /// Withdraws the row of `conn_id` from the root state without closing the connection handle,
+    /// synchronously recomputing `value` and notifying subscribers if a row was present.
     pub fn remove_connection(&self, conn_id: u64) {
         match &self.kind {
-            StateKind::Owned { store, entry_count, watch } => {
-                {
-                    let mut store = store.lock().unwrap();
-                    store.replace(conn_id, None);
-                    entry_count.store(store.entries.len(), Ordering::Release);
-                }
-                if let Some(w) = watch.get() {
-                    w.notify();
+            StateKind::Owned { inner, entry_count, watch, .. } => {
+                let removed = {
+                    let mut guard = inner.lock().unwrap();
+                    let Some(pos) = guard.entries.iter().position(|e| e.conn.id == conn_id) else {
+                        return;
+                    };
+                    let removed_entry = guard.entries.remove(pos);
+                    guard.entries_cache = None;
+                    entry_count.store(guard.entries.len(), Ordering::Release);
+                    let changed = guard.recompute();
+                    let value = guard.value.clone();
+                    guard.post_update(&removed_entry.conn, None, value, changed);
+                    true
+                };
+                if removed {
+                    if let Some(w) = watch.get() {
+                        w.notify();
+                    }
                 }
             }
             StateKind::Ref { target, .. } => target.remove_connection(conn_id),
         }
     }
 
-    /// Calls `f(plugin_id, conn_id, c_label, rev, data)` without allocating for the label.
-    pub fn for_each_connection_raw(&self, mut f: impl FnMut(u32, u64, &CStr, u64, &[u8])) {
-        self.for_each_connection_dyn(&mut f);
+    /// Reads the synchronously merged value without allocating.
+    pub fn with_value<R>(&self, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+        let mut f = Some(f);
+        self.with_value_boxed(&mut |opt| f.take().unwrap()(opt))
     }
 
-    /// Calls `f(plugin_id, conn_id, label, rev, data)` for each live row, highest priority first.
-    /// Allocates nothing on owned states and direct refs, and holds no lock while `f` runs.
-    pub fn for_each_connection(&self, mut f: impl FnMut(u32, u64, &str, u64, &[u8])) {
-        self.for_each_connection_raw(|pid, cid, label, rev, data| {
-            f(pid, cid, label.to_str().unwrap_or_default(), rev, data);
-        });
-    }
-
-    fn for_each_connection_dyn(&self, f: &mut RawConnectionFn<'_>) {
+    fn with_value_boxed<R>(&self, f: &mut dyn FnMut(Option<&[u8]>) -> R) -> R {
         match &self.kind {
-            StateKind::Owned { store, entry_count, .. } => {
+            StateKind::Owned { inner, entry_count, .. } => {
+                if entry_count.load(Ordering::Acquire) == 0 {
+                    return f(None);
+                }
+                let val = inner.lock().unwrap().value.clone();
+                f(val.as_deref())
+            }
+            StateKind::Ref { target, transform } => target.with_value_boxed(&mut |val| {
+                let mut scratch = [0u8; 8];
+                let mapped = val.and_then(|bytes| transform.decode(bytes, &mut scratch));
+                f(mapped)
+            }),
+        }
+    }
+
+    /// Reads the synchronously merged value as an owned `Vec<u8>`.
+    pub fn value_bytes(&self) -> Option<Vec<u8>> {
+        self.with_value(|v| v.map(<[u8]>::to_vec))
+    }
+
+    /// Visits each active source row (highest priority first) without allocating.
+    pub fn for_each_source(&self, mut f: impl FnMut(StateSource<'_>)) {
+        self.for_each_source_dyn(&mut f);
+    }
+
+    fn for_each_source_dyn(&self, f: &mut dyn FnMut(StateSource<'_>)) {
+        match &self.kind {
+            StateKind::Owned { inner, entry_count, .. } => {
                 if entry_count.load(Ordering::Acquire) == 0 {
                     return;
                 }
-                let entries = store.lock().unwrap().entries.clone();
-                for (conn, rev, data) in entries.iter() {
-                    if conn.is_alive() {
-                        f(conn.plugin.id as u32, conn.id, &conn.c_label, *rev, data);
+                let entries = inner.lock().unwrap().entries_snapshot();
+                for entry in entries.iter() {
+                    if entry.conn.is_alive() {
+                        f(StateSource {
+                            plugin_id: entry.conn.plugin.id as u32,
+                            plugin_name: &entry.conn.plugin.c_name,
+                            label: &entry.conn.c_label,
+                            conn_id: entry.conn.id,
+                            rev: entry.rev,
+                            changed_rev: entry.changed_rev,
+                            data: &entry.data,
+                        });
                     }
                 }
             }
-            StateKind::Ref { target, codec } => {
-                if !self.is_readable() {
-                    return;
-                }
-                match codec.as_ref().and_then(|c| c.decode.as_ref().map(|d| (&c.owner, d))) {
-                    Some((owner, decode)) => {
-                        target.for_each_connection_dyn(
-                            &mut |plugin_id, conn_id, label, rev, data| {
-                                if let Some(decoded) =
-                                    owner.enter().and_then(|_entered| decode(data))
-                                {
-                                    f(plugin_id, conn_id, label, rev, &decoded);
-                                }
-                            },
-                        );
+            StateKind::Ref { target, transform } => match transform {
+                RefTransform::Identity => target.for_each_source_dyn(f),
+                _ => target.for_each_source_dyn(&mut |src| {
+                    let mut scratch = [0u8; 8];
+                    if let Some(decoded) = transform.decode(src.data, &mut scratch) {
+                        f(StateSource { data: decoded, ..src });
                     }
-                    None => target.for_each_connection_dyn(f),
+                }),
+            },
+        }
+    }
+
+    /// Subscribes `plugin` to asynchronous updates on this state.
+    ///
+    /// If `replay` is `true`, first delivers one update per existing source (with the current
+    /// merged value snapshot). Every `set` is delivered even when `changed` is `false`.
+    pub fn subscribe(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        replay: bool,
+        callback: StateUpdateFn,
+    ) -> bool {
+        if !plugin.alive() {
+            return false;
+        }
+        let mut transforms = Vec::new();
+        let mut cur = self.clone();
+        while let StateKind::Ref { target, transform } = &cur.kind {
+            if *transform != RefTransform::Identity {
+                transforms.push(transform.clone());
+            }
+            cur = target.clone();
+        }
+        transforms.reverse();
+
+        let StateKind::Owned { inner, sub_count, watch, .. } = &cur.kind else {
+            return false;
+        };
+
+        let sub_id = {
+            let mut guard = inner.lock().unwrap();
+            if !plugin.alive() {
+                return false;
+            }
+            guard.next_sub_id += 1;
+            let sub_id = guard.next_sub_id;
+
+            let wrapped: StateUpdateFn = if transforms.is_empty() {
+                callback
+            } else {
+                let initial = if replay {
+                    None
+                } else {
+                    guard.value.as_deref().and_then(|v| decode_chain(&transforms, v))
+                };
+                let prev_value = Mutex::new(initial);
+                Arc::new(move |u: StateUpdate<'_>| {
+                    let decoded_data = match u.data {
+                        Some(d) => match decode_chain(&transforms, d) {
+                            Some(dec) => Some(dec),
+                            None => return,
+                        },
+                        None => None,
+                    };
+                    let decoded_value = u.value.and_then(|v| decode_chain(&transforms, v));
+                    let changed = {
+                        let mut prev = prev_value.lock().unwrap();
+                        let changed = *prev != decoded_value;
+                        *prev = decoded_value.clone();
+                        changed
+                    };
+                    callback(StateUpdate {
+                        plugin_id: u.plugin_id,
+                        plugin_name: u.plugin_name,
+                        label: u.label,
+                        data: decoded_data.as_deref(),
+                        value: decoded_value.as_deref(),
+                        changed,
+                    });
+                })
+            };
+
+            guard.subs.push(Subscriber { id: sub_id, plugin: plugin.clone(), callback: wrapped.clone() });
+            sub_count.store(guard.subs.len(), Ordering::Release);
+
+            if replay {
+                let snapshot_value = guard.value.clone();
+                for (idx, entry) in guard.entries.iter().enumerate() {
+                    if !entry.conn.is_alive() {
+                        continue;
+                    }
+                    let plugin_id = entry.conn.plugin.id as u32;
+                    let plugin_name = entry.conn.plugin.c_name.clone();
+                    let label = entry.conn.c_label.clone();
+                    let data = Some(entry.data.clone());
+                    let value = snapshot_value.clone();
+                    let changed = idx == 0;
+                    let cb = wrapped.clone();
+                    plugin.post(move || {
+                        cb(StateUpdate {
+                            plugin_id,
+                            plugin_name: &plugin_name,
+                            label: &label,
+                            data: data.as_deref(),
+                            value: value.as_deref(),
+                            changed,
+                        });
+                    });
                 }
+            }
+            sub_id
+        };
+
+        if let Some(w) = watch.get() {
+            w.notify();
+        }
+        let owner = cur;
+        plugin.own(move || owner.unsubscribe(sub_id));
+        true
+    }
+
+    fn unsubscribe(&self, sub_id: u64) {
+        let StateKind::Owned { inner, sub_count, watch, .. } = &self.kind else {
+            return;
+        };
+        let removed = {
+            let mut guard = inner.lock().unwrap();
+            let before = guard.subs.len();
+            guard.subs.retain(|s| s.id != sub_id);
+            sub_count.store(guard.subs.len(), Ordering::Release);
+            guard.subs.len() != before
+        };
+        if removed {
+            if let Some(w) = watch.get() {
+                w.notify();
             }
         }
     }
 
-    /// Calls `f(plugin_id, rev, data)` for each current value, highest priority first.
-    /// Allocates nothing on owned states and holds no lock while `f` runs.
-    pub fn for_each(&self, mut f: impl FnMut(u32, u64, &[u8])) {
-        self.for_each_connection(|plugin_id, _, _, rev, data| f(plugin_id, rev, data));
-    }
-
-    /// Current entries as `(plugin_id, rev, data)`, highest priority first.
-    pub fn entries(&self) -> Vec<(u32, u64, Arc<[u8]>)> {
-        let mut entries = Vec::new();
-        self.for_each(|id, rev, data| entries.push((id, rev, data.into())));
-        entries
-    }
-
-    /// Current values with the names of the plugins that set them, highest priority first.
-    pub fn sources(&self) -> Vec<(String, Arc<[u8]>)> {
-        self.describe_rows().into_iter().map(|(_, name, _, data)| (name, data)).collect()
-    }
-
     /// Current owned-state rows for diagnostics: `(conn_id, plugin_name, label, data)`.
     pub(crate) fn describe_rows(&self) -> Vec<(u64, String, String, Arc<[u8]>)> {
-        let StateKind::Owned { store, entry_count, .. } = &self.kind else {
+        let StateKind::Owned { inner, entry_count, .. } = &self.kind else {
             return Vec::new();
         };
         if entry_count.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let entries = store.lock().unwrap().entries.clone();
+        let entries = inner.lock().unwrap().entries_snapshot();
         entries
             .iter()
-            .filter(|(c, ..)| c.is_alive())
-            .map(|(c, _, d)| (c.id, c.plugin.name.clone(), c.label.clone(), d.clone()))
+            .filter(|e| e.conn.is_alive())
+            .map(|e| (e.conn.id, e.conn.plugin.name.clone(), e.conn.label.clone(), e.data.clone()))
             .collect()
     }
 
     pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
         match &self.kind {
-            StateKind::Owned { store, .. } => {
-                store.lock().unwrap().entries.iter().map(|(c, ..)| c.plugin.clone()).collect()
+            StateKind::Owned { inner, .. } => {
+                inner.lock().unwrap().entries.iter().map(|e| e.conn.plugin.clone()).collect()
             }
             StateKind::Ref { .. } => Vec::new(),
         }
     }
-
-    /// Current values, highest priority first.
-    pub fn values(&self) -> Vec<Arc<[u8]>> {
-        self.entries().into_iter().map(|(_, _, data)| data).collect()
-    }
 }
 
-enum EventKind {
-    Owned {
-        subs: RwLock<Vec<(Arc<Plugin>, SourcedDataFn)>>,
-        sub_count: AtomicUsize,
-        watch: OnceLock<Arc<ChangeWatch>>,
-    },
-    Ref {
-        target: Arc<Event>,
-        codec: Option<RefCodec>,
-    },
-}
-
-/// Async event channel, or a transparent reference onto another event.
-pub struct Event {
-    location: OnceLock<(String, String)>,
-    kind: EventKind,
-}
-
-impl Default for Event {
-    fn default() -> Self {
-        Self {
-            location: OnceLock::new(),
-            kind: EventKind::Owned {
-                subs: RwLock::default(),
-                sub_count: AtomicUsize::new(0),
-                watch: OnceLock::new(),
-            },
+fn decode_chain(transforms: &[RefTransform], data: &[u8]) -> Option<Vec<u8>> {
+    let mut buf = data.to_vec();
+    let mut scratch = [0u8; 8];
+    for t in transforms {
+        if matches!(t, RefTransform::Identity) {
+            continue;
         }
+        let next = t.decode(&buf, &mut scratch)?.to_vec();
+        buf = next;
     }
-}
-
-impl Event {
-    /// Creates a reference onto `target`. Publishes and subscriptions preserve the original
-    /// caller's plugin ID and connection label.
-    pub fn reference(target: Arc<Event>, codec: Option<RefCodec>) -> Self {
-        Self { location: OnceLock::new(), kind: EventKind::Ref { target, codec } }
-    }
-
-    pub(crate) fn set_location(&self, service: &str, member: &str) {
-        let _ = self.location.set((service.to_string(), member.to_string()));
-    }
-
-    pub fn location(&self) -> Option<(String, String)> {
-        self.location.get().cloned()
-    }
-
-    pub(crate) fn attach_watch(&self, w: Arc<ChangeWatch>) {
-        if let EventKind::Owned { watch, .. } = &self.kind {
-            let _ = watch.set(w);
-        }
-    }
-
-    pub fn is_readable(&self) -> bool {
-        match &self.kind {
-            EventKind::Owned { .. } => true,
-            EventKind::Ref { target, codec } => {
-                let own_ok =
-                    codec.as_ref().is_none_or(|c| c.decode.is_some() || c.encode.is_none());
-                own_ok && target.is_readable()
-            }
-        }
-    }
-
-    pub fn ref_target(&self) -> Option<(String, String)> {
-        match &self.kind {
-            EventKind::Owned { .. } => None,
-            EventKind::Ref { target, .. } => target.location(),
-        }
-    }
-
-    pub fn codec_owner(&self) -> Option<(u32, String)> {
-        match &self.kind {
-            EventKind::Owned { .. } => None,
-            EventKind::Ref { codec, .. } => {
-                codec.as_ref().map(|c| (c.owner.id as u32, c.owner.name.clone()))
-            }
-        }
-    }
-
-    /// Lock-free check so producers can skip encoding payloads when nobody is listening.
-    pub fn has_subscribers(&self) -> bool {
-        match &self.kind {
-            EventKind::Owned { sub_count, .. } => sub_count.load(Ordering::Relaxed) > 0,
-            EventKind::Ref { target, .. } => target.has_subscribers(),
-        }
-    }
-
-    /// Publishes `data` with sender 0 and empty label. Returns how many subscribers received it.
-    pub fn publish(&self, data: &[u8]) -> usize {
-        self.publish_from(0, "", data)
-    }
-
-    /// Publishes `data` from `sender` with `label`. Returns how many subscribers received it.
-    pub fn publish_from(&self, sender: u32, label: &str, data: &[u8]) -> usize {
-        static EMPTY_LABEL: OnceLock<Arc<str>> = OnceLock::new();
-        match &self.kind {
-            EventKind::Owned { .. } if !self.has_subscribers() => 0,
-            EventKind::Owned { subs, .. } => {
-                let subscribers = subs.read().unwrap();
-                if subscribers.is_empty() {
-                    return 0;
-                }
-                let data: Arc<[u8]> = data.into();
-                let label: Arc<str> = if label.is_empty() {
-                    EMPTY_LABEL.get_or_init(|| Arc::from("")).clone()
-                } else {
-                    Arc::from(label)
-                };
-                let mut delivered = 0;
-                for (plugin, callback) in subscribers.iter() {
-                    if !plugin.alive() {
-                        continue;
-                    }
-                    let (data, label, callback) = (data.clone(), label.clone(), callback.clone());
-                    if plugin.post(move || callback(sender, &label, &data)) {
-                        delivered += 1;
-                    }
-                }
-                delivered
-            }
-            EventKind::Ref { target, codec } => {
-                if !self.has_subscribers() {
-                    return 0;
-                }
-                match codec {
-                    Some(codec) if codec.encode.is_some() => {
-                        let encode = codec.encode.as_ref().unwrap();
-                        let encoded = codec.owner.enter().and_then(|_entered| encode(data));
-                        encoded.map_or(0, |encoded| target.publish_from(sender, label, &encoded))
-                    }
-                    _ => target.publish_from(sender, label, data),
-                }
-            }
-        }
-    }
-
-    /// Publishes `data` under `conn`, preserving `conn`'s plugin ID and label.
-    pub fn publish_with(&self, conn: &Arc<Connection>, data: &[u8]) -> usize {
-        if !conn.is_alive() {
-            return 0;
-        }
-        self.publish_from(conn.plugin.id as u32, &conn.label, data)
-    }
-
-    pub fn subscribe(self: &Arc<Self>, plugin: &Arc<Plugin>, callback: DataFn) -> bool {
-        self.subscribe_sourced(plugin, Arc::new(move |_sender, _label, data| callback(data)))
-    }
-
-    pub fn subscribe_sourced(
-        self: &Arc<Self>,
-        plugin: &Arc<Plugin>,
-        callback: SourcedDataFn,
-    ) -> bool {
-        if !plugin.alive() || !self.is_readable() {
-            return false;
-        }
-        match &self.kind {
-            EventKind::Owned { subs, sub_count, watch } => {
-                let mut guard = subs.write().unwrap();
-                guard.push((plugin.clone(), callback));
-                sub_count.store(guard.len(), Ordering::Relaxed);
-                drop(guard);
-                if let Some(w) = watch.get() {
-                    w.notify();
-                }
-                let (event, owner) = (self.clone(), plugin.clone());
-                plugin.own(move || event.unsubscribe(&owner));
-                true
-            }
-            EventKind::Ref { target, codec } => {
-                let callback = match codec.as_ref().and_then(|c| c.decode.as_ref()) {
-                    Some(decode) => {
-                        let owner = codec.as_ref().unwrap().owner.clone();
-                        let decode = decode.clone();
-                        Arc::new(move |sender, label: &str, data: &[u8]| {
-                            if let Some(decoded) = owner.enter().and_then(|_entered| decode(data)) {
-                                callback(sender, label, &decoded);
-                            }
-                        })
-                    }
-                    None => callback,
-                };
-                target.subscribe_sourced(plugin, callback)
-            }
-        }
-    }
-
-    fn unsubscribe(&self, plugin: &Arc<Plugin>) {
-        let EventKind::Owned { subs, sub_count, watch } = &self.kind else {
-            return;
-        };
-        let mut guard = subs.write().unwrap();
-        guard.retain(|(p, _)| !Arc::ptr_eq(p, plugin));
-        sub_count.store(guard.len(), Ordering::Relaxed);
-        drop(guard);
-        if let Some(w) = watch.get() {
-            w.notify();
-        }
-    }
-
-    pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
-        match &self.kind {
-            EventKind::Owned { subs, .. } => {
-                subs.read().unwrap().iter().map(|(p, _)| p.clone()).collect()
-            }
-            EventKind::Ref { .. } => Vec::new(),
-        }
-    }
+    Some(buf)
 }
 
 /// Control flow returned by a single-chain hook handler.
@@ -843,7 +1084,7 @@ impl Drop for InFlightGuard<'_> {
         let took = self.started.elapsed();
         if !self.hook.exclusive && took >= SLOW_HANDLER && should_warn(self.warned_ms) {
             dprintf!(
-                "Plugins: '{}' took {} ms in hook {} (keep hook handlers fast; use State/Event for slow work)\n",
+                "Plugins: '{}' took {} ms in hook {} (keep hook handlers fast; use State for slow work)\n",
                 self.plugin.name,
                 took.as_millis(),
                 self.hook.label()
@@ -1021,7 +1262,6 @@ impl Hook {
 #[derive(Clone)]
 pub enum Member {
     State(Arc<State>),
-    Event(Arc<Event>),
     Hook(Arc<Hook>),
 }
 
@@ -1029,7 +1269,6 @@ impl Member {
     pub fn kind(&self) -> MemberKind {
         match self {
             Self::State(_) => MemberKind::State,
-            Self::Event(_) => MemberKind::Event,
             Self::Hook(_) => MemberKind::Hook,
         }
     }
@@ -1043,18 +1282,19 @@ struct MemberEntry {
 
 impl MemberEntry {
     fn info(&self, service: &str, name: &str) -> MemberInfo {
-        let (ref_target, codec_owner, readable) = match &self.member {
-            Member::State(s) => (s.ref_target(), s.codec_owner(), s.is_readable()),
-            Member::Event(e) => (e.ref_target(), e.codec_owner(), e.is_readable()),
-            Member::Hook(_) => (None, None, false),
+        let (merge_mode, ref_target, transform) = match &self.member {
+            Member::State(s) => {
+                (Some(s.merge_mode()), s.ref_target(), s.transform().cloned())
+            }
+            Member::Hook(_) => (None, None, None),
         };
         MemberInfo {
             service: service.to_string(),
             name: name.to_string(),
             kind: self.member.kind(),
+            merge_mode,
             ref_target,
-            codec_owner,
-            readable,
+            transform,
             descriptor: self.descriptor.clone(),
         }
     }
@@ -1104,10 +1344,6 @@ impl Interface {
             Member::State(state) => {
                 state.set_location(&self.name, name);
                 state.attach_watch(self.changes.clone());
-            }
-            Member::Event(event) => {
-                event.set_location(&self.name, name);
-                event.attach_watch(self.changes.clone());
             }
             Member::Hook(hook) => {
                 hook.set_label(format!("{}.{name}", self.name));
@@ -1162,7 +1398,6 @@ impl Interface {
         for (name, entry) in members {
             let owners = match entry.member {
                 Member::State(state) => state.owners(),
-                Member::Event(event) => event.owners(),
                 Member::Hook(hook) => hook.owners(),
             };
             all.extend(owners.into_iter().map(|p| (format!("{}.{name}", self.name), p)));
@@ -1177,18 +1412,6 @@ impl Interface {
             .iter()
             .filter_map(|(name, entry)| match &entry.member {
                 Member::State(s) => Some((name.clone(), s.clone())),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn events(&self) -> Vec<(String, Arc<Event>)> {
-        self.members
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(name, entry)| match &entry.member {
-                Member::Event(e) => Some((name.clone(), e.clone())),
                 _ => None,
             })
             .collect()
