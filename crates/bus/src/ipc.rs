@@ -236,6 +236,24 @@ impl MirrorSlotShm {
 }
 
 impl MirrorShm {
+    fn serial_stream_period_us(&self, max_age: Duration) -> Option<u32> {
+        if self.magic.load(Ordering::Acquire) != MIRROR_SHM_MAGIC {
+            return None;
+        }
+        let mut raw_buf = [0u8; MIRROR_MAX_LEN];
+        for slot in &self.slots {
+            if slot.seq.load(Ordering::Acquire) == 0 || slot.active.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            if let Some((spec, len)) = slot.read_slot(0, max_age, &mut raw_buf) {
+                if spec.kind() == MirrorKind::SerialStream && len > 0 {
+                    return Some(spec.code);
+                }
+            }
+        }
+        None
+    }
+
     fn read_query(
         &self,
         ring_lock: Option<&Mutex<()>>,
@@ -1722,6 +1740,10 @@ impl RawDevice for RemoteRaw {
             min_write_gen,
             max_age,
         )
+    }
+
+    fn serial_stream_period_us(&self, max_age: Duration) -> Option<u32> {
+        self.shm.as_ref()?.shm().serial_stream_period_us(max_age)
     }
 
     fn write_behind(&self, data: &[u8], out: &mut [u8], max_age: Duration) -> Option<usize> {

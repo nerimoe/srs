@@ -44,6 +44,10 @@ pub trait RawDevice: Send + Sync {
     ) -> Option<usize> {
         None
     }
+    /// Returns the active [`MirrorKind::SerialStream`] period in microseconds, if any.
+    fn serial_stream_period_us(&self, _max_age: Duration) -> Option<u32> {
+        None
+    }
     /// Checks if `data` matches an active [`MirrorKind::WriteBehind`] slot, records the event +
     /// formats any fixed acknowledgement into `out`, and enqueues the write asynchronously in order.
     fn write_behind(&self, _data: &[u8], _out: &mut [u8], _max_age: Duration) -> Option<usize> {

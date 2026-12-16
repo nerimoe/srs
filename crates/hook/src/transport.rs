@@ -85,11 +85,10 @@ mod wait_timer {
     }
 
     /// Sleeps until `deadline` using the OS high-resolution waitable timer for the coarse part
-    /// and a short yield/spin tail for the final sub-millisecond to avoid Windows' ~500 us
-    /// waitable-timer overshoot on 1 kHz HID pacing.
+    /// and a short spin tail for the final sub-millisecond to avoid Windows' ~500 us
+    /// waitable-timer overshoot on 1 kHz HID/serial pacing.
     pub fn sleep_until(deadline: Instant) {
-        const COARSE_TAIL: Duration = Duration::from_micros(600);
-        const SPIN_TAIL: Duration = Duration::from_micros(50);
+        const COARSE_TAIL: Duration = Duration::from_micros(750);
         let now = Instant::now();
         if let Some(rem) = deadline.checked_duration_since(now) {
             if rem > COARSE_TAIL {
@@ -98,12 +97,8 @@ mod wait_timer {
         } else {
             return;
         }
-        while deadline.checked_duration_since(Instant::now()).is_some_and(|r| r > Duration::ZERO) {
-            if deadline.saturating_duration_since(Instant::now()) > SPIN_TAIL {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
         }
     }
 }
@@ -181,7 +176,7 @@ struct SerialProxy {
     raw: Arc<dyn RawDevice>,
     uart: Mutex<VirtualUart>,
     next_read: Mutex<Option<Instant>>,
-    last_stream: Mutex<Option<Instant>>,
+    stream_due: Mutex<Option<Instant>>,
 }
 
 impl SerialProxy {
@@ -200,7 +195,7 @@ impl SerialProxy {
             raw,
             uart: Mutex::new(uart),
             next_read: Mutex::new(None),
-            last_stream: Mutex::new(None),
+            stream_due: Mutex::new(None),
         })
     }
 
@@ -211,19 +206,63 @@ impl SerialProxy {
         }
     }
 
-    fn handle_irp(&self, irp: &mut Irp) -> HRESULT {
-        if self.throttle_async_read
-            && irp.op == IrpOp::Read
-            && !irp.ovl.is_null()
-            && self.uart.lock().unwrap().readable.is_empty()
-        {
-            let wait = self
-                .next_read
-                .lock()
-                .unwrap()
-                .and_then(|due| due.checked_duration_since(Instant::now()));
-            if let Some(wait) = wait {
-                wait_timer::high_res_sleep(wait);
+    fn fill_readable(&self, irp_op: IrpOp, is_overlapped: bool) -> HRESULT {
+        if let Some(period_us) = self.raw.serial_stream_period_us(STALE) {
+            let period = Duration::from_micros(period_us.max(1) as u64);
+            let mut buf = [0; 512];
+            loop {
+                let wait_until = {
+                    let guard = self.stream_due.lock().unwrap();
+                    guard.filter(|&due| Instant::now() < due)
+                };
+                if let Some(due) = wait_until {
+                    if irp_op != IrpOp::Read {
+                        return S_OK;
+                    }
+                    wait_timer::sleep_until(due);
+                }
+                let mut guard = self.stream_due.lock().unwrap();
+                let now = Instant::now();
+                if guard.is_some_and(|due| now < due) {
+                    if irp_op != IrpOp::Read {
+                        return S_OK;
+                    }
+                    continue;
+                }
+                match self.raw.read_mirror(
+                    MirrorQuery::SerialStream { since_last_us: u32::MAX },
+                    &mut buf,
+                    0,
+                    STALE,
+                ) {
+                    Some(n @ 1..) => {
+                        let done = Instant::now();
+                        let max_lag = period.saturating_mul(4);
+                        *guard = Some(match *guard {
+                            Some(due) if done.saturating_duration_since(due) <= max_lag => {
+                                due + period
+                            }
+                            _ => done + period,
+                        });
+                        drop(guard);
+                        self.uart.lock().unwrap().readable.extend(&buf[..n]);
+                        return S_OK;
+                    }
+                    Some(0) => return S_OK,
+                    None => {
+                        *guard = None;
+                        break;
+                    }
+                }
+            }
+        } else {
+            *self.stream_due.lock().unwrap() = None;
+        }
+
+        if self.throttle_async_read && irp_op == IrpOp::Read && is_overlapped {
+            let wait_until = *self.next_read.lock().unwrap();
+            if let Some(due) = wait_until {
+                wait_timer::sleep_until(due);
             }
             let after = Instant::now();
             let mut next = self.next_read.lock().unwrap();
@@ -233,6 +272,17 @@ impl SerialProxy {
             });
         }
 
+        let mut buf = [0; 512];
+        match self.raw.on_read(&mut buf) {
+            Ok(n) => {
+                self.uart.lock().unwrap().readable.extend(&buf[..n]);
+                S_OK
+            }
+            Err(hr) => hr,
+        }
+    }
+
+    fn handle_irp(&self, irp: &mut Irp) -> HRESULT {
         if irp.op == IrpOp::Write {
             let data = unsafe { irp.read_write_bytes() };
             let mut reply_buf = [0u8; bus::MIRROR_MAX_LEN];
@@ -259,20 +309,22 @@ impl SerialProxy {
             }
             let data = data.to_vec();
             irp.write_pos = irp.write_len;
-            *self.last_stream.lock().unwrap() = None;
+            *self.next_read.lock().unwrap() = None;
+            *self.stream_due.lock().unwrap() = None;
             return self.raw.on_write(&data);
         }
         match irp.op {
             IrpOp::Open => {
                 *self.next_read.lock().unwrap() = None;
-                *self.last_stream.lock().unwrap() = None;
+                *self.stream_due.lock().unwrap() = None;
                 let hr = self.raw.on_open();
                 if failed(hr) {
                     return hr;
                 }
             }
             IrpOp::Close => {
-                *self.last_stream.lock().unwrap() = None;
+                *self.next_read.lock().unwrap() = None;
+                *self.stream_due.lock().unwrap() = None;
                 self.raw.on_close();
             }
             IrpOp::Ioctl => {
@@ -285,27 +337,9 @@ impl SerialProxy {
         let wants_data = irp.op == IrpOp::Read
             || irp.op == IrpOp::Ioctl && irp.ioctl == IOCTL_SERIAL_GET_COMMSTATUS;
         if wants_data && self.uart.lock().unwrap().readable.is_empty() {
-            let since_last_us = self
-                .last_stream
-                .lock()
-                .unwrap()
-                .map_or(u32::MAX, |t| t.elapsed().as_micros().min(u32::MAX as u128) as u32);
-            let mut buf = [0; 512];
-            match self.raw.read_mirror(
-                MirrorQuery::SerialStream { since_last_us },
-                &mut buf,
-                0,
-                STALE,
-            ) {
-                Some(n @ 1..) => {
-                    *self.last_stream.lock().unwrap() = Some(Instant::now());
-                    self.uart.lock().unwrap().readable.extend(&buf[..n]);
-                }
-                Some(0) => {}
-                None => match self.raw.on_read(&mut buf) {
-                    Ok(n) => self.uart.lock().unwrap().readable.extend(&buf[..n]),
-                    Err(hr) => return hr,
-                },
+            let hr = self.fill_readable(irp.op, !irp.ovl.is_null());
+            if failed(hr) {
+                return hr;
             }
         }
         self.uart.lock().unwrap().handle_irp(irp)
@@ -1042,5 +1076,68 @@ mod tests {
         assert_eq!(report.len(), REPORT_MAX);
         assert_eq!(report[29], 0x5A);
         assert!(elapsed < Duration::from_millis(50), "fallback stalled for {elapsed:?}");
+    }
+
+    #[test]
+    fn serial_stream_paces_at_1khz_without_drift_and_returns_immediately_when_due() {
+        struct StreamMockRaw;
+        impl RawDevice for StreamMockRaw {
+            fn serial_stream_period_us(&self, _max_age: Duration) -> Option<u32> {
+                Some(1000)
+            }
+            fn read_mirror(
+                &self,
+                query: MirrorQuery<'_>,
+                out: &mut [u8],
+                _min_write_gen: u64,
+                _max_age: Duration,
+            ) -> Option<usize> {
+                if !matches!(query, MirrorQuery::SerialStream { since_last_us: u32::MAX }) {
+                    return None;
+                }
+                out[..36].fill(0xAA);
+                Some(36)
+            }
+        }
+
+        let proxy = SerialProxy::new(1, 115200, true, Arc::new(StreamMockRaw)).unwrap();
+        let mut ovl: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let mut read_buf = [0u8; 64];
+
+        let mut read_once = || {
+            let mut irp = Irp::new(IrpOp::Read);
+            irp.fd = proxy.fd as HANDLE;
+            irp.ovl = &mut ovl;
+            irp.read_ptr = read_buf.as_mut_ptr();
+            irp.read_len = read_buf.len();
+            assert_eq!(proxy.handle_irp(&mut irp), S_OK);
+            irp.read_pos
+        };
+
+        // First read returns immediately.
+        let t0 = Instant::now();
+        assert_eq!(read_once(), 36);
+        assert!(t0.elapsed() < Duration::from_millis(2));
+
+        // 20 consecutive reads pace tightly around 20 ms (~1 kHz).
+        let t1 = Instant::now();
+        for _ in 0..20 {
+            assert_eq!(read_once(), 36);
+        }
+        let batch_elapsed = t1.elapsed();
+        assert!(
+            batch_elapsed >= Duration::from_millis(18) && batch_elapsed < Duration::from_millis(30),
+            "20 x 1ms stream reads took {batch_elapsed:?}"
+        );
+
+        // Once the deadline has already passed, the next read returns immediately without waiting.
+        std::thread::sleep(Duration::from_millis(3));
+        let t2 = Instant::now();
+        assert_eq!(read_once(), 36);
+        assert!(
+            t2.elapsed() < Duration::from_millis(2),
+            "overdue stream read waited {:?}",
+            t2.elapsed()
+        );
     }
 }
