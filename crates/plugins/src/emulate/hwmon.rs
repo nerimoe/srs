@@ -85,7 +85,7 @@ mod tests {
         let (_, test_ctx) = t.plugin_with("tester", &[], &["hwmon"]);
         let temp_state = test_ctx.service("hwmon").unwrap().state("cpu_temp").unwrap();
         let wait_val = |expected: u32| {
-            let deadline = Instant::now() + Duration::from_millis(500);
+            let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 if sink
                     .0

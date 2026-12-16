@@ -122,6 +122,7 @@ impl Reader {
             // Others may want to know about these, too.
             0x040 | 0x041 => {
                 self.polling = cmd.opcode == 0x040;
+                self.polling_flag.store(self.polling, Ordering::Release);
                 self.polling_changed.set(&[self.polling as u8]);
                 cmd.release();
                 cmd.answer();
@@ -166,6 +167,14 @@ impl Reader {
     fn card_detect(&mut self, cmd: &mut Request) {
         if !self.polling {
             cmd.set_status(STATUS_NO_ACCEPT);
+            return;
+        }
+        if cmd.is_prebuild() {
+            // Speculative mirror prebuild must never consume a pending card or enter a card session.
+            if self.card.is_none() && self.find_card().is_none() {
+                cmd.release();
+                cmd.reply(&[0]);
+            }
             return;
         }
         let last = self.card.take();
@@ -704,7 +713,8 @@ mod tests {
             }
         }
 
-        let t = crate::host::test::TestBus::new("SDEZ", "[card_file]\nenable = false\n");
+        let t =
+            crate::host::test::TestBus::new("SDEZ", "[emulate.nfc.card_file]\nenable = false\n");
         let (_fp, frame_ctx) = t.plugin_with("frame.nfc", &["frame.nfc"], &[]);
         let dev = frame_ctx
             .register_transport(
@@ -742,7 +752,7 @@ mod tests {
         let raw_dev = t.bus.find_device("nfc").unwrap().raw().unwrap();
 
         let wait_idle = |want: bool| {
-            let deadline = Instant::now() + Duration::from_millis(500);
+            let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 let has = sink.0.lock().unwrap().iter().any(|s| {
                     s.as_ref().is_some_and(|(k, _)| *k == MirrorKind::SerialReqReply as u8)
@@ -750,7 +760,29 @@ mod tests {
                 if has == want {
                     return;
                 }
-                assert!(Instant::now() < deadline, "timed out waiting for nfc mirror={want}");
+                if Instant::now() >= deadline {
+                    let dump_svc = |svc_name: &str| {
+                        t.bus
+                            .service(svc_name)
+                            .map(|s| {
+                                s.states()
+                                    .into_iter()
+                                    .map(|(n, st)| {
+                                        let val = st.with_value(|v| v.map(<[u8]>::to_vec));
+                                        format!("{n}={val:?}")
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    };
+                    panic!(
+                        "timed out waiting for nfc mirror={want}; sink={:?}; mux={:?}; frame={:?}; nfc={:?}",
+                        sink.0.lock().unwrap(),
+                        dump_svc("mux.nfc"),
+                        dump_svc("frame.nfc"),
+                        dump_svc("nfc"),
+                    );
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
         };

@@ -9,14 +9,28 @@
 //!
 //! Default presets cover all built-in game services (`mai2`, `mu3`, `chusan`, `chuni`) and
 //! `nfc.scan`. Hardware services (`io4`, `slider`) never get default bindings.
+//!
+//! Input delivery uses low-level Windows hooks (`WH_KEYBOARD_LL`, plus `WH_MOUSE_LL` when a
+//! `Mouse` axis is bound) on a dedicated message-loop thread so key presses reach the bus
+//! immediately instead of on a 1 ms poll; if hook installation fails, it falls back to 1 ms polling.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::POINT;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FALSE, HANDLE, LPARAM, LRESULT, POINT, TRUE, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+};
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, INFINITE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetSystemMetrics, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
+};
 
 use srs_plugin::abi::VALUE_STR;
 use srs_plugin::control::ControlKind;
@@ -249,6 +263,32 @@ struct LiveService {
 /// Bindings by `(full_id, label)`: service generation, kind, handle.
 type Bound = BTreeMap<(String, String), (u64, BoundKind, BoundHandle)>;
 
+struct WinEvent(HANDLE);
+
+unsafe impl Send for WinEvent {}
+unsafe impl Sync for WinEvent {}
+
+impl WinEvent {
+    fn new_manual() -> Option<Self> {
+        let h = unsafe { CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null()) };
+        (!h.is_null()).then_some(Self(h))
+    }
+
+    fn set(&self) {
+        unsafe { SetEvent(self.0) };
+    }
+
+    fn reset(&self) {
+        unsafe { ResetEvent(self.0) };
+    }
+}
+
+impl Drop for WinEvent {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
 struct WakeState {
     rebuild: bool,
     unmatched_pending: bool,
@@ -274,6 +314,7 @@ struct Coordinator {
     warned_unmatched: Mutex<BTreeSet<String>>,
     snapshot: RwLock<Arc<Snapshot>>,
     snapshot_gen: AtomicU64,
+    input_wake: Option<WinEvent>,
     rebuilds: Arc<AtomicUsize>,
     wake: (Mutex<WakeState>, Condvar),
 }
@@ -299,6 +340,7 @@ impl Coordinator {
             warned_unmatched: Mutex::default(),
             snapshot: RwLock::new(Arc::default()),
             snapshot_gen: AtomicU64::new(0),
+            input_wake: WinEvent::new_manual(),
             rebuilds,
             wake: (
                 Mutex::new(WakeState {
@@ -400,6 +442,9 @@ impl Coordinator {
         }
         *self.snapshot.write().unwrap() = Arc::new(Snapshot { keys, mice });
         self.snapshot_gen.fetch_add(1, Ordering::Release);
+        if let Some(ev) = &self.input_wake {
+            ev.set();
+        }
     }
 
     /// Reconciles live Graph members and `live_services` with active config bindings.
@@ -710,48 +755,17 @@ impl Keyboard {
             }
         })?;
 
-        // High-resolution 1 ms input poll thread reading only immutable snapshots.
-        let poll_coord = Arc::clone(&coord);
-        ctx.spawn("poll", move |stop| {
-            let mut tick = stop.every(Duration::from_millis(1));
-            let mut seen_gen = u64::MAX;
-            let mut snap = Arc::new(Snapshot::default());
-            // Whether each key of `snap` was down, by position: nothing allocates per tick.
-            let mut was_down: Vec<bool> = Vec::new();
-            let mut last_mouse: Option<i16> = None;
-
-            while tick.wait() {
-                let gen = poll_coord.snapshot_gen.load(Ordering::Acquire);
-                if gen != seen_gen {
-                    let next = poll_coord.snapshot.read().unwrap().clone();
-                    // A key held on a handle that stays is still held; a new handle starts up.
-                    was_down = next
-                        .keys
-                        .iter()
-                        .map(|new| {
-                            snap.keys
-                                .iter()
-                                .position(|old| old.key == new.key && old.mode.is_same(&new.mode))
-                                .is_some_and(|at| was_down[at])
-                        })
-                        .collect();
-                    snap = next;
-                    seen_gen = gen;
-                }
-                poll_keys(&snap.keys, &mut was_down, Key::down);
-                if !snap.mice.is_empty() {
-                    let pos = mouse_position();
-                    if last_mouse != Some(pos) {
-                        last_mouse = Some(pos);
-                        let bytes = pos.to_le_bytes();
-                        for mouse in &snap.mice {
-                            mouse.set(&bytes);
-                        }
-                    }
-                } else {
-                    last_mouse = None;
-                }
+        // Event-driven input thread (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`), falling back to 1 ms polling.
+        let input_coord = Arc::clone(&coord);
+        let stop_event = WinEvent::new_manual();
+        let stop_signal = stop_event.as_ref().map(|e| e.0 as usize).unwrap_or(0);
+        let install_hooks = stop_event.is_some() && input_coord.input_wake.is_some();
+        ctx.spawn("input", move |stop| {
+            let _keep_stop = stop_event;
+            if install_hooks && run_hook_loop(&stop, &input_coord, stop_signal as HANDLE) {
+                return;
             }
+            run_poll_loop(&stop, &input_coord);
         })?;
 
         let stop_flag = Arc::clone(&stopped);
@@ -759,30 +773,280 @@ impl Keyboard {
         ctx.on_stop(move || {
             stop_flag.store(true, Ordering::Release);
             wake_coord.signal_wake();
+            if let Some(ev) = &wake_coord.input_wake {
+                ev.set();
+            }
+            if stop_signal != 0 {
+                unsafe { SetEvent(stop_signal as HANDLE) };
+            }
         });
 
         Ok(Self { coord })
     }
 }
 
+struct HookGuard(HHOOK);
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { UnhookWindowsHookEx(self.0) };
+        }
+    }
+}
+
+fn install_hook(
+    kind: i32,
+    proc: windows_sys::Win32::UI::WindowsAndMessaging::HOOKPROC,
+) -> Option<HookGuard> {
+    let h = unsafe { SetWindowsHookExW(kind, proc, std::ptr::null_mut(), 0) };
+    (!h.is_null()).then_some(HookGuard(h))
+}
+
+struct InputProcessor {
+    seen_gen: u64,
+    snap: Arc<Snapshot>,
+    /// Whether each key of `snap` was down, by position: nothing allocates per event.
+    was_down: Vec<bool>,
+    last_mouse: Option<i16>,
+    /// Left/right Shift, Ctrl, Alt state so side-specific hook VKs keep `0x10..=0x12` accurate.
+    mod_sides: [bool; 6],
+}
+
+impl InputProcessor {
+    fn new() -> Self {
+        Self {
+            seen_gen: u64::MAX,
+            snap: Arc::default(),
+            was_down: Vec::new(),
+            last_mouse: None,
+            mod_sides: [false; 6],
+        }
+    }
+
+    fn sync(&mut self, coord: &Coordinator, mut is_down: impl FnMut(Key) -> bool) {
+        let gen = coord.snapshot_gen.load(Ordering::Acquire);
+        if gen == self.seen_gen {
+            return;
+        }
+        let next = coord.snapshot.read().unwrap().clone();
+        // A key held on a handle that stays is still held; newly bound keys sync from OS state.
+        let mut next_down = Vec::with_capacity(next.keys.len());
+        for new in &next.keys {
+            let held = self
+                .snap
+                .keys
+                .iter()
+                .position(|old| old.key == new.key && old.mode.is_same(&new.mode))
+                .is_some_and(|at| self.was_down[at]);
+            next_down.push(held);
+        }
+        self.snap = next;
+        self.was_down = next_down;
+        self.seen_gen = gen;
+        for (idx, vk) in (0xA0u16..=0xA5).enumerate() {
+            self.mod_sides[idx] = is_down(Key(vk));
+        }
+        poll_keys(&self.snap.keys, &mut self.was_down, is_down);
+        if self.snap.mice.is_empty() {
+            self.last_mouse = None;
+        }
+    }
+
+    fn apply_vk(&mut self, target_vk: u16, down: bool) {
+        for (entry, prev) in self.snap.keys.iter().zip(self.was_down.iter_mut()) {
+            if entry.key.0 == target_vk {
+                apply_key_edge(entry, prev, down);
+            }
+        }
+    }
+
+    fn on_key(&mut self, vk: u16, down: bool) {
+        self.apply_vk(vk, down);
+        if let Some(idx) = (0xA0u16..=0xA5).position(|code| code == vk) {
+            self.mod_sides[idx] = down;
+            let pair = idx & !1;
+            let generic_vk = 0x10 + (pair as u16 / 2);
+            let combined = self.mod_sides[pair] || self.mod_sides[pair + 1];
+            self.apply_vk(generic_vk, combined);
+        }
+    }
+
+    fn on_mouse_x(&mut self, x: i32, width: i32) {
+        if self.snap.mice.is_empty() {
+            self.last_mouse = None;
+            return;
+        }
+        let pos = scale_mouse_x(x, width);
+        if self.last_mouse != Some(pos) {
+            self.last_mouse = Some(pos);
+            let bytes = pos.to_le_bytes();
+            for mouse in &self.snap.mice {
+                mouse.set(&bytes);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static HOOK_INPUT: RefCell<Option<InputProcessor>> = const { RefCell::new(None) };
+}
+
+struct HookStateGuard;
+
+impl Drop for HookStateGuard {
+    fn drop(&mut self) {
+        HOOK_INPUT.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let down = match wparam as u32 {
+            WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
+            WM_KEYUP | WM_SYSKEYUP => Some(false),
+            _ => None,
+        };
+        if let Some(down) = down {
+            let vk = (*(lparam as *const KBDLLHOOKSTRUCT)).vkCode as u16;
+            HOOK_INPUT.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if let Some(proc) = slot.as_mut() {
+                        proc.on_key(vk, down);
+                    }
+                }
+            });
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wparam as u32 == WM_MOUSEMOVE {
+        let x = (*(lparam as *const MSLLHOOKSTRUCT)).pt.x;
+        let width = GetSystemMetrics(SM_CXSCREEN).max(1);
+        HOOK_INPUT.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if let Some(proc) = slot.as_mut() {
+                    proc.on_mouse_x(x, width);
+                }
+            }
+        });
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+/// Runs the event-driven Win32 hook message loop. Returns `false` if hook registration fails so
+/// the caller can fall back to 1 ms polling.
+fn run_hook_loop(stop: &srs_plugin::Stop, coord: &Coordinator, stop_event: HANDLE) -> bool {
+    let Some(_kbd_hook) = install_hook(WH_KEYBOARD_LL, Some(keyboard_hook_proc)) else {
+        return false;
+    };
+    let Some(wake_ev) = coord.input_wake.as_ref() else {
+        return false;
+    };
+    let mut mouse_hook: Option<HookGuard> = None;
+    HOOK_INPUT.with(|cell| {
+        *cell.borrow_mut() = Some(InputProcessor::new());
+    });
+    let _state_guard = HookStateGuard;
+    let handles = [stop_event, wake_ev.0];
+
+    loop {
+        wake_ev.reset();
+        let need_mouse = HOOK_INPUT.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let proc = slot.as_mut().expect("hook processor initialized");
+            proc.sync(coord, Key::down);
+            !proc.snap.mice.is_empty()
+        });
+        if need_mouse && mouse_hook.is_none() {
+            mouse_hook = install_hook(WH_MOUSE_LL, Some(mouse_hook_proc));
+            if mouse_hook.is_none() {
+                return false;
+            }
+        } else if !need_mouse {
+            mouse_hook = None;
+        }
+
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            if msg.message == WM_QUIT {
+                return true;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if stop.is_set() {
+            return true;
+        }
+
+        let wait = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                handles.len() as u32,
+                handles.as_ptr(),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+        };
+        if wait == WAIT_OBJECT_0 || wait == WAIT_FAILED || stop.is_set() {
+            return true;
+        }
+    }
+}
+
+/// 1 ms fallback poll loop used when low-level hooks cannot be installed.
+fn run_poll_loop(stop: &srs_plugin::Stop, coord: &Coordinator) {
+    let mut tick = stop.every(Duration::from_millis(1));
+    let mut proc = InputProcessor::new();
+    while tick.wait() {
+        proc.sync(coord, Key::down);
+        poll_keys(&proc.snap.keys, &mut proc.was_down, Key::down);
+        if !proc.snap.mice.is_empty() {
+            let mut point = POINT { x: 0, y: 0 };
+            let width = unsafe {
+                GetCursorPos(&mut point);
+                GetSystemMetrics(SM_CXSCREEN).max(1)
+            };
+            proc.on_mouse_x(point.x, width);
+        } else {
+            proc.last_mouse = None;
+        }
+    }
+}
+
+fn apply_key_edge(entry: &PollKey, prev: &mut bool, down: bool) {
+    if down == *prev {
+        return;
+    }
+    *prev = down;
+    match &entry.mode {
+        PollMode::State { state, down_byte } => {
+            state.set(&[if down { *down_byte } else { 0 }]);
+        }
+        PollMode::Pulse { state } if down => {
+            state.set(&[]);
+        }
+        PollMode::Pulse { .. } => {}
+    }
+}
+
 /// Processes one tick of key state transitions without allocating.
 fn poll_keys(keys: &[PollKey], was_down: &mut [bool], mut is_down: impl FnMut(Key) -> bool) {
     for (entry, prev) in keys.iter().zip(was_down.iter_mut()) {
-        let down = is_down(entry.key);
-        if down == *prev {
-            continue;
-        }
-        *prev = down;
-        match &entry.mode {
-            PollMode::State { state, down_byte } => {
-                state.set(&[if down { *down_byte } else { 0 }]);
-            }
-            PollMode::Pulse { state } if down => {
-                state.set(&[]);
-            }
-            PollMode::Pulse { .. } => {}
-        }
+        apply_key_edge(entry, prev, is_down(entry.key));
     }
+}
+
+fn scale_mouse_x(x: i32, width: i32) -> i16 {
+    let width = width.max(1) as i64;
+    let clamped = (x as i64).clamp(0, width);
+    (clamped * u16::MAX as i64 / width + i16::MIN as i64) as i16
 }
 
 /// Where the mouse is, from the left of the screen to the right, as the lever has it.
@@ -792,8 +1056,7 @@ fn mouse_position() -> i16 {
         GetCursorPos(&mut point);
         GetSystemMetrics(SM_CXSCREEN).max(1)
     };
-    let x = point.x.clamp(0, width) as i64;
-    (x * u16::MAX as i64 / width as i64 + i16::MIN as i64) as i16
+    scale_mouse_x(point.x, width)
 }
 
 #[cfg(test)]
@@ -1335,6 +1598,117 @@ mod tests {
                 (kbd_plugin.id as u32, "F3".to_string(), vec![]),
             ]
         );
+
+        drop(coord);
+        context.instances.stop_all(context);
+        unsafe { drop(Box::from_raw(user_data)) };
+    }
+
+    #[test]
+    fn event_driven_input_processor_sets_states_and_aliases_modifiers_immediately() {
+        let bus: &'static bus::Bus = Box::leak(Box::default());
+        let doc = TomlDoc::parse(
+            "[keyboard]\n\"game.btn\" = \"Shift\"\n\"game.pulse\" = \"F3\"\n\"game.axis\" = \"Mouse\"\n",
+        );
+        let context: &'static Context =
+            Box::leak(Box::new(Context::new(bus, Arc::new(doc), "SDEZ")));
+
+        let svc_spec = builtin_spec(|reg| {
+            reg.name("mock.game").provides("game").on_init(|ctx| {
+                let exp = ctx.provide("game")?;
+                let btn = exp.state("btn", MergeMode::Or)?;
+                exp.describe("btn", &srs_plugin::control::Control::button())?;
+                let pulse = exp.state("pulse", MergeMode::Latest)?;
+                exp.describe("pulse", &srs_plugin::control::Control::pulse())?;
+                let axis = exp.state("axis", MergeMode::Latest)?;
+                exp.describe("axis", &srs_plugin::control::Control::axis())?;
+                ctx.on_stop(move || drop((btn, pulse, axis)));
+                Ok(())
+            });
+        });
+
+        let mut kbd_spec = collect_builtin(PluginOrder::builtin(10, 0), register::<Keyboard>);
+        let coord_slot: Arc<Mutex<Option<Arc<Coordinator>>>> = Arc::default();
+        let slot_for_init = Arc::clone(&coord_slot);
+        extern "C" fn init_capture(
+            data: *mut std::ffi::c_void,
+            ctx: *mut srs_plugin::abi::Handle,
+        ) -> srs_plugin::abi::HResult {
+            unsafe {
+                let slot = &*(data as *const Arc<Mutex<Option<Arc<Coordinator>>>>);
+                let slot = Arc::clone(slot);
+                srs_plugin::run_init(ctx, move |ctx| {
+                    let config = KeyboardConfig::read(&ctx.settings());
+                    let kbd =
+                        Keyboard::start_with_counter(ctx, config, Arc::new(AtomicUsize::new(0)))?;
+                    *slot.lock().unwrap() = Some(Arc::clone(&kbd.coord));
+                    ctx.on_stop(move || drop(kbd));
+                    Ok(())
+                })
+            }
+        }
+        let user_data = Box::into_raw(Box::new(slot_for_init));
+        kbd_spec.init = init_capture;
+        kbd_spec.init_data = crate::host::UserData(user_data.cast());
+
+        context.instances.add([svc_spec, kbd_spec]);
+        context.instances.configure_quietly(context);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            context.instances.settle(context);
+            if coord_slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| !c.snapshot.read().unwrap().keys.is_empty())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let coord = coord_slot.lock().unwrap().take().unwrap();
+        let mut proc = InputProcessor::new();
+        proc.sync(&coord, |_| false);
+
+        let (_, watch_ctx) = TestBus { bus, context }.plugin_with("watcher", &[], &["game"]);
+        let game = watch_ctx.service("game").unwrap();
+        let btn = game.state("btn").unwrap();
+        let pulse = game.state("pulse").unwrap();
+        let axis = game.state("axis").unwrap();
+        let pulse_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&pulse_hits);
+        let _sub = pulse
+            .subscribe(false, move |u| {
+                if u.data.is_some() {
+                    hits_cb.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .unwrap();
+
+        // Left Shift down -> generic Shift (0x10) pressed; Right Shift down then Left Shift up
+        // must keep Shift held until Right Shift also releases.
+        proc.on_key(0xA0, true);
+        assert_eq!(btn.value(|d| d.map(<[u8]>::to_vec)), Some(vec![1]));
+        proc.on_key(0xA1, true);
+        proc.on_key(0xA0, false);
+        assert_eq!(btn.value(|d| d.map(<[u8]>::to_vec)), Some(vec![1]));
+        proc.on_key(0xA1, false);
+        assert_eq!(btn.value(|d| d.map(<[u8]>::to_vec)), Some(vec![0]));
+
+        // Repeated WM_KEYDOWN does not re-trigger pulse until key up + down.
+        proc.on_key(Key::parse("F3").unwrap().0, true);
+        proc.on_key(Key::parse("F3").unwrap().0, true);
+        proc.on_key(Key::parse("F3").unwrap().0, false);
+        proc.on_key(Key::parse("F3").unwrap().0, true);
+        bus.find_plugin("watcher").unwrap().flush();
+        assert_eq!(pulse_hits.load(Ordering::Relaxed), 2);
+
+        // Mouse coordinate scaling updates axis immediately and deduplicates identical positions.
+        proc.on_mouse_x(0, 1000);
+        assert_eq!(axis.value(|d| d.map(<[u8]>::to_vec)), Some(i16::MIN.to_le_bytes().to_vec()));
+        proc.on_mouse_x(1000, 1000);
+        assert_eq!(axis.value(|d| d.map(<[u8]>::to_vec)), Some(i16::MAX.to_le_bytes().to_vec()));
 
         drop(coord);
         context.instances.stop_all(context);

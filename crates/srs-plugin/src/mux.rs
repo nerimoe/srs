@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::abi::{CCommand, NOBODY};
 use crate::command::{
     raw_command, run, CommandRecord, Commands, Wait, CMD_HANDLED_MIRRORED, CMD_HANDLED_PREBUILD,
-    OP_CLOSE, OP_MIRROR_DROPPED, OP_OPEN,
+    CMD_KEEP_PREBUILD, OP_CLOSE, OP_MIRROR_DROPPED, OP_OPEN,
 };
 use crate::{
     panic_message, slice, Ctx, Export, Flow, Hook, MergeMode, Result, State, THREAD_TIMEOUT,
@@ -330,7 +330,7 @@ impl Multiplexer {
     fn remember(&self, raw: &CCommand) {
         let key = (raw.unit, raw.addr, raw.opcode);
         let mut all = self.kept.lock().unwrap();
-        if raw.keep != 0 {
+        if (raw.keep & !CMD_KEEP_PREBUILD) != 0 {
             let kept = all.entry(key).or_default();
             (kept.status, kept.reply) = (raw.status, raw.reply);
             kept.out.clear();
@@ -512,7 +512,7 @@ impl Multiplexer {
             }
             if job.phase != Phase::Abandoned {
                 (job.status, job.reply, job.handled) = (raw.status, raw.reply, raw.handled != 0);
-                (job.keep, job.out_len) = (raw.keep != 0, raw.out_len);
+                (job.keep, job.out_len) = ((raw.keep & !CMD_KEEP_PREBUILD) != 0, raw.out_len);
                 (job.data, job.out) = (data, out);
                 job.phase = Phase::Done;
             } else {
@@ -531,7 +531,11 @@ impl Multiplexer {
             _ => self.holders.lock().unwrap().get(&key).copied().unwrap_or(NOBODY),
         };
         raw.holder = holder;
+        if prebuild {
+            raw.keep |= CMD_KEEP_PREBUILD;
+        }
         run(&self.command, holder, raw);
+        raw.keep &= !CMD_KEEP_PREBUILD;
         {
             let job = worker.job.lock().unwrap();
             if job.phase == Phase::Abandoned || job.closed {

@@ -47,6 +47,7 @@ pub const OP_CLOSE: u32 = 0xFFFF_FF02;
 pub(crate) const OP_MIRROR_DROPPED: u32 = 0xFFFF_FF03;
 pub(crate) const CMD_HANDLED_MIRRORED: u32 = 2;
 pub(crate) const CMD_HANDLED_PREBUILD: u32 = 3;
+pub(crate) const CMD_KEEP_PREBUILD: u32 = 1 << 31;
 
 /// A device with commands. Its name is that of the service of its built-in emulation.
 pub trait HasCommands: 'static {
@@ -291,8 +292,9 @@ where
         let me = (owner.api().plugin_id)(owner.0);
         // Somebody before us may have an answer, which stays unless we have one.
         let before = (raw.status, raw.reply, raw.out_len, raw.handled, raw.keep);
+        let prebuild_bit = raw.keep & CMD_KEEP_PREBUILD;
         (raw.status, raw.reply) = (raw.default_status, raw.default_reply);
-        (raw.out_len, raw.handled, raw.keep) = (0, 0, 0);
+        (raw.out_len, raw.handled, raw.keep) = (0, 0, prebuild_bit);
         let flow = guard(user_data, None, |f: &F| Some(f(&mut Request::new(raw, me))));
         match flow {
             Some(Flow::Stop) => raw.handled = 1,
@@ -404,11 +406,17 @@ impl<'a> Request<'a> {
         self.raw.handled != 0
     }
 
+    /// Returns `true` when this invocation is a speculative mirror prebuild rather than a live game
+    /// request. Handlers with event-consuming side effects should stay read-only during prebuild.
+    pub fn is_prebuild(&self) -> bool {
+        (self.raw.keep & CMD_KEEP_PREBUILD) != 0
+    }
+
     /// This answer is also what the game gets while nobody is there to give one, e.g. because you have
     /// stopped, until you give another one to the same command. Meant for what a device says that has
     /// nothing to do: games don't forgive it if a device is gone for a while.
     pub fn keep(&mut self) {
-        self.raw.keep = 1;
+        self.raw.keep |= 1;
     }
 
     /// From now on you are asked first, for this unit: when a command starts something that only you can

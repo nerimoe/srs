@@ -14,10 +14,14 @@ mod mai2;
 mod mu3;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use dllhost::{Arg, Dll, Handler};
-use srs_plugin::{Ctx, Error, Registrar, Result};
+use srs_plugin::plugin::register as register_plugin;
+use srs_plugin::settings::{Config, Setting, Settings};
+use srs_plugin::{Ctx, Error, Plugin, Registrar, Result, Stop, Update};
 use winhook::pe::Arch;
 
 use crate::exports::{self, Dll as ExportedDll};
@@ -101,11 +105,82 @@ fn find_native_twin(path: &Path, markers: &[&str]) -> Option<String> {
     })
 }
 
-pub fn register(reg: &mut Registrar<'_>) {
-    // The DLLs cannot be started again, so whoever loads them has to stay.
-    reg.name("legacy").resident();
-    reg.on_init(|ctx| {
+const DEFAULT_POLL_RATE_HZ: i64 = 1000;
+const MIN_POLL_RATE_HZ: i64 = 60;
+const MAX_POLL_RATE_HZ: i64 = 4000;
+
+/// `[legacy]`: settings shared by polled segatools IO DLLs.
+pub struct LegacySettings {
+    poll_rate_hz: i64,
+}
+
+impl LegacySettings {
+    fn interval_us(&self) -> u64 {
+        let hz = self.poll_rate_hz.clamp(MIN_POLL_RATE_HZ, MAX_POLL_RATE_HZ) as u64;
+        (1_000_000 / hz).max(1)
+    }
+}
+
+impl Config for LegacySettings {
+    fn describe() -> Vec<Setting> {
+        vec![
+            Setting::section("")
+                .text(
+                    "en",
+                    "Legacy IO",
+                    "Segatools IO DLLs (mai2io, mu3io, chuniio, aimeio).",
+                )
+                .text("zh", "旧版 IO", "segatools IO DLL（mai2io、mu3io、chuniio、aimeio）。")
+                .text(
+                    "ja",
+                    "レガシー IO",
+                    "segatools IO DLL（mai2io、mu3io、chuniio、aimeio）。",
+                ),
+            Setting {
+                range: (MIN_POLL_RATE_HZ, MAX_POLL_RATE_HZ),
+                ..Setting::new("poll_rate_hz", Some(DEFAULT_POLL_RATE_HZ))
+            }
+            .text(
+                    "en",
+                    "Poll rate (Hz)",
+                    "How often polled legacy IO DLLs are read (default 1000 Hz = 1 ms interval).\nLegacy DLLs only expose poll functions, so higher rates reduce input latency at the cost of higher CPU and dllhost IPC overhead; lower rates save CPU while adding up to one period of sampling delay.",
+                )
+                .text(
+                    "zh",
+                    "轮询频率 (Hz)",
+                    "轮询旧版 IO DLL 的频率（默认 1000 Hz = 1 ms 间隔）。\n旧版 DLL 只提供轮询接口：提高频率可降低输入延迟，但会增加 CPU 与 dllhost IPC 开销；降低频率可节省资源，但会增加最多一个周期的采样延迟。",
+                )
+                .text(
+                    "ja",
+                    "ポーリングレート (Hz)",
+                    "旧来のポーリング型 IO DLL を読み取る頻度（既定 1000 Hz = 1 ms 間隔）。\n旧型 DLL はポーリング API のみのため、高い値ほど入力遅延は減りますが CPU と dllhost IPC の負荷が増え、低い値では負荷を抑える代わりに最大 1 周期分の遅延が増えます。",
+                ),
+        ]
+    }
+
+    fn read(settings: &Settings) -> Self {
+        let poll_rate_hz = settings
+            .get::<i64>("poll_rate_hz")
+            .unwrap_or(DEFAULT_POLL_RATE_HZ)
+            .clamp(MIN_POLL_RATE_HZ, MAX_POLL_RATE_HZ);
+        Self { poll_rate_hz }
+    }
+}
+
+pub struct Legacy {
+    poll_us: Arc<AtomicU64>,
+}
+
+impl Plugin for Legacy {
+    const NAME: &'static str = "legacy";
+    const RESIDENT: bool = true;
+    type Config = LegacySettings;
+    type Uses = ();
+
+    fn start(ctx: Ctx, config: LegacySettings, (): ()) -> Result<Self> {
+        let poll_us = Arc::new(AtomicU64::new(config.interval_us()));
         let loader_ctx = ctx;
+        let loader_poll_us = Arc::clone(&poll_us);
         ctx.add_loader(move |file, reg| {
             let kinds: Vec<_> =
                 KINDS.iter().filter(|(.., marker)| file.has_export(marker)).collect();
@@ -122,13 +197,17 @@ pub fn register(reg: &mut Registrar<'_>) {
             }
             reg.name(file.stem()).resident();
             let (path, exports) = (file.path().to_path_buf(), file.exports());
+            let dll_poll_us = Arc::clone(&loader_poll_us);
             reg.on_init(move |ctx| {
                 let hook = crate::core::x86_hook();
                 let dll = dllhost::open(&path, exports.clone(), hook.as_deref()).map_err(Error)?;
                 // A DLL may implement several, and only some of them may work here.
                 let results: Vec<_> = kinds
                     .iter()
-                    .map(|(prefix, attach, _)| attach(Io { dll: dll.clone(), prefix }, ctx))
+                    .map(|(prefix, attach, _)| {
+                        let io = Io { dll: dll.clone(), prefix, poll_us: Arc::clone(&dll_poll_us) };
+                        attach(io, ctx)
+                    })
                     .collect();
                 let works = results.iter().any(Result::is_ok);
                 for result in results {
@@ -140,8 +219,18 @@ pub fn register(reg: &mut Registrar<'_>) {
                 Ok(())
             });
             true
-        })
-    });
+        })?;
+        Ok(Self { poll_us })
+    }
+
+    fn update(&mut self, _ctx: Ctx, config: LegacySettings) -> Result<Update> {
+        self.poll_us.store(config.interval_us(), Ordering::Release);
+        Ok(Update::Applied)
+    }
+}
+
+pub fn register(reg: &mut Registrar<'_>) {
+    register_plugin::<Legacy>(reg);
 }
 
 /// The functions of one kind of a DLL, such as those starting with `aime_io_`.
@@ -149,9 +238,23 @@ pub fn register(reg: &mut Registrar<'_>) {
 pub struct Io {
     dll: Arc<dyn Dll>,
     prefix: &'static str,
+    poll_us: Arc<AtomicU64>,
 }
 
 impl Io {
+    /// Runs `body` at the configured `[legacy].poll_rate_hz`, adapting immediately on live config changes.
+    pub fn poll_loop(&self, stop: Stop, mut body: impl FnMut()) {
+        let mut us = self.poll_us.load(Ordering::Acquire).max(1);
+        let mut tick = stop.every(Duration::from_micros(us));
+        while tick.wait() {
+            let next_us = self.poll_us.load(Ordering::Acquire).max(1);
+            if next_us != us {
+                us = next_us;
+                tick = stop.every(Duration::from_micros(us));
+            }
+            body();
+        }
+    }
     fn name(&self, function: &str) -> String {
         format!("{}{function}", self.prefix)
     }
@@ -350,5 +453,44 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn legacy_poll_rate_defaults_clamps_and_live_updates() {
+        assert_eq!(LegacySettings { poll_rate_hz: DEFAULT_POLL_RATE_HZ }.interval_us(), 1000);
+        assert_eq!(LegacySettings { poll_rate_hz: 99999 }.interval_us(), 250);
+        assert_eq!(LegacySettings { poll_rate_hz: 5 }.interval_us(), 16_666);
+
+        let doc = Arc::new(winhook::toml::TomlDoc::parse("[legacy]\npoll_rate_hz = 2000\n"));
+        let bus: &'static bus::Bus = Box::leak(Box::default());
+        let context: &'static crate::host::Context =
+            Box::leak(Box::new(crate::host::Context::new(bus, doc, "SDEZ")));
+        let mut spec = crate::loader::collect_builtin(bus::PluginOrder::builtin(10, 0), register);
+        spec.name = "legacy".into();
+        let captured: Arc<std::sync::Mutex<Option<u64>>> = Arc::default();
+        let slot = Arc::clone(&captured);
+        extern "C" fn capture_init(
+            data: *mut std::ffi::c_void,
+            ctx: *mut srs_plugin::abi::Handle,
+        ) -> srs_plugin::abi::HResult {
+            unsafe {
+                let slot = &*(data as *const Arc<std::sync::Mutex<Option<u64>>>);
+                let slot = Arc::clone(slot);
+                srs_plugin::run_init(ctx, move |ctx| {
+                    let cfg = LegacySettings::read(&ctx.settings());
+                    *slot.lock().unwrap() = Some(cfg.interval_us());
+                    Ok(())
+                })
+            }
+        }
+        let user_data = Box::into_raw(Box::new(slot));
+        spec.init = capture_init;
+        spec.init_data = crate::host::UserData(user_data.cast());
+        context.instances.add([spec]);
+        context.instances.configure_quietly(context);
+        context.instances.settle(context);
+        assert_eq!(*captured.lock().unwrap(), Some(500));
+        context.instances.stop_all(context);
+        unsafe { drop(Box::from_raw(user_data)) };
     }
 }

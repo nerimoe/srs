@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use dllhost::Arg;
 use srs_plugin::builtin::{Button, Io4};
 use srs_plugin::games::{ButtonMask, Mai2};
@@ -22,10 +20,9 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
         let io = poll_io.clone();
         ctx.spawn("poll", move |stop| {
             let mut last = (0u8, 0u16, 0u16);
-            let mut tick = stop.every(Duration::from_millis(1));
-            while tick.wait() {
+            io.poll_loop(stop, || {
                 if io.hr("poll", &mut []).is_none_or(|hr| hr < 0) {
-                    continue;
+                    return;
                 }
                 let (mut now_op, mut now_p1, mut now_p2) = ([0u8], [0u8; 2], [0u8; 2]);
                 io.call("get_opbtns", &mut [Arg::Out(&mut now_op)]);
@@ -47,7 +44,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                     }
                     last = now;
                 }
-            }
+            });
         })
     })?;
 

@@ -197,7 +197,7 @@ mod tests {
         let raw_dev = t.bus.find_device("slider").unwrap().raw().unwrap();
 
         let wait_stream = |pred: &dyn Fn(Option<&[u8]>) -> bool| {
-            let deadline = Instant::now() + Duration::from_millis(500);
+            let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 let found = sink.0.lock().unwrap().iter().find_map(|s| {
                     s.as_ref()

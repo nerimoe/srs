@@ -1,7 +1,5 @@
 //! `mu3io` DLLs of O.N.G.E.K.I.: buttons, menu, side and lever.
 
-use std::time::Duration;
-
 use dllhost::Arg;
 use srs_plugin::builtin::{Button, Io4};
 use srs_plugin::games::{ButtonMask, Lever, Mu3};
@@ -27,10 +25,9 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
         let io = io.clone();
         ctx.spawn("poll", move |stop| {
             let mut last = None;
-            let mut tick = stop.every(Duration::from_millis(1));
-            while tick.wait() {
+            io.poll_loop(stop, || {
                 if io.hr("poll", &mut []).is_none_or(|hr| hr < 0) {
-                    continue;
+                    return;
                 }
                 let (mut now_op, mut now_left, mut now_right, mut now_lever) =
                     ([0u8], [0u8], [0u8], [0u8; 2]);
@@ -46,7 +43,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                     i16::from_le_bytes(now_lever),
                 );
                 if last == Some(now) {
-                    continue;
+                    return;
                 }
                 let (op_bits, coin, now_left, now_right, now_lever) = now;
                 // A coin is a press, however long the button is held.
@@ -71,7 +68,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                     lever.set(now_lever);
                 }
                 last = Some(now);
-            }
+            });
         })
     })?;
 

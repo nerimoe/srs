@@ -1,7 +1,6 @@
 //! `chuniio` DLLs of CHUNITHM: TEST, SERVICE, coins, the air sensors, the slider and the lights.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use dllhost::Arg;
 use srs_plugin::builtin::{Button, Io4, Led15093, Slider, SLIDER_CELLS};
@@ -106,12 +105,11 @@ fn watch(
         [Button(io4.state_as("test", "chuniio")?), Button(io4.state_as("service", "chuniio")?)];
     ctx.spawn("poll", move |stop| {
         let (mut last, mut coins) = (None, None);
-        let mut tick = stop.every(Duration::from_millis(1));
-        while tick.wait() {
+        io.poll_loop(stop, || {
             let (mut now_op, mut now_beams) = ([0u8], [0u8]);
             if io.call("jvs_poll", &mut [Arg::Out(&mut now_op), Arg::Out(&mut now_beams)]).is_none()
             {
-                continue;
+                return;
             }
             // The DLL counts coins; each new one goes in.
             let mut total = [0u8; 2];
@@ -126,7 +124,7 @@ fn watch(
             let op_bits = now_op[0] & (OPBTN_TEST | OPBTN_SERVICE);
             let now = (op_bits, normalize_ir_beams(now_beams[0], api_version));
             if last == Some(now) {
-                continue;
+                return;
             }
             if last.is_none_or(|prev| prev.0 != now.0) {
                 op[0].set(now.0 & OPBTN_TEST != 0);
@@ -136,7 +134,7 @@ fn watch(
                 irs.set(now.1 as u32);
             }
             last = Some(now);
-        }
+        });
     })
 }
 
