@@ -1433,14 +1433,14 @@ mod tests {
                 }
             })
         };
-        let (dev, reads) = (t.bus.find_device("dev").unwrap(), calls.clone());
+        let (dev, reads, ev) = (t.bus.find_device("dev").unwrap(), calls.clone(), event.clone());
         let threads = [
             load(Box::new(move || {
                 let (outcome, data) = hook.run(&[1]);
                 assert_eq!(data, if outcome.stopped_by.is_some() { vec![2] } else { vec![] });
             })),
             load(Box::new(move || {
-                event.publish(&[1]);
+                ev.publish(&[1]);
                 std::thread::sleep(Duration::from_micros(50));
             })),
             load(Box::new(move || {
@@ -1693,7 +1693,12 @@ mod tests {
         assert!(own_hook.attach(|_| Flow::Stop).is_err());
         assert_eq!(own_hook.run(&[1]).0.stopped_by, None);
         assert_eq!(own_hook.detach_stuck(Duration::ZERO), None);
-        assert!(svc.state("state").is_err() && svc.input("x").is_err() && !svc.has("state"));
+        assert!(
+            svc.state("state").is_err()
+                && svc.event("x").is_err()
+                && svc.publisher("x", "lbl").is_err()
+                && !svc.has("state")
+        );
         assert!(ctx.service("svc").is_err());
         assert!(ctx.provide("later").is_err());
         assert_eq!((ctx.name(), ctx.game_id()), ("gone", ""));

@@ -1,7 +1,6 @@
-//! What plugins offer each other. An interface has four kinds of members:
+//! What plugins offer each other. An interface has three kinds of members:
 //!
 //! - state: others set it, the owner reads the latest values whenever it likes
-//! - input: others send one-off async messages to the owner
 //! - event: any plugin with the handle can publish, anyone can subscribe
 //! - hook: single ordered chain (`Flow::Continue` / `Flow::Stop`), ordered by plugin priority. Of an
 //!   exclusive one, only the first handler is ever called
@@ -45,13 +44,12 @@ pub(crate) fn without<T: Clone>(
 }
 
 pub type DataFn = Arc<dyn Fn(&[u8]) + Send + Sync>;
-pub type SourcedDataFn = Arc<dyn Fn(u32, &[u8]) + Send + Sync>;
-pub type InputFn = Arc<dyn Fn(u32, &str, &[u8]) + Send + Sync>;
+pub type SourcedDataFn = Arc<dyn Fn(u32, &str, &[u8]) + Send + Sync>;
 pub type CodecFn = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
 type RawConnectionFn<'a> = dyn FnMut(u32, u64, &CStr, u64, &[u8]) + 'a;
 pub type HookFn = Arc<dyn Fn(&mut HookBuf<'_>) -> HookFlow + Send + Sync>;
 
-/// Optional codec owned by the plugin creating a [`State`] or [`Input`] reference.
+/// Optional codec owned by the plugin creating a [`State`] or [`Event`] reference.
 #[derive(Clone)]
 pub struct RefCodec {
     pub owner: Arc<Plugin>,
@@ -64,9 +62,8 @@ pub struct RefCodec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberKind {
     State = 0,
-    Input = 1,
-    Event = 2,
-    Hook = 3,
+    Event = 1,
+    Hook = 2,
 }
 
 /// Metadata for a live service on the bus.
@@ -89,7 +86,7 @@ pub struct MemberInfo {
     pub descriptor: Arc<[u8]>,
 }
 
-/// Metadata for an active writer/sender connection on the bus.
+/// Metadata for an active writer/publisher connection on the bus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionInfo {
     pub id: u64,
@@ -100,7 +97,7 @@ pub struct ConnectionInfo {
     pub label: String,
 }
 
-/// An active writer (for [`State`]) or sender (for [`Input`]) handle registered on the bus.
+/// An active writer (for [`State`]) or publisher (for [`Event`]) handle registered on the bus.
 pub struct Connection {
     pub id: u64,
     pub plugin: Arc<Plugin>,
@@ -480,27 +477,42 @@ impl State {
     }
 }
 
-enum InputKind {
-    Owned { owner: Arc<Plugin>, handler: InputFn, watch: OnceLock<Arc<ChangeWatch>> },
-    Ref { target: Arc<Input>, codec: Option<RefCodec> },
+enum EventKind {
+    Owned {
+        subs: RwLock<Vec<(Arc<Plugin>, SourcedDataFn)>>,
+        sub_count: AtomicUsize,
+        watch: OnceLock<Arc<ChangeWatch>>,
+    },
+    Ref {
+        target: Arc<Event>,
+        codec: Option<RefCodec>,
+    },
 }
 
-/// Async message sink, or a transparent reference onto another input.
-pub struct Input {
+/// Async event channel, or a transparent reference onto another event.
+pub struct Event {
     location: OnceLock<(String, String)>,
-    kind: InputKind,
+    kind: EventKind,
 }
 
-impl Input {
-    pub fn new(owner: Arc<Plugin>, handler: InputFn) -> Self {
+impl Default for Event {
+    fn default() -> Self {
         Self {
             location: OnceLock::new(),
-            kind: InputKind::Owned { owner, handler, watch: OnceLock::new() },
+            kind: EventKind::Owned {
+                subs: RwLock::default(),
+                sub_count: AtomicUsize::new(0),
+                watch: OnceLock::new(),
+            },
         }
     }
+}
 
-    pub fn reference(target: Arc<Input>, codec: Option<RefCodec>) -> Self {
-        Self { location: OnceLock::new(), kind: InputKind::Ref { target, codec } }
+impl Event {
+    /// Creates a reference onto `target`. Publishes and subscriptions preserve the original
+    /// caller's plugin ID and connection label.
+    pub fn reference(target: Arc<Event>, codec: Option<RefCodec>) -> Self {
+        Self { location: OnceLock::new(), kind: EventKind::Ref { target, codec } }
     }
 
     pub(crate) fn set_location(&self, service: &str, member: &str) {
@@ -512,126 +524,166 @@ impl Input {
     }
 
     pub(crate) fn attach_watch(&self, w: Arc<ChangeWatch>) {
-        if let InputKind::Owned { watch, .. } = &self.kind {
+        if let EventKind::Owned { watch, .. } = &self.kind {
             let _ = watch.set(w);
+        }
+    }
+
+    pub fn is_readable(&self) -> bool {
+        match &self.kind {
+            EventKind::Owned { .. } => true,
+            EventKind::Ref { target, codec } => {
+                let own_ok =
+                    codec.as_ref().is_none_or(|c| c.decode.is_some() || c.encode.is_none());
+                own_ok && target.is_readable()
+            }
         }
     }
 
     pub fn ref_target(&self) -> Option<(String, String)> {
         match &self.kind {
-            InputKind::Owned { .. } => None,
-            InputKind::Ref { target, .. } => target.location(),
+            EventKind::Owned { .. } => None,
+            EventKind::Ref { target, .. } => target.location(),
         }
     }
 
     pub fn codec_owner(&self) -> Option<(u32, String)> {
         match &self.kind {
-            InputKind::Owned { .. } => None,
-            InputKind::Ref { codec, .. } => {
+            EventKind::Owned { .. } => None,
+            EventKind::Ref { codec, .. } => {
                 codec.as_ref().map(|c| (c.owner.id as u32, c.owner.name.clone()))
             }
         }
     }
 
-    /// Forwards `data` asynchronously, preserving `sender` plugin ID and `label`.
-    pub fn send_as(&self, sender: &Arc<Plugin>, label: &str, data: &[u8]) -> bool {
-        if !sender.alive() {
+    /// Lock-free check so producers can skip encoding payloads when nobody is listening.
+    pub fn has_subscribers(&self) -> bool {
+        match &self.kind {
+            EventKind::Owned { sub_count, .. } => sub_count.load(Ordering::Relaxed) > 0,
+            EventKind::Ref { target, .. } => target.has_subscribers(),
+        }
+    }
+
+    /// Publishes `data` with sender 0 and empty label. Returns how many subscribers received it.
+    pub fn publish(&self, data: &[u8]) -> usize {
+        self.publish_from(0, "", data)
+    }
+
+    /// Publishes `data` from `sender` with `label`. Returns how many subscribers received it.
+    pub fn publish_from(&self, sender: u32, label: &str, data: &[u8]) -> usize {
+        static EMPTY_LABEL: OnceLock<Arc<str>> = OnceLock::new();
+        match &self.kind {
+            EventKind::Owned { .. } if !self.has_subscribers() => 0,
+            EventKind::Owned { subs, .. } => {
+                let subscribers = subs.read().unwrap();
+                if subscribers.is_empty() {
+                    return 0;
+                }
+                let data: Arc<[u8]> = data.into();
+                let label: Arc<str> = if label.is_empty() {
+                    EMPTY_LABEL.get_or_init(|| Arc::from("")).clone()
+                } else {
+                    Arc::from(label)
+                };
+                let mut delivered = 0;
+                for (plugin, callback) in subscribers.iter() {
+                    if !plugin.alive() {
+                        continue;
+                    }
+                    let (data, label, callback) = (data.clone(), label.clone(), callback.clone());
+                    if plugin.post(move || callback(sender, &label, &data)) {
+                        delivered += 1;
+                    }
+                }
+                delivered
+            }
+            EventKind::Ref { target, codec } => {
+                if !self.has_subscribers() {
+                    return 0;
+                }
+                match codec {
+                    Some(codec) if codec.encode.is_some() => {
+                        let encode = codec.encode.as_ref().unwrap();
+                        let encoded = codec.owner.enter().and_then(|_entered| encode(data));
+                        encoded.map_or(0, |encoded| target.publish_from(sender, label, &encoded))
+                    }
+                    _ => target.publish_from(sender, label, data),
+                }
+            }
+        }
+    }
+
+    /// Publishes `data` under `conn`, preserving `conn`'s plugin ID and label.
+    pub fn publish_with(&self, conn: &Arc<Connection>, data: &[u8]) -> usize {
+        if !conn.is_alive() {
+            return 0;
+        }
+        self.publish_from(conn.plugin.id as u32, &conn.label, data)
+    }
+
+    pub fn subscribe(self: &Arc<Self>, plugin: &Arc<Plugin>, callback: DataFn) -> bool {
+        self.subscribe_sourced(plugin, Arc::new(move |_sender, _label, data| callback(data)))
+    }
+
+    pub fn subscribe_sourced(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        callback: SourcedDataFn,
+    ) -> bool {
+        if !plugin.alive() || !self.is_readable() {
             return false;
         }
         match &self.kind {
-            InputKind::Owned { owner, handler, watch } => {
-                if !owner.alive() {
-                    return false;
+            EventKind::Owned { subs, sub_count, watch } => {
+                let mut guard = subs.write().unwrap();
+                guard.push((plugin.clone(), callback));
+                sub_count.store(guard.len(), Ordering::Relaxed);
+                drop(guard);
+                if let Some(w) = watch.get() {
+                    w.notify();
                 }
-                let data: Arc<[u8]> = data.into();
-                let sender_id = sender.id as u32;
-                let label = label.to_string();
-                let handler = handler.clone();
-                let watch = watch.get().cloned();
-                owner.post(move || {
-                    handler(sender_id, &label, &data);
-                    if let Some(w) = watch {
-                        w.notify();
-                    }
-                });
+                let (event, owner) = (self.clone(), plugin.clone());
+                plugin.own(move || event.unsubscribe(&owner));
                 true
             }
-            InputKind::Ref { target, codec } => match codec {
-                Some(codec) if codec.encode.is_some() => {
-                    let encode = codec.encode.as_ref().unwrap();
-                    let encoded = codec.owner.enter().and_then(|_entered| encode(data));
-                    encoded.is_some_and(|encoded| target.send_as(sender, label, &encoded))
-                }
-                _ => target.send_as(sender, label, data),
-            },
+            EventKind::Ref { target, codec } => {
+                let callback = match codec.as_ref().and_then(|c| c.decode.as_ref()) {
+                    Some(decode) => {
+                        let owner = codec.as_ref().unwrap().owner.clone();
+                        let decode = decode.clone();
+                        Arc::new(move |sender, label: &str, data: &[u8]| {
+                            if let Some(decoded) = owner.enter().and_then(|_entered| decode(data)) {
+                                callback(sender, label, &decoded);
+                            }
+                        })
+                    }
+                    None => callback,
+                };
+                target.subscribe_sourced(plugin, callback)
+            }
         }
-    }
-}
-
-#[derive(Default)]
-pub struct Event {
-    subs: RwLock<Vec<(Arc<Plugin>, SourcedDataFn)>>,
-    sub_count: AtomicUsize,
-    watch: OnceLock<Arc<ChangeWatch>>,
-}
-
-impl Event {
-    pub(crate) fn attach_watch(&self, w: Arc<ChangeWatch>) {
-        let _ = self.watch.set(w);
-    }
-
-    /// Lock-free check so producers can skip encoding payloads when nobody is listening.
-    pub fn has_subscribers(&self) -> bool {
-        self.sub_count.load(Ordering::Relaxed) > 0
-    }
-
-    pub fn publish(&self, data: &[u8]) {
-        self.publish_from(0, data);
-    }
-
-    pub fn publish_from(&self, sender: u32, data: &[u8]) {
-        if !self.has_subscribers() {
-            return;
-        }
-        let subscribers = self.subs.read().unwrap();
-        if subscribers.is_empty() {
-            return;
-        }
-        let data: Arc<[u8]> = data.into();
-        for (plugin, callback) in subscribers.iter() {
-            let (data, callback) = (data.clone(), callback.clone());
-            plugin.post(move || callback(sender, &data));
-        }
-    }
-
-    pub fn subscribe(self: &Arc<Self>, plugin: &Arc<Plugin>, callback: DataFn) {
-        self.subscribe_sourced(plugin, Arc::new(move |_sender, data| callback(data)));
-    }
-
-    pub fn subscribe_sourced(self: &Arc<Self>, plugin: &Arc<Plugin>, callback: SourcedDataFn) {
-        let mut subs = self.subs.write().unwrap();
-        subs.push((plugin.clone(), callback));
-        self.sub_count.store(subs.len(), Ordering::Relaxed);
-        drop(subs);
-        if let Some(w) = self.watch.get() {
-            w.notify();
-        }
-        let (event, owner) = (self.clone(), plugin.clone());
-        plugin.own(move || event.unsubscribe(&owner));
     }
 
     fn unsubscribe(&self, plugin: &Arc<Plugin>) {
-        let mut subs = self.subs.write().unwrap();
-        subs.retain(|(p, _)| !Arc::ptr_eq(p, plugin));
-        self.sub_count.store(subs.len(), Ordering::Relaxed);
-        drop(subs);
-        if let Some(w) = self.watch.get() {
+        let EventKind::Owned { subs, sub_count, watch } = &self.kind else {
+            return;
+        };
+        let mut guard = subs.write().unwrap();
+        guard.retain(|(p, _)| !Arc::ptr_eq(p, plugin));
+        sub_count.store(guard.len(), Ordering::Relaxed);
+        drop(guard);
+        if let Some(w) = watch.get() {
             w.notify();
         }
     }
 
     pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
-        self.subs.read().unwrap().iter().map(|(p, _)| p.clone()).collect()
+        match &self.kind {
+            EventKind::Owned { subs, .. } => {
+                subs.read().unwrap().iter().map(|(p, _)| p.clone()).collect()
+            }
+            EventKind::Ref { .. } => Vec::new(),
+        }
     }
 }
 
@@ -969,7 +1021,6 @@ impl Hook {
 #[derive(Clone)]
 pub enum Member {
     State(Arc<State>),
-    Input(Arc<Input>),
     Event(Arc<Event>),
     Hook(Arc<Hook>),
 }
@@ -978,7 +1029,6 @@ impl Member {
     pub fn kind(&self) -> MemberKind {
         match self {
             Self::State(_) => MemberKind::State,
-            Self::Input(_) => MemberKind::Input,
             Self::Event(_) => MemberKind::Event,
             Self::Hook(_) => MemberKind::Hook,
         }
@@ -995,8 +1045,8 @@ impl MemberEntry {
     fn info(&self, service: &str, name: &str) -> MemberInfo {
         let (ref_target, codec_owner, readable) = match &self.member {
             Member::State(s) => (s.ref_target(), s.codec_owner(), s.is_readable()),
-            Member::Input(i) => (i.ref_target(), i.codec_owner(), false),
-            Member::Event(_) | Member::Hook(_) => (None, None, false),
+            Member::Event(e) => (e.ref_target(), e.codec_owner(), e.is_readable()),
+            Member::Hook(_) => (None, None, false),
         };
         MemberInfo {
             service: service.to_string(),
@@ -1055,11 +1105,10 @@ impl Interface {
                 state.set_location(&self.name, name);
                 state.attach_watch(self.changes.clone());
             }
-            Member::Input(input) => {
-                input.set_location(&self.name, name);
-                input.attach_watch(self.changes.clone());
+            Member::Event(event) => {
+                event.set_location(&self.name, name);
+                event.attach_watch(self.changes.clone());
             }
-            Member::Event(event) => event.attach_watch(self.changes.clone()),
             Member::Hook(hook) => {
                 hook.set_label(format!("{}.{name}", self.name));
                 hook.attach_watch(self.changes.clone());
@@ -1113,7 +1162,6 @@ impl Interface {
         for (name, entry) in members {
             let owners = match entry.member {
                 Member::State(state) => state.owners(),
-                Member::Input(_) => Vec::new(),
                 Member::Event(event) => event.owners(),
                 Member::Hook(hook) => hook.owners(),
             };
@@ -1134,13 +1182,13 @@ impl Interface {
             .collect()
     }
 
-    pub fn inputs(&self) -> Vec<(String, Arc<Input>)> {
+    pub fn events(&self) -> Vec<(String, Arc<Event>)> {
         self.members
             .lock()
             .unwrap()
             .iter()
             .filter_map(|(name, entry)| match &entry.member {
-                Member::Input(i) => Some((name.clone(), i.clone())),
+                Member::Event(e) => Some((name.clone(), e.clone())),
                 _ => None,
             })
             .collect()

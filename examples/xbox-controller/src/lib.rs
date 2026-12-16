@@ -1,5 +1,5 @@
 //! Plays with an Xbox controller. Shows how to feed buttons, coins, and levers through
-//! the game services (`mai2`, `mu3`) with labelled writer/sender connections.
+//! the game services (`mai2`, `mu3`) with labelled writer/publisher connections.
 //!
 //! Every button can be changed in srs.toml:
 //!
@@ -15,7 +15,7 @@ use std::time::Duration;
 use srs_plugin::builtin::Button;
 use srs_plugin::games::{Lever, Mai2, Mu3};
 use srs_plugin::settings::{Config, Setting, Settings};
-use srs_plugin::{export, Ctx, Input, Interface, Plugin, Result};
+use srs_plugin::{export, Ctx, Event, Interface, Plugin, Result};
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XINPUT_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_STATE,
 };
@@ -95,7 +95,7 @@ fn lever(pad: &XINPUT_GAMEPAD) -> i16 {
 struct Controller {
     buttons: Vec<(u32, Button)>,
     lever: Option<Lever>,
-    coin: Option<(u32, Input)>,
+    coin: Option<(u32, Event)>,
     last: u32,
 }
 
@@ -108,7 +108,7 @@ impl Controller {
             }
             let pad_label = PAD.iter().find(|(_, b)| *b == bit).map_or("xbox", |(n, _)| *n);
             match name {
-                "coin" => coin = Some((bit, game.sender("coin", pad_label)?)),
+                "coin" => coin = Some((bit, game.publisher("coin", pad_label)?)),
                 _ => buttons.push((bit, Button(game.writer(name, pad_label)?))),
             }
         }
@@ -125,9 +125,9 @@ impl Controller {
             for (bit, button) in &self.buttons {
                 button.set(now & bit != 0);
             }
-            if let Some((coin_bit, sender)) = &self.coin {
+            if let Some((coin_bit, coin_pub)) = &self.coin {
                 if now & !self.last & coin_bit != 0 {
-                    sender.send(&[]);
+                    coin_pub.publish(&[]);
                 }
             }
             self.last = now;

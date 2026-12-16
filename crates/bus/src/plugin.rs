@@ -255,11 +255,11 @@ impl Plugin {
         true
     }
 
-    /// Runs `job` on the plugin's thread. Never blocks.
-    pub(crate) fn post(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) {
+    /// Runs `job` on the plugin's thread. Never blocks. Returns `false` if already closed.
+    pub(crate) fn post(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if queue.closed {
-            return;
+            return false;
         }
         if queue.jobs.len() >= QUEUE_LIMIT {
             queue.jobs.pop_front();
@@ -275,6 +275,7 @@ impl Plugin {
             std::thread::spawn(move || plugin.work());
         }
         self.ready.notify_one();
+        true
     }
 
     fn work(self: Arc<Self>) {

@@ -64,19 +64,15 @@ macro_rules! commands {
 }
 
 /// The commands of a device as its frame parser offers them: `Frame<Nfc>`
+#[derive(Clone, Copy)]
 pub struct Frame<D>(Commands, PhantomData<fn() -> D>);
 
 /// The commands of a device as the multiplexer offers them: `Mux<Nfc>`
+#[derive(Clone)]
 pub struct Mux<D>(Handlers, PhantomData<fn() -> D>);
 
 macro_rules! typed {
     ($name:ident, $inner:ident, $service:ident) => {
-        impl<D> Clone for $name<D> {
-            fn clone(&self) -> Self {
-                *self
-            }
-        }
-        impl<D> Copy for $name<D> {}
         impl<D> Deref for $name<D> {
             type Target = $inner;
             fn deref(&self) -> &$inner {
@@ -119,8 +115,8 @@ impl Commands {
     /// or require live per-command dispatch (`false`).
     pub fn notify_snapshot(&self, enabled: bool) {
         if self.iface.has("snapshot") {
-            if let Ok(input) = self.iface.input("snapshot") {
-                let _ = input.send(&[u8::from(enabled)]);
+            if let Ok(event) = self.iface.event("snapshot") {
+                event.publish(&[u8::from(enabled)]);
             }
         }
     }
@@ -136,7 +132,7 @@ impl Commands {
 ///
 /// Commands that belong together should not be answered by different plugins. [`Request::hold`] makes
 /// sure that you are asked first from then on.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Handlers {
     iface: Interface,
     command: HookRef,
@@ -148,30 +144,30 @@ pub struct Handlers {
 #[derive(Clone)]
 pub struct SnapshotPublisher {
     iface: Interface,
-    snapshot: std::sync::Arc<OnceLock<Option<crate::Input>>>,
+    snapshot: std::sync::Arc<OnceLock<Option<crate::Event>>>,
 }
 
 impl SnapshotPublisher {
-    fn sender(&self) -> Option<&crate::Input> {
+    fn event(&self) -> Option<&crate::Event> {
         self.snapshot
             .get_or_init(|| {
-                self.iface.has("snapshot").then(|| self.iface.input("snapshot").ok()).flatten()
+                self.iface.has("snapshot").then(|| self.iface.event("snapshot").ok()).flatten()
             })
             .as_ref()
     }
 
     /// Requests a snapshot refresh when the mux permits snapshot caching.
     pub fn publish(&self) {
-        if let Some(input) = self.sender() {
-            let _ = input.send(&[1]);
+        if let Some(event) = self.event() {
+            event.publish(&[1]);
         }
     }
 
     /// Clears/disables device snapshot caching (for example while an extension hook requires live
     /// per-read polling).
     pub fn clear(&self) {
-        if let Some(input) = self.sender() {
-            let _ = input.send(&[0]);
+        if let Some(event) = self.event() {
+            event.publish(&[0]);
         }
     }
 }
@@ -479,7 +475,8 @@ impl Dispatcher {
     /// Registers a handler invoked when upstream mux availability for fast device snapshots
     /// changes or a refresh is requested.
     pub fn on_snapshot(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
-        self.export.input("snapshot", move |data| f(data.first().copied().unwrap_or(0) != 0))
+        self.export.on("snapshot", move |_, _, data| f(data.first().copied().unwrap_or(0) != 0))?;
+        Ok(())
     }
 
     /// Returns `true` when `SRS_LOG_COMMANDS` logging is active.

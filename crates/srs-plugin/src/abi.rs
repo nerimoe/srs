@@ -27,9 +27,8 @@ pub const NOBODY: u32 = u32::MAX;
 
 /// Member kinds returned by `enum_members`.
 pub const MEMBER_STATE: u32 = 0;
-pub const MEMBER_INPUT: u32 = 1;
-pub const MEMBER_EVENT: u32 = 2;
-pub const MEMBER_HOOK: u32 = 3;
+pub const MEMBER_EVENT: u32 = 1;
+pub const MEMBER_HOOK: u32 = 2;
 
 /// Transport kinds for `register_transport`.
 pub const TRANSPORT_VIRTUAL: u32 = 0;
@@ -55,7 +54,7 @@ pub const SETTING_ADVANCED: u32 = 1 << 1;
 /// Flags for `register_transport`.
 pub const TRANSPORT_FLAG_THROTTLE_ASYNC_READ: u32 = 1 << 0;
 
-/// Everything srs hands out (ctx, interface, export, state, input, event, hook, device) starts
+/// Everything srs hands out (ctx, interface, export, state, event, hook, device) starts
 /// like this. They stay valid for the life of the process and may be used from any thread.
 #[repr(C)]
 pub struct Handle {
@@ -118,21 +117,19 @@ pub type Str = *const c_char;
 pub type WriteBytesFn = unsafe extern "C" fn(user_data: *mut c_void, data: *const u8, len: usize);
 
 pub type DataFn = unsafe extern "C" fn(user_data: *mut c_void, data: *const u8, len: usize);
-pub type SourcedDataFn =
-    unsafe extern "C" fn(user_data: *mut c_void, sender: u32, data: *const u8, len: usize);
+pub type SourcedDataFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    sender: u32,
+    label: Str,
+    data: *const u8,
+    len: usize,
+);
 pub type SourceDataFn = unsafe extern "C" fn(
     user_data: *mut c_void,
     source: u32,
     conn: u64,
     label: Str,
     rev: u64,
-    data: *const u8,
-    len: usize,
-);
-pub type InputFn = unsafe extern "C" fn(
-    user_data: *mut c_void,
-    sender: u32,
-    label: Str,
     data: *const u8,
     len: usize,
 );
@@ -207,7 +204,7 @@ pub struct Api {
     pub resolve_service: unsafe extern "C" fn(ctx: H, name: Str) -> H,
     pub service_provider:
         unsafe extern "C" fn(ctx: H, name: Str, out: *mut c_char, cap: usize) -> usize,
-    /// Whether a service has a state, input, event or hook of that name.
+    /// Whether a service has a state, event or hook of that name.
     pub has_member: unsafe extern "C" fn(interface: H, name: Str) -> i32,
 
     pub add_state: unsafe extern "C" fn(export: H, name: Str) -> H,
@@ -218,16 +215,6 @@ pub struct Api {
     pub state_for_each: unsafe extern "C" fn(state: H, cb: Option<DataFn>, user_data: *mut c_void),
     pub state_for_each_source:
         unsafe extern "C" fn(state: H, cb: Option<SourceDataFn>, user_data: *mut c_void),
-
-    pub on_input: unsafe extern "C" fn(
-        export: H,
-        name: Str,
-        cb: Option<InputFn>,
-        user_data: *mut c_void,
-    ) -> HResult,
-    pub open_sender: unsafe extern "C" fn(interface: H, name: Str, label: Str) -> H,
-    pub input_close: unsafe extern "C" fn(input: H),
-    pub input_send: unsafe extern "C" fn(input: H, data: *const u8, len: usize) -> i32,
 
     pub add_ref: unsafe extern "C" fn(
         export: H,
@@ -249,7 +236,9 @@ pub struct Api {
 
     pub add_event: unsafe extern "C" fn(export: H, name: Str) -> H,
     pub get_event: unsafe extern "C" fn(interface: H, name: Str) -> H,
-    pub publish: unsafe extern "C" fn(event: H, data: *const u8, len: usize),
+    pub open_publisher: unsafe extern "C" fn(interface: H, name: Str, label: Str) -> H,
+    pub event_close: unsafe extern "C" fn(event: H),
+    pub publish: unsafe extern "C" fn(event: H, data: *const u8, len: usize) -> usize,
     pub subscribe: unsafe extern "C" fn(
         interface: H,
         event: Str,
@@ -482,6 +471,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [440, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 56, 96, 32, 56]));
     }
 }

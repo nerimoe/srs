@@ -531,6 +531,7 @@ mod tests {
             graph.find("chusan.slider.1").unwrap().control().unwrap().kind,
             ControlKind::Pressure
         );
+        assert_eq!(graph.find("chusan.coin").unwrap().kind, srs_plugin::graph::MemberKind::Event);
         assert_eq!(graph.find("chusan.coin").unwrap().control().unwrap().kind, ControlKind::Pulse);
         assert!(graph.find("chusan.buttons").unwrap().control().is_none());
         assert!(graph.find("chusan.touch").unwrap().control().is_none());

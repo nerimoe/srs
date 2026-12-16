@@ -28,8 +28,7 @@
    files in `srs_plugins` (alphabetical) take precedence.
 
    Threads: the game waits for `init`, command handlers and raw devices, so keep them short.
-   Subscribers and inputs run on a thread of the plugin's own. All functions may be called from
-   any thread.
+   Subscribers run on a thread of the plugin's own. All functions may be called from any thread.
 
    Stopping: plugins may be stopped, and `init` may run again later. What a plugin has registered is
    undone for it, but it has to end its threads and free its memory in srs_on_stop. Until these have
@@ -53,9 +52,8 @@
 
 /* Member kinds for srs_enum_members */
 #define SRS_MEMBER_STATE 0
-#define SRS_MEMBER_INPUT 1
-#define SRS_MEMBER_EVENT 2
-#define SRS_MEMBER_HOOK  3
+#define SRS_MEMBER_EVENT 1
+#define SRS_MEMBER_HOOK  2
 
 /* Single-chain hook flow & outcome flags */
 #define SRS_HOOK_CONTINUE 0
@@ -97,7 +95,6 @@ typedef struct srs_ctx { const srs_api *api; } srs_ctx;
 typedef struct srs_interface { const srs_api *api; } srs_interface;
 typedef struct srs_exported { const srs_api *api; } srs_exported;
 typedef struct srs_state { const srs_api *api; } srs_state;
-typedef struct srs_input { const srs_api *api; } srs_input;
 typedef struct srs_event { const srs_api *api; } srs_event;
 typedef struct srs_device { const srs_api *api; } srs_device;
 typedef struct srs_hook { const srs_api *api; } srs_hook;
@@ -143,13 +140,12 @@ typedef struct srs_raw_device {
 typedef void (*srs_write_bytes_fn)(void *user_data, const uint8_t *data, size_t len);
 /* `data` is only valid during the call. */
 typedef void (*srs_data_fn)(void *user_data, const uint8_t *data, size_t len);
-typedef void (*srs_sourced_data_fn)(void *user_data, uint32_t sender, const uint8_t *data, size_t len);
+typedef void (*srs_sourced_data_fn)(
+        void *user_data, uint32_t sender, const char *label, const uint8_t *data, size_t len);
 typedef void (*srs_source_data_fn)(
         void *user_data, uint32_t source, uint64_t conn, const char *label, uint64_t rev,
         const uint8_t *data, size_t len);
-typedef void (*srs_input_fn)(
-        void *user_data, uint32_t sender, const char *label, const uint8_t *data, size_t len);
-/* Transforms a write/read/send on a ref. Call write_out and return nonzero if accepted, 0 to ignore. */
+/* Transforms a write/read/publish on a ref. Call write_out and return nonzero if accepted, 0 to ignore. */
 typedef int32_t (*srs_codec_fn)(
         void *user_data, const uint8_t *data, size_t len, srs_write_bytes_fn write_out, void *write_data);
 typedef void (*srs_service_enum_fn)(
@@ -239,11 +235,6 @@ struct srs_api {
     void (*state_for_each)(srs_state *, srs_data_fn, void *user_data);
     void (*state_for_each_source)(srs_state *, srs_source_data_fn, void *user_data);
 
-    HRESULT (*on_input)(srs_exported *, const char *name, srs_input_fn, void *user_data);
-    srs_input *(*open_sender)(srs_interface *, const char *name, const char *label);
-    void (*input_close)(srs_input *);
-    int32_t (*input_send)(srs_input *, const uint8_t *data, size_t len);
-
     HRESULT (*add_ref)(
             srs_exported *, const char *name, void *target_service, const char *target_member,
             srs_codec_fn encode, srs_codec_fn decode, void *user_data,
@@ -253,7 +244,9 @@ struct srs_api {
 
     srs_event *(*add_event)(srs_exported *, const char *name);
     srs_event *(*get_event)(srs_interface *, const char *name);
-    void (*publish)(srs_event *, const uint8_t *data, size_t len);
+    srs_event *(*open_publisher)(srs_interface *, const char *name, const char *label);
+    void (*event_close)(srs_event *);
+    size_t (*publish)(srs_event *, const uint8_t *data, size_t len);
     HRESULT (*subscribe)(srs_interface *, const char *event, srs_data_fn, void *user_data);
     HRESULT (*event_subscribe_sourced)(srs_event *, srs_sourced_data_fn, void *user_data);
     int32_t (*event_has_subscribers)(srs_event *);
@@ -354,7 +347,7 @@ static inline const char *srs_plugin_name(srs_ctx *ctx)
 
 /* ---- Use what another plugin offers ---- */
 
-/* Whether the service has a state, input, event, hook or command channel of that name. */
+/* Whether the service has a state, event, hook or command channel of that name. */
 static inline int srs_has_member(srs_interface *from, const char *name)
 {
     return from->api->has_member(from, name) != 0;
@@ -392,30 +385,6 @@ static inline void srs_state_release(srs_state *state)
     state->api->state_release(state);
 }
 
-/* This plugin's own handle on an input: the same handle however often it is asked for, connected
-   on the first send and kept until the plugin stops (srs_input_close does nothing to it). NULL if missing. */
-static inline srs_input *srs_get_input(srs_interface *to, const char *name)
-{
-    return to->api->open_sender(to, name, "");
-}
-
-/* Opens a labelled input sender connection, a separate one on each call (an empty label gives
-   srs_get_input's handle). Close it with srs_input_close when done. */
-static inline srs_input *srs_open_sender(srs_interface *to, const char *name, const char *label)
-{
-    return to->api->open_sender(to, name, label);
-}
-
-static inline int srs_input_send(srs_input *input, const void *data, size_t len)
-{
-    return input->api->input_send(input, (const uint8_t *) data, len) != 0;
-}
-
-static inline void srs_input_close(srs_input *input)
-{
-    input->api->input_close(input);
-}
-
 /* Listens to an event. This cannot affect the game or other plugins. */
 static inline HRESULT srs_subscribe(
         srs_interface *to, const char *event, srs_data_fn callback, void *user_data)
@@ -432,7 +401,7 @@ static inline srs_state *srs_add_state(srs_exported *exported, const char *name)
     return exported->api->add_state(exported, name);
 }
 
-/* Exports a reference onto `target_service.target_member` (State or Input) with optional codecs
+/* Exports a reference onto `target_service.target_member` (State or Event) with optional codecs
    and descriptor. `target_service` may be an `srs_interface *` or `srs_exported *`. */
 static inline HRESULT srs_add_ref(
         srs_exported *exported,
@@ -470,13 +439,6 @@ static inline void srs_state_for_each_source(
     state->api->state_for_each_source(state, callback, user_data);
 }
 
-/* Messages others send to this plugin. */
-static inline HRESULT srs_on_input(
-        srs_exported *exported, const char *name, srs_input_fn callback, void *user_data)
-{
-    return exported->api->on_input(exported, name, callback, user_data);
-}
-
 /* Enumerates services, members (`service == NULL` for all), and connections; watches topology. */
 static inline void srs_enum_services(srs_ctx *ctx, srs_service_enum_fn callback, void *user_data)
 {
@@ -511,9 +473,9 @@ static inline srs_event *srs_add_event(srs_exported *exported, const char *name)
     return exported->api->add_event(exported, name);
 }
 
-static inline void srs_publish(srs_event *event, const void *data, size_t len)
+static inline size_t srs_publish(srs_event *event, const void *data, size_t len)
 {
-    event->api->publish(event, (const uint8_t *) data, len);
+    return event->api->publish(event, (const uint8_t *) data, len);
 }
 
 /* Teaches srs to load another kind of plugin, such as scripts. The callback is asked about every
@@ -876,13 +838,27 @@ static inline int srs_wait_for_changes(srs_ctx *ctx, uint32_t timeout_ms)
     return ctx->api->wait_for_changes(ctx, timeout_ms) != 0;
 }
 
-/* To publish on an event of another plugin, or to subscribe with srs_subscribe_sourced. */
+/* This plugin's own handle on an event: the same handle however often it is asked for, connected
+   on first publish and kept until the plugin stops (srs_event_close does nothing to it). NULL if missing. */
 static inline srs_event *srs_get_event(srs_interface *from, const char *name)
 {
     return from->api->get_event(from, name);
 }
 
-/* Same as srs_subscribe, also passing the ID of the plugin that published. */
+/* Opens a labelled event publisher connection, a separate one on each call (an empty label gives
+   srs_get_event's handle). Close it with srs_event_close when done. */
+static inline srs_event *srs_open_publisher(
+        srs_interface *from, const char *name, const char *label)
+{
+    return from->api->open_publisher(from, name, label);
+}
+
+static inline void srs_event_close(srs_event *event)
+{
+    event->api->event_close(event);
+}
+
+/* Same as srs_subscribe, also passing the ID and label of the plugin that published. */
 static inline HRESULT srs_subscribe_sourced(
         srs_event *event, srs_sourced_data_fn callback, void *user_data)
 {

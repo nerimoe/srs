@@ -20,7 +20,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     let has_lever = io.has("get_lever");
     ctx.when(move |ctx, (io4, mu3): (Io4, Mu3)| {
         let op = [Button(io4.writer("test", "mu3io")?), Button(io4.writer("service", "mu3io")?)];
-        let coin_sender = mu3.interface.sender("coin", "mu3io")?;
+        let coin_pub = mu3.interface.publisher("coin", "mu3io")?;
         let buttons = ButtonMask(mu3.interface.writer("buttons", "mu3io")?);
         let lever = Lever(mu3.interface.writer("lever", "mu3io")?);
         let io = io.clone();
@@ -51,7 +51,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                 // A coin is a press, however long the button is held.
                 let was_coin = last.is_some_and(|(_, c, ..)| c);
                 if coin && !was_coin {
-                    coin_sender.send(&[]);
+                    coin_pub.publish(&[]);
                 }
                 if last.is_none_or(|prev| prev.0 != op_bits) {
                     op[0].set(op_bits & OPBTN_TEST != 0);

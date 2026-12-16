@@ -292,7 +292,7 @@ impl Emulator for Io4Board {
         let coins: Arc<[AtomicU16; 2]> = Arc::default();
         let counter = coins.clone();
         let coin_ev = coin_inserted;
-        iface.input("coin", move |data| {
+        iface.on("coin", move |_, _, data| {
             let (chute, added) = match *data {
                 [chute @ 0..=1, a, b] => (chute, u16::from_le_bytes([a, b])),
                 [] => (0, 1),
@@ -381,9 +381,15 @@ impl Emulator for Io4Board {
             match cmd.opcode {
                 OP_POLL => panel.poll(cmd),
                 0x01 | 0x02 | 0x03 => {}
-                0x04 => gpio_changed.publish(cmd.data),
-                0x05 => pwm_changed.publish(cmd.data),
-                0x41 => unique_changed.publish(cmd.data),
+                0x04 => {
+                    gpio_changed.publish(cmd.data);
+                }
+                0x05 => {
+                    pwm_changed.publish(cmd.data);
+                }
+                0x41 => {
+                    unique_changed.publish(cmd.data);
+                }
                 IOCTL_HID_GET_MANUFACTURER_STRING => reply_utf16(cmd, MANUFACTURER),
                 IOCTL_HID_GET_PRODUCT_STRING => reply_utf16(cmd, PRODUCT),
                 _ => return Flow::Continue,
@@ -465,6 +471,42 @@ mod tests {
         let before = counting::count();
         rig.device.poll().unwrap();
         assert!(counting::count() > before);
+    }
+
+    #[test]
+    fn publishing_with_no_subscribers_does_not_allocate_and_insert_coin_errors() {
+        let t = crate::host::test::TestBus::new("SDEZ", "");
+        let (_, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
+        let ev = owner_ctx.provide("svc").unwrap().event("ev").unwrap();
+
+        let (_, mid_ctx) = t.plugin_with("mid", &["mid"], &["svc"]);
+        let svc_iface = mid_ctx.service("svc").unwrap();
+        mid_ctx
+            .provide("mid")
+            .unwrap()
+            .reference_write_only("ev_ref", svc_iface.target("ev"), |d| Some(d.to_vec()))
+            .unwrap();
+
+        let (_, user_ctx) = t.plugin_with("user", &[], &["mid"]);
+        let ev_ref = user_ctx.service("mid").unwrap().event("ev_ref").unwrap();
+
+        // Warm up the one-time lazy connection on first publish.
+        assert_eq!(ev.publish(&[1, 2, 3]), 0);
+        assert_eq!(ev_ref.publish(&[1, 2, 3]), 0);
+
+        let before = counting::count();
+        for _ in 0..100 {
+            assert_eq!(ev.publish(&[1, 2, 3]), 0);
+            assert_eq!(ev_ref.publish(&[1, 2, 3]), 0);
+        }
+        assert_eq!(counting::count() - before, 0);
+
+        // `Io4::insert_coin` errors when nobody is subscribed to `io4.coin`.
+        let (_, mock_io4_ctx) = t.plugin_with("mock_io4", &["io4"], &[]);
+        mock_io4_ctx.provide("io4").unwrap().event("coin").unwrap();
+        let (_, caller_ctx) = t.plugin_with("caller", &[], &["io4"]);
+        let io4 = caller_ctx.service_as::<Io4>().unwrap();
+        assert!(io4.insert_coin(0, 1).is_err());
     }
 
     #[test]
@@ -553,7 +595,7 @@ mod tests {
         let log = rig.record("io4", &["io4.gpio.changed"]);
         io4.insert_coin(0, 1).unwrap();
         io4.insert_coin(0, 2).unwrap();
-        assert!(io4.input("coin").unwrap().send(&[]));
+        assert!(io4.event("coin").unwrap().publish(&[]) > 0);
         rig.builtin.flush();
         assert_eq!(words(&rig.device.poll().unwrap(), 25), [4 << 8, 0]);
 
@@ -657,7 +699,8 @@ mod tests {
 
         let (emu_plugin, emu_ctx) = t.plugin_with("emulate.io4", &["io4"], &["mux.io4"]);
         let cmds = emu_ctx.service_as::<Mux<Io4>>().unwrap();
-        Io4Board::init(emu_ctx, *cmds, emu_ctx.provide("io4").unwrap(), Settings {}).unwrap();
+        Io4Board::init(emu_ctx, (*cmds).clone(), emu_ctx.provide("io4").unwrap(), Settings {})
+            .unwrap();
 
         let (_, test_ctx) = t.plugin_with("tester", &[], &["io4"]);
         let io4 = Io4::new(test_ctx.service("io4").unwrap()).unwrap();

@@ -10,7 +10,6 @@ use crate::{abi, c_str, slice, Ctx, H};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberKind {
     State = abi::MEMBER_STATE,
-    Input = abi::MEMBER_INPUT,
     Event = abi::MEMBER_EVENT,
     Hook = abi::MEMBER_HOOK,
 }
@@ -18,7 +17,6 @@ pub enum MemberKind {
 impl MemberKind {
     fn from_u32(v: u32) -> Self {
         match v {
-            abi::MEMBER_INPUT => Self::Input,
             abi::MEMBER_EVENT => Self::Event,
             abi::MEMBER_HOOK => Self::Hook,
             _ => Self::State,

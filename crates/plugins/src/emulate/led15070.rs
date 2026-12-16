@@ -106,7 +106,7 @@ impl Boards {
                 publish(&self.dc_updated, cmd, dc.as_flattened());
             }
             0x3C => {
-                let event = self.gs_updated;
+                let event = self.gs_updated.clone();
                 let board = self.board(cmd);
                 if board.gs_fade.iter().any(Option::is_some) {
                     // First jump to the colors the fade starts from, then fade.

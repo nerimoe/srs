@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use srs_plugin::builtin::{Card, Io4, Led15070, Nfc, Vfd};
 use srs_plugin::control::{ControlKind, Level};
 use srs_plugin::graph::MemberKind;
-use srs_plugin::{config, export, Ctx, Input, Interface, Plugin, Result, State, When};
+use srs_plugin::{config, export, Ctx, Event, Interface, Plugin, Result, State, When};
 
 config! {
     #[name(en = "Web panel", zh = "网页面板", ja = "Web パネル")]
@@ -38,7 +38,7 @@ const LOG_LINES: usize = 50;
 #[derive(Clone)]
 enum ControlHandle {
     State { state: State, down_byte: u8 },
-    Pulse { input: Input },
+    Pulse { event: Event },
 }
 
 #[derive(Clone)]
@@ -155,7 +155,7 @@ impl Cabinet {
             let kind_str = match (m.kind, ctrl.kind) {
                 (MemberKind::State, ControlKind::Button) => "button",
                 (MemberKind::State, ControlKind::Pressure) => "pressure",
-                (MemberKind::Input, ControlKind::Pulse) => "pulse",
+                (MemberKind::Event, ControlKind::Pulse) => "pulse",
                 _ => continue,
             };
             want.push((m, ctrl, kind_str));
@@ -217,8 +217,8 @@ impl Cabinet {
                     Ok(state) => ControlHandle::State { state, down_byte: 128 },
                     Err(_) => continue,
                 },
-                "pulse" => match iface.sender(&m.name, "web-panel") {
-                    Ok(input) => ControlHandle::Pulse { input },
+                "pulse" => match iface.publisher(&m.name, "web-panel") {
+                    Ok(event) => ControlHandle::Pulse { event },
                     Err(_) => continue,
                 },
                 _ => continue,
@@ -301,7 +301,10 @@ impl Cabinet {
                 state.set(&[0]);
                 true
             }
-            ("pulse", ControlHandle::Pulse { input }) => input.send(&[]),
+            ("pulse", ControlHandle::Pulse { event }) => {
+                event.publish(&[]);
+                true
+            }
             _ => false,
         }
     }

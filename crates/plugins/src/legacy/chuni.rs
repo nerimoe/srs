@@ -44,13 +44,13 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chusan): (Io4, Chusan)| {
         let irs = ButtonMask(chusan.interface.writer("buttons", "chuniio")?);
-        let coin = chusan.interface.sender("coin", "chuniio")?;
+        let coin = chusan.interface.publisher("coin", "chuniio")?;
         watch(ctx, poll.clone(), io4, irs, coin, api_version)
     })?;
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chuni): (Io4, Chuni)| {
         let irs = ButtonMask(chuni.interface.writer("buttons", "chuniio")?);
-        let coin = chuni.interface.sender("coin", "chuniio")?;
+        let coin = chuni.interface.publisher("coin", "chuniio")?;
         watch(ctx, poll.clone(), io4, irs, coin, api_version)
     })?;
 
@@ -97,7 +97,7 @@ fn watch(
     io: Io,
     io4: Io4,
     irs: ButtonMask,
-    coin: srs_plugin::Input,
+    coin: srs_plugin::Event,
     api_version: u16,
 ) -> Result<()> {
     let op = [Button(io4.writer("test", "chuniio")?), Button(io4.writer("service", "chuniio")?)];
@@ -116,7 +116,7 @@ fn watch(
                 let total = u16::from_le_bytes(total);
                 if let Some(before) = coins.filter(|&before| total > before) {
                     let [a, b] = (total - before).to_le_bytes();
-                    coin.send(&[0, a, b]);
+                    coin.publish(&[0, a, b]);
                 }
                 coins = Some(total);
             }

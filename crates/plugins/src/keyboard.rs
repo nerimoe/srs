@@ -23,7 +23,7 @@ use srs_plugin::control::ControlKind;
 use srs_plugin::graph::{MemberInfo, MemberKind};
 use srs_plugin::plugin::register;
 use srs_plugin::settings::{Config, Setting, Settings};
-use srs_plugin::{Ctx, Input, Interface, Plugin, Registrar, Result, State, Update};
+use srs_plugin::{Ctx, Event, Interface, Plugin, Registrar, Result, State, Update};
 
 use crate::keys::Key;
 
@@ -208,7 +208,7 @@ impl Config for KeyboardConfig {
 #[derive(Clone)]
 enum BoundHandle {
     Button { key: Key, state: State, down_byte: u8 },
-    Pulse { key: Key, input: Input },
+    Pulse { key: Key, event: Event },
     Mouse { state: State },
 }
 
@@ -221,14 +221,14 @@ struct PollKey {
 #[derive(Clone)]
 enum PollMode {
     State { state: State, down_byte: u8 },
-    Pulse { input: Input },
+    Pulse { event: Event },
 }
 
 impl PollMode {
     fn is_same(&self, other: &PollMode) -> bool {
         match (self, other) {
             (Self::State { state: a, .. }, Self::State { state: b, .. }) => a.is_same(b),
-            (Self::Pulse { input: a }, Self::Pulse { input: b }) => a.is_same(b),
+            (Self::Pulse { event: a }, Self::Pulse { event: b }) => a.is_same(b),
             _ => false,
         }
     }
@@ -389,10 +389,10 @@ impl Coordinator {
                     key: *key,
                     mode: PollMode::State { state: state.clone(), down_byte: *down_byte },
                 }),
-                BoundHandle::Pulse { key, input } => {
+                BoundHandle::Pulse { key, event } => {
                     keys.push(PollKey {
                         key: *key,
-                        mode: PollMode::Pulse { input: input.clone() },
+                        mode: PollMode::Pulse { event: event.clone() },
                     });
                 }
                 BoundHandle::Mouse { state } => mice.push(state.clone()),
@@ -495,8 +495,8 @@ impl Coordinator {
                     }
                 }
                 (BoundKind::Pulse, BindingValue::Key(key)) => {
-                    match iface.sender(&item.member.name, &label) {
-                        Ok(input) => Some(BoundHandle::Pulse { key: *key, input }),
+                    match iface.publisher(&item.member.name, &label) {
+                        Ok(event) => Some(BoundHandle::Pulse { key: *key, event }),
                         Err(_) => None,
                     }
                 }
@@ -568,7 +568,7 @@ impl Coordinator {
 }
 
 /// How a key or the mouse works a control. Only described controls are bound, and only in a way
-/// their kind takes: internal states and other inputs are never written by the keyboard.
+/// their kind takes: internal states and other events are never written by the keyboard.
 fn binding_kind(member: &MemberInfo, value: &BindingValue) -> Option<(BoundKind, String)> {
     let kind = member.control()?.kind;
     match (member.kind, kind, value) {
@@ -581,7 +581,7 @@ fn binding_kind(member: &MemberInfo, value: &BindingValue) -> Option<(BoundKind,
         (MemberKind::State, ControlKind::Button, BindingValue::Key(k)) => {
             Some((BoundKind::Button(1), k.label()))
         }
-        (MemberKind::Input, ControlKind::Pulse, BindingValue::Key(k)) => {
+        (MemberKind::Event, ControlKind::Pulse, BindingValue::Key(k)) => {
             Some((BoundKind::Pulse, k.label()))
         }
         _ => None,
@@ -738,22 +738,7 @@ impl Keyboard {
                     snap = next;
                     seen_gen = gen;
                 }
-                for (entry, was_down) in snap.keys.iter().zip(was_down.iter_mut()) {
-                    let down = entry.key.down();
-                    if down == *was_down {
-                        continue;
-                    }
-                    *was_down = down;
-                    match &entry.mode {
-                        PollMode::State { state, down_byte } => {
-                            state.set(&[if down { *down_byte } else { 0 }]);
-                        }
-                        PollMode::Pulse { input } if down => {
-                            input.send(&[]);
-                        }
-                        PollMode::Pulse { .. } => {}
-                    }
-                }
+                poll_keys(&snap.keys, &mut was_down, Key::down);
                 if !snap.mice.is_empty() {
                     let pos = mouse_position();
                     if last_mouse != Some(pos) {
@@ -777,6 +762,26 @@ impl Keyboard {
         });
 
         Ok(Self { coord })
+    }
+}
+
+/// Processes one tick of key state transitions without allocating.
+fn poll_keys(keys: &[PollKey], was_down: &mut [bool], mut is_down: impl FnMut(Key) -> bool) {
+    for (entry, prev) in keys.iter().zip(was_down.iter_mut()) {
+        let down = is_down(entry.key);
+        if down == *prev {
+            continue;
+        }
+        *prev = down;
+        match &entry.mode {
+            PollMode::State { state, down_byte } => {
+                state.set(&[if down { *down_byte } else { 0 }]);
+            }
+            PollMode::Pulse { event } if down => {
+                event.publish(&[]);
+            }
+            PollMode::Pulse { .. } => {}
+        }
     }
 }
 
@@ -820,9 +825,9 @@ mod tests {
         let key = BindingValue::parse("A").unwrap();
         let bound = |m: &MemberInfo, v: &BindingValue| binding_kind(m, v).map(|(k, _)| k);
         use srs_plugin::control::Control;
-        // Internal states and inputs without a description are never written.
+        // Internal states and events without a description are never written.
         assert!(bound(&member(MemberKind::State, None), &key).is_none());
-        assert!(bound(&member(MemberKind::Input, None), &key).is_none());
+        assert!(bound(&member(MemberKind::Event, None), &key).is_none());
         // A key does not move an axis, nor the mouse press a button.
         assert!(bound(&member(MemberKind::State, Some(Control::axis())), &key).is_none());
         let mouse = BindingValue::Mouse;
@@ -832,7 +837,7 @@ mod tests {
                 == Some(BoundKind::Button(1))
         );
         assert!(
-            bound(&member(MemberKind::Input, Some(Control::pulse())), &key)
+            bound(&member(MemberKind::Event, Some(Control::pulse())), &key)
                 == Some(BoundKind::Pulse)
         );
         assert!(
@@ -878,7 +883,7 @@ mod tests {
                     keep.push(exp.state("switches")?);
                     keep.push(exp.state("active_low")?);
                     keep.push(exp.state("adc.0")?);
-                    exp.input("coin", |_| {})?;
+                    exp.on("coin", |_, _, _| {})?;
                     exp.describe(
                         "coin",
                         &srs_plugin::control::Control::pulse().advanced().text("en", "Coin", ""),
@@ -945,7 +950,7 @@ mod tests {
             match (ctrl.kind, val) {
                 (ControlKind::Axis, BindingValue::Mouse) => {}
                 (ControlKind::Pulse, BindingValue::Key(k)) => {
-                    assert_eq!(member.kind, MemberKind::Input);
+                    assert_eq!(member.kind, MemberKind::Event);
                     assert!(
                         per_service_keys.entry(member.service.clone()).or_default().insert(k.0),
                         "key collision on {id} ({raw_val})"
@@ -1049,7 +1054,7 @@ mod tests {
                 exp.describe("switch.0.2", &srs_plugin::control::Control::button().advanced())?;
                 let test = exp.state("test")?;
                 exp.describe("test", &srs_plugin::control::Control::button().advanced())?;
-                exp.input("coin", |_| {})?;
+                exp.on("coin", |_, _, _| {})?;
                 exp.describe("coin", &srs_plugin::control::Control::pulse().advanced())?;
                 ctx.on_stop(move || drop((sw, test)));
                 Ok(())
@@ -1204,6 +1209,110 @@ mod tests {
         std::thread::sleep(Duration::from_millis(700));
         assert_eq!(rebuilds.load(Ordering::SeqCst), settled_count);
 
+        context.instances.stop_all(context);
+        unsafe { drop(Box::from_raw(user_data)) };
+    }
+
+    #[test]
+    fn pulse_event_control_delivers_key_press_with_label() {
+        let bus: &'static bus::Bus = Box::leak(Box::default());
+        let doc = TomlDoc::default();
+        let context: &'static Context =
+            Box::leak(Box::new(Context::new(bus, Arc::new(doc), "SDHD")));
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&received);
+        let io4_spec = builtin_spec(move |reg| {
+            let seen = Arc::clone(&seen);
+            reg.name("mock.io4").provides("io4").on_init(move |ctx| {
+                let exp = ctx.provide("io4")?;
+                let seen = Arc::clone(&seen);
+                exp.on("coin", move |sender, label, data| {
+                    seen.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
+                })?;
+                exp.describe("coin", &srs_plugin::control::Control::pulse().advanced())?;
+                Ok(())
+            });
+        });
+        let game_spec = builtin_spec(|reg| {
+            reg.name("mock.game").provides("chusan").uses("io4").on_init(|ctx| {
+                let io4 = ctx.service("io4")?;
+                let exp = ctx.provide("chusan")?;
+                exp.control("coin", io4.target("coin"), srs_plugin::control::Control::pulse())?;
+                Ok(())
+            });
+        });
+        let mut kbd_spec = collect_builtin(PluginOrder::builtin(10, 0), register::<Keyboard>);
+        let coord_slot: Arc<Mutex<Option<Arc<Coordinator>>>> = Arc::default();
+        let slot_for_init = Arc::clone(&coord_slot);
+        extern "C" fn init_capture(
+            data: *mut std::ffi::c_void,
+            ctx: *mut srs_plugin::abi::Handle,
+        ) -> srs_plugin::abi::HResult {
+            unsafe {
+                let slot = &*(data as *const Arc<Mutex<Option<Arc<Coordinator>>>>);
+                let slot = Arc::clone(slot);
+                srs_plugin::run_init(ctx, move |ctx| {
+                    let config = KeyboardConfig::read(&ctx.settings());
+                    let kbd =
+                        Keyboard::start_with_counter(ctx, config, Arc::new(AtomicUsize::new(0)))?;
+                    *slot.lock().unwrap() = Some(Arc::clone(&kbd.coord));
+                    ctx.on_stop(move || drop(kbd));
+                    Ok(())
+                })
+            }
+        }
+        let user_data = Box::into_raw(Box::new(slot_for_init));
+        kbd_spec.init = init_capture;
+        kbd_spec.init_data = crate::host::UserData(user_data.cast());
+
+        context.instances.add([io4_spec, game_spec, kbd_spec]);
+        context.instances.configure_quietly(context);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            context.instances.settle(context);
+            if bus
+                .connections()
+                .iter()
+                .any(|c| c.via_service == "chusan" && c.via_member == "coin" && c.label == "F3")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let kbd_plugin = bus.find_plugin("keyboard").expect("keyboard plugin");
+        let io4_plugin = bus.find_plugin("mock.io4").expect("mock.io4 plugin");
+        let conn = bus
+            .connections()
+            .into_iter()
+            .find(|c| c.via_service == "chusan" && c.via_member == "coin" && c.label == "F3")
+            .expect("F3 coin publisher connection");
+        assert_eq!(conn.plugin_id, kbd_plugin.id as u32);
+
+        let coord = coord_slot.lock().unwrap().take().expect("captured keyboard coordinator");
+        let snap = coord.snapshot.read().unwrap().clone();
+        assert!(!snap.keys.is_empty());
+
+        let f3 = Key::parse("F3").unwrap();
+        let mut was_down = vec![false; snap.keys.len()];
+        poll_keys(&snap.keys, &mut was_down, |k| k == f3);
+        // Holding F3 down must not re-trigger pulse; release + press again triggers a second time.
+        poll_keys(&snap.keys, &mut was_down, |k| k == f3);
+        poll_keys(&snap.keys, &mut was_down, |_| false);
+        poll_keys(&snap.keys, &mut was_down, |k| k == f3);
+
+        io4_plugin.flush();
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                (kbd_plugin.id as u32, "F3".to_string(), vec![]),
+                (kbd_plugin.id as u32, "F3".to_string(), vec![]),
+            ]
+        );
+
+        drop(coord);
         context.instances.stop_all(context);
         unsafe { drop(Box::from_raw(user_data)) };
     }

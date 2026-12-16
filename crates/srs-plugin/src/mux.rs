@@ -62,7 +62,7 @@ pub fn serve_mux_waiting(
         }),
     });
     let snap_mux = mux.clone();
-    svc.input("snapshot", move |data| {
+    svc.on("snapshot", move |_, _, data| {
         let want = data.first().copied().unwrap_or(0) != 0;
         snap_mux.snapshot_requested.store(want, Ordering::Release);
         if want {

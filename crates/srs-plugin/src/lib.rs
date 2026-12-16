@@ -23,7 +23,7 @@
 //!     type Uses = Nfc;
 //!
 //!     fn start(ctx: Ctx, config: Settings, nfc: Nfc) -> Result<Self> {
-//!         // Subscribers and inputs run asynchronously on a thread of this plugin's own.
+//!         // Subscribers run asynchronously on a thread of this plugin's own.
 //!         nfc.on_led_changed(|r, g, b| println!("{r} {g} {b}"))?;
 //!         ctx.spawn("reader", move |stop| {
 //!             println!("waiting for cards on {}", config.port);
@@ -205,15 +205,6 @@ impl<F> Visitor<F> {
 
 unsafe extern "C" fn call_data<F: Fn(&[u8])>(user_data: *mut c_void, data: *const u8, len: usize) {
     guard(user_data, (), |f: &F| f(slice(data, len)))
-}
-
-unsafe extern "C" fn call_sourced_data<F: Fn(u32, &[u8])>(
-    user_data: *mut c_void,
-    sender: u32,
-    data: *const u8,
-    len: usize,
-) {
-    guard(user_data, (), |f: &F| f(sender, slice(data, len)))
 }
 
 unsafe extern "C" fn write_to_vec(user_data: *mut c_void, data: *const u8, len: usize) {
@@ -1030,7 +1021,7 @@ impl Interface {
         MemberRef { service: self.0, member }
     }
 
-    /// Whether the service has a state, input, event, hook or command channel of that name.
+    /// Whether the service has a state, event, hook or command channel of that name.
     pub fn has(&self, name: &str) -> bool {
         let c_name = c_str(name);
         unsafe { (self.0.api().has_member)(self.0 .0, c_name.as_ptr()) != 0 }
@@ -1055,22 +1046,16 @@ impl Interface {
         self.writer(name, "")
     }
 
-    /// Opens a labelled sender connection onto input `name`, which shows as such on the bus right
-    /// away. Dropping the last clone of the returned [`Input`] closes the connection. With an
-    /// empty label this is [`Self::input`].
-    pub fn sender(&self, name: &str, label: &str) -> Result<Input> {
+    /// Opens a labelled publisher connection onto event `name`, which shows as such on the bus
+    /// right away. Dropping the last clone of the returned [`Event`] closes the connection.
+    /// With an empty label this is [`Self::event`].
+    #[must_use = "dropping a publisher closes its connection"]
+    pub fn publisher(&self, name: &str, label: &str) -> Result<Event> {
         let c_name = c_str(name);
         let c_label = c_str(label);
         let handle =
-            unsafe { (self.0.api().open_sender)(self.0 .0, c_name.as_ptr(), c_label.as_ptr()) };
-        H::check(handle, format!("input '{name}'")).map(Input::from_raw)
-    }
-
-    /// This plugin's own handle on input `name`: one per plugin, the same however often it is
-    /// asked for. It connects on the first send and stays until the plugin stops; dropping it
-    /// changes nothing. For a connection of its own that closes when dropped, see [`Self::sender`].
-    pub fn input(&self, name: &str) -> Result<Input> {
-        self.sender(name, "")
+            unsafe { (self.0.api().open_publisher)(self.0 .0, c_name.as_ptr(), c_label.as_ptr()) };
+        H::check(handle, format!("event '{name}'")).map(Event::from_raw)
     }
 
     /// Gets a consumer reference to a named hook defined by this service for attaching handlers or
@@ -1089,11 +1074,14 @@ impl Interface {
         self.hook(name)?.attach(f)
     }
 
-    /// Gets a handle to an event, allowing both publishing and subscribing.
+    /// This plugin's own handle on event `name`: one per plugin, the same however often it is
+    /// asked for. Allows publishing (connecting lazily on first publish, kept until the plugin
+    /// stops; dropping changes nothing) and subscribing. For a publisher connection of its own
+    /// that closes when dropped, see [`Self::publisher`].
     pub fn event(&self, name: &str) -> Result<Event> {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().get_event)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("event '{name}'")).map(Event)
+        H::check(handle, format!("event '{name}'")).map(Event::from_raw)
     }
 
     /// Listens to an event. This cannot affect the game or other plugins.
@@ -1159,7 +1147,7 @@ impl Export {
         }
     }
 
-    /// Exports a transparent reference onto another service's `State` or `Input`.
+    /// Exports a transparent reference onto another service's `State` or `Event`.
     pub fn reference<'a>(&self, name: &str, target: impl IntoMemberRef<'a>) -> Result<()> {
         self.add_ref_raw(name, target, None, None, std::ptr::null_mut(), None)
     }
@@ -1180,8 +1168,8 @@ impl Export {
         self.add_ref_raw(name, target, Some(enc_fn), Some(dec_fn), data, None)
     }
 
-    /// Exports a write-only transformed reference onto `target` (reading through it yields no
-    /// values and `MemberInfo::readable` is `false`).
+    /// Exports a write-only transformed reference onto `target` (reading/subscribing through it
+    /// yields no values and `MemberInfo::readable` is `false`).
     pub fn reference_write_only<'a, E>(
         &self,
         name: &str,
@@ -1193,24 +1181,6 @@ impl Export {
     {
         let (enc_fn, data) = codec_single(self.0, encode);
         self.add_ref_raw(name, target, Some(enc_fn), None, data, None)
-    }
-
-    /// Exports a transparent reference onto another service's `Input`.
-    pub fn input_ref<'a>(&self, name: &str, target: impl IntoMemberRef<'a>) -> Result<()> {
-        self.reference(name, target)
-    }
-
-    /// Exports a payload-transforming reference onto another service's `Input`.
-    pub fn input_ref_with<'a, E>(
-        &self,
-        name: &str,
-        target: impl IntoMemberRef<'a>,
-        encode: E,
-    ) -> Result<()>
-    where
-        E: Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-    {
-        self.reference_write_only(name, target, encode)
     }
 
     /// Exports a transparent reference with a [`control::Control`] descriptor in one call.
@@ -1265,43 +1235,21 @@ impl Export {
         self.set_descriptor(name, &control.encode())
     }
 
-    /// Messages others send to this plugin.
-    pub fn input<F: Fn(&[u8]) + Send + Sync + 'static>(&self, name: &str, f: F) -> Result<()> {
-        self.input_sourced(name, move |_, _, data| f(data))
-    }
-
-    /// Messages others send to this plugin, receiving the sender plugin ID and connection label.
-    pub fn input_sourced<F: Fn(u32, &str, &[u8]) + Send + Sync + 'static>(
-        &self,
-        name: &str,
-        f: F,
-    ) -> Result<()> {
-        unsafe extern "C" fn call<F: Fn(u32, &str, &[u8])>(
-            user_data: *mut c_void,
-            sender: u32,
-            label: abi::Str,
-            data: *const u8,
-            len: usize,
-        ) {
-            let label = match label.is_null() {
-                true => "",
-                false => CStr::from_ptr(label).to_str().unwrap_or_default(),
-            };
-            guard(user_data, (), |f: &F| f(sender, label, slice(data, len)));
-        }
-        let c_name = c_str(name);
-        let on_input = self.0.api().on_input;
-        match unsafe { on_input(self.0 .0, c_name.as_ptr(), Some(call::<F>), leak(self.0, f)) } {
-            hr if hr < 0 => err(format!("input '{name}' is already taken")),
-            _ => Ok(()),
-        }
-    }
-
     /// Open broadcast channel that both the owner and other plugins can publish to / subscribe to.
     pub fn event(&self, name: &str) -> Result<Event> {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().add_event)(self.0 .0, c_name.as_ptr()) };
-        H::check(handle, format!("event '{name}'")).map(Event)
+        H::check(handle, format!("event '{name}'")).map(Event::from_raw)
+    }
+
+    /// Creates event `name` on this service and subscribes to it as owner.
+    pub fn on<F>(&self, name: &str, f: F) -> Result<Event>
+    where
+        F: Fn(u32, &str, &[u8]) + Send + Sync + 'static,
+    {
+        let event = self.event(name)?;
+        event.subscribe_sourced(f)?;
+        Ok(event)
     }
 
     /// Defines a named single-chain extension hook on this service.
@@ -1319,7 +1267,7 @@ impl Export {
         H::check(handle, format!("hook '{name}'")).map(HookRef).map(Hook)
     }
 
-    /// Current change counter for this exported service (bumped on state, input, hook, and event
+    /// Current change counter for this exported service (bumped on state, hook, and event
     /// membership mutations).
     pub fn change_seq(&self) -> u64 {
         unsafe { (self.0.api().export_wait_changed)(self.0 .0, 0, 0) }
@@ -1484,57 +1432,63 @@ impl State {
     }
 }
 
-struct InputInner(H);
+struct EventInner(H);
 
-impl Drop for InputInner {
+impl Drop for EventInner {
     fn drop(&mut self) {
-        unsafe { (self.0.api().input_close)(self.0 .0) }
+        unsafe { (self.0.api().event_close)(self.0 .0) }
     }
 }
 
-/// A sender handle to an [`Interface`] input. Dropping the last clone of a labelled
-/// [`Interface::sender`] closes the connection; unlabelled [`Interface::input`] stays until the
-/// plugin stops.
-#[must_use]
+/// An asynchronous event channel on an [`Interface`]. Dropping the last clone of a labelled
+/// [`Interface::publisher`] closes the connection; unlabelled [`Interface::event`] and
+/// [`Export::event`] stay until the plugin stops.
 #[derive(Clone)]
-pub struct Input(Arc<InputInner>);
+pub struct Event(Arc<EventInner>);
 
-impl Input {
+impl Event {
     fn from_raw(h: H) -> Self {
-        Self(Arc::new(InputInner(h)))
+        Self(Arc::new(EventInner(h)))
     }
 
     /// Whether both are the same handle.
-    pub fn is_same(&self, other: &Input) -> bool {
+    pub fn is_same(&self, other: &Event) -> bool {
         self.0 .0 .0 == other.0 .0 .0
     }
 
-    /// Sends a message asynchronously through this connection.
-    pub fn send(&self, data: &[u8]) -> bool {
-        unsafe { (self.0 .0.api().input_send)(self.0 .0 .0, data.as_ptr(), data.len()) != 0 }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Event(H);
-
-impl Event {
     /// Lock-free check: returns `true` if at least one plugin subscribed to this event.
     pub fn has_subscribers(&self) -> bool {
-        unsafe { (self.0.api().event_has_subscribers)(self.0 .0) != 0 }
+        unsafe { (self.0 .0.api().event_has_subscribers)(self.0 .0 .0) != 0 }
     }
 
-    pub fn publish(&self, data: &[u8]) {
-        unsafe { (self.0.api().publish)(self.0 .0, data.as_ptr(), data.len()) }
+    /// Publishes `data` to all subscribers and returns how many it was delivered to.
+    pub fn publish(&self, data: &[u8]) -> usize {
+        unsafe { (self.0 .0.api().publish)(self.0 .0 .0, data.as_ptr(), data.len()) }
     }
 
     pub fn subscribe<F: Fn(&[u8]) + Send + Sync + 'static>(&self, f: F) -> Result<()> {
-        self.subscribe_sourced(move |_sender, data| f(data))
+        self.subscribe_sourced(move |_sender, _label, data| f(data))
     }
 
-    pub fn subscribe_sourced<F: Fn(u32, &[u8]) + Send + Sync + 'static>(&self, f: F) -> Result<()> {
-        let cb = self.0.api().event_subscribe_sourced;
-        match unsafe { cb(self.0 .0, Some(call_sourced_data::<F>), leak(self.0, f)) } {
+    pub fn subscribe_sourced<F: Fn(u32, &str, &[u8]) + Send + Sync + 'static>(
+        &self,
+        f: F,
+    ) -> Result<()> {
+        unsafe extern "C" fn call<F: Fn(u32, &str, &[u8])>(
+            user_data: *mut c_void,
+            sender: u32,
+            label: abi::Str,
+            data: *const u8,
+            len: usize,
+        ) {
+            let label = match label.is_null() {
+                true => "",
+                false => CStr::from_ptr(label).to_str().unwrap_or_default(),
+            };
+            guard(user_data, (), |f: &F| f(sender, label, slice(data, len)));
+        }
+        let cb = self.0 .0.api().event_subscribe_sourced;
+        match unsafe { cb(self.0 .0 .0, Some(call::<F>), leak(self.0 .0, f)) } {
             hr if hr < 0 => err("failed to subscribe to event"),
             _ => Ok(()),
         }

@@ -51,7 +51,9 @@ impl Display {
                 }
             }
             // Request: x (be16), first line, width (be16), last line, pixels.
-            0x2E => self.image_drawn.publish(cmd.data),
+            0x2E => {
+                self.image_drawn.publish(cmd.data);
+            }
             0x30 => {
                 if let [x1, x0, y] = *cmd.data {
                     self.change(|vfd| {

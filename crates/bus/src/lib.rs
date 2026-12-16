@@ -19,8 +19,8 @@ use winhook::dprintf;
 pub use device::{Claimed, Device, RawDevice, SnapshotSink, Transport};
 pub use interface::{
     ChangeWatch, CodecFn, Connection, ConnectionInfo, DataFn, Event, Hook, HookBuf, HookFlow,
-    HookFn, HookOutcome, Input, InputFn, Interface, Member, MemberInfo, MemberKind, RefCodec,
-    ServiceInfo, SourcedDataFn, State,
+    HookFn, HookOutcome, Interface, Member, MemberInfo, MemberKind, RefCodec, ServiceInfo,
+    SourcedDataFn, State,
 };
 pub use plugin::{Entered, HandleToken, Plugin, PluginOrder};
 
@@ -393,19 +393,19 @@ impl Bus {
         Some((state, conn))
     }
 
-    /// Opens a sender connection on `interface`'s input `name`.
-    pub fn connect_input(
+    /// Opens a publisher connection on `interface`'s event `name`.
+    pub fn connect_event(
         &self,
         plugin: &Arc<Plugin>,
         interface: &Interface,
         name: &str,
         label: &str,
-    ) -> Option<(Arc<Input>, Arc<Connection>)> {
-        let Some(Member::Input(input)) = interface.member(name) else {
+    ) -> Option<(Arc<Event>, Arc<Connection>)> {
+        let Some(Member::Event(event)) = interface.member(name) else {
             return None;
         };
         let conn = self.register_connection(plugin, &interface.name, name, label, None)?;
-        Some((input, conn))
+        Some((event, conn))
     }
 
     pub fn topology_seq(&self) -> u64 {
@@ -457,7 +457,7 @@ impl Bus {
         }
     }
 
-    /// Lists all active writer/sender connections on the bus.
+    /// Lists all active writer/publisher connections on the bus.
     pub fn connections(&self) -> Vec<ConnectionInfo> {
         self.connections.read().unwrap().iter().filter(|c| c.is_alive()).map(|c| c.info()).collect()
     }
@@ -506,14 +506,17 @@ impl Bus {
                     }
                 }
             }
-            for (input_name, input) in svc.inputs() {
-                if let Some((target_svc, target_member)) = input.ref_target() {
-                    let codec = match input.codec_owner() {
+            for (event_name, event) in svc.events() {
+                if let Some((target_svc, target_member)) = event.ref_target() {
+                    let codec = match event.codec_owner() {
+                        Some((_, owner)) if !event.is_readable() => {
+                            format!(" (write-only, codec: {owner})")
+                        }
                         Some((_, owner)) => format!(" (codec: {owner})"),
                         None => String::new(),
                     };
                     lines.push_str(&format!(
-                        "  input {input_name} -> {target_svc}.{target_member}{codec}\n"
+                        "  event {event_name} -> {target_svc}.{target_member}{codec}\n"
                     ));
                 }
             }
@@ -852,44 +855,68 @@ mod tests {
     }
 
     #[test]
-    fn input_ref_preserves_caller_identity_and_label() {
+    fn event_ref_preserves_caller_identity_and_label_and_decodes() {
         let bus = Bus::default();
-        let [base, game, caller] =
-            ["base", "game", "caller"].map(|n| bus.add_plugin(n, n).unwrap());
+        let [base, game, caller, sub_raw, sub_ref] =
+            ["base", "game", "caller", "sub_raw", "sub_ref"].map(|n| bus.add_plugin(n, n).unwrap());
         let io4 = bus.provide_service(&base, "io4").unwrap();
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let log = received.clone();
-        let root_input = Arc::new(Input::new(
-            base.clone(),
+        let root_event = Arc::new(Event::default());
+        assert_eq!(root_event.publish(&[]), 0);
+        io4.add("coin", Member::Event(root_event.clone()));
+
+        let root_seen = Arc::new(Mutex::new(Vec::new()));
+        let log = root_seen.clone();
+        assert!(root_event.subscribe_sourced(
+            &sub_raw,
             Arc::new(move |sender, label, data| {
                 log.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
             }),
         ));
-        io4.add("coin", Member::Input(root_input.clone()));
 
         let mai2 = bus.provide_service(&game, "mai2").unwrap();
-        let ref_input = Arc::new(Input::reference(
-            root_input,
+        let ref_event = Arc::new(Event::reference(
+            root_event,
             Some(RefCodec {
                 owner: game.clone(),
                 encode: Some(Arc::new(|d| {
                     Some(if d.is_empty() { vec![0, 1, 0] } else { d.to_vec() })
                 })),
-                decode: None,
+                decode: Some(Arc::new(|d| match *d {
+                    [0, n, 0] if n > 0 => Some(vec![n]),
+                    _ => None,
+                })),
             }),
         ));
-        mai2.add("coin", Member::Input(ref_input));
+        mai2.add("coin", Member::Event(ref_event.clone()));
 
-        let (handle, conn) = bus.connect_input(&caller, &mai2, "coin", "F3").unwrap();
-        assert!(handle.send_as(&conn.plugin, &conn.label, &[]));
-        base.flush();
+        let ref_seen = Arc::new(Mutex::new(Vec::new()));
+        let log = ref_seen.clone();
+        assert!(ref_event.subscribe_sourced(
+            &sub_ref,
+            Arc::new(move |sender, label, data| {
+                log.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
+            }),
+        ));
+
+        let (handle, conn) = bus.connect_event(&caller, &mai2, "coin", "F3").unwrap();
+        assert_eq!(handle.publish_with(&conn, &[]), 2);
+        // Message dropped by decode returning None does not reach `sub_ref`.
+        assert_eq!(handle.publish_with(&conn, &[1, 9, 0]), 2);
+        sub_raw.flush();
+        sub_ref.flush();
+
         assert_eq!(
-            *received.lock().unwrap(),
-            vec![(caller.id as u32, "F3".to_string(), vec![0, 1, 0])]
+            *root_seen.lock().unwrap(),
+            vec![
+                (caller.id as u32, "F3".to_string(), vec![0, 1, 0]),
+                (caller.id as u32, "F3".to_string(), vec![1, 9, 0]),
+            ]
         );
-        assert!(bus.describe().contains("input coin -> io4.coin (codec: game)"));
+        assert_eq!(*ref_seen.lock().unwrap(), vec![(caller.id as u32, "F3".to_string(), vec![1])]);
+        assert!(bus.describe().contains("event coin -> io4.coin (codec: game)"));
         assert!(bus.describe().contains("conn coin <- caller [F3]"));
         conn.close();
+        assert!(!bus.describe().contains("conn coin <- caller [F3]"));
     }
 
     #[test]
@@ -1014,12 +1041,12 @@ mod tests {
         let log = seen.clone();
         event.subscribe_sourced(
             &a,
-            Arc::new(move |sender, data| {
+            Arc::new(move |sender, _label, data| {
                 log.lock().unwrap().push((sender, data.to_vec()));
             }),
         );
         assert!(event.has_subscribers());
-        event.publish_from(b.id as u32, b"hi");
+        assert_eq!(event.publish_from(b.id as u32, "lbl", b"hi"), 1);
         a.flush();
         assert_eq!(*seen.lock().unwrap(), vec![(b.id as u32, b"hi".to_vec())]);
     }

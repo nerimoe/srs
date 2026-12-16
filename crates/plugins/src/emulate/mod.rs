@@ -47,7 +47,7 @@ impl<E: Emulator> Plugin for Emulate<E> {
     type Uses = Mux<E::Device>;
 
     fn start(ctx: Ctx, config: E::Config, commands: Mux<E::Device>) -> Result<Self> {
-        E::init(ctx, *commands, ctx.provide(E::NAME)?, config)?;
+        E::init(ctx, (*commands).clone(), ctx.provide(E::NAME)?, config)?;
         Ok(Self(PhantomData))
     }
 }
@@ -108,7 +108,7 @@ pub mod test {
         serve_mux(ctx, mux, Commands::new(ctx.service(frame)?)?)?;
         let (plugin, ctx) = t.plugin_with(E::PLUGIN, &[E::NAME], &[mux]);
         let commands = ctx.service_as::<Mux<E::Device>>()?;
-        E::init(ctx, *commands, ctx.provide(E::NAME)?, E::Config::read(&ctx.settings()))?;
+        E::init(ctx, (*commands).clone(), ctx.provide(E::NAME)?, E::Config::read(&ctx.settings()))?;
         Ok((plugin, device))
     }
 

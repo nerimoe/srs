@@ -2,18 +2,18 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
-    Bus, Connection, DeviceRef, Event, HandleToken, Hook, HookBuf, HookFlow, HookOutcome, Input,
+    Bus, Connection, DeviceRef, Event, HandleToken, Hook, HookBuf, HookFlow, HookOutcome,
     Interface, Member, Plugin, RawDevice, RefCodec, State, Transport,
 };
 use srs_plugin::abi::{
-    self, Api, CRawDevice, ConnectionEnumFn, DataFn, Handle, HookFn, InitFn, InputFn, LoaderFn,
+    self, Api, CRawDevice, ConnectionEnumFn, DataFn, Handle, HookFn, InitFn, LoaderFn,
     MemberEnumFn, ServiceEnumFn, SourceDataFn, SourcedDataFn, StopFn, UpdateFn, WriteBytesFn,
     ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP, NOBODY,
     TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_NET,
@@ -141,14 +141,12 @@ static API: Api = Api {
     state_release,
     state_for_each,
     state_for_each_source,
-    on_input,
-    open_sender,
-    input_close,
-    input_send,
     add_ref,
     set_descriptor,
     add_event,
     get_event,
+    open_publisher,
+    event_close,
     publish,
     subscribe,
     event_subscribe_sourced,
@@ -347,7 +345,7 @@ type InterfaceObject = InterfaceState;
 struct StateObject {
     state: Arc<State>,
     iface: Arc<Interface>,
-    member: String,
+    member: Arc<str>,
     bus: &'static Bus,
     conn: Arc<Mutex<Option<Arc<Connection>>>>,
     closable: bool,
@@ -361,46 +359,48 @@ fn own_state(
     member: &str,
     bus: &'static Bus,
 ) -> *mut Handle {
+    let member: Arc<str> = Arc::from(member);
     make_once(plugin, Arc::as_ptr(&state).cast(), || StateObject {
         state,
         iface,
-        member: member.to_string(),
+        member,
         bus,
         conn: Arc::new(Mutex::new(None)),
         closable: false,
     })
 }
-/// An input sender handle. Unlabelled ones are the plugin's own handle on the member: one per
-/// plugin and member, connected on the first send and kept until the plugin stops. Labelled ones
-/// are separate connections that close with the handle.
+/// An event handle. Unlabelled ones (`get_event`, `add_event`) are the plugin's own handle on
+/// the member: one handle per plugin and member, connected lazily on first publish and kept until
+/// the plugin stops. Labelled ones (`open_publisher`) are separate connections that close with the
+/// handle.
 #[derive(Clone)]
-struct InputObject {
-    input: Arc<Input>,
+struct EventObject {
+    event: Arc<Event>,
     iface: Arc<Interface>,
-    member: String,
+    member: Arc<str>,
     bus: &'static Bus,
-    conn: Arc<Mutex<Option<Arc<Connection>>>>,
+    conn: Arc<OnceLock<Arc<Connection>>>,
     closable: bool,
 }
 
-/// The plugin's own, unlabelled handle on `input` (see [`InputObject`]).
-fn own_input(
+/// The plugin's own, unlabelled handle on `event` (see [`EventObject`]).
+fn own_event(
     plugin: &Arc<Plugin>,
-    input: Arc<Input>,
+    event: Arc<Event>,
     iface: Arc<Interface>,
     member: &str,
     bus: &'static Bus,
 ) -> *mut Handle {
-    make_once(plugin, Arc::as_ptr(&input).cast(), || InputObject {
-        input,
+    let member: Arc<str> = Arc::from(member);
+    make_once(plugin, Arc::as_ptr(&event).cast(), || EventObject {
+        event,
         iface,
-        member: member.to_string(),
+        member,
         bus,
-        conn: Arc::new(Mutex::new(None)),
+        conn: Arc::new(OnceLock::new()),
         closable: false,
     })
 }
-type EventObject = Arc<Event>;
 /// A hook, and whether this handle is its owner. Only the `Hook` (`srs_hook *`) returned by
 /// `add_hook` / `add_exclusive_hook` has `owner: true`; consumer handles from `get_hook`
 /// (`HookRef` / `srs_hook_ref *`) always have `owner: false` (runtime checks still defend the raw
@@ -446,14 +446,13 @@ fn data_callback(cb: DataFn, user_data: *mut c_void) -> bus::DataFn {
 
 fn sourced_data_callback(cb: SourcedDataFn, user_data: *mut c_void) -> bus::SourcedDataFn {
     let user_data = UserData(user_data);
-    Arc::new(move |sender, data| unsafe { cb(user_data.get(), sender, data.as_ptr(), data.len()) })
-}
-
-fn input_callback(cb: InputFn, user_data: *mut c_void) -> bus::InputFn {
-    let user_data = UserData(user_data);
     Arc::new(move |sender, label, data| {
-        let c_label = CString::new(label).unwrap_or_default();
-        unsafe { cb(user_data.get(), sender, c_label.as_ptr(), data.as_ptr(), data.len()) }
+        if label.is_empty() {
+            unsafe { cb(user_data.get(), sender, c"".as_ptr(), data.as_ptr(), data.len()) }
+        } else {
+            let c_label = CString::new(label).unwrap_or_default();
+            unsafe { cb(user_data.get(), sender, c_label.as_ptr(), data.as_ptr(), data.len()) }
+        }
     })
 }
 
@@ -614,7 +613,7 @@ unsafe extern "C" fn open_writer(
             StateObject {
                 state,
                 iface: interface.inner.interface.clone(),
-                member: name.to_string(),
+                member: Arc::from(name),
                 bus: interface.inner.context.bus,
                 conn: Arc::new(Mutex::new(Some(conn))),
                 closable: true,
@@ -633,77 +632,60 @@ unsafe extern "C" fn state_close(state: *mut Handle) {
     }
 }
 
-unsafe extern "C" fn open_sender(
+unsafe extern "C" fn get_event(interface: *mut Handle, name: *const c_char) -> *mut Handle {
+    let (interface, name) = (live!(InterfaceObject, interface), text(name));
+    if let Some(Member::Event(event)) = interface.inner.member(name) {
+        let (iface, bus) = (interface.inner.interface.clone(), interface.inner.context.bus);
+        return own_event(interface.plugin, event, iface, name, bus);
+    }
+    missing(&interface, "event", name);
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn open_publisher(
     interface: *mut Handle,
     name: *const c_char,
     label: *const c_char,
 ) -> *mut Handle {
     let (interface, name, label) = (live!(InterfaceObject, interface), text(name), text(label));
     if label.is_empty() {
-        if let Some(Member::Input(input)) = interface.inner.member(name) {
+        if let Some(Member::Event(event)) = interface.inner.member(name) {
             let (iface, bus) = (interface.inner.interface.clone(), interface.inner.context.bus);
-            return own_input(interface.plugin, input, iface, name, bus);
+            return own_event(interface.plugin, event, iface, name, bus);
         }
-        missing(&interface, "input", name);
+        missing(&interface, "event", name);
         return std::ptr::null_mut();
     }
-    if let Some((input, conn)) = interface.inner.context.bus.connect_input(
+    if let Some((event, conn)) = interface.inner.context.bus.connect_event(
         interface.plugin,
         &interface.inner.interface,
         name,
         label,
     ) {
+        let lock = OnceLock::new();
+        let _ = lock.set(conn);
         return make(
             interface.plugin,
-            InputObject {
-                input,
+            EventObject {
+                event,
                 iface: interface.inner.interface.clone(),
-                member: name.to_string(),
+                member: Arc::from(name),
                 bus: interface.inner.context.bus,
-                conn: Arc::new(Mutex::new(Some(conn))),
+                conn: Arc::new(lock),
                 closable: true,
             },
         );
     }
-    missing(&interface, "input", name);
+    missing(&interface, "event", name);
     std::ptr::null_mut()
 }
 
-unsafe extern "C" fn input_close(input: *mut Handle) {
-    if let Some(ih) = take_closable::<InputObject>(input, |ih| ih.closable) {
-        if let Some(conn) = ih.conn.lock().unwrap().take() {
+unsafe extern "C" fn event_close(event: *mut Handle) {
+    if let Some(eh) = take_closable::<EventObject>(event, |eh| eh.closable) {
+        if let Some(conn) = eh.conn.get() {
             conn.close();
         }
     }
-}
-
-unsafe extern "C" fn input_send(input: *mut Handle, data: *const u8, len: usize) -> i32 {
-    let ih = live!(InputObject, input);
-    let conn = {
-        let mut guard = ih.inner.conn.lock().unwrap();
-        if guard.is_none() {
-            let Some((_, conn)) =
-                ih.inner.bus.connect_input(ih.plugin, &ih.inner.iface, &ih.inner.member, "")
-            else {
-                return 0;
-            };
-            *guard = Some(conn);
-        }
-        guard.as_ref().unwrap().clone()
-    };
-    if !conn.is_alive() {
-        return 0;
-    }
-    ih.inner.input.send_as(&conn.plugin, &conn.label, bytes(data, len)) as i32
-}
-
-unsafe extern "C" fn get_event(interface: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (interface, name) = (live!(InterfaceObject, interface), text(name));
-    if let Some(Member::Event(event)) = interface.inner.member(name) {
-        return make_once(interface.plugin, Arc::as_ptr(&event).cast(), || event);
-    }
-    missing(&interface, "event", name);
-    std::ptr::null_mut()
 }
 
 unsafe extern "C" fn get_hook(interface: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -731,8 +713,7 @@ unsafe extern "C" fn subscribe(
         missing(&interface, "event", name);
         return E_INVALIDARG;
     };
-    event.subscribe(interface.plugin, data_callback(cb, user_data));
-    S_OK
+    result(event.subscribe(interface.plugin, data_callback(cb, user_data)))
 }
 
 unsafe extern "C" fn event_subscribe_sourced(
@@ -744,12 +725,11 @@ unsafe extern "C" fn event_subscribe_sourced(
         return E_INVALIDARG;
     };
     let ev = live!(EventObject, event, E_HANDLE);
-    ev.inner.subscribe_sourced(ev.plugin, sourced_data_callback(cb, user_data));
-    S_OK
+    result(ev.inner.event.subscribe_sourced(ev.plugin, sourced_data_callback(cb, user_data)))
 }
 
 unsafe extern "C" fn event_has_subscribers(event: *mut Handle) -> i32 {
-    live!(EventObject, event).inner.has_subscribers() as i32
+    live!(EventObject, event).inner.event.has_subscribers() as i32
 }
 
 unsafe extern "C" fn add_state(export: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -863,25 +843,14 @@ unsafe extern "C" fn hook_run(
     encode_outcome(outcome, out_provider)
 }
 
-unsafe extern "C" fn on_input(
-    export: *mut Handle,
-    name: *const c_char,
-    cb: Option<InputFn>,
-    user_data: *mut c_void,
-) -> HRESULT {
-    let Some(cb) = cb else {
-        return E_INVALIDARG;
-    };
-    let export = live!(InterfaceObject, export, E_HANDLE);
-    let member =
-        Member::Input(Arc::new(Input::new(export.plugin.clone(), input_callback(cb, user_data))));
-    result(export.inner.add(text(name), member))
-}
-
 unsafe extern "C" fn add_event(export: *mut Handle, name: *const c_char) -> *mut Handle {
-    let (export, event) = (live!(InterfaceObject, export), EventObject::default());
-    match export.inner.add(text(name), Member::Event(event.clone())) {
-        true => make(export.plugin, event),
+    let (export, event, name_str) =
+        (live!(InterfaceObject, export), Arc::new(Event::default()), text(name));
+    match export.inner.add(name_str, Member::Event(event.clone())) {
+        true => {
+            let (iface, bus) = (export.inner.interface.clone(), export.inner.context.bus);
+            own_event(export.plugin, event, iface, name_str, bus)
+        }
         false => std::ptr::null_mut(),
     }
 }
@@ -914,7 +883,7 @@ unsafe extern "C" fn add_ref(
     });
     let member = match target_m {
         Member::State(s) => Member::State(Arc::new(State::reference(s, codec))),
-        Member::Input(i) => Member::Input(Arc::new(Input::reference(i, codec))),
+        Member::Event(e) => Member::Event(Arc::new(Event::reference(e, codec))),
         _ => return E_INVALIDARG,
     };
     let desc =
@@ -989,9 +958,25 @@ unsafe extern "C" fn state_for_each_source(
     }
 }
 
-unsafe extern "C" fn publish(event: *mut Handle, data: *const u8, len: usize) {
+unsafe extern "C" fn publish(event: *mut Handle, data: *const u8, len: usize) -> usize {
     let ev = live!(EventObject, event);
-    ev.inner.publish_from(ev.plugin.id as u32, bytes(data, len));
+    let conn = match ev.inner.conn.get() {
+        Some(conn) => conn,
+        None => {
+            if let Some((_, conn)) =
+                ev.inner.bus.connect_event(ev.plugin, &ev.inner.iface, &ev.inner.member, "")
+            {
+                if let Err(duplicate) = ev.inner.conn.set(conn) {
+                    duplicate.close();
+                }
+            }
+            match ev.inner.conn.get() {
+                Some(conn) => conn,
+                None => return 0,
+            }
+        }
+    };
+    ev.inner.event.publish_with(conn, bytes(data, len))
 }
 
 unsafe extern "C" fn get_device(iface: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -1446,7 +1431,7 @@ mod tests {
 
         let export = phone_ctx.provide("remote").unwrap();
         let seen = log.clone();
-        export.input("vibrate", move |data| seen.lock().unwrap().push(data.to_vec())).unwrap();
+        export.on("vibrate", move |_, _, data| seen.lock().unwrap().push(data.to_vec())).unwrap();
         let connected = export.event("connected").unwrap();
         let mode = export.state("mode").unwrap();
 
@@ -1455,9 +1440,9 @@ mod tests {
         assert!(remote
             .subscribe("connected", move |data| seen.lock().unwrap().push(data.to_vec()))
             .is_ok());
-        assert!(remote.input("vibrate").unwrap().send(&[1]));
+        assert_eq!(remote.event("vibrate").unwrap().publish(&[1]), 1);
         phone.flush();
-        connected.publish(&[2]);
+        assert_eq!(connected.publish(&[2]), 1);
         user.flush();
         assert_eq!(*log.lock().unwrap(), [[1], [2]]);
         assert!(t
@@ -1514,10 +1499,9 @@ mod tests {
         assert_eq!(sourced, [(user_ctx.id(), rev, vec![7])]);
         drop(doubled);
 
-        assert!(remote.input("connected").is_err());
-        assert!(remote.sender("connected", "lbl").is_err());
-        assert!(remote.subscribe("vibrate", |_| {}).is_err());
         assert!(remote.state("nope").is_err());
+        assert!(remote.event("nope").is_err());
+        assert!(remote.publisher("nope", "lbl").is_err());
         assert!(phone_ctx.service("nothing").is_err());
     }
 
@@ -1539,18 +1523,18 @@ mod tests {
         assert!(work.is_empty());
         let ev = svc.event("broadcast").unwrap();
 
-        // Any plugin can subscribe AND publish on an open event, with sender ID tracked.
+        // Any plugin can subscribe AND publish on an open event, with sender ID and label tracked.
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s1 = seen.clone();
-        ev.subscribe_sourced(move |sender, data| {
-            s1.lock().unwrap().push((sender, data.to_vec()));
+        ev.subscribe_sourced(move |sender, label, data| {
+            s1.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
         })
         .unwrap();
 
         let p1_svc = p1_ctx.service("demo").unwrap();
-        p1_svc.event("broadcast").unwrap().publish(b"from-p1");
+        assert_eq!(p1_svc.event("broadcast").unwrap().publish(b"from-p1"), 1);
         owner.flush();
-        assert_eq!(*seen.lock().unwrap(), vec![(p1_ctx.id(), b"from-p1".to_vec())]);
+        assert_eq!(*seen.lock().unwrap(), vec![(p1_ctx.id(), String::new(), b"from-p1".to_vec())]);
 
         // Single-chain hook across C ABI (p2 -> p1 -> default) and one of them asked first.
         work.attach(|h| {
@@ -2113,14 +2097,14 @@ mod tests {
     }
 
     #[test]
-    fn input_ref_preserves_caller_identity_and_label_across_abi() {
+    fn event_ref_preserves_caller_identity_and_label_and_decodes_across_abi() {
         let t = TestBus::new("", "");
         let (p_io4, io4_ctx) = t.plugin_with("io4", &["io4"], &[]);
         let io4_exp = io4_ctx.provide("io4").unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = seen.clone();
         io4_exp
-            .input_sourced("coin", move |sender, label, data| {
+            .on("coin", move |sender, label, data| {
                 seen_clone.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
             })
             .unwrap();
@@ -2128,14 +2112,46 @@ mod tests {
         let (_p_game, game_ctx) = t.plugin_with("game", &["mai2"], &["io4"]);
         let game_exp = game_ctx.provide("mai2").unwrap();
         let io4_iface = game_ctx.service("io4").unwrap();
-        game_exp.input_ref("coin", io4_iface.target("coin")).unwrap();
+        game_exp
+            .reference_with(
+                "coin",
+                io4_iface.target("coin"),
+                |d| Some(if d.is_empty() { vec![0, 1, 0] } else { d.to_vec() }),
+                |d| match *d {
+                    [0, n, 0] if n > 0 => Some(vec![n]),
+                    _ => None,
+                },
+            )
+            .unwrap();
+
+        let (p_sub, sub_ctx) = t.plugin_with("sub", &[], &["mai2"]);
+        let decoded = Arc::new(Mutex::new(Vec::new()));
+        let decoded_clone = decoded.clone();
+        sub_ctx
+            .service("mai2")
+            .unwrap()
+            .event("coin")
+            .unwrap()
+            .subscribe_sourced(move |sender, label, data| {
+                decoded_clone.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
+            })
+            .unwrap();
 
         let (p_kbd, kbd_ctx) = t.plugin_with("kbd", &[], &["mai2"]);
-        let sender = kbd_ctx.service("mai2").unwrap().sender("coin", "F3").unwrap();
-        assert!(sender.send(&[]));
+        let pub_h = kbd_ctx.service("mai2").unwrap().publisher("coin", "F3").unwrap();
+        assert_eq!(pub_h.publish(&[]), 2);
+        assert_eq!(pub_h.publish(&[1, 9, 0]), 2);
         p_io4.flush();
+        p_sub.flush();
 
-        assert_eq!(*seen.lock().unwrap(), [(p_kbd.id as u32, "F3".to_string(), vec![])]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (p_kbd.id as u32, "F3".to_string(), vec![0, 1, 0]),
+                (p_kbd.id as u32, "F3".to_string(), vec![1, 9, 0]),
+            ]
+        );
+        assert_eq!(*decoded.lock().unwrap(), [(p_kbd.id as u32, "F3".to_string(), vec![1])]);
     }
 
     #[test]
@@ -2175,42 +2191,42 @@ mod tests {
     }
 
     #[test]
-    fn own_input_handles_are_shared_lazy_and_show_in_connections_and_describe() {
+    fn own_event_handles_are_shared_lazy_and_show_in_connections_and_describe() {
         let t = TestBus::new("", "");
         let (owner, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
         let received = Arc::new(Mutex::new(Vec::new()));
         let log = received.clone();
-        owner_ctx
+        let own_ev = owner_ctx
             .provide("svc")
             .unwrap()
-            .input_sourced("ping", move |sender, label, data| {
+            .on("ping", move |sender, label, data| {
                 log.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
             })
             .unwrap();
         let (user, user_ctx) = t.plugin_with("user", &[], &["svc"]);
         let svc = user_ctx.service("svc").unwrap();
 
-        // Opening the unlabelled handle connects nothing until the first send.
-        let a = svc.input("ping").unwrap();
-        let b = svc.sender("ping", "").unwrap();
+        // Opening the unlabelled handle connects nothing until the first publish.
+        let a = svc.event("ping").unwrap();
+        let b = svc.publisher("ping", "").unwrap();
         assert!(a.is_same(&b));
         assert!(t.bus.connections().is_empty());
 
-        assert!(a.send(&[1]));
+        assert_eq!(a.publish(&[1]), 1);
         owner.flush();
         assert_eq!(t.bus.connections().len(), 1);
         assert!(t.bus.describe().contains("conn ping <- user"));
         drop((a, b));
         // Unlabelled handle stays connected across drops until the plugin stops.
         assert_eq!(t.bus.connections().len(), 1);
-        assert!(svc.input("ping").unwrap().send(&[2]));
+        assert_eq!(svc.event("ping").unwrap().publish(&[2]), 1);
         owner.flush();
 
-        // Labelled sender opens a separate connection immediately and closes on drop.
-        let labelled = svc.sender("ping", "F3").unwrap();
+        // Labelled publisher opens a separate connection immediately and closes on drop.
+        let labelled = svc.publisher("ping", "F3").unwrap();
         assert_eq!(t.bus.connections().len(), 2);
         assert!(t.bus.describe().contains("conn ping <- user [F3]"));
-        assert!(labelled.send(&[3]));
+        assert_eq!(labelled.publish(&[3]), 1);
         owner.flush();
         drop(labelled);
         assert_eq!(t.bus.connections().len(), 1);
@@ -2225,6 +2241,11 @@ mod tests {
         );
         t.bus.remove_plugin(&user);
         assert!(t.bus.connections().is_empty());
+        // With no subscribers, publish returns 0.
+        let (_other, other_ctx) = t.plugin_with("other", &["svc2"], &[]);
+        let quiet = other_ctx.provide("svc2").unwrap().event("quiet").unwrap();
+        assert_eq!(quiet.publish(&[9]), 0);
+        drop(own_ev);
     }
 
     #[test]
@@ -2233,7 +2254,7 @@ mod tests {
         let (_owner, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
         let exp = owner_ctx.provide("svc").unwrap();
         let _slot = exp.state("slot").unwrap();
-        exp.input("ping", |_| {}).unwrap();
+        exp.on("ping", |_, _, _| {}).unwrap();
 
         let (user, user_ctx) = t.plugin_with("user", &[], &["svc"]);
         let svc = user_ctx.service("svc").unwrap();
@@ -2246,10 +2267,10 @@ mod tests {
             drop(w);
             assert_eq!(user.owned_handle_count(), baseline);
 
-            let s = svc.sender("ping", "s").unwrap();
-            assert!(s.send(&[2]));
+            let p = svc.publisher("ping", "p").unwrap();
+            assert_eq!(p.publish(&[2]), 1);
             assert_eq!(user.owned_handle_count(), baseline + 1);
-            drop(s);
+            drop(p);
             assert_eq!(user.owned_handle_count(), baseline);
         }
 
@@ -2269,13 +2290,13 @@ mod tests {
             (API.state_release)(w_raw);
             (API.state_for_each)(w_raw, None, std::ptr::null_mut());
 
-            let s_raw = (API.open_sender)(raw_iface, c_ping.as_ptr(), c_lbl.as_ptr());
-            assert!(!s_raw.is_null());
-            assert_eq!((API.input_send)(s_raw, [9u8].as_ptr(), 1), 1);
+            let p_raw = (API.open_publisher)(raw_iface, c_ping.as_ptr(), c_lbl.as_ptr());
+            assert!(!p_raw.is_null());
+            assert_eq!((API.publish)(p_raw, [9u8].as_ptr(), 1), 1);
             assert_eq!(user.owned_handle_count(), baseline + 1);
-            (API.input_close)(s_raw);
+            (API.event_close)(p_raw);
             assert_eq!(user.owned_handle_count(), baseline);
-            assert_eq!((API.input_send)(s_raw, [9u8].as_ptr(), 1), 0);
+            assert_eq!((API.publish)(p_raw, [9u8].as_ptr(), 1), 0);
         }
     }
 }

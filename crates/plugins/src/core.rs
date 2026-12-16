@@ -4,7 +4,7 @@
 //! - `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks` and `dlls` (one per
 //!   line), `debug` (`1` or nothing), `describe` (`1` when srs only says what plugins say, and starts
 //!   nothing)
-//! - `Input`: `exit`, with a `u32` exit code
+//! - `Event`: `exit`, with a `u32` exit code
 //! - `Event`: `srs.hook.ready`, when a process with the hook has read its settings
 //! - `State`: `language` of what srs writes to the config, e.g. `zh`
 //! - `Event`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
@@ -667,7 +667,7 @@ impl Plugin for Srs {
         for n in 1..=DIPSW {
             let _ = svc.state(&format!("dipsw.{n}"))?;
         }
-        svc.input("exit", move |data| {
+        svc.on("exit", move |_, _, data| {
             let code = data.try_into().map_or(0, u32::from_le_bytes);
             match &core.exit {
                 Some(exit) => exit(code),

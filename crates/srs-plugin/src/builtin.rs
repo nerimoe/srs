@@ -362,10 +362,10 @@ impl Io4 {
 
     pub fn insert_coin(&self, chute: u8, count: u16) -> Result<()> {
         let [a, b] = count.to_le_bytes();
-        if self.interface.input("coin")?.send(&[chute, a, b]) {
+        if self.interface.event("coin")?.publish(&[chute, a, b]) > 0 {
             Ok(())
         } else {
-            crate::err("input 'coin' is closed")
+            crate::err("no subscriber for event 'coin'")
         }
     }
 
@@ -706,10 +706,10 @@ impl Srs {
 
     /// Ends srs, with `code` for whoever started it.
     pub fn exit(&self, code: u32) -> Result<()> {
-        if self.interface.input("exit")?.send(&code.to_le_bytes()) {
+        if self.interface.event("exit")?.publish(&code.to_le_bytes()) > 0 {
             Ok(())
         } else {
-            crate::err("input 'exit' is closed")
+            crate::err("no subscriber for event 'exit'")
         }
     }
 

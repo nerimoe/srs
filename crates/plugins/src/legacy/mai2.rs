@@ -16,7 +16,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     let poll_io = io.clone();
     ctx.when(move |ctx, (io4, mai2): (Io4, Mai2)| {
         let op = [Button(io4.writer("test", "mai2io")?), Button(io4.writer("service", "mai2io")?)];
-        let coin = mai2.interface.sender("coin", "mai2io")?;
+        let coin = mai2.interface.publisher("coin", "mai2io")?;
         let buttons = ButtonMask(mai2.interface.writer("buttons", "mai2io")?);
         let io = poll_io.clone();
         ctx.spawn("poll", move |stop| {
@@ -33,7 +33,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                     (now_op[0], u16::from_le_bytes(now_p1), u16::from_le_bytes(now_p2));
                 // mai2io reports each coin for exactly one poll.
                 if now_op & OPBTN_COIN != 0 {
-                    coin.send(&[]);
+                    coin.publish(&[]);
                 }
                 let op_bits = now_op & (OPBTN_TEST | OPBTN_SERVICE);
                 let now = (op_bits, now_p1, now_p2);
