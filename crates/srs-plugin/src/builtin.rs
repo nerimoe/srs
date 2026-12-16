@@ -362,7 +362,11 @@ impl Io4 {
 
     pub fn insert_coin(&self, chute: u8, count: u16) -> Result<()> {
         let [a, b] = count.to_le_bytes();
-        self.interface.send("coin", &[chute, a, b])
+        if self.interface.input("coin")?.send(&[chute, a, b]) {
+            Ok(())
+        } else {
+            crate::err("input 'coin' is closed")
+        }
     }
 
     /// Two groups of switch bits as one bitmask state (`[u16; 2]` LE, merged by bitwise OR).
@@ -702,7 +706,11 @@ impl Srs {
 
     /// Ends srs, with `code` for whoever started it.
     pub fn exit(&self, code: u32) -> Result<()> {
-        self.interface.send("exit", &code.to_le_bytes())
+        if self.interface.input("exit")?.send(&code.to_le_bytes()) {
+            Ok(())
+        } else {
+            crate::err("input 'exit' is closed")
+        }
     }
 
     /// Fired when a process with the hook has read its settings.

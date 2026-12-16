@@ -1693,7 +1693,7 @@ mod tests {
         assert!(own_hook.attach(|_| Flow::Stop).is_err());
         assert_eq!(own_hook.run(&[1]).0.stopped_by, None);
         assert_eq!(own_hook.detach_stuck(Duration::ZERO), None);
-        assert!(svc.state("state").is_err() && svc.send("x", &[]).is_err() && !svc.has("state"));
+        assert!(svc.state("state").is_err() && svc.input("x").is_err() && !svc.has("state"));
         assert!(ctx.service("svc").is_err());
         assert!(ctx.provide("later").is_err());
         assert_eq!((ctx.name(), ctx.game_id()), ("gone", ""));

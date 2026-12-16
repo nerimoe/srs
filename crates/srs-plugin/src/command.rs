@@ -119,7 +119,9 @@ impl Commands {
     /// or require live per-command dispatch (`false`).
     pub fn notify_snapshot(&self, enabled: bool) {
         if self.iface.has("snapshot") {
-            let _ = self.iface.send("snapshot", &[u8::from(enabled)]);
+            if let Ok(input) = self.iface.input("snapshot") {
+                let _ = input.send(&[u8::from(enabled)]);
+            }
         }
     }
 }
@@ -146,21 +148,30 @@ pub struct Handlers {
 #[derive(Clone)]
 pub struct SnapshotPublisher {
     iface: Interface,
+    snapshot: std::sync::Arc<OnceLock<Option<crate::Input>>>,
 }
 
 impl SnapshotPublisher {
+    fn sender(&self) -> Option<&crate::Input> {
+        self.snapshot
+            .get_or_init(|| {
+                self.iface.has("snapshot").then(|| self.iface.input("snapshot").ok()).flatten()
+            })
+            .as_ref()
+    }
+
     /// Requests a snapshot refresh when the mux permits snapshot caching.
     pub fn publish(&self) {
-        if self.iface.has("snapshot") {
-            let _ = self.iface.send("snapshot", &[1]);
+        if let Some(input) = self.sender() {
+            let _ = input.send(&[1]);
         }
     }
 
     /// Clears/disables device snapshot caching (for example while an extension hook requires live
     /// per-read polling).
     pub fn clear(&self) {
-        if self.iface.has("snapshot") {
-            let _ = self.iface.send("snapshot", &[0]);
+        if let Some(input) = self.sender() {
+            let _ = input.send(&[0]);
         }
     }
 }
@@ -205,7 +216,7 @@ impl Handlers {
 
     /// Returns a handle to notify the mux/frame chain when device snapshot data changes.
     pub fn snapshot_publisher(&self) -> SnapshotPublisher {
-        SnapshotPublisher { iface: self.iface }
+        SnapshotPublisher { iface: self.iface, snapshot: std::sync::Arc::default() }
     }
 }
 

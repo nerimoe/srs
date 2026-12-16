@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -26,18 +26,28 @@ struct Queue {
 /// Set in `Plugin::gate` once the plugin is stopping. The rest counts calls into it.
 const CLOSED: usize = 1 << (usize::BITS - 1);
 
+/// Token identifying a handle invalidation callback registered with [`Plugin::own_handle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandleToken(u64);
+
 /// What has to be undone when the plugin stops. `None` once that has happened.
 struct Owned {
     /// Registrations, which lead to new calls into the plugin.
     registrations: Option<Vec<Job>>,
     /// The plugin's own cleanup. `false` if it did not succeed.
     stop: Option<Vec<StopFn>>,
-    handles: Option<Vec<Job>>,
+    handles: Option<BTreeMap<u64, Job>>,
+    next_handle: u64,
 }
 
 impl Default for Owned {
     fn default() -> Self {
-        Self { registrations: Some(Vec::new()), stop: Some(Vec::new()), handles: Some(Vec::new()) }
+        Self {
+            registrations: Some(Vec::new()),
+            stop: Some(Vec::new()),
+            handles: Some(BTreeMap::new()),
+            next_handle: 0,
+        }
     }
 }
 
@@ -159,12 +169,32 @@ impl Plugin {
         }
     }
 
-    /// Invalidates a handle at the very end.
-    pub fn own_handle(&self, invalidate: impl FnOnce() + Send + 'static) {
-        if let Some(list) = &mut self.owned.lock().unwrap().handles {
-            return list.push(Box::new(invalidate));
+    /// Invalidates a handle at the very end, returning a token that can remove it early.
+    pub fn own_handle(&self, invalidate: impl FnOnce() + Send + 'static) -> Option<HandleToken> {
+        {
+            let mut guard = self.owned.lock().unwrap();
+            let owned = &mut *guard;
+            if let Some(handles) = &mut owned.handles {
+                let id = owned.next_handle;
+                owned.next_handle += 1;
+                handles.insert(id, Box::new(invalidate));
+                return Some(HandleToken(id));
+            }
         }
         invalidate();
+        None
+    }
+
+    /// Removes a handle invalidation callback before the plugin stops, without running it.
+    pub fn disown_handle(&self, token: HandleToken) {
+        if let Some(handles) = &mut self.owned.lock().unwrap().handles {
+            handles.remove(&token.0);
+        }
+    }
+
+    /// Number of handle invalidation callbacks currently held for this plugin.
+    pub fn owned_handle_count(&self) -> usize {
+        self.owned.lock().unwrap().handles.as_ref().map_or(0, BTreeMap::len)
     }
 
     /// Stops the plugin and undoes everything it did. False if it does not cooperate; then parts
@@ -207,7 +237,7 @@ impl Plugin {
             self.owned.lock().unwrap().stop = None;
         }
         let handles = self.owned.lock().unwrap().handles.take();
-        for invalidate in handles.into_iter().flatten() {
+        for invalidate in handles.into_iter().flat_map(|map| map.into_values()) {
             invalidate();
         }
         clean

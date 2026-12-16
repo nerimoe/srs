@@ -553,7 +553,7 @@ mod tests {
         let log = rig.record("io4", &["io4.gpio.changed"]);
         io4.insert_coin(0, 1).unwrap();
         io4.insert_coin(0, 2).unwrap();
-        io4.send("coin", &[]).unwrap();
+        assert!(io4.input("coin").unwrap().send(&[]));
         rig.builtin.flush();
         assert_eq!(words(&rig.device.poll().unwrap(), 25), [4 << 8, 0]);
 

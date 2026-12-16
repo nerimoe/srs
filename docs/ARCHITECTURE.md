@@ -32,7 +32,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 
 1. **`Member`**（`State` / `Input` / `Event` / `Hook`）：挂载在服务的 `Interface` 上，可附带由服务提供方写入的不透明描述字节（`descriptor`）；总线原样存储与返回，不解析其内容。SDK 使用紧凑二进制 `Control`（`SRSC\x01`）在描述字节中编码控件类型（`Button` / `Pressure` / `Axis` / `Analog` / `Pulse`）、可见层级（`Normal` / `Advanced` / `Hidden`）、分组、排序与多语言文本。
 2. **`Ref`**：把本服务的 `State` 或 `Input` 成员指向另一个服务的成员（替代旧的 `Mapped` / 回调转发），可由创建者附带可选的双向 `RefCodec`（写/发时 `encode`，读时 `decode`；仅 `encode` 时为只写引用，通过它读取无返回值且图谱标记 `readable = false`）。通过 `Ref` 写入或发送始终保留原始调用方身份、优先级与连接标签，没有中间转发跳。
-3. **`Connection`**：插件通过 `Interface::writer(member, label)` 或 `Interface::sender(member, label)` 获取句柄时登记在总线上，记录 `(plugin, via service.member, label)`。`State` 按 `Connection` 存储行（同一插件的不同连接如按键 `"W"` 与 `"Up"` 互不覆盖；先按 `PluginOrder`、同插件按创建顺序倒序）。丢弃带标签的连接句柄即自动撤回行与连接记录。`Interface::state(member)` 则是插件自己在该成员上的值：多次获取都是同一个句柄，首次写入时才登记连接（只读不会成为写入方），直到 `release()` 或插件停止。插件或 `when` 作用域停止时全部清理。
+3. **`Connection`**：插件通过 `Interface::writer(member, label)` 或 `Interface::sender(member, label)` 获取句柄时登记在总线上，记录 `(plugin, via service.member, label)`。`State` 按 `Connection` 存储行（同一插件的不同连接如按键 `"W"` 与 `"Up"` 互不覆盖；先按 `PluginOrder`、同插件按创建顺序倒序）。丢弃带标签的连接句柄即自动撤回行与连接记录。`Interface::state(member)` / `Interface::input(member)` 则是插件自己在该成员上的句柄：多次获取都是同一个句柄，首次写入或发送时才登记连接（只读状态不会成为写入方），直到 `release()`（状态）或插件停止。插件或 `when` 作用域停止时全部清理。
 4. **`Value`**：按连接存储的当前值，读出时可同时获得源插件 ID、连接 ID 与连接标签。
 
 | 原语 | 语义 | 典型用途 |

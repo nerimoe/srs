@@ -1106,17 +1106,6 @@ impl Interface {
             .collect()
     }
 
-    pub fn send(&self, name: &str, data: &[u8]) -> bool {
-        self.send_as(&self.owner, name, "", data)
-    }
-
-    pub fn send_as(&self, sender: &Arc<Plugin>, name: &str, label: &str, data: &[u8]) -> bool {
-        let Some(Member::Input(input)) = self.member(name) else {
-            return false;
-        };
-        input.send_as(sender, label, data)
-    }
-
     /// Who has something registered on this service, and where.
     pub(crate) fn registrations(&self) -> Vec<(String, Arc<Plugin>)> {
         let members = self.members.lock().unwrap().clone();

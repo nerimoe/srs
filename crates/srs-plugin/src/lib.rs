@@ -1055,13 +1055,22 @@ impl Interface {
         self.writer(name, "")
     }
 
-    /// Opens a labelled sender connection onto input `name`.
+    /// Opens a labelled sender connection onto input `name`, which shows as such on the bus right
+    /// away. Dropping the last clone of the returned [`Input`] closes the connection. With an
+    /// empty label this is [`Self::input`].
     pub fn sender(&self, name: &str, label: &str) -> Result<Input> {
         let c_name = c_str(name);
         let c_label = c_str(label);
         let handle =
             unsafe { (self.0.api().open_sender)(self.0 .0, c_name.as_ptr(), c_label.as_ptr()) };
         H::check(handle, format!("input '{name}'")).map(Input::from_raw)
+    }
+
+    /// This plugin's own handle on input `name`: one per plugin, the same however often it is
+    /// asked for. It connects on the first send and stays until the plugin stops; dropping it
+    /// changes nothing. For a connection of its own that closes when dropped, see [`Self::sender`].
+    pub fn input(&self, name: &str) -> Result<Input> {
+        self.sender(name, "")
     }
 
     /// Gets a consumer reference to a named hook defined by this service for attaching handlers or
@@ -1085,16 +1094,6 @@ impl Interface {
         let c_name = c_str(name);
         let handle = unsafe { (self.0.api().get_event)(self.0 .0, c_name.as_ptr()) };
         H::check(handle, format!("event '{name}'")).map(Event)
-    }
-
-    /// Sends a message to one of its inputs, without waiting for it to arrive.
-    pub fn send(&self, input: &str, data: &[u8]) -> Result<()> {
-        let name = c_str(input);
-        let send = self.0.api().send;
-        match unsafe { send(self.0 .0, name.as_ptr(), data.as_ptr(), data.len()) } {
-            hr if hr < 0 => err(format!("input '{input}' does not exist")),
-            _ => Ok(()),
-        }
     }
 
     /// Listens to an event. This cannot affect the game or other plugins.
@@ -1493,7 +1492,9 @@ impl Drop for InputInner {
     }
 }
 
-/// A labelled sender handle to an [`Interface`] input. Dropping it closes the connection.
+/// A sender handle to an [`Interface`] input. Dropping the last clone of a labelled
+/// [`Interface::sender`] closes the connection; unlabelled [`Interface::input`] stays until the
+/// plugin stops.
 #[must_use]
 #[derive(Clone)]
 pub struct Input(Arc<InputInner>);

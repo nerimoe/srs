@@ -228,8 +228,6 @@ pub struct Api {
     pub open_sender: unsafe extern "C" fn(interface: H, name: Str, label: Str) -> H,
     pub input_close: unsafe extern "C" fn(input: H),
     pub input_send: unsafe extern "C" fn(input: H, data: *const u8, len: usize) -> i32,
-    pub send:
-        unsafe extern "C" fn(interface: H, input: Str, data: *const u8, len: usize) -> HResult,
 
     pub add_ref: unsafe extern "C" fn(
         export: H,
@@ -484,6 +482,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [448, 88, 56, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [440, 88, 56, 96, 32, 56]));
     }
 }

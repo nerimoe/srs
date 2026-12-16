@@ -9,8 +9,8 @@ use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
 
 use bus::{
-    Bus, Connection, DeviceRef, Event, Hook, HookBuf, HookFlow, HookOutcome, Input, Interface,
-    Member, Plugin, RawDevice, RefCodec, State, Transport,
+    Bus, Connection, DeviceRef, Event, HandleToken, Hook, HookBuf, HookFlow, HookOutcome, Input,
+    Interface, Member, Plugin, RawDevice, RefCodec, State, Transport,
 };
 use srs_plugin::abi::{
     self, Api, CRawDevice, ConnectionEnumFn, DataFn, Handle, HookFn, InitFn, InputFn, LoaderFn,
@@ -145,7 +145,6 @@ static API: Api = Api {
     open_sender,
     input_close,
     input_send,
-    send,
     add_ref,
     set_descriptor,
     add_event,
@@ -186,10 +185,12 @@ static API: Api = Api {
 #[repr(C)]
 struct Object<T> {
     owner: Owner,
-    /// `None` once the owner has stopped. Plugins may keep handles, and their threads may use them
-    /// at the wrong time, so these few bytes are never freed. See `make_once` for why that adds up
-    /// to little.
+    /// `None` once the owner has stopped or a closable handle was closed. Plugins may keep handles,
+    /// and their threads may use them at the wrong time, so these few bytes are never freed. See
+    /// `make_once` for why that adds up to little.
     inner: RwLock<Option<T>>,
+    /// Registration token on `owner.plugin` so closable handles can remove their entry on close.
+    token: Mutex<Option<HandleToken>>,
 }
 
 // The handle only points to `API`, and `inner` is what a lock protects.
@@ -213,9 +214,29 @@ fn make<T: Send + Sync + 'static>(plugin: &Arc<Plugin>, inner: T) -> *mut Handle
     let object: &'static Object<T> = Box::leak(Box::new(Object {
         owner: Owner { handle: Handle { api: &API }, plugin: plugin.clone() },
         inner: RwLock::new(Some(inner)),
+        token: Mutex::new(None),
     }));
-    plugin.own_handle(move || drop(object.inner.write().unwrap().take()));
+    let token = plugin.own_handle(move || {
+        *object.token.lock().unwrap() = None;
+        drop(object.inner.write().unwrap().take());
+    });
+    *object.token.lock().unwrap() = token;
     (object as *const Object<T>).cast_mut().cast()
+}
+
+unsafe fn take_closable<T: 'static>(
+    handle: *mut Handle,
+    is_closable: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    let object = handle.cast::<Object<T>>().as_ref()?;
+    if object.inner.read().unwrap().as_ref().is_none_or(|inner| !is_closable(inner)) {
+        return None;
+    }
+    let inner = object.inner.write().unwrap().take()?;
+    if let Some(token) = object.token.lock().unwrap().take() {
+        object.owner.plugin.disown_handle(token);
+    }
+    Some(inner)
 }
 
 /// Asking for the same thing again gives the same handle, so plugins may ask as often as they like
@@ -349,10 +370,35 @@ fn own_state(
         closable: false,
     })
 }
+/// An input sender handle. Unlabelled ones are the plugin's own handle on the member: one per
+/// plugin and member, connected on the first send and kept until the plugin stops. Labelled ones
+/// are separate connections that close with the handle.
 #[derive(Clone)]
 struct InputObject {
     input: Arc<Input>,
-    conn: Arc<Connection>,
+    iface: Arc<Interface>,
+    member: String,
+    bus: &'static Bus,
+    conn: Arc<Mutex<Option<Arc<Connection>>>>,
+    closable: bool,
+}
+
+/// The plugin's own, unlabelled handle on `input` (see [`InputObject`]).
+fn own_input(
+    plugin: &Arc<Plugin>,
+    input: Arc<Input>,
+    iface: Arc<Interface>,
+    member: &str,
+    bus: &'static Bus,
+) -> *mut Handle {
+    make_once(plugin, Arc::as_ptr(&input).cast(), || InputObject {
+        input,
+        iface,
+        member: member.to_string(),
+        bus,
+        conn: Arc::new(Mutex::new(None)),
+        closable: false,
+    })
 }
 type EventObject = Arc<Event>;
 /// A hook, and whether this handle is its owner. Only the `Hook` (`srs_hook *`) returned by
@@ -580,14 +626,7 @@ unsafe extern "C" fn open_writer(
 }
 
 unsafe extern "C" fn state_close(state: *mut Handle) {
-    let Some(object) = state.cast::<Object<StateObject>>().as_ref() else {
-        return;
-    };
-    // The plugin's own handles are shared and last until it stops.
-    if object.inner.read().unwrap().as_ref().is_none_or(|sh| !sh.closable) {
-        return;
-    }
-    if let Some(sh) = object.inner.write().unwrap().take() {
+    if let Some(sh) = take_closable::<StateObject>(state, |sh| sh.closable) {
         if let Some(conn) = sh.conn.lock().unwrap().take() {
             conn.close();
         }
@@ -600,33 +639,62 @@ unsafe extern "C" fn open_sender(
     label: *const c_char,
 ) -> *mut Handle {
     let (interface, name, label) = (live!(InterfaceObject, interface), text(name), text(label));
+    if label.is_empty() {
+        if let Some(Member::Input(input)) = interface.inner.member(name) {
+            let (iface, bus) = (interface.inner.interface.clone(), interface.inner.context.bus);
+            return own_input(interface.plugin, input, iface, name, bus);
+        }
+        missing(&interface, "input", name);
+        return std::ptr::null_mut();
+    }
     if let Some((input, conn)) = interface.inner.context.bus.connect_input(
         interface.plugin,
         &interface.inner.interface,
         name,
         label,
     ) {
-        return make(interface.plugin, InputObject { input, conn });
+        return make(
+            interface.plugin,
+            InputObject {
+                input,
+                iface: interface.inner.interface.clone(),
+                member: name.to_string(),
+                bus: interface.inner.context.bus,
+                conn: Arc::new(Mutex::new(Some(conn))),
+                closable: true,
+            },
+        );
     }
     missing(&interface, "input", name);
     std::ptr::null_mut()
 }
 
 unsafe extern "C" fn input_close(input: *mut Handle) {
-    let Some(object) = input.cast::<Object<InputObject>>().as_ref() else {
-        return;
-    };
-    if let Some(ih) = object.inner.write().unwrap().take() {
-        ih.conn.close();
+    if let Some(ih) = take_closable::<InputObject>(input, |ih| ih.closable) {
+        if let Some(conn) = ih.conn.lock().unwrap().take() {
+            conn.close();
+        }
     }
 }
 
 unsafe extern "C" fn input_send(input: *mut Handle, data: *const u8, len: usize) -> i32 {
     let ih = live!(InputObject, input);
-    if !ih.inner.conn.is_alive() {
+    let conn = {
+        let mut guard = ih.inner.conn.lock().unwrap();
+        if guard.is_none() {
+            let Some((_, conn)) =
+                ih.inner.bus.connect_input(ih.plugin, &ih.inner.iface, &ih.inner.member, "")
+            else {
+                return 0;
+            };
+            *guard = Some(conn);
+        }
+        guard.as_ref().unwrap().clone()
+    };
+    if !conn.is_alive() {
         return 0;
     }
-    ih.inner.input.send_as(&ih.inner.conn.plugin, &ih.inner.conn.label, bytes(data, len)) as i32
+    ih.inner.input.send_as(&conn.plugin, &conn.label, bytes(data, len)) as i32
 }
 
 unsafe extern "C" fn get_event(interface: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -650,20 +718,6 @@ unsafe extern "C" fn get_hook(interface: *mut Handle, name: *const c_char) -> *m
     }
     missing(&interface, "hook", name);
     std::ptr::null_mut()
-}
-
-unsafe extern "C" fn send(
-    interface: *mut Handle,
-    input: *const c_char,
-    data: *const u8,
-    len: usize,
-) -> HRESULT {
-    let (interface, input) = (live!(InterfaceObject, interface, E_HANDLE), text(input));
-    let sent = interface.inner.send_as(interface.plugin, input, "", bytes(data, len));
-    if !sent {
-        missing(&interface, "input", input);
-    }
-    result(sent)
 }
 
 unsafe extern "C" fn subscribe(
@@ -1398,14 +1452,20 @@ mod tests {
 
         let remote = user_ctx.service("remote").unwrap();
         let seen = log.clone();
-        remote
+        assert!(remote
             .subscribe("connected", move |data| seen.lock().unwrap().push(data.to_vec()))
-            .unwrap();
-        remote.send("vibrate", &[1]).unwrap();
+            .is_ok());
+        assert!(remote.input("vibrate").unwrap().send(&[1]));
         phone.flush();
         connected.publish(&[2]);
         user.flush();
         assert_eq!(*log.lock().unwrap(), [[1], [2]]);
+        assert!(t
+            .bus
+            .connections()
+            .iter()
+            .any(|c| c.via_service == "remote" && c.via_member == "vibrate" && c.label.is_empty()));
+        assert!(t.bus.describe().contains("conn vibrate <- user"));
 
         let mode_conn = remote.state("mode").unwrap();
         let rev = mode_conn.set(&[7]);
@@ -1454,7 +1514,8 @@ mod tests {
         assert_eq!(sourced, [(user_ctx.id(), rev, vec![7])]);
         drop(doubled);
 
-        assert!(remote.send("connected", &[]).is_err());
+        assert!(remote.input("connected").is_err());
+        assert!(remote.sender("connected", "lbl").is_err());
         assert!(remote.subscribe("vibrate", |_| {}).is_err());
         assert!(remote.state("nope").is_err());
         assert!(phone_ctx.service("nothing").is_err());
@@ -2111,5 +2172,110 @@ mod tests {
         values.clear();
         slot.for_each(|v| values.push(v.to_vec()));
         assert_eq!(values, [vec![2]]);
+    }
+
+    #[test]
+    fn own_input_handles_are_shared_lazy_and_show_in_connections_and_describe() {
+        let t = TestBus::new("", "");
+        let (owner, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = received.clone();
+        owner_ctx
+            .provide("svc")
+            .unwrap()
+            .input_sourced("ping", move |sender, label, data| {
+                log.lock().unwrap().push((sender, label.to_string(), data.to_vec()));
+            })
+            .unwrap();
+        let (user, user_ctx) = t.plugin_with("user", &[], &["svc"]);
+        let svc = user_ctx.service("svc").unwrap();
+
+        // Opening the unlabelled handle connects nothing until the first send.
+        let a = svc.input("ping").unwrap();
+        let b = svc.sender("ping", "").unwrap();
+        assert!(a.is_same(&b));
+        assert!(t.bus.connections().is_empty());
+
+        assert!(a.send(&[1]));
+        owner.flush();
+        assert_eq!(t.bus.connections().len(), 1);
+        assert!(t.bus.describe().contains("conn ping <- user"));
+        drop((a, b));
+        // Unlabelled handle stays connected across drops until the plugin stops.
+        assert_eq!(t.bus.connections().len(), 1);
+        assert!(svc.input("ping").unwrap().send(&[2]));
+        owner.flush();
+
+        // Labelled sender opens a separate connection immediately and closes on drop.
+        let labelled = svc.sender("ping", "F3").unwrap();
+        assert_eq!(t.bus.connections().len(), 2);
+        assert!(t.bus.describe().contains("conn ping <- user [F3]"));
+        assert!(labelled.send(&[3]));
+        owner.flush();
+        drop(labelled);
+        assert_eq!(t.bus.connections().len(), 1);
+
+        assert_eq!(
+            *received.lock().unwrap(),
+            [
+                (user.id as u32, "".to_string(), vec![1]),
+                (user.id as u32, "".to_string(), vec![2]),
+                (user.id as u32, "F3".to_string(), vec![3]),
+            ]
+        );
+        t.bus.remove_plugin(&user);
+        assert!(t.bus.connections().is_empty());
+    }
+
+    #[test]
+    fn closing_labelled_handles_frees_bookkeeping_and_keeps_stale_handles_safe() {
+        let t = TestBus::new("", "");
+        let (_owner, owner_ctx) = t.plugin_with("owner", &["svc"], &[]);
+        let exp = owner_ctx.provide("svc").unwrap();
+        let _slot = exp.state("slot").unwrap();
+        exp.input("ping", |_| {}).unwrap();
+
+        let (user, user_ctx) = t.plugin_with("user", &[], &["svc"]);
+        let svc = user_ctx.service("svc").unwrap();
+        let baseline = user.owned_handle_count();
+
+        for _ in 0..500 {
+            let w = svc.writer("slot", "w").unwrap();
+            assert!(w.set(&[1]) > 0);
+            assert_eq!(user.owned_handle_count(), baseline + 1);
+            drop(w);
+            assert_eq!(user.owned_handle_count(), baseline);
+
+            let s = svc.sender("ping", "s").unwrap();
+            assert!(s.send(&[2]));
+            assert_eq!(user.owned_handle_count(), baseline + 1);
+            drop(s);
+            assert_eq!(user.owned_handle_count(), baseline);
+        }
+
+        // Stale raw handles remain valid memory and safely return dead values after close.
+        let raw_iface = unsafe { std::mem::transmute::<srs_plugin::Interface, *mut Handle>(svc) };
+        let c_slot = CString::new("slot").unwrap();
+        let c_ping = CString::new("ping").unwrap();
+        let c_lbl = CString::new("lbl").unwrap();
+        unsafe {
+            let w_raw = (API.open_writer)(raw_iface, c_slot.as_ptr(), c_lbl.as_ptr());
+            assert!(!w_raw.is_null());
+            assert!((API.state_set)(w_raw, [9u8].as_ptr(), 1) > 0);
+            assert_eq!(user.owned_handle_count(), baseline + 1);
+            (API.state_close)(w_raw);
+            assert_eq!(user.owned_handle_count(), baseline);
+            assert_eq!((API.state_set)(w_raw, [9u8].as_ptr(), 1), 0);
+            (API.state_release)(w_raw);
+            (API.state_for_each)(w_raw, None, std::ptr::null_mut());
+
+            let s_raw = (API.open_sender)(raw_iface, c_ping.as_ptr(), c_lbl.as_ptr());
+            assert!(!s_raw.is_null());
+            assert_eq!((API.input_send)(s_raw, [9u8].as_ptr(), 1), 1);
+            assert_eq!(user.owned_handle_count(), baseline + 1);
+            (API.input_close)(s_raw);
+            assert_eq!(user.owned_handle_count(), baseline);
+            assert_eq!((API.input_send)(s_raw, [9u8].as_ptr(), 1), 0);
+        }
     }
 }

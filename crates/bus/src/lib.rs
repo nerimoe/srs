@@ -22,7 +22,7 @@ pub use interface::{
     HookFn, HookOutcome, Input, InputFn, Interface, Member, MemberInfo, MemberKind, RefCodec,
     ServiceInfo, SourcedDataFn, State,
 };
-pub use plugin::{Entered, Plugin, PluginOrder};
+pub use plugin::{Entered, HandleToken, Plugin, PluginOrder};
 
 #[derive(Default)]
 pub struct Bus {
@@ -1295,5 +1295,31 @@ mod tests {
         assert_eq!(dev.snapshot(), None);
         assert!(!sink.0.lock().unwrap().active);
         assert_eq!(sink.0.lock().unwrap().snapshot, None);
+    }
+
+    #[test]
+    fn disown_handle_drops_bookkeeping_without_running_callback() {
+        let bus = Bus::default();
+        let plugin = bus.add_plugin("p", "p").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let c1 = calls.clone();
+        let tok1 = plugin.own_handle(move || {
+            c1.fetch_add(1, Ordering::Relaxed);
+        });
+        let c2 = calls.clone();
+        let tok2 = plugin.own_handle(move || {
+            c2.fetch_add(10, Ordering::Relaxed);
+        });
+        assert_eq!(plugin.owned_handle_count(), 2);
+
+        plugin.disown_handle(tok1.unwrap());
+        assert_eq!(plugin.owned_handle_count(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        bus.remove_plugin(&plugin);
+        assert_eq!(plugin.owned_handle_count(), 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 10);
+        assert!(tok2.is_some());
     }
 }

@@ -243,7 +243,6 @@ struct srs_api {
     srs_input *(*open_sender)(srs_interface *, const char *name, const char *label);
     void (*input_close)(srs_input *);
     int32_t (*input_send)(srs_input *, const uint8_t *data, size_t len);
-    HRESULT (*send)(srs_interface *, const char *input, const uint8_t *data, size_t len);
 
     HRESULT (*add_ref)(
             srs_exported *, const char *name, void *target_service, const char *target_member,
@@ -393,7 +392,15 @@ static inline void srs_state_release(srs_state *state)
     state->api->state_release(state);
 }
 
-/* Opens a labelled input sender connection. Close with srs_input_close when done. */
+/* This plugin's own handle on an input: the same handle however often it is asked for, connected
+   on the first send and kept until the plugin stops (srs_input_close does nothing to it). NULL if missing. */
+static inline srs_input *srs_get_input(srs_interface *to, const char *name)
+{
+    return to->api->open_sender(to, name, "");
+}
+
+/* Opens a labelled input sender connection, a separate one on each call (an empty label gives
+   srs_get_input's handle). Close it with srs_input_close when done. */
 static inline srs_input *srs_open_sender(srs_interface *to, const char *name, const char *label)
 {
     return to->api->open_sender(to, name, label);
@@ -407,12 +414,6 @@ static inline int srs_input_send(srs_input *input, const void *data, size_t len)
 static inline void srs_input_close(srs_input *input)
 {
     input->api->input_close(input);
-}
-
-/* Sends a one-shot message to an input, without waiting for it to arrive. */
-static inline HRESULT srs_send(srs_interface *to, const char *input, const void *data, size_t len)
-{
-    return to->api->send(to, input, (const uint8_t *) data, len);
 }
 
 /* Listens to an event. This cannot affect the game or other plugins. */
