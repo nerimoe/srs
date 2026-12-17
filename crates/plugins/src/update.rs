@@ -954,21 +954,44 @@ fn replace_from_staged(exe: &Path, staged: &Path) -> std::io::Result<PathBuf> {
     Ok(backup)
 }
 
+/// The folder in the plugins folder where downloads of plugin DLLs wait until they are put in
+/// place. srs takes plugins only from files directly in the plugins folder, so one that an update
+/// left behind when srs ended half-way is never taken for a plugin, nor offered to loaders.
+const STAGING: &str = ".srs-update";
+
+/// Where the download for `target` waits until it is put in its place: next to srs.exe, where srs
+/// removes what is left when it starts, or for a plugin in [`STAGING`], on the same volume as its
+/// DLL.
+fn staging_path(target: &Target) -> PathBuf {
+    match (target.kind, target.path.file_name()) {
+        (Kind::Plugin, Some(file)) => target.path.with_file_name(STAGING).join(file),
+        _ => append_suffix(&target.path, ".tmp"),
+    }
+}
+
+/// Writes the download `bytes` to `staged`.
+fn stage(staged: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = staged.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(staged, bytes)
+}
+
+/// Removes what is left of `staged`: the file, if it was not put in place, and the folder of a
+/// plugin's download, if nothing else waits there.
+fn unstage(staged: &Path, kind: Kind) {
+    let _ = std::fs::remove_file(staged);
+    if let Some(dir) = staged.parent().filter(|_| kind == Kind::Plugin) {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Puts the plugin DLL `staged` in place of `dll` in the plugins folder, for the next start of
-/// srs: until then, the plugins from it go on running from their copy of the old one.
+/// srs: until then, the plugins from it go on running from their copy of the old one. Nothing has
+/// `dll` open, as srs runs a copy of it, so it is replaced at once, with no old file left behind.
 fn install_plugin(dll: &Path, staged: &Path) -> std::io::Result<()> {
     crate::loader::defer(dll, crate::loader::stamp(staged));
-    match replace_from_staged(dll, staged) {
-        Ok(backup) => {
-            // Nothing uses the old file, as srs runs a copy of it.
-            let _ = std::fs::remove_file(backup);
-            Ok(())
-        }
-        Err(e) => {
-            crate::loader::undefer(dll);
-            Err(e)
-        }
-    }
+    std::fs::rename(staged, dll).inspect_err(|_| crate::loader::undefer(dll))
 }
 
 /// Updates `target` from its manifest, downloading through `mirror`. Returns the version that has
@@ -995,9 +1018,9 @@ fn apply_update(
     }
     verify_pe(&bytes, target.kind)?;
 
-    let staged = append_suffix(&target.path, ".tmp");
-    std::fs::write(&staged, &bytes).map_err(|e| format!("cannot write staged update: {e}"))?;
-    let res = match target.kind {
+    let staged = staging_path(target);
+    let res = stage(&staged, &bytes).map_err(|e| format!("cannot write staged update: {e}"));
+    let res = res.and_then(|()| match target.kind {
         Kind::Exe => probe_candidate(&staged, &remote_ver, &manifest.commit, stop).and_then(|()| {
             replace_from_staged(&target.path, &staged)
                 .map(drop)
@@ -1006,12 +1029,9 @@ fn apply_update(
         Kind::Plugin => check_plugin(&staged, &target.name, &remote_ver, stop).and_then(|()| {
             install_plugin(&target.path, &staged).map_err(|e| format!("cannot replace DLL: {e}"))
         }),
-    };
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&staged);
-        return Err(e);
-    }
-    Ok(Some(manifest.version))
+    });
+    unstage(&staged, target.kind);
+    res.map(|()| Some(manifest.version))
 }
 
 #[cfg(test)]
@@ -1358,14 +1378,22 @@ mod tests {
         // srs runs a copy of it, as it does of every plugin DLL.
         let _running = crate::loader::Library::load_copy(&dll).unwrap();
         let before = crate::loader::stamp(&dll);
+        let files = || {
+            let entries = std::fs::read_dir(&dir).unwrap().flatten();
+            entries.map(|e| e.file_name().into_string().unwrap()).collect::<Vec<_>>()
+        };
 
-        let staged = append_suffix(&dll, ".tmp");
-        std::fs::write(&staged, b"new-dll").unwrap();
+        let target = plugin_target(&dir, String::new(), "1.0.0");
+        let staged = staging_path(&target);
+        stage(&staged, b"new-dll").unwrap();
+        // Not where srs looks for plugins, should srs end now.
+        assert_eq!(staged.parent().unwrap().parent(), Some(dir.as_path()));
+        let plugins: Vec<_> = files().into_iter().filter(|f| dir.join(f).is_file()).collect();
+        assert_eq!(plugins, ["ext.dll"]);
         install_plugin(&dll, &staged).unwrap();
+        unstage(&staged, Kind::Plugin);
         assert_eq!(std::fs::read(&dll).unwrap(), b"new-dll");
-        let left: Vec<_> =
-            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(left, ["ext.dll"], "the old one is gone, and nothing is staged");
+        assert_eq!(files(), ["ext.dll"], "the old one is gone, and nothing is staged");
         // srs does not start the new one until it starts again.
         let after = crate::loader::stamp(&dll);
         assert_ne!(after, before);
@@ -1373,7 +1401,7 @@ mod tests {
         assert!(!crate::loader::deferred(&dll, before));
 
         // If it cannot be put in place, srs goes on as before.
-        let missing = dir.join("missing.tmp");
+        let missing = staging_path(&target);
         assert!(install_plugin(&dll, &missing).is_err());
         assert!(!crate::loader::deferred(&dll, after));
         assert_eq!(std::fs::read(&dll).unwrap(), b"new-dll");
