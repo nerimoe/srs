@@ -376,6 +376,45 @@ impl<T: Config> Value for Section<T> {
 }
 impl<T: Config> NoDefault for Section<T> {}
 
+/// A section in which the user names the keys, e.g. `[example.urls]` with one address for each
+/// name: whatever is set there, by key.
+pub struct Table<T>(pub std::collections::BTreeMap<String, T>);
+
+impl<T> Deref for Table<T> {
+    type Target = std::collections::BTreeMap<String, T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Value> Value for Table<T> {
+    const KIND: u8 = 0;
+    fn from_raw(_: &Raw) -> Result<Self, String> {
+        unreachable!("a table is not a value")
+    }
+    fn to_raw(&self) -> Raw {
+        unreachable!("a table is not a value")
+    }
+    /// The section with its text, and any key in it.
+    fn describe(key: &str, about: &About, _: Option<Self>) -> Vec<Setting> {
+        let any = Setting {
+            key: format!("{key}.*"),
+            kind: T::KIND,
+            default: None,
+            range: T::RANGE,
+            about: About::default(),
+        };
+        vec![Setting::section(key).with(about), any.hidden()]
+    }
+
+    fn read(settings: &Settings, key: &str, _: Option<Self>) -> Self {
+        let table = settings.section(key);
+        let set = table.keys().into_iter().filter_map(|key| Some((table.get(&key)?, key)));
+        Self(set.map(|(value, key)| (key, value)).collect())
+    }
+}
+impl<T: Value> NoDefault for Table<T> {}
+
 /// All settings of a plugin. Usually made with [`config!`](crate::config).
 pub trait Config: Sized {
     fn describe() -> Vec<Setting>;

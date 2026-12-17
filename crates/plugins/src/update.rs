@@ -10,6 +10,7 @@
 //!
 //! Any external plugin declaring `provides = ["update"]` replaces it.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use srs_plugin::settings::Table;
 use srs_plugin::srs::{Srs, Updatable};
 use srs_plugin::{config, Ctx, Plugin, Result, Stop, Update as PluginUpdate};
 use windows_sys::Win32::Networking::WinHttp::{
@@ -84,17 +86,33 @@ config! {
             ja = "更新しないもの：srs は srs.exe 自身、それ以外はプラグインの名前です。",
         )]
         skip: Vec<String> = [] as [&str; 0],
+        #[name(en = "Manifests of plugins", zh = "插件的更新清单", ja = "プラグインの更新マニフェスト")]
+        #[doc(
+            en = "Where a plugin gets its updates from, in place of what the plugin says itself: <name of the plugin> = \"<address of its manifest>\", such as that of its beta versions. An https:// address. That of srs.exe is url above.",
+            zh = "插件从哪里更新，代替插件自己声明的地址：<插件名> = \"<更新清单地址>\"，例如它的测试版清单。须为 https:// 地址。srs.exe 的在上面的 url。",
+            ja = "プラグインの更新元を、プラグイン自身が示すものの代わりに指定します：<プラグイン名> = \"<マニフェストのアドレス>\"（ベータ版のマニフェストなど）。https:// のアドレスに限ります。srs.exe のものは上の url です。",
+        )]
+        urls: Table<String>,
     }
 }
 
+/// What of the settings the updates depend on.
+type Key = (String, String, Vec<String>, BTreeMap<String, String>);
+
 impl Settings {
-    fn key(&self) -> (String, String, Vec<String>) {
-        (self.url.trim().to_string(), self.mirror.trim().to_string(), self.skip.clone())
+    fn key(&self) -> Key {
+        let urls = self.urls.iter().map(|(name, url)| (name.clone(), url.trim().to_string()));
+        (
+            self.url.trim().to_string(),
+            self.mirror.trim().to_string(),
+            self.skip.clone(),
+            urls.collect(),
+        )
     }
 }
 
 pub struct Updater {
-    settings: (String, String, Vec<String>),
+    settings: Key,
 }
 
 impl Plugin for Updater {
@@ -117,7 +135,7 @@ impl Plugin for Updater {
         let lang = crate::config::language(&srs.language().unwrap_or_default());
         let cancel = Arc::new(Cancel::new());
         let worker_cancel = Arc::clone(&cancel);
-        let (mirror, skip) = (key.1.clone(), key.2.clone());
+        let (mirror, skip, urls) = (key.1.clone(), key.2.clone(), key.3.clone());
 
         ctx.spawn("update", move |stop| {
             if !stop.sleep(STARTUP_DELAY) {
@@ -125,7 +143,7 @@ impl Plugin for Updater {
             }
             let exe = std::env::current_exe().ok().map(|path| (exe, path));
             let plugins = srs.updatable().unwrap_or_default();
-            for target in targets(exe, plugins, &skip) {
+            for target in targets(exe, plugins, &skip, &urls) {
                 match apply_update(&target, &mirror, &worker_cancel, Some(&stop)) {
                     Ok(Some(version)) => {
                         dprintf!("Update: {}\n", staged_message(&target.name, &version, lang));
@@ -210,7 +228,12 @@ struct Target {
 
 /// What to check for updates: srs.exe if it has a manifest, then the plugins, except for those
 /// that `skip` names.
-fn targets(exe: Option<(Exe, PathBuf)>, plugins: Vec<Updatable>, skip: &[String]) -> Vec<Target> {
+fn targets(
+    exe: Option<(Exe, PathBuf)>,
+    plugins: Vec<Updatable>,
+    skip: &[String],
+    urls: &BTreeMap<String, String>,
+) -> Vec<Target> {
     let skipped = |name: &str| skip.iter().any(|s| s.trim() == name);
     let exe =
         exe.filter(|(exe, _)| !exe.manifest.is_empty() && !skipped(SRS)).map(|(exe, path)| {
@@ -225,10 +248,11 @@ fn targets(exe: Option<(Exe, PathBuf)>, plugins: Vec<Updatable>, skip: &[String]
         });
     let plugins =
         plugins.into_iter().filter(|p| p.name != SRS && !skipped(&p.name)).map(|p| Target {
+            // What the user says comes before what the plugin says.
+            manifest: urls.get(&p.name).unwrap_or(&p.url).trim().to_string(),
             name: p.name,
             kind: Kind::Plugin,
             path: p.path.into(),
-            manifest: p.url.trim().to_string(),
             version: p.version,
             commit: String::new(),
         });
@@ -1426,6 +1450,7 @@ mod tests {
         };
         let names = |t: Vec<Target>| t.into_iter().map(|t| t.name).collect::<Vec<_>>();
         let plugins = || vec![plugin("a"), plugin("b")];
+        let targets = |exe, plugins, skip: &[String]| targets(exe, plugins, skip, &BTreeMap::new());
         assert_eq!(names(targets(exe(), plugins(), &[])), ["srs", "a", "b"]);
         assert_eq!(names(targets(exe(), plugins(), &["b".into()])), ["srs", "a"]);
         assert_eq!(names(targets(exe(), plugins(), &[" srs ".into()])), ["a", "b"]);
@@ -1437,6 +1462,23 @@ mod tests {
             (a.kind, a.path.as_path(), a.version.as_str()),
             (Kind::Plugin, Path::new("a.dll"), "1.0.0")
         );
+
+        // `[update.urls]` says where a plugin gets its updates from, in place of the plugin.
+        let urls = [("b".to_string(), " https://example.com/beta.json ".to_string())].into();
+        let manifests: Vec<String> =
+            super::targets(None, plugins(), &[], &urls).into_iter().map(|t| t.manifest).collect();
+        assert_eq!(manifests, ["https://example.com/p.json", "https://example.com/beta.json"]);
+        let doc = winhook::toml::TomlDoc::parse(
+            "[update.urls]\nhinata = \"https://example.com/beta.json\"\n[update]\nurl = 5\nurlz = 1\n",
+        );
+        let spec = crate::loader::builtin_spec(srs_plugin::plugin::register::<Updater>);
+        let names = ["update".to_string()].into();
+        let (values, complaints) = crate::config::resolve("update", &spec.settings, &doc, &names);
+        assert_eq!(
+            values.get("urls.hinata").and_then(|v| v.as_str()),
+            Some("https://example.com/beta.json")
+        );
+        assert_eq!(complaints.len(), 2, "{complaints:?}");
 
         // `[update] enable = false` turns all of it off.
         let spec = crate::loader::builtin_spec(srs_plugin::plugin::register::<Updater>);

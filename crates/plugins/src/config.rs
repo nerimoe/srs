@@ -144,7 +144,13 @@ pub fn resolve(
             continue;
         }
         let described = settings.iter().filter(|s| s.kind != SECTION);
-        let Some(setting) = described.clone().find(|s| s.key == key || s.key == "*") else {
+        // `*` is any key, `urls.*` any key of `[<name>.urls]`.
+        let any = |s: &&Setting| match s.key.strip_suffix('*') {
+            Some(table) => key.len() > table.len() && key.starts_with(table),
+            None => false,
+        };
+        let exact = described.clone().find(|s| s.key == key);
+        let Some(setting) = exact.or_else(|| described.clone().find(any)) else {
             let known = described.map(|s| s.key.as_str());
             complaints.push(match similar(key, known) {
                 Some(other) => format!("there is no '{full}', did you mean '{other}'?"),
