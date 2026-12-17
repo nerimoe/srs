@@ -17,6 +17,8 @@
 //! file again as plugins declare their settings (`srs.settings.declared`): in their order, with what
 //! they say about them in the language of the config, and with defaults for what is missing. What
 //! is set stays, and so do settings that no running plugin declares, along with their comments.
+//! The first line of the file, `# srs-version: <version> (<commit>)`, says which srs wrote it; a newer srs
+//! changes that line and nothing else.
 //!
 //! Any external plugin declaring `provides = ["auto"]` replaces it.
 
@@ -170,7 +172,9 @@ impl Plugin for Auto {
                 return;
             }
             let note = import.as_ref().map(|import| import.note(&lang));
-            let _ = refresh(&config_path, &declared, &lang, note.as_deref());
+            let version =
+                version_line(&srs.version().unwrap_or_default(), &srs.commit().unwrap_or_default());
+            let _ = refresh(&config_path, &declared, &lang, note.as_deref(), &version);
         })?;
         Ok(Self)
     }
@@ -369,6 +373,7 @@ impl Comments {
             .iter()
             .flat_map(|lang| header(lang).lines().map(str::to_string).collect::<Vec<_>>())
             .collect();
+        let ours = |line: &String| ours.contains(line) || line.starts_with(VERSION_MARK);
         let mut comments = Self::default();
         let (mut table, mut pending, mut depth) = (None::<String>, Vec::<String>::new(), 0i32);
         for line in text.lines() {
@@ -390,12 +395,12 @@ impl Comments {
                 pending.push(trimmed.to_string());
             } else if trimmed.is_empty() {
                 if table.is_none() {
-                    comments.top.extend(pending.drain(..).filter(|l| !ours.contains(l)));
+                    comments.top.extend(pending.drain(..).filter(|l| !ours(l)));
                 }
                 pending.clear();
             } else if let Some(name) = table_name(trimmed) {
                 if table.is_none() {
-                    comments.top.retain(|l| !ours.contains(l));
+                    comments.top.retain(|l| !ours(l));
                 }
                 let block = std::mem::take(&mut pending).join("\n");
                 comments.tables.insert(name.clone(), block);
@@ -427,8 +432,15 @@ fn brackets(text: &str) -> i32 {
 
 /// Writes the file again with everything that running plugins declare: in their order, with what
 /// they say about it in `lang`, and what is set or else the default. What no running plugin
-/// declares stays with its comments, next to what is most alike. `note` goes to the top.
-fn refresh(config_path: &Path, declared: &Declared, lang: &str, note: Option<&str>) -> AutoAction {
+/// declares stays with its comments, next to what is most alike. `note` goes to the top, below
+/// `version`, the first line, which tells which srs wrote the file.
+fn refresh(
+    config_path: &Path,
+    declared: &Declared,
+    lang: &str,
+    note: Option<&str>,
+    version: &str,
+) -> AutoAction {
     if !allowed("AUTO_WRITE") || declared.settings.is_empty() {
         return AutoAction::NoOp;
     }
@@ -480,7 +492,7 @@ fn refresh(config_path: &Path, declared: &Declared, lang: &str, note: Option<&st
             sections.insert(table.clone(), uncomment(comment));
         }
     }
-    let mut top = header(lang);
+    let mut top = format!("{version}\n{}", header(lang));
     let mut extra: Vec<String> = note
         .into_iter()
         .flat_map(|n| n.lines())
@@ -519,6 +531,18 @@ fn uncomment(block: &str) -> String {
 }
 
 /// What a generated file starts with: what it is, and what to change for what people usually want.
+/// What the line that says which srs wrote the file starts with.
+const VERSION_MARK: &str = "# srs-version:";
+
+/// The first line of the file: the version of srs, and the commit it was built from if it says.
+fn version_line(version: &str, commit: &str) -> String {
+    let version = if version.is_empty() { env!("CARGO_PKG_VERSION") } else { version };
+    match commit.get(..7) {
+        Some(short) => format!("{VERSION_MARK} {version} ({short})"),
+        None => format!("{VERSION_MARK} {version}"),
+    }
+}
+
 fn header(lang: &str) -> String {
     let text = match lang {
         "zh" => "由 srs 的 auto 插件生成。
@@ -1056,7 +1080,10 @@ mod tests {
             ],
             sections: [("a".to_string(), "甲".to_string())].into(),
         };
-        assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::Completed);
+        assert_eq!(
+            refresh(&cfg, &declared, "zh", None, &version_line("1.2.3", "abcdef0123")),
+            AutoAction::Completed
+        );
         let text = std::fs::read_to_string(&cfg).unwrap();
         let doc = TomlDoc::parse(&text);
         assert_eq!(doc.get_u32("a.port", 0), 5);
@@ -1074,17 +1101,37 @@ mod tests {
             assert!(text.contains(line), "{line}\n{text}");
         }
         assert!(!text.contains("Old words"), "{text}");
-        assert!(text.starts_with(&header("zh")), "{text}");
+        assert!(
+            text.starts_with(&format!("# srs-version: 1.2.3 (abcdef0)\n{}", header("zh"))),
+            "{text}"
+        );
+        // A new srs changes the line, and only that: the old one does not stay as a comment.
+        let newer = version_line("1.3.0", "");
+        assert_eq!(refresh(&cfg, &declared, "zh", None, &newer), AutoAction::Completed);
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.starts_with(&format!("# srs-version: 1.3.0\n{}", header("zh"))), "{text}");
+        assert_eq!(text.matches("srs-version").count(), 1, "{text}");
+        let same = version_line("1.2.3", "abcdef0123");
+        assert_eq!(refresh(&cfg, &declared, "zh", None, &same), AutoAction::Completed);
         // Once it is up to date, it stays as it is.
-        assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::NoOp);
+        assert_eq!(
+            refresh(&cfg, &declared, "zh", None, &version_line("1.2.3", "abcdef0123")),
+            AutoAction::NoOp
+        );
         // What the player sets is theirs, even when it is the default.
         let set = std::fs::read_to_string(&cfg).unwrap().replace("# on = true", "on = true");
         std::fs::write(&cfg, &set).unwrap();
-        assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::NoOp);
+        assert_eq!(
+            refresh(&cfg, &declared, "zh", None, &version_line("1.2.3", "abcdef0123")),
+            AutoAction::NoOp
+        );
         assert!(TomlDoc::parse(&std::fs::read_to_string(&cfg).unwrap()).get_bool("a.on", false));
         // What srs does not understand, it does not touch.
         std::fs::write(&cfg, "[a]\nport = { x = 1 }\n").unwrap();
-        assert_eq!(refresh(&cfg, &declared, "zh", None), AutoAction::NoOp);
+        assert_eq!(
+            refresh(&cfg, &declared, "zh", None, &version_line("1.2.3", "abcdef0123")),
+            AutoAction::NoOp
+        );
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "[a]\nport = { x = 1 }\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
