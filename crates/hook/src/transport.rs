@@ -38,7 +38,13 @@ mod wait_timer {
         ) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
         fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetThreadPriority(thread: *mut c_void) -> i32;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
     }
+
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF;
 
     struct TimerHandle(*mut c_void);
 
@@ -87,7 +93,43 @@ mod wait_timer {
     /// Sleeps until `deadline` using the OS high-resolution waitable timer for the coarse part
     /// and a short spin tail for the final sub-millisecond to avoid Windows' ~500 us
     /// waitable-timer overshoot on 1 kHz HID/serial pacing.
+    ///
+    /// The calling thread runs at a raised priority meanwhile: once the timer fires, a thread at
+    /// normal priority may wait for a CPU for milliseconds, and the report it makes then is late
+    /// by as much (1 % of 1 kHz slider reports were 1-5 ms late). Its own priority is back when
+    /// this returns.
     pub fn sleep_until(deadline: Instant) {
+        if Instant::now() >= deadline {
+            return;
+        }
+        let _raised = Raised::new();
+        sleep_until_at_priority(deadline);
+    }
+
+    /// Raises the priority of the calling thread until dropped, unless it is higher already.
+    struct Raised(Option<i32>);
+
+    impl Raised {
+        fn new() -> Self {
+            let thread = unsafe { GetCurrentThread() };
+            let own = unsafe { GetThreadPriority(thread) };
+            let raise = own != THREAD_PRIORITY_ERROR_RETURN && own < THREAD_PRIORITY_HIGHEST;
+            Self(
+                (raise && unsafe { SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) } != 0)
+                    .then_some(own),
+            )
+        }
+    }
+
+    impl Drop for Raised {
+        fn drop(&mut self) {
+            if let Some(own) = self.0 {
+                unsafe { SetThreadPriority(GetCurrentThread(), own) };
+            }
+        }
+    }
+
+    fn sleep_until_at_priority(deadline: Instant) {
         const COARSE_TAIL: Duration = Duration::from_micros(750);
         let now = Instant::now();
         if let Some(rem) = deadline.checked_duration_since(now) {
