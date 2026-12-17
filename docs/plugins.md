@@ -239,7 +239,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 - Services that come and go: `srs_when`
 - Cleanup: `srs_on_stop`, `srs_is_stopping`
 - Commands: `srs_on_command`, `srs_on_reply`, `srs_claim_commands`, `srs_reply`, `srs_answer`, `srs_set_status`, `srs_hold`, `srs_release`, `srs_keep`, `srs_require_per_read`, `srs_command_is_prebuild`
-- Raw devices & mirrors: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_release_device`, `srs_device_set_mirror` (`CMirrorSpec`, `CMirrorPatch`, `MirrorKind`, `WireCodec`; up to 16 keyed slots per device)
+- Raw devices & mirrors: `srs_register_transport`, `srs_get_device`, `srs_claim_device`, `srs_release_device`, `srs_device_set_mirror` (`CMirrorSpec`, `CMirrorPatch`, `MirrorKind`, `WireFraming`; up to 16 keyed slots per device)
 
 ## Built-in Services
 
