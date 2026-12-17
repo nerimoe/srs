@@ -970,6 +970,10 @@ impl State {
             StateKind::Owned { inner, entry_count, watch, mirrors, mirror_count, .. } => {
                 // Before the value changes, so that no answer built from it looks current.
                 let (marks, mut job_marks) = self.plan_marks();
+                if !marks.is_empty() || job_marks.iter().any(|(_, m)| !m.is_empty()) {
+                    // This thread feeds an answer the game reads, as the rebuild threads do.
+                    crate::plugin::raise_input_thread();
+                }
                 let (rev, mirror_snap) = {
                     let mut guard = inner.lock().unwrap();
                     if !conn.is_alive() {

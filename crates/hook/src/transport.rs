@@ -106,6 +106,13 @@ mod wait_timer {
         sleep_until_at_priority(deadline);
     }
 
+    /// Raises the priority of the calling thread for good: for threads of the hook's own that
+    /// complete reads the game waits for. At normal priority, the game's busy threads keep them
+    /// from finishing a read that is due.
+    pub fn raise_own_thread() {
+        std::mem::forget(Raised::new());
+    }
+
     /// Raises the priority of the calling thread until dropped, unless it is higher already.
     struct Raised(Option<i32>);
 
@@ -548,12 +555,16 @@ impl HidProxy {
         });
         let worker = proxy.clone();
         std::thread::spawn(move || {
+            wait_timer::raise_own_thread();
             for read in rx {
                 worker.complete_read(read);
             }
         });
         let fetcher = proxy.clone();
-        std::thread::spawn(move || fetcher.fetch());
+        std::thread::spawn(move || {
+            wait_timer::raise_own_thread();
+            fetcher.fetch()
+        });
         setupapi_add_phantom_dev(HID_GUID, &path);
         Ok(proxy)
     }

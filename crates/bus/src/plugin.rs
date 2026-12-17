@@ -9,6 +9,19 @@ use windows_sys::Win32::System::Threading::{
 };
 use winhook::dprintf;
 
+/// Raises the priority of the calling thread, once: it is on the way of an input to a mirrored
+/// answer that the game reads, see [`crate::State::is_pending`]. Such a thread rebuilds answers or
+/// sets what they are built from; at normal priority, the game's own busy threads (normal and
+/// above normal) keep it from running for milliseconds.
+pub(crate) fn raise_input_thread() {
+    thread_local! {
+        static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !RAISED.with(|r| r.replace(true)) {
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
+}
+
 /// Messages waiting for one plugin. Beyond that the oldest are dropped.
 const QUEUE_LIMIT: usize = 1024;
 
@@ -302,7 +315,6 @@ impl Plugin {
     }
 
     fn work(self: Arc<Self>) {
-        let mut raised = false;
         loop {
             let (job, marked) = {
                 let mut queue = self.queue.lock().unwrap();
@@ -317,9 +329,8 @@ impl Plugin {
                     queue = self.ready.wait(queue).unwrap();
                 }
             };
-            if marked && !raised {
-                raised = true;
-                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+            if marked {
+                raise_input_thread();
             }
             if let Some(_entered) = self.enter() {
                 job();
