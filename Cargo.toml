@@ -72,7 +72,8 @@ srs-sega = { path = "crates/srs-sega" }
 dllhost = { path = "crates/dllhost" }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = "symbols"
+# panic stays "unwind": srs catches a plugin panic and goes on.
