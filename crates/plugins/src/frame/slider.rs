@@ -62,7 +62,7 @@ fn decode_frame(src: &mut Vec<u8>) -> Option<Vec<u8>> {
     loop {
         match FRAMING.take_frame(src) {
             Ok(frame) => return frame,
-            Err(()) => dprintf!("Slider: dropped a broken frame\n"),
+            Err(_) => dprintf!("Slider: dropped a broken frame\n"),
         }
     }
 }

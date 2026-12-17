@@ -1177,7 +1177,7 @@ mod tests {
                 assert_eq!(code, 0);
                 let resp: &[u8] = if let Some(host) = data.strip_prefix(b"dns\0") {
                     match host {
-                        b"a.example" => b"redirect\0127.0.0.10",
+                        b"a.example" => b"redirect\x00127.0.0.10",
                         b"b.example" => b"block",
                         b"c.example" => b"passthrough",
                         _ => b"fallback",

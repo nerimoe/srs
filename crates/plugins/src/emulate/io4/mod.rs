@@ -304,7 +304,7 @@ impl Emulator for Io4Board {
                 let _ = r.refresh();
             })?;
         }
-        let watch_hook = frame_hook.clone();
+        let watch_hook = frame_hook;
         let watch_cmds = commands.clone();
         ctx.spawn("frame-watch", move |stop| {
             let mut seen_hook = watch_hook.rev();

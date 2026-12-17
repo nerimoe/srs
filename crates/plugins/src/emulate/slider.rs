@@ -160,8 +160,9 @@ mod tests {
         use bus::{MirrorKind, MirrorSink, ShmMirrorSpec, MAX_MIRROR_SLOTS};
         use srs_plugin::command::{serve_mux, Commands, Dispatcher, Mux};
 
+        type Slots = [Option<(u8, Vec<u8>)>; MAX_MIRROR_SLOTS];
         #[derive(Default)]
-        struct Sink(Mutex<[Option<(u8, Vec<u8>)>; MAX_MIRROR_SLOTS]>);
+        struct Sink(Mutex<Slots>);
         impl MirrorSink for Sink {
             fn set_active(&self, _active: bool) {}
             fn set_slot(&self, slot: usize, spec: Option<&ShmMirrorSpec>, data: Option<&[u8]>) {

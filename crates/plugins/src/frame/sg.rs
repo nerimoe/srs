@@ -28,7 +28,7 @@ pub(super) const FRAMING: WireFraming = WireFraming {
 /// Leaves incomplete frames in `src` and returns `Ok(None)`. On framing or checksum errors,
 /// advances past the corrupt bytes and returns `Err(ERROR_CRC)` so the caller can continue.
 pub fn decode_frame(src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, HRESULT> {
-    let Some(out) = FRAMING.take_frame(src).map_err(|()| hr_from_win32(ERROR_CRC))? else {
+    let Some(out) = FRAMING.take_frame(src).map_err(|_| hr_from_win32(ERROR_CRC))? else {
         return Ok(None);
     };
     if out[4] as usize > out.len() - 5 {

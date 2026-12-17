@@ -54,6 +54,9 @@ const fn version_code((major, minor, patch): Version) -> u32 {
     major << 24 | minor << 16 | patch
 }
 
+/// Runs once the configured instances have settled.
+type OnSettled = Arc<dyn Fn(&Context) + Send + Sync>;
+
 /// What all plugins share.
 pub struct Context {
     pub bus: &'static Bus,
@@ -61,7 +64,7 @@ pub struct Context {
     pub game_id: RwLock<&'static CStr>,
     pub loaders: Mutex<Vec<Loader>>,
     pub instances: Instances,
-    on_settled: Mutex<Option<Arc<dyn Fn(&Context) + Send + Sync>>>,
+    on_settled: Mutex<Option<OnSettled>>,
 }
 
 impl Context {

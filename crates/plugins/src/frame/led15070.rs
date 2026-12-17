@@ -72,7 +72,7 @@ pub const COMMANDS: &[(u32, &str)] = &[
 /// Takes the next complete frame off `src`, unescaped and without checksum. After an error,
 /// try again. The boards of 837-15093 frame the same way.
 pub(super) fn decode_frame(src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, HRESULT> {
-    FRAMING.take_frame(src).map_err(|()| hr_from_win32(ERROR_CRC))
+    FRAMING.take_frame(src).map_err(|_| hr_from_win32(ERROR_CRC))
 }
 
 pub(super) fn encode_frame(dest: &mut Vec<u8>, body: &[u8]) {

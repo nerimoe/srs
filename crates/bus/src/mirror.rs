@@ -12,6 +12,10 @@ pub const MIRROR_SPEC_WORDS: usize = 12;
 
 pub const MIRROR_RING_CAP: usize = 512;
 
+/// A broken fragment that [`WireFraming::take_frame`] dropped from a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MalformedFrame;
+
 /// One locally-answered mirror or write-behind event drained asynchronously by `srs.exe`.
 #[derive(Clone, Copy, Debug)]
 pub struct MirrorEvent<'a> {
@@ -298,8 +302,8 @@ impl WireFraming {
     /// Consumes the next complete valid frame from streaming buffer `src`.
     ///
     /// Returns `Ok(None)` when more bytes are needed, `Ok(Some(body))` on a valid frame (without
-    /// checksum), or `Err(())` after draining past a malformed fragment.
-    pub fn take_frame(&self, src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
+    /// checksum), or `Err(MalformedFrame)` after draining past a malformed fragment.
+    pub fn take_frame(&self, src: &mut Vec<u8>) -> Result<Option<Vec<u8>>, MalformedFrame> {
         if self.mode == FramingMode::Raw {
             if src.is_empty() {
                 return Ok(None);
@@ -324,7 +328,7 @@ impl WireFraming {
             Ok(None) => Ok(None),
             Err(drop_bytes) => {
                 src.drain(..drop_bytes);
-                Err(())
+                Err(MalformedFrame)
             }
         }
     }
@@ -773,7 +777,7 @@ mod tests {
 
             stream.extend_from_slice(&wire[..n]);
             *stream.last_mut().unwrap() ^= 1;
-            assert_eq!(framing.take_frame(&mut stream), Err(()));
+            assert_eq!(framing.take_frame(&mut stream), Err(MalformedFrame));
             assert!(stream.is_empty());
         }
 

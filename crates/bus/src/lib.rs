@@ -25,8 +25,8 @@ pub use interface::{
     StateSource, StateUpdate, StateUpdateFn, Subscription,
 };
 pub use mirror::{
-    ChecksumKind, CopyPatch, EscapeMode, FramingMode, MirrorEvent, MirrorKind, MirrorQuery,
-    MirrorSpec, ShmMirrorSpec, WireFraming, MAX_MIRROR_SLOTS, MIRROR_MAX_LEN,
+    ChecksumKind, CopyPatch, EscapeMode, FramingMode, MalformedFrame, MirrorEvent, MirrorKind,
+    MirrorQuery, MirrorSpec, ShmMirrorSpec, WireFraming, MAX_MIRROR_SLOTS, MIRROR_MAX_LEN,
 };
 pub use plugin::{Entered, HandleToken, Plugin, PluginOrder};
 
