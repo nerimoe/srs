@@ -329,3 +329,135 @@ Measured, not guaranteed: an input reaches the next read within one read period 
 2. Single maxima of 8.9 and 21.8 ms in loaded runs (see the table), not located.
 3. Idle, the timer wakes up to 1-2 ms late from deep C-states: slider report interval p99 ~1.3-1.6 ms, p99.9 ~1.9-2.0 ms idle (better under load). Covering it costs a spinning core (measured above).
 4. From section 17: items 1 (a source that sets the same bytes again still rebuilds) and 2 (`MIRROR_PENDING_WAIT` per mirror) remain; 3 (re-bind) is done, 4 (`led_write`) is explained, 5 (concurrent RTT) is done.
+
+### 19. LED writes under load, and the rare extremes
+
+Task list of this round, from section 18's *Left open*: the game's LED writes reach plugins 0.1-0.2 s late (p99) under load (A), and single io4_e2e samples of 9-22 ms under load (B).
+
+**Measuring.** Per-hop QPC timestamps, temporary and not committed: a ring in named shared memory that the hook, srs.exe, the SDK's multiplexer, the DLL host and the bench all write to (QPC is the same clock in every process). One LED write or one input can then be followed across the processes. For B, a probe process ran next to the bench: three threads at `THREAD_PRIORITY_HIGHEST` doing 1 ms high-resolution timer waits, the same kind of wait as the legacy poller, writing into the same ring.
+
+**A: where the LED writes wait.** `srs-mai2-native` at `a638ace`, 16 busy threads, 200 LED writes (`0x39`, 4 ms apart). The path: the game's write returns at once (the hook acknowledges it from the mirror), the hook's write-behind thread `srs-wb` sends it to srs, srs's IPC thread of the device runs the frame parser, the multiplexer's worker runs `emulate.led15070`, which sets `led15070.fet.updated`, and the consumer's delivery thread runs its callback. In us:
+
+| Hop | p50 | p90 | p99 | max |
+|---|---|---|---|---|
+| game write -> hook acknowledges | 2.4 | 8.0 | 17 | 24 |
+| hook -> `srs-wb` sends | 7.3 | 10.0 | **24285** | **28205** |
+| `srs-wb` -> srs IPC thread | 14.2 | 21.0 | 35 | 107 |
+| IPC thread -> handed to the multiplexer | 2.4 | 4.6 | 7.3 | 9.1 |
+| -> multiplexer's worker runs it | 5.1 | 6.9 | 14 | 18 |
+| -> `emulate` sets the state | 2.7 | 4.7 | 7.6 | 10 |
+| -> worker done | 4.4 | 6.0 | 9.8 | 53 |
+| -> IPC thread done | 5.5 | 7.5 | 19 | 21 |
+| state set -> consumer's delivery thread runs | 2.3 | 32.5 | **17269** | **17304** |
+| callback | 1.9 | 2.9 | 14 | 78 |
+| total | 51 | 111 | **41611** | **45676** |
+
+The slow samples were exactly writes 0-11 (and one of 1.75 ms later). Two threads did not exist yet. The hook started `srs-wb` at the first write behind, and the bus started the consumer's delivery thread at its first update. Their first instructions ran 28 ms and 46 ms after the first write, and every write meanwhile queued behind them. Under load a new thread takes tens of ms to run at all. Raising them did not change that: raised from the first instruction (by the thread itself) or right after the spawn (by its creator), they still started 34-60 ms late. Each of the two threads alone sets the p99, which is why raising either one alone changed nothing in section 18. In steady state the same hops, at normal priority, stalled for 1-2 ms now and then.
+
+**What changed for A**
+
+| Commit | Change |
+|---|---|
+| `338e8e6` | Threads that carry the game's I/O start with their path, not at their first use: the hook's write-behind sender with the device connection (when it has a mirror, the only thing that acknowledges writes behind), and a plugin's delivery thread when it subscribes. A flush only waits for the write-behind thread while writes are pending, so reads and ioctls that go to srs do not pay for a thread they do not use. The write-behind sender and srs's per-device IPC threads run at `THREAD_PRIORITY_HIGHEST` (`raise_input_thread` is now `raise_for_game`, as it covers these, too). A job posted by a thread that runs raised runs raised: the poster raises the receiving delivery thread before it wakes it, as at normal priority the game's busy threads keep the delivery thread from even getting to raise itself. |
+| `795b270` | The mirror hub stays at normal priority. It only hands on records of what the game read and wrote from the mirrors, and keeps them alive within the 3 s; nothing the game waits for goes through it. Raised, it made the command log after it inherit the raised priority at 1 kHz (CPU outside the game +1-2 points on `srs-mai2-native`). A delivery thread raised for a job drops back to normal only before the next job that is not raised, not whenever its queue runs empty: waiting costs nothing at either priority, and a steady stream of raised jobs needs no priority changes. |
+| `5fe3932` | The DLL host process runs a raised caller's calls raised. Its thread is the other half of the legacy poller and of the deliveries of game outputs to a legacy DLL. At normal priority it was the last hop that held up a legacy x86 DLL's LED updates under load (p99 0.4-1.5 ms, max 2.6 ms). A call says whether its caller runs raised. |
+
+*Generic, and the rules:* nothing knows LEDs, devices or plugins. A thread is raised because of what it carries: the game's I/O, or a job from a thread on the game's path. No plugin's code moved to another plugin's thread, and no hop was merged. A plugin's delivery thread runs at normal priority for everything that does not come from such a thread.
+
+Which part does what, LED e2e p99 under 16 busy threads in us (3 runs each; the threads start early in all four rows; `full` is `338e8e6`, with the hub still raised; three runs had no output, a scenario failed and its stderr was not kept, and are left out):
+
+| | srs-mai2-legacy | srs-mai2-native | srs-chusan-native |
+|---|---|---|---|
+| full | 198, 97 | 275, 178 | 71, 82 |
+| no inheritance | 15194, 730 | 1143, 647 | 163, 187 |
+| I/O threads not raised | 377, 201, 108 | 8016, 198, 183 | 92, 131, 82 |
+| neither | 943, 520 | 9350, 3438 | 328, 99 |
+
+After the change the same trace shows no hop above 0.2 ms: total p50 90, p99 196, max 201 us.
+
+**B: where the extremes come from.** Each outlier sample was looked at hop by hop (bench sets the input, srs sets it, the answer is rebuilt and published to the shared memory, the game's read takes it):
+
+1. *The first input of a legacy run* (`srs-mai2-legacy`, 4-38 ms, in 14 of 16 instrumented runs, the first sample). The legacy poll thread ran at normal priority until its first change: it polled every ~30 ms under load, and the first input waited for a poll. A setting thread was raised only once its set marked an answer pending, which also needs the game to read mirrored answers already, and the mai2 poller set nothing until a button changed. Fixed in `49d64fb`: `set_with` raises the setting thread when the state has declared edges (forwards or feeding subscriptions). All edges in srs exist to rebuild answers, so this is by structure, from the first set, whether the game reads the answers yet or not. The mai2 legacy poller now publishes its buttons from its first poll, as the chuni and mu3 pollers already do. After it, 3 instrumented LONG runs: max 2.09, 2.32, 2.11 ms. The 21.8 ms maximum of section 18 fits this.
+2. *A raised thread waking late* (5 samples in ~16 800, 5.8-13.6 ms): four times the raised poll thread missed several ms of polls, once the frame's delivery thread started a pending rebuild 5.1 ms after it was posted. The probe process, which has nothing to do with srs, saw the same: >3 ms late in 4 of ~250 000 waits within the bench runs and up to 11.4 ms over its whole runs. In the same windows srs's raised poll thread had no gap over 3 ms in ~87 000 waits. These come from the scheduler under this load (threads at `HIGHEST` in the game process spinning, the bench's pacing and the hook's spin tail; DPCs and interrupts were not traced), not from a lock or allocation in srs, which would not delay another process. Not patched around.
+3. *The 8.9 ms native maximum* of section 18 did not come back: in 9 loaded LONG runs of `srs-mai2-native` (base and new, ~9450 samples) the maximum was 1.0-1.3 ms, and 2.7 ms once, which fits (2).
+4. *Not explained:* one 35 ms legacy sample, in an instrumented run before the fix for (1): the poller saw the change at once and the rebuild ran within 60 us, but its answer was the old one. The new answer was published only after another thread's set of an io4 state 34 ms later. The likeliest reading is that the merged io4 value did not change at the poller's set, as another source held the bit; the trace did not record which source. It did not come back in the 12 later instrumented runs (~12 600 samples), nor in any run since.
+
+segatools in the same runs (its polling runs inside the game process): io4_e2e p99.9 15-61 ms, max 21-162 ms under load.
+
+**iobench, `a638ace` (base) vs `795b270` (new)**, one session with the same bench sources in both trees, in the order base idle, new idle, base loaded, new loaded, new loaded, base loaded; loaded = 16 busy threads, trials x7. segatools is the same code in both columns and shows the noise. `led_e2e` has 200 samples, so its p99.9 is its maximum.
+
+| Scenario | Metric (us, p50 / p99 / p99.9 / max) | base idle | new idle | base loaded 1 | new loaded 1 | base loaded 2 | new loaded 2 |
+|---|---|---|---|---|---|---|---|
+| segatools-mai2 | io4_e2e | 502 / 1069 / 1082 / 1082 | 557 / 1027 / 1049 / 1049 | 689 / 3517 / 15122 / 21338 | 662 / 3707 / 39278 / 69822 | 752 / 4032 / 37820 / 60427 | 770 / 3490 / 61056 / 162413 |
+|  | io4_read_rtt | 17 / 100 / 180 / 202 | 13 / 62 / 142 / 350 | 20 / 2035 / 6137 / 40160 | 20 / 1677 / 6568 / 70245 | 21 / 2732 / 8218 / 68431 | 20 / 2302 / 10127 / 170747 |
+|  | conc_io4_read_rtt | 12 / 63 / 87 / 102 | 12 / 58 / 99 / 107 | 20 / 1777 / 4319 / 44743 | 20 / 2943 / 10926 / 59597 | 22 / 2971 / 9920 / 42751 | 20 / 2565 / 9658 / 78392 |
+|  | led_e2e | 1 / 10 / 10 / 10 | 2 / 11 / 13 / 13 | 2 / 4 / 5 / 5 | 2 / 4 / 5 / 5 | 1 / 2 / 3 / 3 | 1 / 4 / 4 / 4 |
+|  | led delivered | 200 | 200 | 200 | 200 | 200 | 200 |
+|  | led_write p50 | 1.9 | 2.3 | 2.1 | 2.2 | 1.5 | 1.9 |
+|  | legacy polls/s | 977.54 | 981.16 | 892.12 | 905.76 | 849.72 | 859.55 |
+|  | CPU outside the game | 0.0 % | 0.0 % | 0.1 % | 0.1 % | 0.0 % | 0.1 % |
+| srs-mai2-legacy | io4_e2e | 1114 / 2114 / 2344 / 2344 | 1047 / 2063 / 2375 / 2375 | 1090 / 2192 / 3752 / 5573 | 1054 / 2130 / 2338 / 2394 | 1047 / 2189 / 2519 / 2557 | 1076 / 2100 / 2343 / 2406 |
+|  | io4_read_rtt | 1 / 6 / 56 / 241 | 1 / 8 / 48 / 60 | 1 / 5 / 57 / 228 | 1 / 4 / 44 / 128 | 1 / 4 / 36 / 60 | 1 / 5 / 39 / 101 |
+|  | conc_io4_read_rtt | 1 / 5 / 36 / 40 | 2 / 5 / 48 / 72 | 1 / 4 / 54 / 308 | 1 / 3 / 39 / 67 | 1 / 3 / 36 / 49 | 1 / 3 / 31 / 187 |
+|  | led_e2e | 57 / 341 / 1848 / 1848 | 52 / 194 / 303 / 303 | 19339 / 408132 / 416211 / 416211 | 51 / 114 / 274 / 274 | 145114 / 534161 / 542222 / 542222 | 56 / 176 / 269 / 269 |
+|  | led delivered | 200 | 200 | 200 | 200 | 200 | 200 |
+|  | led_write p50 | 6.0 | 5.1 | 6.0 | 5.4 | 6.0 | 6.5 |
+|  | legacy polls/s | 990.14 | 987.39 | 995.36 | 999.44 | 999.88 | 998.11 |
+|  | CPU outside the game | 6.1 % | 4.0 % | 3.4 % | 3.3 % | 3.7 % | 3.2 % |
+| srs-mai2-native | io4_e2e | 527 / 1120 / 1122 / 1122 | 418 / 1000 / 1004 / 1004 | 527 / 999 / 1004 / 1207 | 526 / 1006 / 1128 / 2683 | 510 / 1004 / 1246 / 1256 | 554 / 998 / 1178 / 1215 |
+|  | io4_read_rtt | 1 / 6 / 40 / 56 | 1 / 8 / 79 / 88 | 1 / 4 / 32 / 248 | 1 / 4 / 38 / 233 | 1 / 4 / 50 / 262 | 1 / 4 / 46 / 275 |
+|  | conc_io4_read_rtt | 1 / 5 / 32 / 66 | 1 / 4 / 40 / 45 | 1 / 3 / 30 / 257 | 1 / 4 / 31 / 55 | 1 / 3 / 38 / 55 | 1 / 3 / 28 / 49 |
+|  | led_e2e | 55 / 348 / 2686 / 2686 | 70 / 476 / 659 / 659 | 53 / 231995 / 240062 / 240062 | 64 / 100 / 483 / 483 | 165713 / 554525 / 562613 / 562613 | 64 / 121 / 309 / 309 |
+|  | led delivered | 200 | 200 | 200 | 200 | 200 | 200 |
+|  | led_write p50 | 5.6 | 7.1 | 6.0 | 6.1 | 5.7 | 6.1 |
+|  | CPU outside the game | 5.0 % | 4.5 % | 2.0 % | 2.9 % | 2.7 % | 3.0 % |
+| srs-chusan-native | io4_e2e | 574 / 999 / 1002 / 1002 | 558 / 1005 / 1015 / 1015 | 509 / 995 / 1146 / 1167 | 488 / 995 / 1006 / 1010 | 526 / 1002 / 1154 / 1234 | 497 / 998 / 1126 / 1187 |
+|  | io4_read_rtt | 1 / 6 / 29 / 71 | 1 / 7 / 30 / 61 | 1 / 4 / 38 / 58 | 1 / 5 / 48 / 319 | 1 / 4 / 51 / 92 | 1 / 4 / 48 / 71 |
+|  | slider_e2e | 563 / 1154 / 1564 / 1564 | 583 / 1344 / 1344 / 1344 | 506 / 1060 / 1226 / 1243 | 502 / 1030 / 1126 / 1216 | 515 / 1046 / 1234 / 1260 | 526 / 1008 / 1266 / 1282 |
+|  | slider_interval | 1000 / 1655 / 1909 / 1990 | 1000 / 1649 / 2039 / 2148 | 1000 / 1174 / 1321 / 1422 | 1000 / 1146 / 1310 / 1577 | 1000 / 1144 / 1314 / 1403 | 1000 / 1156 / 1287 / 1447 |
+|  | led_e2e | 63 / 172 / 263 / 263 | 72 / 328 / 452 / 452 | 28026 / 416832 / 424898 / 424898 | 37 / 73 / 220 / 220 | 128188 / 517755 / 525823 / 525823 | 39 / 218 / 341 / 341 |
+|  | led delivered | 200 | 200 | 200 | 200 | 200 | 200 |
+|  | led_write p50 | 7.9 | 6.9 | 6.2 | 6.2 | 7.6 | 6.4 |
+|  | CPU outside the game | 3.3 % | 2.5 % | 2.1 % | 3.8 % | 2.3 % | 2.2 % |
+
+Under load, base LED deliveries were late even at p50 in some runs (19-166 ms): once a burst queues behind a stalled thread, every write in it is late. CPU outside the game is within run-to-run noise (3 idle A/B pairs before the final runs: `srs-mai2-native` 432 vs 427 ms, `srs-chusan-native` 307 vs 333 ms).
+
+The legacy x86 DLL (LED updates through the DLL host), loaded, trials x7, run right after the others:
+
+| Scenario | Metric (us, p50 / p99 / p99.9 / max) | base loaded | new loaded |
+|---|---|---|---|
+| srs-chusan-legacy-x86 | io4_e2e | 1146 / 2259 / 2444 / 2542 | 1109 / 2239 / 2441 / 2458 |
+|  | io4_read_rtt | 1 / 4 / 51 / 290 | 1 / 4 / 43 / 265 |
+|  | slider_e2e | 539 / 1044 / 1275 / 1437 | 541 / 1022 / 1076 / 1150 |
+|  | slider_interval | 1000 / 1218 / 1322 / 1557 | 1000 / 1163 / 1284 / 1420 |
+|  | led_e2e | 77 / 258730 / 266686 / 266686 | 53 / 93 / 366 / 366 |
+|  | led delivered | 200 | 200 |
+|  | led_write p50 | 6.5 | 6.9 |
+|  | legacy polls/s | 997.35 | 998.79 |
+|  | CPU outside the game | 7.6 % | 7.5 % |
+
+**LED delivery, summary** (game write to the consumer's callback, us):
+
+| | idle p50 / p99 / max | loaded p50 / p99 / max |
+|---|---|---|
+| base (`a638ace`) | 55-63 / 172-348 / 263-2686 | 53-166 000 / 232 000-555 000 / 240 000-563 000 |
+| new | 52-72 / 194-476 / 303-659 | 37-64 / 73-218 / 220-483 |
+| new, legacy x86 DLL | - | 53 / 93 / 366 (base 77 / 258 730 / 266 686) |
+
+**What holds, and what does not**
+
+By construction:
+- No thread that carries the game's I/O to srs, or a game output from srs to the plugin that consumes it, is created on that path: the write-behind sender starts with the device connection, a delivery thread when its plugin subscribes.
+- Every hop of that path runs raised: the hook's write-behind sender and srs's IPC thread of the device for good, the multiplexer's worker (as before), and each delivery after it for as long as it delivers what a raised thread posted, down to the DLL host for legacy DLLs. This is decided by what a thread carries, so it holds for every device and every kind of write, and for a plugin that hands a game output on to another one.
+- A thread that sets a state that answers are made from (declared forwards or feeding subscriptions) is raised from its first set.
+
+Measured, not guaranteed: LED delivery under 16 busy threads p99 73-218 us, max 0.22-0.48 ms in the final runs (base p99 0.23-0.55 s). It rests on `THREAD_PRIORITY_HIGHEST` in a normal-priority process; what section 18 says about Windows holds here as well.
+
+Left open:
+1. A raised thread still wakes several ms late now and then under this load, srs's or any other process's (the probe: up to 11.4 ms). srs cannot do better without a real-time priority class, which section 18 ruled out with MMCSS.
+2. A source that sets nothing before its first input still serves that first input at normal priority: an event-driven thread, such as the keyboard plugin's hook thread, is raised at its first set, after the input it carries. Pollers that publish their state from the start, as the legacy ones now do, are raised before.
+3. Raising is inherited along the bus, so a plugin that gets updates from a thread on the game's path runs those deliveries raised, also where it only observes them (the command log after the multiplexer, say). CPU outside the game did not change measurably; a plugin that does heavy work in such a callback would now do it at `HIGHEST`.
+4. Threads raised for good stay raised: a plugin's thread that once set an input, srs's IPC threads, the DLL host once a raised caller has called it.
+5. The game process has one idle write-behind thread per device with a mirror, from the device connection on.
+6. The 35 ms legacy sample of B (4) is not explained.
+7. From section 18, item 3 (the idle timer) remains, and from section 17, items 1-2.
