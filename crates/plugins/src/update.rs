@@ -752,14 +752,31 @@ fn verify_pe(bytes: &[u8], kind: Kind) -> std::result::Result<(), String> {
 }
 
 /// Whether the plugin DLL at `candidate` is a new version of the plugin `name`: it registers with
-/// that name and `expected_ver`. srs loads a copy of it to ask, but does not start it.
+/// that name and `expected_ver`. A separate srs process loads it to ask, as `--self-check` asks a
+/// new srs.exe: code of the download never runs in the srs that runs the game, and nothing of it
+/// stays loaded.
 fn check_plugin(
     candidate: &Path,
     name: &str,
     expected_ver: &SemVer,
+    stop: Option<&Stop>,
 ) -> std::result::Result<(), String> {
-    let spec = crate::loader::register_copy(candidate)?;
-    verify_registration(&spec.name, &spec.version, name, expected_ver)
+    let srs = std::env::current_exe().map_err(|e| format!("cannot find srs.exe: {e}"))?;
+    let text = run_check(&srs, &[CHECK_PLUGIN_ARG.as_ref(), candidate.as_os_str()], stop)?;
+    let json: Value = serde_json::from_str(text.trim())
+        .map_err(|e| format!("invalid {CHECK_PLUGIN_ARG} JSON: {e}"))?;
+    let get = |k: &str| json.get(k).and_then(Value::as_str).unwrap_or("");
+    verify_registration(get("name"), get("version"), name, expected_ver)
+}
+
+/// The argument of srs.exe that prints what a plugin DLL registers, see [`describe_plugin`].
+pub const CHECK_PLUGIN_ARG: &str = "--check-plugin";
+
+/// What srs.exe prints for [`CHECK_PLUGIN_ARG`]: the name and version the plugin DLL at `path`
+/// registers, as JSON, from a copy that is loaded but not started.
+pub fn describe_plugin(path: &Path) -> std::result::Result<String, String> {
+    let spec = crate::loader::register_copy(path)?;
+    Ok(serde_json::json!({ "name": spec.name, "version": spec.version }).to_string())
 }
 
 fn verify_registration(
@@ -787,14 +804,26 @@ fn probe_candidate(
     expected_commit: &str,
     stop: Option<&Stop>,
 ) -> std::result::Result<(), String> {
+    let text = run_check(candidate, &["--self-check".as_ref()], stop)?;
+    verify_self_check_json(&text, expected_ver, expected_commit)
+}
+
+/// Runs `program` with `args`, hidden and for at most [`SELF_CHECK_TIMEOUT`], and returns what it
+/// printed if it succeeded.
+fn run_check(
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+    stop: Option<&Stop>,
+) -> std::result::Result<String, String> {
     use std::io::Read as _;
 
-    let mut cmd = Command::new(candidate);
-    cmd.arg("--self-check").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let what = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd.spawn().map_err(|e| format!("self-check spawn failed: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("{what} spawn failed: {e}"))?;
     let stdout = child.stdout.take();
     let reader = std::thread::spawn(move || -> Vec<u8> {
         let Some(mut pipe) = stdout else { return Vec::new() };
@@ -818,7 +847,7 @@ fn probe_candidate(
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = reader.join();
-                    return Err("candidate --self-check timed out".to_string());
+                    return Err(format!("{what} timed out"));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -826,21 +855,19 @@ fn probe_candidate(
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
-                return Err(format!("waiting for candidate --self-check failed: {e}"));
+                return Err(format!("waiting for {what} failed: {e}"));
             }
         }
     };
 
     let output = reader.join().unwrap_or_default();
     if !status.success() {
-        return Err(format!("candidate --self-check exited with {status}"));
+        return Err(format!("{what} exited with {status}"));
     }
     if output.len() > MAX_SELF_CHECK_OUTPUT {
-        return Err("candidate --self-check output too large".to_string());
+        return Err(format!("{what} output too large"));
     }
-    let text =
-        String::from_utf8(output).map_err(|_| "candidate --self-check is not UTF-8".to_string())?;
-    verify_self_check_json(&text, expected_ver, expected_commit)
+    String::from_utf8(output).map_err(|_| format!("{what} output is not UTF-8"))
 }
 
 fn verify_self_check_json(
@@ -954,7 +981,7 @@ fn apply_update(
                 .map(drop)
                 .map_err(|e| format!("cannot replace executable: {e}"))
         }),
-        Kind::Plugin => check_plugin(&staged, &target.name, &remote_ver).and_then(|()| {
+        Kind::Plugin => check_plugin(&staged, &target.name, &remote_ver, stop).and_then(|()| {
             install_plugin(&target.path, &staged).map_err(|e| format!("cannot replace DLL: {e}"))
         }),
     };
@@ -1281,6 +1308,13 @@ mod tests {
         let err = apply_update(&target, &format!("{base}/"), &Cancel::new(), None).unwrap_err();
         assert!(err.contains("architecture"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn describe_plugin_tells_name_and_version_or_why_not() {
+        let root = std::env::var("SystemRoot").unwrap();
+        let err = describe_plugin(Path::new(&format!(r"{root}\System32\version.dll"))).unwrap_err();
+        assert!(err.contains("ABI"), "{err}");
     }
 
     #[test]

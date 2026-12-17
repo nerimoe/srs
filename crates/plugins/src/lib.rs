@@ -29,3 +29,4 @@ mod webui;
 pub use core::Core;
 pub use host::test::TestBus;
 pub use loader::Host;
+pub use update::{describe_plugin, CHECK_PLUGIN_ARG};

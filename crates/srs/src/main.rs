@@ -115,7 +115,7 @@ fn cleanup_old_exe() {
 
 fn usage() {
     eprintln!("Usage: srs [-d] [-k <dll>]... [<target.exe> [args...]]");
-    eprintln!("       srs --describe | --version | --self-check");
+    eprintln!("       srs --describe | --version | --self-check | --check-plugin <dll>");
     eprintln!("Starts a game with srs. Settings come from srs.toml in the current directory,");
     eprintln!("plugins from the srs_plugins folder next to srs.exe.");
     eprintln!("Without a target, [launch] in srs.toml specifies daemon and/or game.");
@@ -127,6 +127,11 @@ fn usage() {
     eprintln!("               and which plugin said it. The first value of a state is the one");
     eprintln!("               that counts, unless it is a list.");
     eprintln!("  --self-check Print build metadata JSON and exit");
+    eprintln!("  --check-plugin <dll>");
+    eprintln!(
+        "               Print the name and version the plugin DLL registers as JSON, without"
+    );
+    eprintln!("               starting it, and exit");
 }
 
 /// What the command line asks for.
@@ -173,6 +178,17 @@ fn parse_args() -> Args {
                     env!("SRS_GIT_SHA").escape_default(),
                     TARGET.escape_default(),
                 );
+                std::process::exit(0);
+            }
+            plugins::CHECK_PLUGIN_ARG => {
+                let Some(dll) = args.get(idx + 1) else {
+                    eprintln!("srs: {} requires a DLL path", plugins::CHECK_PLUGIN_ARG);
+                    std::process::exit(1);
+                };
+                match plugins::describe_plugin(std::path::Path::new(dll)) {
+                    Ok(json) => println!("{json}"),
+                    Err(e) => fail(e),
+                }
                 std::process::exit(0);
             }
             _ => break,
