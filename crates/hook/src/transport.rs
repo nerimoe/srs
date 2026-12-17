@@ -179,11 +179,17 @@ mod wait_timer {
         /// The timer woke `late` after it was asked to.
         pub(super) fn woke(&self, late: Duration) {
             let late = late.as_micros().min(u128::from(u32::MAX)) as u32;
-            let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tail| {
-                let (up, down) = Self::QUANTILE_STEPS;
+            let (up, down) = Self::QUANTILE_STEPS;
+            let mut tail = self.0.load(Ordering::Relaxed);
+            loop {
                 let next = if late > tail { tail + up } else { tail.saturating_sub(down) };
-                Some(next.clamp(Self::MIN_US, Self::MAX_US))
-            });
+                let next = next.clamp(Self::MIN_US, Self::MAX_US);
+                match self.0.compare_exchange_weak(tail, next, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => break,
+                    Err(now) => tail = now,
+                }
+            }
         }
     }
 }
@@ -1158,7 +1164,7 @@ mod tests {
     fn spin_tail_follows_how_late_the_timer_wakes() {
         use wait_timer::SpinTail;
         let tail = SpinTail::new();
-        let mut late = |us: u64, n: usize| {
+        let late = |us: u64, n: usize| {
             for i in 0..n {
                 // 1 in 300 later than the rest.
                 let us = if i % 300 == 0 { us * 2 } else { us };
