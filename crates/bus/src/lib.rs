@@ -1799,6 +1799,36 @@ mod tests {
     }
 
     #[test]
+    fn a_subscription_feeding_states_is_one_edge_until_it_ends() {
+        let bus = Bus::default();
+        let [frame, mux] = ["frame", "mux"].map(|n| bus.add_plugin(n, n).unwrap());
+        let (signal, _) = own_state(&bus, &mux, "mux", "refresh", MergeMode::Latest);
+        let callback: StateUpdateFn = Arc::new(|_| {});
+        let subscription = signal.subscribe(&frame, false, callback.clone()).unwrap();
+        let answer = || Arc::new(State::new(MergeMode::Highest));
+
+        let first = answer();
+        subscription.feeds(&first);
+        subscription.feeds(&first);
+        assert_eq!(signal.edges(), 1);
+        // A state it fed went away: feeding another one is still the same edge.
+        drop(first);
+        subscription.feeds(&answer());
+        assert_eq!(signal.edges(), 1);
+        let kept = answer();
+        subscription.feeds(&kept);
+        assert_eq!(signal.edges(), 1);
+        drop(subscription);
+        assert_eq!(signal.edges(), 0);
+
+        // Nor does a subscription that has ended with its plugin count again.
+        let subscription = signal.subscribe(&frame, false, callback).unwrap();
+        bus.remove_plugin(&frame);
+        subscription.feeds(&kept);
+        assert_eq!(signal.edges(), 0);
+    }
+
+    #[test]
     fn disown_handle_drops_bookkeeping_without_running_callback() {
         let bus = Bus::default();
         let plugin = bus.add_plugin("p", "p").unwrap();

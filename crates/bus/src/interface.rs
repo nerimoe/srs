@@ -554,19 +554,23 @@ impl Subscription {
     /// as pending from the moment this subscription gets an update until its callback has run.
     pub fn feeds(&self, target: &Arc<State>) {
         let target = Arc::downgrade(&target.root());
-        let first = {
-            let mut list = self.feeds.0.lock().unwrap();
-            list.retain(|w| w.strong_count() > 0);
-            if list.iter().any(|w| w.ptr_eq(&target)) {
-                return;
-            }
-            list.push(target);
-            list.len() == 1
+        let StateKind::Owned { inner, edges, .. } = &self.state.kind else {
+            return;
         };
-        if first {
-            if let StateKind::Owned { edges, .. } = &self.state.kind {
-                edges.fetch_add(1, Ordering::AcqRel);
-            }
+        // A subscription counts as one edge while it feeds anything, see `State::unsubscribe`,
+        // which takes it back under the same lock; one that has ended counts no more.
+        let guard = inner.lock().unwrap();
+        if !guard.subs.iter().any(|s| s.id == self.id) {
+            return;
+        }
+        let mut list = self.feeds.0.lock().unwrap();
+        let counted = !list.is_empty();
+        list.retain(|w| w.strong_count() > 0);
+        if !list.iter().any(|w| w.ptr_eq(&target)) {
+            list.push(target);
+        }
+        if !counted {
+            edges.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -1295,6 +1299,16 @@ impl State {
             w.notify();
         }
         Some((cur, sub_id))
+    }
+
+    /// Forwards, plus subscriptions that feed other states, see [`Self::forward`] and
+    /// [`Subscription::feeds`].
+    #[cfg(test)]
+    pub(crate) fn edges(&self) -> usize {
+        match &self.kind {
+            StateKind::Owned { edges, .. } => edges.load(Ordering::Acquire),
+            StateKind::Ref { target, .. } => target.edges(),
+        }
     }
 
     fn unsubscribe(&self, sub_id: u64) {
