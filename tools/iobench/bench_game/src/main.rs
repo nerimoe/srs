@@ -8,10 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use shared::{
-    led15070_decode, led15070_encode, measure_sleep_1ms_us, precise_sleep_us, qpc_delta_us,
-    qpc_now, sg_decode_resp, sg_encode, slider_decode, slider_encode, BenchShm, NamedEvent,
-    SgResp, ShmHandle, Stats, TimerGuard, FIXED_AIME_ID, LED_MAGIC_BYTE,
+    bench_io_thread, current_processor, efficiency_classes, led15070_decode, led15070_encode,
+    measure_sleep_1ms_us, precise_sleep_us, qpc_delta_us, qpc_now, sg_decode_resp, sg_encode,
+    slider_decode, slider_encode, BenchShm, Load, NamedEvent, SgResp, ShmHandle, Stats,
+    TimerGuard, FIXED_AIME_ID, LED_MAGIC_BYTE,
 };
+use shared::{set_bench_io_priority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
     INVALID_HANDLE_VALUE,
@@ -33,12 +35,18 @@ struct Args {
     profile: Profile,
     out: PathBuf,
     skip_nfc: bool,
+    /// Busy threads in this process, see [`Load`].
+    load: usize,
+    /// Multiplies the trials of the latency measurements, for their tails.
+    scale: u32,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut profile = None;
     let mut out = None;
     let mut skip_nfc = false;
+    let mut load = 0usize;
+    let mut scale = 1u32;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -52,6 +60,18 @@ fn parse_args() -> Result<Args, String> {
             }
             "--out" => out = Some(PathBuf::from(it.next().ok_or("--out requires path")?)),
             "--skip-nfc" => skip_nfc = true,
+            "--io-priority" => match it.next().as_deref() {
+                Some("normal") => set_bench_io_priority(THREAD_PRIORITY_NORMAL),
+                Some("highest") => set_bench_io_priority(THREAD_PRIORITY_HIGHEST),
+                _ => return Err("--io-priority takes normal or highest".into()),
+            },
+            "--load" => {
+                load = it.next().ok_or("--load requires value")?.parse().map_err(|_| "bad --load")?
+            }
+            "--scale" => {
+                scale = it.next().ok_or("--scale requires value")?.parse().map_err(|_| "bad --scale")?;
+                scale = scale.max(1);
+            }
             other => return Err(format!("unknown arg '{other}'")),
         }
     }
@@ -59,6 +79,8 @@ fn parse_args() -> Result<Args, String> {
         profile: profile.ok_or("--profile is required")?,
         out: out.ok_or("--out is required")?,
         skip_nfc,
+        load,
+        scale,
     })
 }
 
@@ -268,6 +290,21 @@ fn read_hid_report(h: HANDLE, ev: HANDLE, buf: &mut [u8; 64]) -> Result<(), Stri
     Ok(())
 }
 
+/// Reads `n` reports at the 1 ms cadence of the measurement loops. Back-to-back reads would put
+/// the device's 1 kHz report pacing a period ahead of a reader that then reads every 1 ms, so
+/// that its reads wait for the next report instead of measuring the read itself.
+fn paced_reads(h: HANDLE, ev: HANDLE, buf: &mut [u8; 64], n: usize, freq: i64) -> Result<(), String> {
+    for _ in 0..n {
+        let t0 = qpc_now();
+        read_hid_report(h, ev, buf)?;
+        let loop_us = qpc_delta_us(t0, qpc_now(), freq);
+        if loop_us < 1000.0 {
+            precise_sleep_us((1000.0 - loop_us) as u64, freq);
+        }
+    }
+    Ok(())
+}
+
 fn wait_flag(deadline_ms: u64, cond: impl Fn() -> bool, what: &str) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_millis(deadline_ms);
     while !cond() {
@@ -296,30 +333,30 @@ fn bench_io4(
     shm: &Arc<ShmHandle>,
     ev_io4: &Arc<NamedEvent>,
     mask: u16,
+    scale: u32,
 ) -> Result<Io4Result, String> {
     let h = WinHandle::open(r"$io4\vid_0ca3", true, 8000)?;
     let ovl_ev = OvlEvent::new()?;
     let shm_ref = shm.get();
     wait_flag(5000, || shm_ref.io4_active.load(Ordering::Acquire) != 0, "io4_active")?;
-
-    let mut report = [0u8; 64];
-    for _ in 0..30 {
-        read_hid_report(h.0, ovl_ev.0, &mut report)?;
-    }
-    let baseline = u16::from_le_bytes([report[29], report[30]]);
     let freq = shm_ref.qpc_freq.load(Ordering::Acquire);
 
-    const TRIALS: u32 = 150;
+    let mut report = [0u8; 64];
+    paced_reads(h.0, ovl_ev.0, &mut report, 30, freq)?;
+    let baseline = u16::from_le_bytes([report[29], report[30]]);
+
+    let trials: u32 = 150 * scale;
     shm_ref.io4_ack_seq.store(shm_ref.io4_seq.load(Ordering::Acquire), Ordering::Release);
     let stop_pacing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_clone = stop_pacing.clone();
     let shm_p = shm.clone();
     let ev_p = ev_io4.clone();
     let pacer = std::thread::spawn(move || {
+        bench_io_thread();
         let mut rng = 0x1234_5678_9ABC_DEF0u64;
         let s = shm_p.get();
         let start_seq = s.io4_seq.load(Ordering::Acquire);
-        for step in 0..TRIALS {
+        for step in 0..trials {
             let expected_ack = start_seq + step;
             while s.io4_ack_seq.load(Ordering::Acquire) < expected_ack {
                 if stop_clone.load(Ordering::Acquire) {
@@ -340,18 +377,18 @@ fn bench_io4(
     let start_seq = shm_ref.io4_seq.load(Ordering::Acquire);
     let t_start = Instant::now();
     let mut report_count = 0u64;
-    let mut e2e_samples = Vec::with_capacity(TRIALS as usize);
-    let mut rtt_samples = Vec::with_capacity(TRIALS as usize * 8);
+    let mut e2e_samples = Vec::with_capacity(trials as usize);
+    let mut rtt_samples = Vec::with_capacity(trials as usize * 8);
 
     let mut observed = 0u32;
     let mut expected_flipped = true;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while observed < TRIALS {
+    let deadline = Instant::now() + Duration::from_secs(20 * scale as u64);
+    while observed < trials {
         if Instant::now() >= deadline {
             stop_pacing.store(true, Ordering::Release);
             let _ = pacer.join();
             return Err(format!(
-                "IO4 benchmark stalled at {observed}/{TRIALS} transitions (baseline=0x{baseline:04x}, mask=0x{mask:04x})"
+                "IO4 benchmark stalled at {observed}/{trials} transitions (baseline=0x{baseline:04x}, mask=0x{mask:04x})"
             ));
         }
         let t0 = qpc_now();
@@ -391,9 +428,36 @@ fn bench_io4(
     })
 }
 
+/// Samples split by the efficiency class of the core they started on.
+struct CoreSplit {
+    classes: Vec<u8>,
+    fast: Vec<f64>,
+    slow: Vec<f64>,
+}
+
+impl CoreSplit {
+    fn new() -> Self {
+        Self { classes: efficiency_classes(), fast: Vec::new(), slow: Vec::new() }
+    }
+
+    fn add(&mut self, cpu: usize, sample: f64) {
+        let top = self.classes.iter().copied().max().unwrap_or(0);
+        match self.classes.get(cpu) {
+            Some(&c) if c < top => self.slow.push(sample),
+            _ => self.fast.push(sample),
+        }
+    }
+
+    fn stats(&self) -> (Stats, Stats) {
+        (Stats::from_samples(&self.fast), Stats::from_samples(&self.slow))
+    }
+}
+
 struct LedResult {
     cmd_rtt: Stats,
     write_us: Stats,
+    /// `write_us` by the efficiency class of the core the write started on: (P-core, E-core).
+    write_by_core: (Stats, Stats),
     ack_rtt: Stats,
     e2e: Stats,
     delivered: usize,
@@ -432,14 +496,17 @@ fn bench_led15070(shm: &BenchShm) -> Result<LedResult, String> {
     }
     let mut write_samples = Vec::with_capacity(SENT);
     let mut ack_samples = Vec::with_capacity(SENT);
+    let mut cores = CoreSplit::new();
 
     for i in 0..SENT {
         let payload = [i as u8, 0x00, LED_MAGIC_BYTE];
         let wire = led15070_encode(0x11, 0x01, 0x39, &payload);
+        let cpu = current_processor();
         let t0 = qpc_now();
         shm.led_send_qpc[i].store(t0, Ordering::Release);
         write_all_sync(h.0, &wire)?;
         let t_w = qpc_now();
+        cores.add(cpu, qpc_delta_us(t0, t_w, freq));
         let f = read_frame_sync(h.0, &mut rx, led15070_decode, 3000)?;
         let t_ack = qpc_now();
         if f.get(5).copied() != Some(0x39) {
@@ -471,6 +538,7 @@ fn bench_led15070(shm: &BenchShm) -> Result<LedResult, String> {
     Ok(LedResult {
         cmd_rtt: Stats::from_samples(&cmd_rtt_samples),
         write_us: Stats::from_samples(&write_samples),
+        write_by_core: cores.stats(),
         ack_rtt: Stats::from_samples(&ack_samples),
         e2e: Stats::from_samples(&e2e_samples),
         delivered: e2e_samples.len(),
@@ -632,8 +700,11 @@ fn bench_nfc(shm: &Arc<ShmHandle>, ev_nfc: &Arc<NamedEvent>) -> Result<NfcResult
 struct SliderResult {
     e2e: Stats,
     read_rtt: Stats,
+    /// Time between two scan reports the game got.
+    interval: Stats,
     report_hz: f64,
     led_write: Stats,
+    led_write_by_core: (Stats, Stats),
     led_e2e: Stats,
     led_delivered: usize,
     led_sent: usize,
@@ -642,6 +713,7 @@ struct SliderResult {
 fn bench_slider(
     shm: &Arc<ShmHandle>,
     ev_slider: &Arc<NamedEvent>,
+    scale: u32,
 ) -> Result<SliderResult, String> {
     let h = WinHandle::open(r"\\.\COM1", true, 8000)?;
     let ovl_ev = OvlEvent::new()?;
@@ -662,7 +734,7 @@ fn bench_slider(
         }
     }
 
-    const TRIALS: u32 = 150;
+    let trials: u32 = 150 * scale;
     let start_seq = shm_ref.slider_seq.load(Ordering::Acquire);
     shm_ref.slider_ack_seq.store(start_seq, Ordering::Release);
     let stop_pacing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -670,9 +742,10 @@ fn bench_slider(
     let shm_p = shm.clone();
     let ev_p = ev_slider.clone();
     let pacer = std::thread::spawn(move || {
+        bench_io_thread();
         let mut rng = 0x8877_6655_4433_2211u64;
         let s = shm_p.get();
-        for step in 0..TRIALS {
+        for step in 0..trials {
             let expected_ack = start_seq + step;
             while s.slider_ack_seq.load(Ordering::Acquire) < expected_ack {
                 if stop_c.load(Ordering::Acquire) {
@@ -689,17 +762,19 @@ fn bench_slider(
         }
     });
 
-    let mut e2e_samples = Vec::with_capacity(TRIALS as usize);
-    let mut rtt_samples = Vec::with_capacity(TRIALS as usize * 8);
+    let mut e2e_samples = Vec::with_capacity(trials as usize);
+    let mut rtt_samples = Vec::with_capacity(trials as usize * 8);
+    let mut interval_samples = Vec::with_capacity(trials as usize * 8);
+    let mut last_report: Option<i64> = None;
     let t_start = Instant::now();
     let mut report_count = 0u64;
     let mut observed = 0u32;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while observed < TRIALS {
+    let deadline = Instant::now() + Duration::from_secs(20 * scale as u64);
+    while observed < trials {
         if Instant::now() >= deadline {
             stop_pacing.store(true, Ordering::Release);
             let _ = pacer.join();
-            return Err(format!("Slider stalled at {observed}/{TRIALS}"));
+            return Err(format!("Slider stalled at {observed}/{trials}"));
         }
         let t0 = qpc_now();
         let (cmd, payload) = read_frame_ovl(h.0, ovl_ev.0, &mut rx, slider_decode, 3000)?;
@@ -709,6 +784,9 @@ fn bench_slider(
         }
         report_count += 1;
         rtt_samples.push(qpc_delta_us(t0, t1, freq));
+        if let Some(prev) = last_report.replace(t1) {
+            interval_samples.push(qpc_delta_us(prev, t1, freq));
+        }
         let expected_seq = start_seq + observed + 1;
         let expected_val = ((expected_seq % 250) + 1) as u8;
         if payload.first().copied() == Some(expected_val)
@@ -734,6 +812,7 @@ fn bench_slider(
         shm_ref.led_send_qpc[i].store(0, Ordering::Release);
     }
     let mut led_write_samples = Vec::with_capacity(LED_SENT);
+    let mut cores = CoreSplit::new();
     let mut led_payload = [0u8; 97];
     led_payload[0] = 0x28;
     for i in 0..LED_SENT {
@@ -741,11 +820,13 @@ fn bench_slider(
         led_payload[2] = 0x00;
         led_payload[3] = LED_MAGIC_BYTE;
         let wire = slider_encode(0x02, &led_payload);
+        let cpu = current_processor();
         let t0 = qpc_now();
         shm_ref.led_send_qpc[i].store(t0, Ordering::Release);
         write_all_ovl(h.0, ovl_ev.0, &wire)?;
         let t1 = qpc_now();
         led_write_samples.push(qpc_delta_us(t0, t1, freq));
+        cores.add(cpu, qpc_delta_us(t0, t1, freq));
         precise_sleep_us(4_000, freq);
     }
 
@@ -771,8 +852,10 @@ fn bench_slider(
     Ok(SliderResult {
         e2e: Stats::from_samples(&e2e_samples),
         read_rtt: Stats::from_samples(&rtt_samples),
+        interval: Stats::from_samples(&interval_samples),
         report_hz: report_count as f64 / elapsed,
         led_write: Stats::from_samples(&led_write_samples),
+        led_write_by_core: cores.stats(),
         led_e2e: Stats::from_samples(&led_e2e_samples),
         led_delivered: led_e2e_samples.len(),
         led_sent: LED_SENT,
@@ -805,9 +888,7 @@ fn bench_io4_pulse_and_chord(
     let freq = shm_ref.qpc_freq.load(Ordering::Acquire);
 
     let mut report = [0u8; 64];
-    for _ in 0..20 {
-        read_hid_report(h.0, ovl_ev.0, &mut report)?;
-    }
+    paced_reads(h.0, ovl_ev.0, &mut report, 20, freq)?;
     let baseline = u16::from_le_bytes([report[29], report[30]]);
 
     // 1. Short pulse capture test (40 pulses, 4 ms width)
@@ -884,6 +965,7 @@ fn bench_io4_pulse_and_chord(
     let shm_p = shm.clone();
     let ev_p = ev_io4.clone();
     let pacer = std::thread::spawn(move || {
+        bench_io_thread();
         let mut rng = 0xDEAD_BEEF_CAFE_1234u64;
         let s = shm_p.get();
         for step in 0..CHORD_TRIALS {
@@ -1047,6 +1129,7 @@ struct ConcurrentResult {
 fn bench_mai2_concurrent(
     shm: &Arc<ShmHandle>,
     ev_io4: &Arc<NamedEvent>,
+    scale: u32,
 ) -> Result<ConcurrentResult, String> {
     let h_io4 = WinHandle::open(r"$io4\vid_0ca3", true, 8000)?;
     let ovl_ev = OvlEvent::new()?;
@@ -1074,6 +1157,7 @@ fn bench_mai2_concurrent(
     let stop_led = stop_bg.clone();
     let led_count = led_frames.clone();
     let led_thread = std::thread::spawn(move || -> Result<(), String> {
+        bench_io_thread();
         let mut idx = 0u8;
         while !stop_led.load(Ordering::Acquire) {
             let wire = led15070_encode(0x11, 0x01, 0x39, &[idx, 0x00, 0x55]);
@@ -1093,6 +1177,7 @@ fn bench_mai2_concurrent(
     let stop_nfc = stop_bg.clone();
     let nfc_count = nfc_cmds.clone();
     let nfc_thread = std::thread::spawn(move || -> Result<(), String> {
+        bench_io_thread();
         let mut iter = 0u32;
         while !stop_nfc.load(Ordering::Acquire) {
             let cmd = if iter.is_multiple_of(2) { 0x30 } else { 0x42 };
@@ -1113,12 +1198,10 @@ fn bench_mai2_concurrent(
     let shm_ref = shm.get();
     shm_ref.io4_pulse_us.store(0, Ordering::Release);
     shm_ref.io4_cmd_mask.store(1, Ordering::Release);
-    for _ in 0..20 {
-        read_hid_report(h_io4.0, ovl_ev.0, &mut report)?;
-    }
+    paced_reads(h_io4.0, ovl_ev.0, &mut report, 20, freq)?;
     let baseline = u16::from_le_bytes([report[29], report[30]]);
 
-    const TRIALS: u32 = 80;
+    let trials: u32 = 80 * scale;
     const MASK: u16 = 0x0004;
     let start_seq = shm_ref.io4_seq.load(Ordering::Acquire);
     shm_ref.io4_ack_seq.store(start_seq, Ordering::Release);
@@ -1127,9 +1210,10 @@ fn bench_mai2_concurrent(
     let shm_p = shm.clone();
     let ev_p = ev_io4.clone();
     let pacer = std::thread::spawn(move || {
+        bench_io_thread();
         let mut rng = 0x1122_3344_5566_7788u64;
         let s = shm_p.get();
-        for step in 0..TRIALS {
+        for step in 0..trials {
             let expected_ack = start_seq + step;
             while s.io4_ack_seq.load(Ordering::Acquire) < expected_ack {
                 if stop_clone.load(Ordering::Acquire) {
@@ -1146,19 +1230,19 @@ fn bench_mai2_concurrent(
         }
     });
 
-    let mut e2e_samples = Vec::with_capacity(TRIALS as usize);
-    let mut rtt_samples = Vec::with_capacity(TRIALS as usize * 8);
+    let mut e2e_samples = Vec::with_capacity(trials as usize);
+    let mut rtt_samples = Vec::with_capacity(trials as usize * 8);
     let mut observed = 0u32;
     let mut expected_flipped = true;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while observed < TRIALS {
+    let deadline = Instant::now() + Duration::from_secs(20 * scale as u64);
+    while observed < trials {
         if Instant::now() >= deadline {
             stop_pacing.store(true, Ordering::Release);
             stop_bg.store(true, Ordering::Release);
             let _ = pacer.join();
             let _ = led_thread.join();
             let _ = nfc_thread.join();
-            return Err(format!("concurrent IO4 stalled at {observed}/{TRIALS}"));
+            return Err(format!("concurrent IO4 stalled at {observed}/{trials}"));
         }
         let t0 = qpc_now();
         read_hid_report(h_io4.0, ovl_ev.0, &mut report)?;
@@ -1198,7 +1282,12 @@ fn bench_mai2_concurrent(
 fn run() -> Result<(), String> {
     let _timer = TimerGuard::new();
     let args = parse_args()?;
+    if std::env::var_os("IOBENCH_THROTTLED").is_none() {
+        shared::run_as_foreground_game();
+    }
+    bench_io_thread();
     let game_sleep_us = measure_sleep_1ms_us();
+    let load = (args.load > 0).then(|| Load::start(args.load));
 
     let (shm_name, shm_handle) = ShmHandle::open_from_env()?;
     let shm = Arc::new(shm_handle);
@@ -1208,10 +1297,11 @@ fn run() -> Result<(), String> {
 
     let mut lines = Vec::new();
     lines.push(format!("game_sleep_1ms_us={game_sleep_us}"));
+    lines.push(format!("cpu_classes={:?}", efficiency_classes()));
 
     match args.profile {
         Profile::Mai2 => {
-            let io4 = bench_io4(&shm, &ev_io4, 0x0004)?;
+            let io4 = bench_io4(&shm, &ev_io4, 0x0004, args.scale)?;
             lines.push(format!("io4_e2e_us={}", io4.e2e.serialize()));
             lines.push(format!("io4_read_rtt_us={}", io4.rtt.serialize()));
             lines.push(format!("io4_report_hz={:.2}", io4.report_hz));
@@ -1234,6 +1324,8 @@ fn run() -> Result<(), String> {
             let led = bench_led15070(shm.get())?;
             lines.push(format!("led_cmd_rtt_us={}", led.cmd_rtt.serialize()));
             lines.push(format!("led_write_us={}", led.write_us.serialize()));
+            lines.push(format!("led_write_pcore_us={}", led.write_by_core.0.serialize()));
+            lines.push(format!("led_write_ecore_us={}", led.write_by_core.1.serialize()));
             lines.push(format!("led_ack_rtt_us={}", led.ack_rtt.serialize()));
             lines.push(format!("led_e2e_us={}", led.e2e.serialize()));
             lines.push(format!("led_delivered={}", led.delivered));
@@ -1245,7 +1337,7 @@ fn run() -> Result<(), String> {
                 lines.push(format!("nfc_tx_us={}", nfc.tx_rtt.serialize()));
                 lines.push(format!("nfc_tap_ms={}", nfc.tap_ms.serialize()));
 
-                let conc = bench_mai2_concurrent(&shm, &ev_io4)?;
+                let conc = bench_mai2_concurrent(&shm, &ev_io4, args.scale)?;
                 lines.push(format!("conc_io4_e2e_us={}", conc.io4_e2e.serialize()));
                 lines.push(format!("conc_io4_read_rtt_us={}", conc.io4_rtt.serialize()));
                 lines.push(format!("conc_led_frames={}", conc.led_frames));
@@ -1253,7 +1345,7 @@ fn run() -> Result<(), String> {
             }
         }
         Profile::Chusan => {
-            let io4 = bench_io4(&shm, &ev_io4, 0x2000)?;
+            let io4 = bench_io4(&shm, &ev_io4, 0x2000, args.scale)?;
             lines.push(format!("io4_e2e_us={}", io4.e2e.serialize()));
             lines.push(format!("io4_read_rtt_us={}", io4.rtt.serialize()));
             lines.push(format!("io4_report_hz={:.2}", io4.report_hz));
@@ -1273,11 +1365,14 @@ fn run() -> Result<(), String> {
             lines.push(format!("unthrottled_hid_rtt_us={}", amd.unthrottled_rtt.serialize()));
             lines.push(format!("unthrottled_hid_hz={:.2}", amd.unthrottled_hz));
 
-            let slider = bench_slider(&shm, &ev_slider)?;
+            let slider = bench_slider(&shm, &ev_slider, args.scale)?;
             lines.push(format!("slider_e2e_us={}", slider.e2e.serialize()));
             lines.push(format!("slider_read_rtt_us={}", slider.read_rtt.serialize()));
+            lines.push(format!("slider_interval_us={}", slider.interval.serialize()));
             lines.push(format!("slider_report_hz={:.2}", slider.report_hz));
             lines.push(format!("led_write_us={}", slider.led_write.serialize()));
+            lines.push(format!("led_write_pcore_us={}", slider.led_write_by_core.0.serialize()));
+            lines.push(format!("led_write_ecore_us={}", slider.led_write_by_core.1.serialize()));
             lines.push(format!("led_e2e_us={}", slider.led_e2e.serialize()));
             lines.push(format!("led_delivered={}", slider.led_delivered));
             lines.push(format!("led_sent={}", slider.led_sent));
@@ -1285,6 +1380,10 @@ fn run() -> Result<(), String> {
     }
 
     lines.insert(1, format!("backend_sleep_1ms_us={}", shm.get().backend_sleep_1ms_us.load(Ordering::Acquire)));
+    if let Some(load) = load {
+        lines.push(format!("load_threads={}", args.load));
+        lines.push(format!("load_cpu_ms={:.1}", load.stop()));
+    }
 
     shm.get().shutdown.store(1, Ordering::Release);
     ev_io4.signal();

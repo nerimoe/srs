@@ -490,6 +490,7 @@ pub struct Stats {
     pub p50: f64,
     pub p95: f64,
     pub p99: f64,
+    pub p999: f64,
     pub max: f64,
     pub mean: f64,
 }
@@ -512,6 +513,7 @@ impl Stats {
             p50: pct(0.50),
             p95: pct(0.95),
             p99: pct(0.99),
+            p999: pct(0.999),
             max: *sorted.last().unwrap(),
             mean: sum / sorted.len() as f64,
         }
@@ -519,8 +521,8 @@ impl Stats {
 
     pub fn serialize(&self) -> String {
         format!(
-            "count={},min={:.2},p50={:.2},p95={:.2},p99={:.2},max={:.2},mean={:.2}",
-            self.count, self.min, self.p50, self.p95, self.p99, self.max, self.mean
+            "count={},min={:.2},p50={:.2},p95={:.2},p99={:.2},p999={:.2},max={:.2},mean={:.2}",
+            self.count, self.min, self.p50, self.p95, self.p99, self.p999, self.max, self.mean
         )
     }
 
@@ -536,8 +538,200 @@ impl Stats {
             p50: map.get("p50")?.parse().ok()?,
             p95: map.get("p95")?.parse().ok()?,
             p99: map.get("p99")?.parse().ok()?,
+            p999: map.get("p999")?.parse().ok()?,
             max: map.get("max")?.parse().ok()?,
             mean: map.get("mean")?.parse().ok()?,
         })
+    }
+}
+
+// ---- Load, thread priority and core types ----
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThread() -> HANDLE;
+    fn SetThreadPriority(thread: HANDLE, priority: i32) -> i32;
+    fn GetThreadTimes(
+        thread: HANDLE,
+        creation: *mut u64,
+        exit: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
+    fn GetCurrentProcessorNumberEx(number: *mut ProcessorNumber);
+    fn GetSystemCpuSetInformation(
+        info: *mut u8,
+        len: u32,
+        returned: *mut u32,
+        process: HANDLE,
+        flags: u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessorNumber {
+    group: u16,
+    number: u8,
+    reserved: u8,
+}
+
+pub const THREAD_PRIORITY_NORMAL: i32 = 0;
+pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+pub const THREAD_PRIORITY_HIGHEST: i32 = 2;
+
+/// Sets the priority of the calling thread.
+pub fn set_thread_priority(priority: i32) {
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+}
+
+static IO_PRIORITY: AtomicI64 = AtomicI64::new(THREAD_PRIORITY_HIGHEST as i64);
+
+/// The priority of [`bench_io_thread`]s, `THREAD_PRIORITY_HIGHEST` unless set otherwise.
+pub fn set_bench_io_priority(priority: i32) {
+    IO_PRIORITY.store(priority as i64, Ordering::Relaxed);
+}
+
+/// Runs the calling thread of the bench at a raised priority. The bench's threads stand for the
+/// game's I/O threads; with `--load`, a reader at normal priority would measure how the load
+/// starves the reader itself, not how quickly srs or segatools answer it.
+pub fn bench_io_thread() {
+    set_thread_priority(IO_PRIORITY.load(Ordering::Relaxed) as i32);
+}
+
+/// CPU time of the calling thread in ms.
+pub fn thread_cpu_ms() -> f64 {
+    let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return 0.0;
+    }
+    (k + u) as f64 / 10_000.0
+}
+
+/// Busy threads in the game process, half at normal and half at above-normal priority, the way a
+/// game's render and worker threads compete for every core.
+pub struct Load {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<f64>>,
+}
+
+impl Load {
+    pub fn start(n: usize) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads = (0..n)
+            .map(|i| {
+                let stop = stop.clone();
+                std::thread::Builder::new()
+                    .name(format!("load-{i}"))
+                    .spawn(move || {
+                        set_thread_priority(if i % 2 == 0 {
+                            THREAD_PRIORITY_NORMAL
+                        } else {
+                            THREAD_PRIORITY_ABOVE_NORMAL
+                        });
+                        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ i as u64;
+                        let mut buf = vec![0u64; 64 * 1024]; // 512 KiB, beyond L2
+                        let mut idx = 0usize;
+                        while !stop.load(Ordering::Relaxed) {
+                            for _ in 0..4096 {
+                                x ^= x << 13;
+                                x ^= x >> 7;
+                                x ^= x << 17;
+                                idx = (idx + (x as usize & 0xFF) + 1) % buf.len();
+                                buf[idx] = buf[idx].wrapping_add(x);
+                            }
+                            std::hint::black_box(&buf);
+                        }
+                        thread_cpu_ms()
+                    })
+                    .expect("spawn load thread")
+            })
+            .collect();
+        Self { stop, threads }
+    }
+
+    /// Stops the threads and returns the CPU time they used, in ms.
+    pub fn stop(self) -> f64 {
+        self.stop.store(true, Ordering::Relaxed);
+        self.threads.into_iter().map(|t| t.join().unwrap_or(0.0)).sum()
+    }
+}
+
+/// Efficiency class of each logical processor of group 0 (index = processor number). Higher is
+/// faster: on hybrid CPUs the P-cores have class 1 and the E-cores class 0.
+pub fn efficiency_classes() -> Vec<u8> {
+    let mut len = 0u32;
+    unsafe { GetSystemCpuSetInformation(ptr::null_mut(), 0, &mut len, ptr::null_mut(), 0) };
+    let mut buf = vec![0u8; len as usize];
+    if len == 0
+        || unsafe {
+            GetSystemCpuSetInformation(buf.as_mut_ptr(), len, &mut len, ptr::null_mut(), 0)
+        } == 0
+    {
+        return Vec::new();
+    }
+    // SYSTEM_CPU_SET_INFORMATION: Size u32, Type u32, then CpuSet: Id u32, Group u16,
+    // LogicalProcessorIndex u8, CoreIndex u8, LastLevelCacheIndex u8, NumaNodeIndex u8,
+    // EfficiencyClass u8.
+    let mut classes = Vec::new();
+    let mut off = 0usize;
+    while off + 19 <= len as usize {
+        let size = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+        let group = u16::from_le_bytes(buf[off + 12..off + 14].try_into().unwrap());
+        let index = buf[off + 14] as usize;
+        let class = buf[off + 18];
+        if group == 0 {
+            if classes.len() <= index {
+                classes.resize(index + 1, 0);
+            }
+            classes[index] = class;
+        }
+        if size == 0 {
+            break;
+        }
+        off += size;
+    }
+    classes
+}
+
+/// The logical processor the calling thread runs on right now (group 0 numbering).
+pub fn current_processor() -> usize {
+    let mut n = ProcessorNumber::default();
+    unsafe { GetCurrentProcessorNumberEx(&mut n) };
+    n.number as usize + n.group as usize * 64
+}
+
+#[repr(C)]
+struct PowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> HANDLE;
+    fn SetProcessInformation(process: HANDLE, class: i32, info: *const u8, len: u32) -> i32;
+}
+
+/// Tells Windows not to throttle this process, as it does not throttle a game that runs in the
+/// foreground with a visible window. Without it the windowless bench game counts as a background
+/// process, and Windows moves its threads to the E-cores of a hybrid CPU.
+pub fn run_as_foreground_game() -> bool {
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 0x1;
+    const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+    let state = PowerThrottlingState {
+        version: 1,
+        control_mask: EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION,
+        state_mask: 0,
+    };
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_POWER_THROTTLING,
+            (&state as *const PowerThrottlingState).cast(),
+            std::mem::size_of::<PowerThrottlingState>() as u32,
+        ) != 0
     }
 }

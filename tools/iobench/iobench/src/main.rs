@@ -315,7 +315,51 @@ cabinet = "sp"
     }
 }
 
-fn run_scenario(paths: &Paths, sc: &Scenario, run_idx: usize) -> Result<RunResult, String> {
+/// What every scenario runs with: `IOBENCH_LOAD=<n>` busy threads in the game process (`cores`
+/// for one per logical processor), `IOBENCH_LONG=<k>` times the trials of the latency
+/// measurements.
+#[derive(Clone, Copy)]
+struct Options {
+    load: usize,
+    scale: u32,
+    /// `IOBENCH_IO_PRIORITY=normal` runs the bench's I/O threads at normal priority.
+    normal_io: bool,
+}
+
+impl Options {
+    fn from_env() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let load = match std::env::var("IOBENCH_LOAD").unwrap_or_default().trim() {
+            "" => 0,
+            "cores" => cores,
+            n => n.parse().unwrap_or_else(|_| panic!("IOBENCH_LOAD: '{n}' is no number")),
+        };
+        let scale = match std::env::var("IOBENCH_LONG").unwrap_or_default().trim() {
+            "" => 1,
+            k => k.parse::<u32>().unwrap_or_else(|_| panic!("IOBENCH_LONG: '{k}' is no number")),
+        };
+        let normal_io = std::env::var("IOBENCH_IO_PRIORITY").is_ok_and(|p| p.trim() == "normal");
+        Self { load, scale: scale.max(1), normal_io }
+    }
+
+    fn game_args(&self) -> [String; 6] {
+        [
+            "--load".into(),
+            self.load.to_string(),
+            "--scale".into(),
+            self.scale.to_string(),
+            "--io-priority".into(),
+            if self.normal_io { "normal" } else { "highest" }.into(),
+        ]
+    }
+}
+
+fn run_scenario(
+    paths: &Paths,
+    sc: &Scenario,
+    run_idx: usize,
+    opts: Options,
+) -> Result<RunResult, String> {
     let run_dir = paths.target_dir.join("run").join(sc.name);
     if run_dir.exists() {
         fs::remove_dir_all(&run_dir).map_err(|e| format!("clean {}: {e}", run_dir.display()))?;
@@ -344,7 +388,8 @@ fn run_scenario(paths: &Paths, sc: &Scenario, run_idx: usize) -> Result<RunResul
 
         let mut c = Command::new(run_dir.join("inject.exe"));
         c.args(["-w", "-k", "mai2hook.dll", "bench_game.exe", "--profile", sc.profile, "--out"])
-            .arg(&out_file);
+            .arg(&out_file)
+            .args(opts.game_args());
         c
     } else {
         let plugins_dir = run_dir.join("srs_plugins");
@@ -376,7 +421,8 @@ fn run_scenario(paths: &Paths, sc: &Scenario, run_idx: usize) -> Result<RunResul
             .env("SRS_PLUGINS", &plugins_dir)
             .arg(&paths.bench_game)
             .args(["--profile", sc.profile, "--out"])
-            .arg(&out_file);
+            .arg(&out_file)
+            .args(opts.game_args());
         c
     };
 
@@ -392,14 +438,15 @@ fn run_scenario(paths: &Paths, sc: &Scenario, run_idx: usize) -> Result<RunResul
 
     // Ensure child output is drained concurrently so pipes don't block
     let out_wait = std::thread::spawn(move || child.wait_with_output());
-    let wait_res = unsafe { WaitForSingleObject(hproc, 60_000) };
+    let timeout_s = 60 * opts.scale;
+    let wait_res = unsafe { WaitForSingleObject(hproc, timeout_s * 1000) };
     if wait_res == WAIT_TIMEOUT {
         unsafe { TerminateProcess(hproc, 1) };
         unsafe { CloseHandle(hproc) };
         let output = out_wait.join().ok().and_then(|r| r.ok());
         let log_tail = fs::read_to_string(run_dir.join("srs.log")).unwrap_or_default();
         return Err(format!(
-            "scenario '{}' timed out after 60s.\nsrs.log:\n{}\nstderr:\n{}",
+            "scenario '{}' timed out after {timeout_s}s.\nsrs.log:\n{}\nstderr:\n{}",
             sc.name,
             log_tail,
             output.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default()
@@ -415,7 +462,6 @@ fn run_scenario(paths: &Paths, sc: &Scenario, run_idx: usize) -> Result<RunResul
         .map_err(|e| format!("wait_with_output: {e}"))?;
     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let cpu_ms = job.cpu_time_ms();
-    let cpu_pct = if wall_ms > 0.0 { cpu_ms * 100.0 / wall_ms } else { 0.0 };
 
     if !output.status.success() || !out_file.exists() {
         let log_tail = fs::read_to_string(run_dir.join("srs.log")).unwrap_or_default();
@@ -436,6 +482,10 @@ fn run_scenario(paths: &Paths, sc: &Scenario, run_idx: usize) -> Result<RunResul
             metrics.insert(k.trim().to_string(), v.trim().to_string());
         }
     }
+    // What srs (or segatools) and the bench use, without the busy threads of `--load`.
+    let load_cpu_ms: f64 = metrics.get("load_cpu_ms").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let cpu_ms = (cpu_ms - load_cpu_ms).max(0.0);
+    let cpu_pct = if wall_ms > 0.0 { cpu_ms * 100.0 / wall_ms } else { 0.0 };
 
     Ok(RunResult { name: sc.name, profile: sc.profile, wall_ms, cpu_ms, cpu_pct, metrics })
 }
@@ -603,6 +653,44 @@ fn format_report(results: &[RunResult]) -> String {
         }
     }
 
+    out.push_str("\n[Tails (us): P50 / P99 / P99.9 / Max (count)]\n");
+    out.push_str(&format!(
+        "{:<24} {:<14} {:<36} {:<36}\n",
+        "Scenario", "Metric", "", ""
+    ));
+    for r in results {
+        for key in [
+            "io4_e2e_us",
+            "io4_read_rtt_us",
+            "conc_io4_read_rtt_us",
+            "slider_e2e_us",
+            "slider_interval_us",
+            "led_write_us",
+            "led_write_pcore_us",
+            "led_write_ecore_us",
+        ] {
+            if let Some(st) = r.stat(key) {
+                out.push_str(&format!(
+                    "{:<24} {:<22} {:.1} / {:.1} / {:.1} / {:.1} ({})\n",
+                    r.name,
+                    key.trim_end_matches("_us"),
+                    st.p50,
+                    st.p99,
+                    st.p999,
+                    st.max,
+                    st.count
+                ));
+            }
+        }
+        if let Some(hz) = r.metrics.get("slider_report_hz") {
+            out.push_str(&format!("{:<24} {:<22} {hz}\n", r.name, "slider_report_hz"));
+        }
+        out.push_str(&format!(
+            "{:<24} {:<22} {:.0} ms in {:.0} ms ({:.1} %)\n",
+            r.name, "cpu_without_load", r.cpu_ms, r.wall_ms, r.cpu_pct
+        ));
+    }
+
     out.push_str("\n[Raw Metrics]\n");
     for r in results {
         out.push_str(&format!("--- {} (wall={:.1}ms, cpu={:.1}ms) ---\n", r.name, r.wall_ms, r.cpu_ms));
@@ -638,11 +726,18 @@ fn main() {
 
     // `IOBENCH_ONLY=srs-chusan-native,srs-mai2-native` runs only those scenarios.
     let only = std::env::var("IOBENCH_ONLY").unwrap_or_default();
+    let opts = Options::from_env();
+    eprintln!(
+        "load: {} busy threads in the game process, trials x{}, bench I/O threads at {} priority",
+        opts.load,
+        opts.scale,
+        if opts.normal_io { "normal" } else { "highest" }
+    );
     let wanted = |name: &str| only.is_empty() || only.split(',').any(|n| n.trim() == name);
     let mut results = Vec::new();
     for (idx, sc) in scenarios.iter().enumerate().filter(|(_, sc)| wanted(sc.name)) {
         eprintln!("[{}/{}] Running {}...", idx + 1, scenarios.len(), sc.name);
-        match run_scenario(&paths, sc, idx + 1) {
+        match run_scenario(&paths, sc, idx + 1, opts) {
             Ok(res) => {
                 eprintln!(
                     "  done in {:.1} ms (CPU {:.1} ms, {:.2}%)",
@@ -659,7 +754,13 @@ fn main() {
         std::thread::sleep(Duration::from_millis(150));
     }
 
-    let report = format_report(&results);
+    let mut report = format!(
+        "load={} busy threads (normal/above-normal), trials x{}, bench I/O threads at {} priority\n",
+        opts.load,
+        opts.scale,
+        if opts.normal_io { "normal" } else { "highest" }
+    );
+    report.push_str(&format_report(&results));
     println!("\n{report}");
     let report_path = paths.target_dir.join("latest_report.txt");
     if let Err(e) = fs::write(&report_path, &report) {
