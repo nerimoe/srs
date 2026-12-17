@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -27,6 +27,9 @@ const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
 const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_PING_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_CLIENT_QUEUE: usize = 1024;
+/// How long stopping waits for connection threads to return from the calls into the plugin that
+/// they are making.
+const CONNECTIONS_STOP: Duration = Duration::from_secs(2);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 config! {
@@ -202,6 +205,41 @@ impl Drop for BusSubscription {
     }
 }
 
+/// The connections being served, each on a thread of its own, which is not the plugin's: it may
+/// wait for a client for as long as its socket lets it, also once the plugin has stopped, so what
+/// it does with the plugin goes through [`Engine::enter`].
+#[derive(Default)]
+struct Connections {
+    next_id: u64,
+    open: HashMap<u64, TcpStream>,
+    /// Connection threads that are calling into the plugin right now.
+    busy: usize,
+    /// The plugin is stopping: no connection is taken on, and none calls into it any more.
+    closed: bool,
+}
+
+/// One connection being served, until dropped, see [`Engine::serve`].
+struct Serving {
+    engine: Arc<Engine>,
+    id: u64,
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.engine.connections.lock().unwrap().open.remove(&self.id);
+    }
+}
+
+/// A connection thread calling into the plugin, see [`Engine::enter`].
+struct Busy<'a>(&'a Engine);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.connections.lock().unwrap().busy -= 1;
+        self.0.connections_done.notify_all();
+    }
+}
+
 #[derive(Default)]
 struct WsState {
     clients: HashMap<u64, WsClient>,
@@ -223,6 +261,8 @@ struct Engine {
     watched_services: Mutex<BTreeSet<String>>,
     services: Mutex<HashMap<String, LiveService>>,
     ws: Mutex<WsState>,
+    connections: Mutex<Connections>,
+    connections_done: Condvar,
 }
 
 impl Engine {
@@ -240,11 +280,60 @@ impl Engine {
             watched_services: Mutex::default(),
             services: Mutex::default(),
             ws: Mutex::default(),
+            connections: Mutex::default(),
+            connections_done: Condvar::new(),
+        }
+    }
+
+    /// Takes on `stream`, served on a thread of its own until the returned [`Serving`] is dropped,
+    /// unless the plugin is stopping.
+    fn serve(self: &Arc<Self>, stream: &TcpStream) -> Option<Serving> {
+        let stream = stream.try_clone().ok()?;
+        let mut connections = self.connections.lock().unwrap();
+        if connections.closed {
+            return None;
+        }
+        connections.next_id += 1;
+        let id = connections.next_id;
+        connections.open.insert(id, stream);
+        Some(Serving { engine: Arc::clone(self), id })
+    }
+
+    /// Lets a connection thread call into the plugin until the returned [`Busy`] is dropped, unless
+    /// the plugin is stopping: then the thread has to leave the plugin alone.
+    fn enter(&self) -> Option<Busy<'_>> {
+        let mut connections = self.connections.lock().unwrap();
+        if connections.closed {
+            return None;
+        }
+        connections.busy += 1;
+        Some(Busy(self))
+    }
+
+    /// Ends serving: no connection is taken on or calls into the plugin from now on, the calls
+    /// under way are waited for, and the sockets are shut down, so that clients see them closed.
+    /// A thread that waits for its client may go on doing so (Windows does not wake a blocked
+    /// `recv` for a shutdown), and leaves once it is done waiting.
+    fn end_connections(&self) {
+        let mut connections = self.connections.lock().unwrap();
+        connections.closed = true;
+        for stream in connections.open.values() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        let (connections, waited) = self
+            .connections_done
+            .wait_timeout_while(connections, CONNECTIONS_STOP, |c| c.busy > 0)
+            .unwrap();
+        if waited.timed_out() {
+            let busy = connections.busy;
+            self.ctx.log(format!("{busy} connection(s) still call into http after it stopped"));
         }
     }
 
     fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
+        // First, so that no connection adds anything to what is released below.
+        self.end_connections();
         let (held, subs, streams) = {
             let mut ws = self.ws.lock().unwrap();
             let held: Vec<State> = ws.held.drain().map(|(_, s)| s).collect();
@@ -872,8 +961,12 @@ fn run_accept_loop(stop: Stop, engine: Arc<Engine>, listener: TcpListener) {
             break;
         }
         let Ok(stream) = incoming else { continue };
+        let Some(serving) = engine.serve(&stream) else { break };
         let conn_engine = Arc::clone(&engine);
-        std::thread::spawn(move || handle_connection(conn_engine, stream));
+        std::thread::spawn(move || {
+            handle_connection(conn_engine, stream);
+            drop(serving);
+        });
     }
 }
 
@@ -899,6 +992,11 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
         let _ = stream.shutdown(Shutdown::Both);
         return;
     };
+    let engine = &engine;
+    let Some(busy) = engine.enter() else {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    };
 
     if let Err(why) = check_origin(&req, &engine.hosts) {
         write_json(&mut stream, 403, &json!({ "error": why }));
@@ -906,7 +1004,7 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
     }
 
     if req.path == "/api/ws" && req.method == "GET" {
-        serve_ws(engine, stream, reader, &req);
+        serve_ws(engine, busy, stream, reader, &req);
         return;
     }
 
@@ -997,8 +1095,11 @@ fn check_origin(req: &HttpRequest, hosts: &Hosts) -> std::result::Result<(), &'s
     Ok(())
 }
 
+/// Serves a WebSocket, set up within `busy`. Waiting for the client's next frame is outside, see
+/// [`Connections`].
 fn serve_ws(
-    engine: Arc<Engine>,
+    engine: &Arc<Engine>,
+    busy: Busy<'_>,
     mut stream: TcpStream,
     mut reader: BufReader<TcpStream>,
     req: &HttpRequest,
@@ -1058,6 +1159,7 @@ fn serve_ws(
         }
         let _ = write_stream.shutdown(Shutdown::Both);
     });
+    drop(busy);
 
     let _ = reader.get_ref().set_read_timeout(Some(engine.ping_interval));
     let mut awaiting_pong: Option<Instant> = None;
@@ -1114,7 +1216,11 @@ fn serve_ws(
                 }
                 if frame.fin {
                     match String::from_utf8(frame.payload) {
-                        Ok(text) => handle_ws_text(&engine, client_id, &default_label, &tx, &text),
+                        Ok(text) => {
+                            if !handle_ws_message(engine, client_id, &default_label, &tx, &text) {
+                                break;
+                            }
+                        }
                         Err(_) => {
                             let _ = tx.try_send(WsOut::Close(1007));
                             break;
@@ -1137,7 +1243,11 @@ fn serve_ws(
                 if frame.fin {
                     let complete = frag_buf.take().unwrap();
                     match String::from_utf8(complete) {
-                        Ok(text) => handle_ws_text(&engine, client_id, &default_label, &tx, &text),
+                        Ok(text) => {
+                            if !handle_ws_message(engine, client_id, &default_label, &tx, &text) {
+                                break;
+                            }
+                        }
                         Err(_) => {
                             let _ = tx.try_send(WsOut::Close(1007));
                             break;
@@ -1156,10 +1266,28 @@ fn serve_ws(
         }
     }
 
-    engine.unregister_ws(client_id);
+    // Once the plugin is stopping, `Engine::shutdown` takes care of what the client had.
+    if let Some(_busy) = engine.enter() {
+        engine.unregister_ws(client_id);
+    }
     drop(tx);
     let _ = writer_handle.join();
     let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// [`handle_ws_text`] within [`Engine::enter`]. False if the plugin is stopping.
+fn handle_ws_message(
+    engine: &Arc<Engine>,
+    client_id: u64,
+    default_label: &str,
+    tx: &mpsc::SyncSender<WsOut>,
+    text: &str,
+) -> bool {
+    let Some(_busy) = engine.enter() else {
+        return false;
+    };
+    handle_ws_text(engine, client_id, default_label, tx, text);
+    true
 }
 
 fn handle_ws_text(
@@ -2448,6 +2576,24 @@ mod tests {
         }
 
         context.instances.stop_all(context);
+    }
+
+    #[test]
+    fn a_connection_left_waiting_does_not_call_in_once_http_has_stopped() {
+        let (_bus, context, addr, _pulses) = setup("");
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"GET /api/graph HTTP/1.1\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        context.instances.stop_all(context);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+
+        // The rest of the request comes once http has stopped, to the thread still waiting for it.
+        let _ = slow.write_all(format!("Host: {addr}\r\n\r\n").as_bytes());
+        slow.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+        let mut answer = Vec::new();
+        let _ = slow.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
     }
 
     #[test]
