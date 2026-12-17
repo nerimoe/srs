@@ -685,6 +685,9 @@ fn format_report(results: &[RunResult]) -> String {
         if let Some(hz) = r.metrics.get("slider_report_hz") {
             out.push_str(&format!("{:<24} {:<22} {hz}\n", r.name, "slider_report_hz"));
         }
+        if let Some(cpu) = r.metrics.get("slider_reader_cpu_pct") {
+            out.push_str(&format!("{:<24} {:<22} {cpu} %\n", r.name, "slider_reader_cpu"));
+        }
         out.push_str(&format!(
             "{:<24} {:<22} {:.0} ms in {:.0} ms ({:.1} %)\n",
             r.name, "cpu_without_load", r.cpu_ms, r.wall_ms, r.cpu_pct

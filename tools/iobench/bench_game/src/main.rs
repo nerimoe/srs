@@ -702,6 +702,9 @@ struct SliderResult {
     read_rtt: Stats,
     /// Time between two scan reports the game got.
     interval: Stats,
+    /// CPU time of the reading thread while it reads the scan reports, in % of the time: what
+    /// waiting for the next report costs in the game process.
+    reader_cpu_pct: f64,
     report_hz: f64,
     led_write: Stats,
     led_write_by_core: (Stats, Stats),
@@ -766,6 +769,7 @@ fn bench_slider(
     let mut rtt_samples = Vec::with_capacity(trials as usize * 8);
     let mut interval_samples = Vec::with_capacity(trials as usize * 8);
     let mut last_report: Option<i64> = None;
+    let cpu_start = shared::thread_cpu_ms();
     let t_start = Instant::now();
     let mut report_count = 0u64;
     let mut observed = 0u32;
@@ -799,6 +803,7 @@ fn bench_slider(
         }
     }
     let elapsed = t_start.elapsed().as_secs_f64().max(1e-6);
+    let reader_cpu_pct = (shared::thread_cpu_ms() - cpu_start) / 10.0 / elapsed;
     stop_pacing.store(true, Ordering::Release);
     let _ = pacer.join();
 
@@ -853,6 +858,7 @@ fn bench_slider(
         e2e: Stats::from_samples(&e2e_samples),
         read_rtt: Stats::from_samples(&rtt_samples),
         interval: Stats::from_samples(&interval_samples),
+        reader_cpu_pct,
         report_hz: report_count as f64 / elapsed,
         led_write: Stats::from_samples(&led_write_samples),
         led_write_by_core: cores.stats(),
@@ -1370,6 +1376,7 @@ fn run() -> Result<(), String> {
             lines.push(format!("slider_read_rtt_us={}", slider.read_rtt.serialize()));
             lines.push(format!("slider_interval_us={}", slider.interval.serialize()));
             lines.push(format!("slider_report_hz={:.2}", slider.report_hz));
+            lines.push(format!("slider_reader_cpu_pct={:.1}", slider.reader_cpu_pct));
             lines.push(format!("led_write_us={}", slider.led_write.serialize()));
             lines.push(format!("led_write_pcore_us={}", slider.led_write_by_core.0.serialize()));
             lines.push(format!("led_write_ecore_us={}", slider.led_write_by_core.1.serialize()));
