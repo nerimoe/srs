@@ -386,6 +386,10 @@ impl Plugin {
         if raised {
             queue.carry();
         }
+        drop(queue);
+        // Woken with the lock free: woken under it, a raised delivery thread takes the CPU from a
+        // poster at normal priority that still holds the lock, and then waits for it, for as long
+        // as the game's busy threads keep the poster from running (tens of ms under load).
         self.ready.notify_one();
         true
     }
