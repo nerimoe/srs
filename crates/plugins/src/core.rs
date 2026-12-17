@@ -25,7 +25,7 @@ use winhook::dprintf;
 use winhook::toml::TomlValue;
 
 use crate::config;
-use crate::instances::{Declared, Spec};
+use crate::instances::{Declared, Spec, Updatable};
 
 /// What srs.exe was started with.
 #[derive(Clone, Default)]
@@ -89,6 +89,7 @@ pub(crate) fn set_hooks(hooks: &[String]) {
 struct SrsHandles {
     hook_ready: State,
     settings_declared: State,
+    updatable: State,
     handshake: Hook,
     dipsw: Vec<State>,
 }
@@ -159,6 +160,25 @@ impl CoreBridge {
             ]),
         });
         state.set(&TomlValue::Array(items.collect()).encode());
+    }
+
+    /// Tells plugins, such as `update`, which plugins say where their updates are: one per line,
+    /// name, version, update URL and DLL, separated by tabs.
+    pub(crate) fn plugins_updatable(&self, plugins: &[Updatable]) {
+        let state = self.handles.lock().unwrap().as_ref().map(|h| h.updatable.clone());
+        let Some(state) = state else { return };
+        let mut text = String::new();
+        for plugin in plugins {
+            let path = plugin.path.to_string_lossy();
+            let fields = [&plugin.name, &plugin.version, &plugin.url, &*path];
+            // Nothing that would end a field early.
+            if fields.iter().any(|f| f.contains(['\t', '\n', '\r'])) {
+                continue;
+            }
+            text.push_str(&fields.join("\t"));
+            text.push('\n');
+        }
+        state.set(text.as_bytes());
     }
 }
 
@@ -689,6 +709,7 @@ impl Srs {
         }
         let hook_ready = svc.state("srs.hook.ready", MergeMode::Latest)?;
         let settings_declared = svc.state("srs.settings.declared", MergeMode::Latest)?;
+        let updatable = svc.state("srs.plugins.updatable", MergeMode::Latest)?;
         let handshake = svc.hook("handshake")?;
         let mut dipsw = Vec::with_capacity(DIPSW as usize);
         for n in 1..=DIPSW {
@@ -704,7 +725,7 @@ impl Srs {
         })?;
         if let Some(bridge) = &bridge {
             *bridge.handles.lock().unwrap() =
-                Some(SrsHandles { hook_ready, settings_declared, handshake, dipsw });
+                Some(SrsHandles { hook_ready, settings_declared, updatable, handshake, dipsw });
         }
         Ok(Self { language, states, bridge })
     }
@@ -777,6 +798,67 @@ mod tests {
 
         ctx.instances.stop_all(ctx);
         assert!(bridge.handles.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The plugins from DLLs that say where their updates are reach `update` through `srs`, each
+    /// DLL once.
+    #[test]
+    fn plugins_learn_which_plugins_say_where_their_updates_are() {
+        use crate::loader::{builtin_spec, Source};
+        use srs_plugin::srs::{Srs as SrsService, Updatable};
+
+        let dir = std::env::temp_dir().join(format!("srs_core_updatable_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("srs.toml");
+        std::fs::write(&cfg, "[ext2]\nuse = \"ext\"\n").unwrap();
+        let bus: &'static Bus = Box::leak(Box::default());
+        let host = crate::Host::new(bus, Core { config: cfg, ..Default::default() });
+        let ctx = host.context();
+        let bridge = Arc::new(CoreBridge::new(Core::default()));
+
+        let from_dll = |name: &str, url: &str, position: usize| {
+            let url = url.to_string();
+            let mut spec = builtin_spec(|reg| {
+                reg.name(name).version("1.2.3").on_init(|_| Ok(()));
+                if !url.is_empty() {
+                    reg.update_url(&url);
+                }
+            });
+            spec.order = bus::PluginOrder::external(0, position);
+            spec.source = Some(Source { path: dir.join(format!("{name}.dll")), stamp: None });
+            spec
+        };
+        let srs: Arc<std::sync::OnceLock<SrsService>> = Arc::default();
+        let reader = {
+            let srs = Arc::clone(&srs);
+            builtin_spec(move |reg| {
+                reg.name("reader").uses("srs").on_init(move |ctx| {
+                    let _ = srs.set(ctx.service_as::<SrsService>()?);
+                    Ok(())
+                });
+            })
+        };
+        ctx.instances.add([
+            spec(bus::PluginOrder::builtin(0, 0), Arc::clone(&bridge)),
+            from_dll("ext", "https://example.com/ext.json", 0),
+            from_dll("plain", "", 1),
+            reader,
+        ]);
+        ctx.instances.configure_quietly(ctx);
+        bridge.plugins_updatable(&ctx.instances.updatable());
+
+        let srs = srs.get().expect("reader runs");
+        let ext = Updatable {
+            name: "ext".into(),
+            version: "1.2.3".into(),
+            url: "https://example.com/ext.json".into(),
+            path: dir.join("ext.dll").to_string_lossy().into_owned(),
+        };
+        // Not `ext2`, another instance of the same DLL, nor `plain`, which says nothing.
+        assert_eq!(srs.updatable().unwrap(), [ext]);
+
+        ctx.instances.stop_all(ctx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

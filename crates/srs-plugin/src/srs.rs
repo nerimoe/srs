@@ -76,6 +76,20 @@ impl Srs {
         Ok(self.text("debug")? == "1")
     }
 
+    /// The plugins from DLLs that say where their updates are ([`Plugin::UPDATE_URL`]), each DLL
+    /// once, whether they run or not.
+    ///
+    /// [`Plugin::UPDATE_URL`]: crate::Plugin::UPDATE_URL
+    pub fn updatable(&self) -> Result<Vec<Updatable>> {
+        let text = self.text("srs.plugins.updatable")?;
+        let plugin = |line: &str| {
+            let mut fields = line.split('\t').map(String::from);
+            let mut next = || fields.next();
+            Some(Updatable { name: next()?, version: next()?, url: next()?, path: next()? })
+        };
+        Ok(text.lines().filter_map(plugin).collect())
+    }
+
     /// Whether srs only says what plugins say (`srs.exe --describe`), so that nothing is to start.
     pub fn describing(&self) -> Result<bool> {
         Ok(self.text("describe")? == "1")
@@ -108,6 +122,18 @@ impl Srs {
     pub fn dipsw(&self, n: u8) -> Result<DipSwitch> {
         self.interface.state(&format!("dipsw.{n}")).map(DipSwitch)
     }
+}
+
+/// A plugin that says where its updates are, see [`Srs::updatable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Updatable {
+    pub name: String,
+    /// As the plugin says.
+    pub version: String,
+    /// Of its update manifest.
+    pub url: String,
+    /// Its DLL in the plugins folder, not the copy that runs.
+    pub path: String,
 }
 
 /// A DIP switch of the cabinet, see [`Srs::dipsw`].

@@ -1202,6 +1202,7 @@ unsafe extern "C" fn when(
         provides: Vec::new(),
         uses: services.iter().map(|s| text(*s).to_string()).collect(),
         resident: false,
+        update_url: String::new(),
         source: None,
         init,
         init_data: UserData(user_data),

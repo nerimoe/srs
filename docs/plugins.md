@@ -173,7 +173,46 @@ srs follows `srs.toml`. Plugins get their new settings, `enable` starts and stop
 - The game only gets to know its devices when it starts. New or changed ones in `[devices.*]` need a restart of the game; the log says so.
 - The game does not notice when plugins that answer commands come and go, see [Advanced: Synchronous Command & Raw Device Layers](#advanced-synchronous-command--raw-device-layers).
 
-Plugin DLLs can be replaced while srs runs, e.g. by building them straight into `srs_plugins`: srs loads copies of them, so the files are not in use, and once one has changed, the plugins from it stop and start again from a new copy, with as many instances. The old copy stays loaded, as threads of it may still run: start yours with `ctx.spawn`, see [Stopping](#stopping), and close what you have opened, such as devices, so that the new one can open it again. Resident plugins need a restart of srs for it. As the DLL runs from a copy, find your files by the folder of the game, not by the path of the DLL.
+Plugin DLLs can be replaced while srs runs, e.g. by building them straight into `srs_plugins`: srs loads copies of them, so the files are not in use, and once one has changed, the plugins from it stop and start again from a new copy, with as many instances. The old copy stays loaded, as threads of it may still run: start yours with `ctx.spawn`, see [Stopping](#stopping), and close what you have opened, such as devices, so that the new one can open it again. Resident plugins need a restart of srs for it. As the DLL runs from a copy, find your files by the folder of the game, not by the path of the DLL. A DLL that `update` has replaced is the exception: it starts with srs, see [Updates](#updates).
+
+## Updates
+
+A plugin that is a DLL of its own can say where its new versions are, and srs keeps it up to date the way it does `srs.exe`:
+
+```rust
+impl Plugin for MyPlugin {
+    const NAME: &'static str = "example";
+    const UPDATE_URL: &'static str = "https://github.com/me/example/releases/latest/download/example.json";
+    // ...
+}
+```
+
+In C, `srs_reg_update_url(reg, "https://.../example.json")` in `srs_plugin_register`; with a `Registrar`, `reg.update_url(...)`.
+
+A few seconds after srs starts, the built-in `update` plugin checks `srs.exe` and every such plugin, one after the other, all the same way:
+
+1. It downloads the manifest, the same JSON as srs's own `update.json`:
+
+   ```json
+   {
+     "version": "1.2.5",
+     "url": "example.dll",
+     "sha256": "<64 hex digits of the SHA-256 of the DLL>",
+     "target": "x86_64-pc-windows-msvc",
+     "commit": "<optional git commit>"
+   }
+   ```
+
+   `url` is absolute or relative to the manifest. `target` may be left out; for a plugin it may name any `x86_64-pc-windows-*`, as it is the machine that counts, while `srs.exe` takes only `x86_64-pc-windows-msvc`.
+2. It compares `version` with the version the plugin registers with (`Plugin::VERSION`, by default that of the crate; `srs_reg_version`), both `major.minor.patch` with an optional `v` in front. A higher one is an update. A pre-release of the same version (`1.2.5-dev.abc1234`) is one too, unless the DLL already is that file, by its SHA-256; that is how rolling pre-releases work.
+3. It downloads the DLL and checks its SHA-256, that it is an x64 DLL that exports `srs_plugin_abi`, and that it is that plugin: srs loads a copy of it and lets it register, without starting it, and the name has to be the same and the version that of the manifest. Keep `DllMain` and `srs_plugin_register` free of side effects.
+4. It puts the new DLL in place of the one in the plugins folder (as `<file>.tmp` first, then renamed). The plugin goes on running from its copy of the old one; the new one starts when srs starts again. `srs.exe` is replaced the same way.
+
+Only plugins loaded from a DLL of their own can be updated, not those that a loader makes from other files. srs takes the plugin's name from the DLL and its update URL from what it registers; it knows nothing more about it.
+
+For users, in `[update]`: `enable = false` turns all of it off; `skip = ["example"]` leaves plugins as they are, by name, and `"srs"` stands for `srs.exe`; `mirror = "https://ghproxy.net/"` is put in front of every address that is downloaded from (manifests and files); `url` is the manifest of `srs.exe` only. The log says `Update: example 1.2.5 is ready and will apply on the next launch`, or `Update: example: <why not>`.
+
+Another plugin that provides `update` replaces all of this. It learns of the plugins from `srs_plugin::srs::Srs::updatable` (the state `srs.plugins.updatable` of `srs`: one plugin per line, name, version, update URL and DLL, separated by tabs).
 
 ## Stopping
 
@@ -232,7 +271,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 
 - `srs_state_*` subscriptions are asynchronous (callbacks run on your plugin's own thread, so slow work is safe); `srs_on_command` and `srs_on_reply` are synchronous on the mux worker thread and are disabled if they stall past 1.5 seconds.
 
-- Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_resident`, `srs_reg_on_init`
+- Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_resident`, `srs_reg_update_url` (see [Updates](#updates)), `srs_reg_on_init`
 - Services in `init`: `srs_open_service(ctx, "name")`, `srs_resolve_service(ctx, "name")`
 - Settings: described with `srs_reg_setting_bool`, `srs_reg_setting_int`, `srs_reg_setting_string` (with `SRS_SETTING_ADVANCED` or `SRS_SETTING_HIDDEN` if need be) and `srs_reg_text` for each language, read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`. Texts other than ASCII need `cl /utf-8`.
 - Primitives & Connections: `srs_add_state` (with `SRS_MERGE_{HIGHEST,OR,MAX,LATEST,KEYED}`), `srs_get_state`, `srs_open_state`, `srs_state_set`, `srs_state_release`, `srs_state_close`, `srs_state_value`, `srs_state_sources`, `srs_state_subscribe` (takes an optional `srs_drop_fn` destructor called once when the subscription ends and returns `srs_subscription *`), `srs_state_unsubscribe`, `srs_subscription_feeds`, `srs_state_forward` / `srs_state_unforward` (`srs_forward *`), `srs_state_has_subscribers`, `srs_add_ref` (with `srs_transform` / `SRS_TRANSFORM_*`), `srs_set_descriptor`, `srs_export_change_seq`, `srs_export_wait_changed`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty` / `srs_hook_count`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_has_member`
@@ -257,9 +296,9 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
-| `srs` | `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks`, `dlls`, `debug`, `language`; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the hook reads when the game starts; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings. Use `srs_plugin::Srs` (`dipsw(n)`, `on_handshake`) | `exit`, `srs.hook.ready`, `srs.settings.declared` |
+| `srs` | `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks`, `dlls`, `debug`, `language`; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the hook reads when the game starts; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings. Use `srs_plugin::Srs` (`dipsw(n)`, `on_handshake`, `updatable`) | `exit`, `srs.hook.ready`, `srs.settings.declared`, `srs.plugins.updatable` (the plugins that say where their updates are, see [Updates](#updates)) |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
-| `update` | — *(replaceable via `provide("update")`; checks `[update] url` in the background and replaces `srs.exe` for the next launch)* | — |
+| `update` | — *(replaceable via `provide("update")`; checks `[update] url` and the plugins that say where their updates are in the background, and replaces `srs.exe` and their DLLs for the next launch, see [Updates](#updates))* | — |
 | `http` | *(off by default; `[http] enable = true`, `listen = "127.0.0.1:48080"`, `allow_remote = false`)* `State`: `listen`; `Hook`: `request` (receives HTTP/1.1 request bytes, return `Flow::Stop` with full HTTP response bytes for custom routes outside `/api/*`). Read-only REST (`/api/graph`, `/api/states`) + single RFC 6455 WebSocket (`/api/ws`) with client-driven ref-counted subscriptions and socket-scoped control inputs. No CORS: browsers may only call or upgrade it from its own pages (`Origin` / `Sec-Fetch-Site` checked), and without `allow_remote` the `Host` must be localhost or a loopback address | — |
 | `webui` | *(off by default; `[webui] enable = true`, `Uses = Http`)* Attaches to `http.hook("request")` to serve a cabinet-agnostic Web UI built dynamically from `/api/graph` and `/api/ws` (subscribing only to displayed controls/ref roots, and internal states only when Advanced is on) | — |
 | `devices` | `State`: `declare` (`MergeMode::Keyed`), which devices the cabinet has and how the game reaches them, one per line (`device::Devices::declare`); of several plugins, the one loaded last counts for a key. io4, nfc, vfd, nusec, hwmon and net are declared by `devices` itself. The game learns them when it starts. Settings: `[devices.<id>] enable = false` only, for a real device. `Hook`: `resolve` (`device::Devices::get(name)` resolves aliases & on-demand `com<N>` ports; a device may be claimed before it is declared; replaceable via `provide("devices")`) | — |

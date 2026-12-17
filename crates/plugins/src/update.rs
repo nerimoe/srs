@@ -1,9 +1,12 @@
 //! Built-in `update` plugin (`provides = ["update"]`, config section `[update]`).
 //!
-//! Fetches a JSON update manifest from `[update] url` in the background after startup, compares
-//! versions (plus commit/hash for rolling pre-release manifests), downloads the new `srs.exe`,
-//! verifies its SHA-256 digest, x64 PE header, and `--self-check` metadata, and swaps it into
-//! place so the next launch runs the updated executable.
+//! In the background after startup, it checks `srs.exe` (manifest at `[update] url`) and each plugin
+//! DLL that says where its updates are (`Plugin::UPDATE_URL`, `srs_reg_update_url`), all the same
+//! way: fetches the JSON update manifest, compares versions (plus commit/hash for rolling
+//! pre-release manifests), downloads the new file, verifies its SHA-256 digest and x64 PE header,
+//! checks what it is (`srs.exe --self-check`; for a plugin, the name it registers with, from a copy
+//! that is loaded but not started), and swaps it into place so the next launch uses it. For a
+//! plugin that is the DLL in the plugins folder; srs runs a copy of it, which is left alone.
 //!
 //! Any external plugin declaring `provides = ["update"]` replaces it.
 
@@ -15,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use srs_plugin::srs::Srs;
+use srs_plugin::srs::{Srs, Updatable};
 use srs_plugin::{config, Ctx, Plugin, Result, Stop, Update as PluginUpdate};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -28,12 +31,16 @@ use winhook::dprintf;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+use crate::exports::{inspect, Dll};
+
 const CURRENT_TARGET: &str = "x86_64-pc-windows-msvc";
 const STARTUP_DELAY: Duration = Duration::from_secs(3);
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
 const SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SELF_CHECK_OUTPUT: usize = 8 * 1024;
+/// What `[update] skip` calls srs.exe itself. No plugin can have that name.
+const SRS: &str = "srs";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -43,26 +50,46 @@ static UPDATE_SEQ: AtomicU32 = AtomicU32::new(1);
 config! {
     #[name(en = "Updates", zh = "自动更新", ja = "自動更新")]
     #[doc(
-        en = "Checks for new versions of srs.exe in the background and stages them for the next launch.
+        en = "Checks for new versions of srs.exe, and of the plugins that say where theirs are, in the background, and puts them in place for the next launch.
               enable = false: srs never connects to check for updates.",
-        zh = "启动后在后台检查新版 srs.exe 并就地替换，下次启动生效。
+        zh = "启动后在后台检查新版 srs.exe，以及声明了更新地址的插件的新版，就地替换，下次启动生效。
               enable = false 时不会联网检查更新。",
-        ja = "起動後にバックグラウンドで新しい srs.exe を確認して置き換え、次回起動時から反映します。
+        ja = "起動後にバックグラウンドで新しい srs.exe と、更新元を示しているプラグインの新しい版を確認して置き換え、次回起動時から反映します。
               enable = false にすると更新を確認しません。",
     )]
     pub struct Settings {
         #[name(en = "Manifest URL", zh = "更新清单地址", ja = "更新マニフェスト URL")]
         #[doc(
-            en = "JSON manifest describing the latest srs.exe (such as GitHub Releases update.json). Empty disables update checks.",
-            zh = "描述最新版 srs.exe 的 JSON 清单地址（如 GitHub Releases 的 update.json）。留空则不检查更新。",
-            ja = "最新の srs.exe を示す JSON マニフェストの URL（GitHub Releases の update.json など）。空欄にすると更新を確認しません。",
+            en = "JSON manifest describing the latest srs.exe (such as GitHub Releases update.json). Empty: srs.exe is not updated, plugins still are.",
+            zh = "描述最新版 srs.exe 的 JSON 清单地址（如 GitHub Releases 的 update.json）。留空则不更新 srs.exe，插件照常更新。",
+            ja = "最新の srs.exe を示す JSON マニフェストの URL（GitHub Releases の update.json など）。空欄にすると srs.exe は更新せず、プラグインは更新します。",
         )]
         url: String = "https://github.com/nerimoe/srs/releases/latest/download/update.json",
+        #[name(en = "Mirror", zh = "镜像", ja = "ミラー")]
+        #[doc(
+            en = "Put in front of every address that updates are downloaded from, such as https://ghproxy.net/ for a GitHub proxy. Empty to download directly.",
+            zh = "加在每个下载更新的地址前面，例如 GitHub 代理 https://ghproxy.net/。留空则直接下载。",
+            ja = "更新をダウンロードするすべてのアドレスの前に付けます。GitHub のプロキシなら https://ghproxy.net/ など。空欄なら直接ダウンロードします。",
+        )]
+        mirror: String = "",
+        #[name(en = "Not to update", zh = "不更新", ja = "更新しない")]
+        #[doc(
+            en = "What srs leaves as it is: srs for srs.exe itself, or the name of a plugin.",
+            zh = "不更新的对象：srs 表示 srs.exe 本身，其余是插件的名字。",
+            ja = "更新しないもの：srs は srs.exe 自身、それ以外はプラグインの名前です。",
+        )]
+        skip: Vec<String> = [] as [&str; 0],
+    }
+}
+
+impl Settings {
+    fn key(&self) -> (String, String, Vec<String>) {
+        (self.url.trim().to_string(), self.mirror.trim().to_string(), self.skip.clone())
     }
 }
 
 pub struct Updater {
-    url: String,
+    settings: (String, String, Vec<String>),
 }
 
 impl Plugin for Updater {
@@ -73,40 +100,34 @@ impl Plugin for Updater {
 
     fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
         ctx.provide("update")?;
-        let url = settings.url.trim().to_string();
-        if srs.describing()? || !allowed("UPDATE") || url.is_empty() {
-            return Ok(Self { url });
+        let key = settings.key();
+        if srs.describing()? || !allowed("UPDATE") {
+            return Ok(Self { settings: key });
         }
-        let current_version = srs.version().unwrap_or_default();
-        let current_commit = srs.commit().unwrap_or_default();
+        let exe = Exe {
+            manifest: key.0.clone(),
+            version: srs.version().unwrap_or_default(),
+            commit: srs.commit().unwrap_or_default(),
+        };
         let lang = crate::config::language(&srs.language().unwrap_or_default());
         let cancel = Arc::new(Cancel::new());
         let worker_cancel = Arc::clone(&cancel);
-        let worker_url = url.clone();
+        let (mirror, skip) = (key.1.clone(), key.2.clone());
 
         ctx.spawn("update", move |stop| {
             if !stop.sleep(STARTUP_DELAY) {
                 return;
             }
-            let Ok(exe) = std::env::current_exe() else {
-                return;
-            };
-            match apply_update_to_exe(
-                &exe,
-                &worker_url,
-                &current_version,
-                &current_commit,
-                &worker_cancel,
-                Some(&stop),
-            ) {
-                Ok(Some(version)) => {
-                    dprintf!("Update: {}\n", staged_message(&version, lang));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    if !stop.is_set() && !worker_cancel.is_aborted() {
-                        dprintf!("Update: {err}\n");
+            let exe = std::env::current_exe().ok().map(|path| (exe, path));
+            let plugins = srs.updatable().unwrap_or_default();
+            for target in targets(exe, plugins, &skip) {
+                match apply_update(&target, &mirror, &worker_cancel, Some(&stop)) {
+                    Ok(Some(version)) => {
+                        dprintf!("Update: {}\n", staged_message(&target.name, &version, lang));
                     }
+                    Ok(None) => {}
+                    Err(_) if stop.is_set() || worker_cancel.is_aborted() => return,
+                    Err(err) => dprintf!("Update: {}: {err}\n", target.name),
                 }
             }
         })?;
@@ -114,11 +135,11 @@ impl Plugin for Updater {
         ctx.on_stop(move || {
             cancel.abort();
         });
-        Ok(Self { url })
+        Ok(Self { settings: key })
     }
 
     fn update(&mut self, _: Ctx, settings: Settings) -> Result<PluginUpdate> {
-        if settings.url.trim() != self.url {
+        if settings.key() != self.settings {
             return Ok(PluginUpdate::Restart);
         }
         Ok(PluginUpdate::Applied)
@@ -131,12 +152,87 @@ fn allowed(name: &str) -> bool {
         .unwrap_or(true)
 }
 
-fn staged_message(version: &str, lang: &str) -> String {
+fn staged_message(name: &str, version: &str, lang: &str) -> String {
     match lang {
-        "zh" => format!("已下载新版 srs {version}，将在下次启动时生效"),
-        "ja" => format!("新しい srs {version} を準備しました。次回起動時から有効になります"),
-        _ => format!("srs {version} is ready and will apply on the next launch"),
+        "zh" => format!("已下载新版 {name} {version}，将在下次启动时生效"),
+        "ja" => format!("新しい {name} {version} を準備しました。次回起動時から有効になります"),
+        _ => format!("{name} {version} is ready and will apply on the next launch"),
     }
+}
+
+/// What srs knows of itself for an update.
+struct Exe {
+    /// Empty if srs.exe is not to be updated.
+    manifest: String,
+    version: String,
+    commit: String,
+}
+
+/// What an update is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// srs.exe, which says what it is with `--self-check`.
+    Exe,
+    /// A plugin DLL, which says what it is when it registers.
+    Plugin,
+}
+
+impl Kind {
+    /// Whether a manifest's `target` is one this kind of file can be built for.
+    fn accepts_target(self, target: &str) -> bool {
+        match self {
+            Self::Exe => target == CURRENT_TARGET,
+            // Plugins may be built with any toolchain; it is the machine that matters.
+            Self::Plugin => target.starts_with("x86_64-pc-windows-"),
+        }
+    }
+}
+
+/// Something to update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    /// `srs`, or the name of the plugin.
+    name: String,
+    kind: Kind,
+    /// The file to replace: srs.exe, or the DLL in the plugins folder.
+    path: PathBuf,
+    manifest: String,
+    /// As it says itself.
+    version: String,
+    /// Empty if not known.
+    commit: String,
+}
+
+/// What to check for updates: srs.exe if it has a manifest, then the plugins, except for those
+/// that `skip` names.
+fn targets(exe: Option<(Exe, PathBuf)>, plugins: Vec<Updatable>, skip: &[String]) -> Vec<Target> {
+    let skipped = |name: &str| skip.iter().any(|s| s.trim() == name);
+    let exe =
+        exe.filter(|(exe, _)| !exe.manifest.is_empty() && !skipped(SRS)).map(|(exe, path)| {
+            Target {
+                name: SRS.into(),
+                kind: Kind::Exe,
+                path,
+                manifest: exe.manifest,
+                version: exe.version,
+                commit: exe.commit,
+            }
+        });
+    let plugins =
+        plugins.into_iter().filter(|p| p.name != SRS && !skipped(&p.name)).map(|p| Target {
+            name: p.name,
+            kind: Kind::Plugin,
+            path: p.path.into(),
+            manifest: p.url.trim().to_string(),
+            version: p.version,
+            commit: String::new(),
+        });
+    exe.into_iter().chain(plugins).collect()
+}
+
+/// `url` as it is downloaded, through `mirror` if there is one.
+fn mirrored(mirror: &str, url: &str) -> String {
+    format!("{mirror}{url}")
 }
 
 struct CancelState {
@@ -202,7 +298,7 @@ struct Manifest {
 }
 
 impl Manifest {
-    fn parse(raw: &[u8]) -> std::result::Result<Self, String> {
+    fn parse(raw: &[u8], kind: Kind) -> std::result::Result<Self, String> {
         let json: Value =
             serde_json::from_slice(raw).map_err(|e| format!("invalid manifest JSON: {e}"))?;
         let obj = json.as_object().ok_or_else(|| "manifest JSON must be an object".to_string())?;
@@ -220,7 +316,7 @@ impl Manifest {
         }
         let target = get_str("target").map(str::to_string);
         if let Some(t) = &target {
-            if t != CURRENT_TARGET {
+            if !kind.accepts_target(t) {
                 return Err(format!("update target mismatch ({t})"));
             }
         }
@@ -625,12 +721,13 @@ fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
-fn verify_pe_x64(bytes: &[u8]) -> std::result::Result<(), String> {
+/// Whether `bytes` are an x64 PE file of `kind`: an executable, or a DLL that is a plugin.
+fn verify_pe(bytes: &[u8], kind: Kind) -> std::result::Result<(), String> {
     if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
         return Err("downloaded file is not a Windows executable".to_string());
     }
     let e_lfanew = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
-    if e_lfanew < 64 || e_lfanew.checked_add(6).is_none_or(|end| end > bytes.len()) {
+    if e_lfanew < 64 || e_lfanew.checked_add(24).is_none_or(|end| end > bytes.len()) {
         return Err("downloaded executable has an invalid PE header".to_string());
     }
     if &bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
@@ -639,6 +736,47 @@ fn verify_pe_x64(bytes: &[u8]) -> std::result::Result<(), String> {
     let machine = u16::from_le_bytes([bytes[e_lfanew + 4], bytes[e_lfanew + 5]]);
     if machine != 0x8664 {
         return Err(format!("downloaded executable architecture mismatch (0x{machine:04x})"));
+    }
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    let characteristics = u16::from_le_bytes([bytes[e_lfanew + 22], bytes[e_lfanew + 23]]);
+    let dll = characteristics & IMAGE_FILE_DLL != 0;
+    match kind {
+        Kind::Exe if dll => Err("downloaded file is a DLL, not an executable".to_string()),
+        Kind::Exe => Ok(()),
+        Kind::Plugin if !dll => Err("downloaded file is not a DLL".to_string()),
+        Kind::Plugin => match inspect(bytes) {
+            Dll::Exports { names, .. } if names.iter().any(|n| n == "srs_plugin_abi") => Ok(()),
+            _ => Err("downloaded DLL is not an srs plugin".to_string()),
+        },
+    }
+}
+
+/// Whether the plugin DLL at `candidate` is a new version of the plugin `name`: it registers with
+/// that name and `expected_ver`. srs loads a copy of it to ask, but does not start it.
+fn check_plugin(
+    candidate: &Path,
+    name: &str,
+    expected_ver: &SemVer,
+) -> std::result::Result<(), String> {
+    let spec = crate::loader::register_copy(candidate)?;
+    verify_registration(&spec.name, &spec.version, name, expected_ver)
+}
+
+fn verify_registration(
+    actual_name: &str,
+    actual_version: &str,
+    name: &str,
+    expected_ver: &SemVer,
+) -> std::result::Result<(), String> {
+    if actual_name != name {
+        return Err(format!("downloaded DLL is the plugin '{actual_name}', not '{name}'"));
+    }
+    let actual_ver = SemVer::parse(actual_version)?;
+    if actual_ver.base() != expected_ver.base() {
+        return Err(format!(
+            "downloaded plugin version {actual_version} does not match manifest {}.{}.{}",
+            expected_ver.major, expected_ver.minor, expected_ver.patch,
+        ));
     }
     Ok(())
 }
@@ -749,7 +887,8 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn replace_from_staged(exe: &Path, staged: &Path) -> std::io::Result<()> {
+/// Puts `staged` in place of `exe`, which is renamed. Returns what it is called now.
+fn replace_from_staged(exe: &Path, staged: &Path) -> std::io::Result<PathBuf> {
     let primary_old = append_suffix(exe, ".old");
     let _ = std::fs::remove_file(&primary_old);
     let backup = if primary_old.exists() {
@@ -763,38 +902,62 @@ fn replace_from_staged(exe: &Path, staged: &Path) -> std::io::Result<()> {
         let _ = std::fs::rename(&backup, exe);
         return Err(e);
     }
-    Ok(())
+    Ok(backup)
 }
 
-fn apply_update_to_exe(
-    exe: &Path,
-    manifest_url: &str,
-    current_version: &str,
-    current_commit: &str,
+/// Puts the plugin DLL `staged` in place of `dll` in the plugins folder, for the next start of
+/// srs: until then, the plugins from it go on running from their copy of the old one.
+fn install_plugin(dll: &Path, staged: &Path) -> std::io::Result<()> {
+    crate::loader::defer(dll, crate::loader::stamp(staged));
+    match replace_from_staged(dll, staged) {
+        Ok(backup) => {
+            // Nothing uses the old file, as srs runs a copy of it.
+            let _ = std::fs::remove_file(backup);
+            Ok(())
+        }
+        Err(e) => {
+            crate::loader::undefer(dll);
+            Err(e)
+        }
+    }
+}
+
+/// Updates `target` from its manifest, downloading through `mirror`. Returns the version that has
+/// been put in place, if any.
+fn apply_update(
+    target: &Target,
+    mirror: &str,
     cancel: &Cancel,
     stop: Option<&Stop>,
 ) -> std::result::Result<Option<String>, String> {
-    let current_ver = SemVer::parse(current_version)?;
-    let raw_manifest = http_get(manifest_url, MAX_MANIFEST_BYTES, cancel, stop)?;
-    let manifest = Manifest::parse(&raw_manifest)?;
+    let current_ver = SemVer::parse(&target.version)?;
+    let raw_manifest =
+        http_get(&mirrored(mirror, &target.manifest), MAX_MANIFEST_BYTES, cancel, stop)?;
+    let manifest = Manifest::parse(&raw_manifest, target.kind)?;
     let remote_ver = SemVer::parse(&manifest.version)?;
-    if !should_update(&manifest, &remote_ver, &current_ver, current_commit, Some(exe)) {
+    if !should_update(&manifest, &remote_ver, &current_ver, &target.commit, Some(&target.path)) {
         return Ok(None);
     }
 
-    let bin_url = resolve_url(manifest_url, &manifest.url)?;
-    let bytes = http_get(&bin_url, MAX_BINARY_BYTES, cancel, stop)?;
+    let bin_url = resolve_url(&target.manifest, &manifest.url)?;
+    let bytes = http_get(&mirrored(mirror, &bin_url), MAX_BINARY_BYTES, cancel, stop)?;
     if sha256_hex(&bytes) != manifest.sha256 {
         return Err("update SHA-256 checksum mismatch".to_string());
     }
-    verify_pe_x64(&bytes)?;
+    verify_pe(&bytes, target.kind)?;
 
-    let staged = append_suffix(exe, ".tmp");
+    let staged = append_suffix(&target.path, ".tmp");
     std::fs::write(&staged, &bytes).map_err(|e| format!("cannot write staged update: {e}"))?;
-    let res = (|| -> std::result::Result<(), String> {
-        probe_candidate(&staged, &remote_ver, &manifest.commit, stop)?;
-        replace_from_staged(exe, &staged).map_err(|e| format!("cannot replace executable: {e}"))
-    })();
+    let res = match target.kind {
+        Kind::Exe => probe_candidate(&staged, &remote_ver, &manifest.commit, stop).and_then(|()| {
+            replace_from_staged(&target.path, &staged)
+                .map(drop)
+                .map_err(|e| format!("cannot replace executable: {e}"))
+        }),
+        Kind::Plugin => check_plugin(&staged, &target.name, &remote_ver).and_then(|()| {
+            install_plugin(&target.path, &staged).map_err(|e| format!("cannot replace DLL: {e}"))
+        }),
+    };
     if let Err(e) = res {
         let _ = std::fs::remove_file(&staged);
         return Err(e);
@@ -809,12 +972,72 @@ mod tests {
     use std::net::TcpListener;
 
     fn minimal_pe(machine: u16) -> Vec<u8> {
-        let mut buf = vec![0u8; 0x90];
+        pe(machine, 0)
+    }
+
+    /// A PE header of `machine` with `characteristics`, and nothing else.
+    fn pe(machine: u16, characteristics: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x100];
         buf[0..2].copy_from_slice(b"MZ");
         buf[60..64].copy_from_slice(&0x80u32.to_le_bytes());
         buf[0x80..0x84].copy_from_slice(b"PE\0\0");
         buf[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        buf[0x96..0x98].copy_from_slice(&characteristics.to_le_bytes());
         buf
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let seq = UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("srs-{name}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plugin_target(dir: &Path, manifest: String, version: &str) -> Target {
+        Target {
+            name: "ext".into(),
+            kind: Kind::Plugin,
+            path: dir.join("ext.dll"),
+            manifest,
+            version: version.into(),
+            commit: String::new(),
+        }
+    }
+
+    /// Serves `files` by path over HTTP until it has answered `requests` requests.
+    fn serve(files: Vec<(&'static str, Vec<u8>)>, requests: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut sock, _)) = listener.accept() else { return };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path =
+                    req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                let head = |status: &str, len: usize| {
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                match files.iter().find(|(p, _)| *p == path) {
+                    Some((_, body)) => {
+                        let _ = sock.write_all(head("200 OK", body.len()).as_bytes());
+                        let _ = sock.write_all(body);
+                    }
+                    None => _ = sock.write_all(head("404 Not Found", 0).as_bytes()),
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn manifest_json(version: &str, url: &str, sha256: &str, target: &str) -> Vec<u8> {
+        serde_json::json!({ "version": version, "url": url, "sha256": sha256, "target": target })
+            .to_string()
+            .into_bytes()
     }
 
     #[test]
@@ -910,17 +1133,17 @@ mod tests {
 
     #[test]
     fn verify_pe_x64_and_manifest_reject_bad_inputs() {
-        assert!(verify_pe_x64(&minimal_pe(0x8664)).is_ok());
-        assert!(verify_pe_x64(&minimal_pe(0x014c)).is_err());
-        assert!(verify_pe_x64(b"not-a-pe").is_err());
+        assert!(verify_pe(&minimal_pe(0x8664), Kind::Exe).is_ok());
+        assert!(verify_pe(&minimal_pe(0x014c), Kind::Exe).is_err());
+        assert!(verify_pe(b"not-a-pe", Kind::Exe).is_err());
 
         let good = br#"{"version":"0.2.0","url":"https://example.com/srs.exe","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","target":"x86_64-pc-windows-msvc","commit":"abcdef12"}"#;
-        let m = Manifest::parse(good).unwrap();
+        let m = Manifest::parse(good, Kind::Exe).unwrap();
         assert_eq!(m.version, "0.2.0");
         assert_eq!(m.commit, "abcdef12");
 
         let bad_target = br#"{"version":"0.2.0","url":"https://example.com/srs.exe","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","target":"i686-pc-windows-msvc"}"#;
-        assert!(Manifest::parse(bad_target).is_err());
+        assert!(Manifest::parse(bad_target, Kind::Exe).is_err());
 
         let self_ok = r#"{"app":"srs","version":"0.2.0","commit":"abcdef1234","target":"x86_64-pc-windows-msvc"}"#;
         assert!(
@@ -932,6 +1155,201 @@ mod tests {
         assert!(
             verify_self_check_json(self_ok, &SemVer::parse("0.2.0").unwrap(), "99999999").is_err()
         );
+    }
+
+    #[test]
+    fn plugin_manifests_take_any_x64_windows_target() {
+        let sha = "0".repeat(64);
+        let gnu = manifest_json("1.2.0", "ext.dll", &sha, "x86_64-pc-windows-gnu");
+        let m = Manifest::parse(&gnu, Kind::Plugin).unwrap();
+        assert_eq!((m.version.as_str(), m.url.as_str()), ("1.2.0", "ext.dll"));
+        assert!(Manifest::parse(&gnu, Kind::Exe).is_err());
+        let msvc = manifest_json("1.2.0", "ext.dll", &sha, "x86_64-pc-windows-msvc");
+        assert!(Manifest::parse(&msvc, Kind::Plugin).is_ok());
+        let x86 = manifest_json("1.2.0", "ext.dll", &sha, "i686-pc-windows-msvc");
+        assert!(Manifest::parse(&x86, Kind::Plugin).is_err());
+        // No target says nothing, as for srs.exe.
+        let none = br#"{"version":"1.2.0","url":"ext.dll","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+        assert!(Manifest::parse(none, Kind::Plugin).is_ok());
+        let short = br#"{"version":"1.2.0","url":"ext.dll","sha256":"abc"}"#;
+        assert!(Manifest::parse(short, Kind::Plugin).is_err());
+    }
+
+    #[test]
+    fn plugins_are_compared_by_the_version_they_report() {
+        let make = |version: &str, sha256: &str| Manifest {
+            version: version.into(),
+            url: "ext.dll".into(),
+            sha256: sha256.into(),
+            target: None,
+            commit: String::new(),
+        };
+        let current = SemVer::parse("1.2.4").unwrap();
+        let check = |m: &Manifest, dll: Option<&Path>| {
+            should_update(m, &SemVer::parse(&m.version).unwrap(), &current, "", dll)
+        };
+        assert!(check(&make("1.2.5", &"0".repeat(64)), None));
+        assert!(check(&make("v1.3.0", &"0".repeat(64)), None));
+        assert!(!check(&make("1.2.4", &"0".repeat(64)), None));
+        assert!(!check(&make("1.2.3", &"0".repeat(64)), None));
+        // A rolling pre-release of the same version: only if the DLL is not that one already.
+        let dir = temp_dir("upd-plugin-version");
+        let dll = dir.join("ext.dll");
+        std::fs::write(&dll, b"ext-dll").unwrap();
+        assert!(check(&make("1.2.4-dev.abcdef0", &"0".repeat(64)), Some(&dll)));
+        assert!(!check(&make("1.2.4-dev.abcdef0", &sha256_hex(b"ext-dll")), Some(&dll)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_dlls_must_be_x64_dlls_that_register_as_the_plugin() {
+        const DLL: u16 = 0x2000;
+        assert!(verify_pe(&pe(0x8664, DLL), Kind::Exe).is_err());
+        assert!(verify_pe(&pe(0x8664, 0), Kind::Plugin).unwrap_err().contains("not a DLL"));
+        assert!(verify_pe(&pe(0x014c, DLL), Kind::Plugin).unwrap_err().contains("architecture"));
+        // A DLL that does not export srs_plugin_abi is not even loaded.
+        assert!(verify_pe(&pe(0x8664, DLL), Kind::Plugin)
+            .unwrap_err()
+            .contains("not an srs plugin"));
+        let root = std::env::var("SystemRoot").unwrap();
+        let version_dll = std::fs::read(format!(r"{root}\System32\version.dll")).unwrap();
+        assert!(verify_pe(&version_dll, Kind::Plugin).unwrap_err().contains("not an srs plugin"));
+
+        let ver = SemVer::parse("1.2.5").unwrap();
+        assert!(verify_registration("ext", "1.2.5", "ext", &ver).is_ok());
+        let wrong = verify_registration("other", "1.2.5", "ext", &ver).unwrap_err();
+        assert!(wrong.contains("'other'"), "{wrong}");
+        assert!(verify_registration("ext", "1.2.4", "ext", &ver).is_err());
+        assert!(verify_registration("ext", "", "ext", &ver).is_err());
+    }
+
+    #[test]
+    fn plugin_updates_with_a_wrong_hash_or_machine_leave_the_dll_alone() {
+        let dir = temp_dir("upd-plugin-reject");
+        let dll = dir.join("ext.dll");
+        std::fs::write(&dll, b"old-dll").unwrap();
+        let x86 = pe(0x014c, 0x2000);
+        let x64 = pe(0x8664, 0x2000);
+        let base = serve(
+            vec![
+                ("/hash.json", manifest_json("1.2.5", "x64.dll", &sha256_hex(b"other"), "")),
+                ("/x86.json", manifest_json("1.2.5", "x86.dll", &sha256_hex(&x86), "")),
+                ("/same.json", manifest_json("1.2.4", "x64.dll", &sha256_hex(&x64), "")),
+                ("/x64.dll", x64.clone()),
+                ("/x86.dll", x86.clone()),
+            ],
+            5,
+        );
+        let cancel = Cancel::new();
+        let run = |manifest: &str| {
+            let target = plugin_target(&dir, format!("{base}/{manifest}"), "1.2.4");
+            apply_update(&target, "", &cancel, None)
+        };
+        let err = run("hash.json").unwrap_err();
+        assert!(err.contains("SHA-256"), "{err}");
+        let err = run("x86.json").unwrap_err();
+        assert!(err.contains("architecture"), "{err}");
+        // Not newer: nothing is downloaded.
+        assert_eq!(run("same.json"), Ok(None));
+        assert_eq!(std::fs::read(&dll).unwrap(), b"old-dll");
+        let left: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["ext.dll"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloads_go_through_the_mirror() {
+        let real = "https://github.com/owner/repo/releases/latest/download/update.json";
+        assert_eq!(mirrored("", real), real);
+        assert_eq!(mirrored("https://ghproxy.net/", real), format!("https://ghproxy.net/{real}"));
+        // Through a local "mirror" that knows the real address by its path.
+        let x86 = pe(0x014c, 0x2000);
+        let manifest =
+            manifest_json("1.2.5", "https://example.invalid/ext.dll", &sha256_hex(&x86), "");
+        let base = serve(
+            vec![
+                ("/https://example.invalid/ext.json", manifest),
+                ("/https://example.invalid/ext.dll", x86),
+            ],
+            2,
+        );
+        let dir = temp_dir("upd-mirror");
+        std::fs::write(dir.join("ext.dll"), b"old-dll").unwrap();
+        let target = plugin_target(&dir, "https://example.invalid/ext.json".into(), "1.2.4");
+        // It got as far as checking the DLL, which it could only have from the mirror.
+        let err = apply_update(&target, &format!("{base}/"), &Cancel::new(), None).unwrap_err();
+        assert!(err.contains("architecture"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plugin_dll_is_replaced_while_its_copy_runs_and_restarts_with_srs() {
+        let dir = temp_dir("upd-plugin-swap");
+        let dll = dir.join("ext.dll");
+        let root = std::env::var("SystemRoot").unwrap();
+        std::fs::copy(format!(r"{root}\System32\version.dll"), &dll).unwrap();
+        // srs runs a copy of it, as it does of every plugin DLL.
+        let _running = crate::loader::Library::load_copy(&dll).unwrap();
+        let before = crate::loader::stamp(&dll);
+
+        let staged = append_suffix(&dll, ".tmp");
+        std::fs::write(&staged, b"new-dll").unwrap();
+        install_plugin(&dll, &staged).unwrap();
+        assert_eq!(std::fs::read(&dll).unwrap(), b"new-dll");
+        let left: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["ext.dll"], "the old one is gone, and nothing is staged");
+        // srs does not start the new one until it starts again.
+        let after = crate::loader::stamp(&dll);
+        assert_ne!(after, before);
+        assert!(crate::loader::deferred(&dll, after));
+        assert!(!crate::loader::deferred(&dll, before));
+
+        // If it cannot be put in place, srs goes on as before.
+        let missing = dir.join("missing.tmp");
+        assert!(install_plugin(&dll, &missing).is_err());
+        assert!(!crate::loader::deferred(&dll, after));
+        assert_eq!(std::fs::read(&dll).unwrap(), b"new-dll");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_can_be_turned_off_for_each_plugin_srs_or_all() {
+        let exe = || {
+            let exe = Exe {
+                manifest: "https://example.com/u.json".into(),
+                version: "0.1.0".into(),
+                commit: "abc".into(),
+            };
+            Some((exe, PathBuf::from("srs.exe")))
+        };
+        let plugin = |name: &str| Updatable {
+            name: name.into(),
+            version: "1.0.0".into(),
+            url: "https://example.com/p.json".into(),
+            path: format!("{name}.dll"),
+        };
+        let names = |t: Vec<Target>| t.into_iter().map(|t| t.name).collect::<Vec<_>>();
+        let plugins = || vec![plugin("a"), plugin("b")];
+        assert_eq!(names(targets(exe(), plugins(), &[])), ["srs", "a", "b"]);
+        assert_eq!(names(targets(exe(), plugins(), &["b".into()])), ["srs", "a"]);
+        assert_eq!(names(targets(exe(), plugins(), &[" srs ".into()])), ["a", "b"]);
+        let no_url =
+            Exe { manifest: String::new(), version: "0.1.0".into(), commit: String::new() };
+        assert_eq!(names(targets(Some((no_url, "srs.exe".into())), plugins(), &[])), ["a", "b"]);
+        let a = &targets(None, plugins(), &[])[0];
+        assert_eq!(
+            (a.kind, a.path.as_path(), a.version.as_str()),
+            (Kind::Plugin, Path::new("a.dll"), "1.0.0")
+        );
+
+        // `[update] enable = false` turns all of it off.
+        let spec = crate::loader::builtin_spec(srs_plugin::plugin::register::<Updater>);
+        let off = winhook::toml::TomlDoc::parse("[update]\nenable = false\n");
+        assert!(crate::loader::objection_by(&spec, &off, "").is_some());
+        let on = winhook::toml::TomlDoc::parse("");
+        assert!(crate::loader::objection_by(&spec, &on, "").is_none());
     }
 
     #[test]

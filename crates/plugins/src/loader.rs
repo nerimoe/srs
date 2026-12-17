@@ -114,6 +114,28 @@ pub struct Source {
     pub stamp: Stamp,
 }
 
+/// DLLs that have been replaced for the next start of srs, as they are now: until then, the
+/// plugins from them go on as they are, instead of starting again from the new one.
+static DEFERRED: Mutex<Vec<(PathBuf, Stamp)>> = Mutex::new(Vec::new());
+
+/// The DLL at `path` is about to be replaced by one with `stamp`, for the next start of srs. Say so
+/// before replacing it, so that srs never starts the new one before then.
+pub fn defer(path: &Path, stamp: Stamp) {
+    let mut deferred = DEFERRED.lock().unwrap();
+    deferred.retain(|(p, _)| p != path);
+    deferred.push((path.to_path_buf(), stamp));
+}
+
+/// The DLL at `path` has not been replaced after all.
+pub fn undefer(path: &Path) {
+    DEFERRED.lock().unwrap().retain(|(p, _)| p != path);
+}
+
+/// Whether the DLL at `path`, as it is at `stamp`, is for the next start of srs.
+pub fn deferred(path: &Path, stamp: Stamp) -> bool {
+    DEFERRED.lock().unwrap().iter().any(|(p, s)| p == path && *s == stamp)
+}
+
 /// A file that is not a plugin itself, but maybe some loader knows it.
 pub struct Unknown {
     path: PathBuf,
@@ -163,6 +185,7 @@ struct RegistrarState {
     resident: bool,
     settings: Vec<Setting>,
     min_srs: String,
+    update_url: String,
     init: Option<(InitFn, UserData)>,
 }
 
@@ -183,6 +206,10 @@ unsafe extern "C" fn reg_add_game(user_data: *mut c_void, game_id: Str) {
 
 unsafe extern "C" fn reg_set_min_srs(user_data: *mut c_void, min_srs: Str) {
     (*(user_data as *mut RegistrarState)).min_srs = text(min_srs);
+}
+
+unsafe extern "C" fn reg_set_update_url(user_data: *mut c_void, url: Str) {
+    (*(user_data as *mut RegistrarState)).update_url = text(url);
 }
 
 unsafe extern "C" fn reg_provide_service(user_data: *mut c_void, name: Str) {
@@ -270,6 +297,7 @@ fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
         add_text: reg_add_text,
         set_resident: reg_set_resident,
         set_init: reg_set_init,
+        set_update_url: reg_set_update_url,
     }
 }
 
@@ -292,6 +320,7 @@ fn spec_from_state(
         provides: state.provides,
         uses: state.uses,
         resident: state.resident,
+        update_url: state.update_url,
         source: None,
         init,
         init_data,
@@ -340,6 +369,12 @@ pub fn load_native(path: &Path, order: PluginOrder) -> Result<Spec, String> {
     let stamp = stamp(path);
     let spec = register_native(&Library::load_copy(path)?, path, order)?;
     Ok(Spec { source: Some(Source { path: path.to_path_buf(), stamp }), ..spec })
+}
+
+/// What the plugin DLL at `path` registers, from a copy that is loaded but not started. For a
+/// new version of a DLL, before it takes the place of the old one.
+pub fn register_copy(path: &Path) -> Result<Spec, String> {
+    register_native(&Library::load_copy(path)?, path, PluginOrder::external(0, 0))
 }
 
 fn register_native(lib: &Library, path: &Path, order: PluginOrder) -> Result<Spec, String> {
@@ -396,7 +431,7 @@ pub fn objection(context: &Context, plugin: &Spec) -> Option<String> {
     objection_by(plugin, &context.doc(), &context.game_id_str())
 }
 
-fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Option<String> {
+pub(crate) fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Option<String> {
     let valid = !plugin.name.is_empty()
         && !plugin.name.contains(' ')
         && plugin.name.split('.').all(|seg| !seg.is_empty());
@@ -521,6 +556,7 @@ impl Host {
         context.set_on_settled(move |ctx| {
             let lang = config::language(&ctx.doc().get_str("srs.language", ""));
             settled_bridge.settings_declared(&ctx.instances.declared(lang));
+            settled_bridge.plugins_updatable(&ctx.instances.updatable());
         });
         let host = Self { context, config, bridge };
         host.read();

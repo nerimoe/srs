@@ -1006,6 +1006,14 @@ impl Registrar<'_> {
         self
     }
 
+    /// Where srs looks for new versions of the plugin's DLL: the URL of an update manifest. srs
+    /// downloads them from there, checks them, and puts them in place of the DLL for its next start.
+    pub fn update_url(&mut self, url: impl AsRef<str>) -> &mut Self {
+        let s = c_str(url.as_ref());
+        unsafe { (self.0.set_update_url)(self.0.opaque, s.as_ptr()) };
+        self
+    }
+
     /// Sets the `init` callback that runs once all declared dependencies are available. It runs
     /// again if the plugin is started again after it was stopped.
     pub fn on_init<F>(&mut self, init: F)

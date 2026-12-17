@@ -529,6 +529,9 @@ pub struct CRegistrar {
     /// Sets the `init` callback to run once dependencies are ready.
     pub set_init:
         unsafe extern "C" fn(opaque: *mut c_void, init: Option<InitFn>, init_data: *mut c_void),
+    /// Where srs looks for new versions of the plugin's DLL: the URL of an update manifest. Only
+    /// for plugins that are a DLL of their own.
+    pub set_update_url: unsafe extern "C" fn(opaque: *mut c_void, url: Str),
 }
 
 /// Entrypoint exported by native plugin DLLs (`srs_plugin_register`).
@@ -604,6 +607,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [416, 88, 80, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [416, 88, 80, 104, 32, 56]));
     }
 }

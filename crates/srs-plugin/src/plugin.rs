@@ -22,6 +22,9 @@ pub trait Plugin: Sized + Send + 'static {
     /// It cannot be stopped before srs ends, because it cannot start over, e.g. as it has global
     /// state. Then it cannot use services except in [`Ctx::when`].
     const RESIDENT: bool = false;
+    /// Where srs looks for new versions of the DLL: the URL of an update manifest, see "Updates" in
+    /// `docs/plugins.md`. Empty for none.
+    const UPDATE_URL: &'static str = "";
 
     /// See [`config!`](crate::config). `()` for none.
     type Config: Config;
@@ -64,6 +67,9 @@ pub fn register<P: Plugin>(reg: &mut Registrar<'_>) {
     }
     if P::RESIDENT {
         reg.resident();
+    }
+    if !P::UPDATE_URL.is_empty() {
+        reg.update_url(P::UPDATE_URL);
     }
     for setting in P::Config::describe() {
         reg.setting(&setting);

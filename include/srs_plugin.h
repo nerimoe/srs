@@ -315,6 +315,8 @@ typedef struct srs_registrar {
     void (*add_text)(void *opaque, const char *key, const char *lang, const char *name, const char *doc);
     void (*set_resident)(void *opaque);
     void (*set_init)(void *opaque, srs_init_fn init, void *init_data);
+    /* Where srs looks for new versions of the plugin's DLL: the URL of an update manifest. */
+    void (*set_update_url)(void *opaque, const char *url);
 } srs_registrar;
 
 /* Return S_OK after registering a plugin in `reg`, or S_FALSE if you don't know this file. */
@@ -892,6 +894,13 @@ static inline void srs_reg_resident(srs_registrar *reg)
 static inline void srs_reg_on_init(srs_registrar *reg, srs_init_fn init, void *init_data)
 {
     reg->set_init(reg->opaque, init, init_data);
+}
+
+/* The URL of the update manifest of this DLL, see "Updates" in docs/plugins.md. srs downloads new
+   versions from there, checks them, and puts them in place of the DLL for its next start. */
+static inline void srs_reg_update_url(srs_registrar *reg, const char *url)
+{
+    reg->set_update_url(reg->opaque, url);
 }
 
 static inline srs_exported *srs_open_service(srs_ctx *ctx, const char *name)

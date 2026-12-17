@@ -41,10 +41,24 @@ pub struct Spec {
     pub uses: Vec<String>,
     /// Cannot be stopped before srs ends.
     pub resident: bool,
+    /// Where its DLL gets new versions from: the URL of an update manifest, or empty.
+    pub update_url: String,
     /// The DLL, for a plugin from one, which may be replaced.
     pub source: Option<loader::Source>,
     pub init: InitFn,
     pub init_data: UserData,
+}
+
+/// A plugin from a DLL that says where its updates are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Updatable {
+    pub name: String,
+    /// As the plugin says.
+    pub version: String,
+    /// Of its update manifest.
+    pub url: String,
+    /// The DLL in the plugins folder, not the copy that runs.
+    pub path: PathBuf,
 }
 
 /// What a plugin has said about its settings, for the config.
@@ -816,6 +830,28 @@ impl Instances {
         all
     }
 
+    /// The plugins from DLLs that say where their updates are, each DLL once, whether they run or
+    /// not.
+    pub fn updatable(&self) -> Vec<Updatable> {
+        let units = self.units.lock().unwrap();
+        let mut all: Vec<Updatable> = Vec::new();
+        for unit in units.iter().filter(|u| u.parent.is_none() && u.spec.copy_of.is_none()) {
+            let spec = &unit.spec;
+            let Some(source) = spec.source.as_ref().filter(|_| !spec.update_url.is_empty()) else {
+                continue;
+            };
+            if !all.iter().any(|u| u.path == source.path) {
+                all.push(Updatable {
+                    name: spec.name.clone(),
+                    version: spec.version.clone(),
+                    url: spec.update_url.clone(),
+                    path: source.path.clone(),
+                });
+            }
+        }
+        all
+    }
+
     /// The DLL at `path` has changed to `stamp`, but cannot be used: it is not tried again until
     /// it changes once more.
     pub fn seen(&self, path: &Path, stamp: loader::Stamp) {
@@ -941,6 +977,12 @@ pub fn watch(context: &'static Context, path: PathBuf) {
             // Linkers may write in several steps, too.
             std::thread::sleep(Duration::from_millis(300));
             if loader::stamp(&source.path) != now {
+                continue;
+            }
+            if loader::deferred(&source.path, now) {
+                let file = source.path.display();
+                dprintf!("Plugins: {file} has been replaced; it is used when srs starts again\n");
+                context.instances.seen(&source.path, now);
                 continue;
             }
             match loader::load_native(&source.path, order) {
