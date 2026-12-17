@@ -1430,12 +1430,26 @@ fn read_ws_exact(
     }
 }
 
+/// [`read_ws_exact`] for the rest of a frame that has begun: a timeout here is no idle connection,
+/// as what was read of the frame is gone, and the stream can only be closed.
+fn read_ws_rest(
+    reader: &mut BufReader<TcpStream>,
+    buf: &mut [u8],
+) -> std::result::Result<(), WsReadError> {
+    read_ws_exact(reader, buf).map_err(|e| match e {
+        WsReadError::Timeout => WsReadError::Protocol(1002),
+        e => e,
+    })
+}
+
+/// Reads one frame. Only waiting for its first byte may time out, see [`read_ws_rest`].
 fn read_ws_frame(
     reader: &mut BufReader<TcpStream>,
     max_len: usize,
 ) -> std::result::Result<WsFrame, WsReadError> {
     let mut hdr = [0u8; 2];
-    read_ws_exact(reader, &mut hdr)?;
+    read_ws_exact(reader, &mut hdr[..1])?;
+    read_ws_rest(reader, &mut hdr[1..])?;
     let fin = (hdr[0] & 0x80) != 0;
     let rsv = hdr[0] & 0x70;
     let opcode = hdr[0] & 0x0F;
@@ -1454,12 +1468,12 @@ fn read_ws_frame(
         0..=125 => u64::from(len7),
         126 => {
             let mut b = [0u8; 2];
-            read_ws_exact(reader, &mut b)?;
+            read_ws_rest(reader, &mut b)?;
             u64::from(u16::from_be_bytes(b))
         }
         _ => {
             let mut b = [0u8; 8];
-            read_ws_exact(reader, &mut b)?;
+            read_ws_rest(reader, &mut b)?;
             let n = u64::from_be_bytes(b);
             if n > i64::MAX as u64 {
                 return Err(WsReadError::Protocol(1002));
@@ -1472,11 +1486,11 @@ fn read_ws_frame(
     }
 
     let mut mask = [0u8; 4];
-    read_ws_exact(reader, &mut mask)?;
+    read_ws_rest(reader, &mut mask)?;
 
     let mut payload = vec![0u8; len as usize];
     if !payload.is_empty() {
-        read_ws_exact(reader, &mut payload)?;
+        read_ws_rest(reader, &mut payload)?;
         for (i, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[i & 3];
         }
@@ -2492,8 +2506,9 @@ mod tests {
         context.instances.stop_all(context);
     }
 
-    #[test]
-    fn ws_ping_timeout_releases_held_inputs() {
+    /// An `http` whose WebSocket pings come every 40 ms and time out after as long, on a bus with
+    /// the button `io4.btn`.
+    fn quick_pings() -> (&'static bus::Bus, &'static Context, SocketAddr) {
         let bus: &'static bus::Bus = Box::leak(Box::default());
         let doc = TomlDoc::parse("");
         let context: &'static Context =
@@ -2545,7 +2560,12 @@ mod tests {
             })
             .unwrap();
         let addr: SocketAddr = String::from_utf8(listen_bytes).unwrap().parse().unwrap();
+        (bus, context, addr)
+    }
 
+    #[test]
+    fn ws_ping_timeout_releases_held_inputs() {
+        let (bus, context, addr) = quick_pings();
         let mut ws = TestWs::connect(addr, &[]).unwrap();
         let _ = ws.read_json();
         ws.send_json(&json!({ "op": "set", "id": "io4.btn", "value": 1, "req": 1 }));
@@ -2575,6 +2595,27 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        context.instances.stop_all(context);
+    }
+
+    #[test]
+    fn a_frame_that_stalls_half_way_closes_the_socket() {
+        let (_bus, context, addr) = quick_pings();
+        let mut ws = TestWs::connect(addr, &[]).unwrap();
+        let _ = ws.read_json();
+        // The header of a masked text frame of 5 bytes, and then nothing for longer than a ping
+        // interval: what comes next could not be told from a frame of its own.
+        ws.writer.write_all(&[0x81, 0x85]).unwrap();
+        // Pings that came before are no matter. Taken as idle, it would be pinged and then closed
+        // for the pong that does not come (1001).
+        let (op, payload) = loop {
+            match ws.read_frame() {
+                (_, 0x9, _) => continue,
+                (_, op, payload) => break (op, payload),
+            }
+        };
+        assert_eq!(op, 0x8);
+        assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 1002, "closed for the frame");
         context.instances.stop_all(context);
     }
 
