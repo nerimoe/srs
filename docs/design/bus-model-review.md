@@ -461,3 +461,43 @@ Left open:
 5. The game process has one idle write-behind thread per device with a mirror, from the device connection on.
 6. The 35 ms legacy sample of B (4) is not explained.
 7. From section 18, item 3 (the idle timer) remains, and from section 17, items 1-2.
+
+### 20. Pre-merge audit
+
+An audit of the branch before merging found ten issues. All ten were real and are fixed; every fix but 7 has a test that fails without it.
+
+| # | Finding | Outcome | Commit |
+|---|---|---|---|
+| 1 | A game write that srs answers itself (a HID output report, say) cleared the device's slots and their pending marks, dropped marks told meanwhile, and republished plain bytes: the next read of an answer being rebuilt got the old one without the bounded wait | Fixed. One way to bring a sink up to date, `MirrorState::sync_sink` (clear, claimed or not, the winner's answers through `MirrorEntry::publish`, which always tells pending), for a new sink, a handover, an open and the end of a write; `Device::with_mirrors` is gone. Test `a_game_write_keeps_the_answers_pending` | `69b361e` |
+| 2 | The mirror hub, which keeps the mirrors of all devices alive, ran each claiming plugin's `on_mirror_event` | Fixed. The hub copies what it drains and posts it to the claiming plugin's queue (`Plugin::post`, one job per drain) and runs no plugin code. Test `a_plugin_blocked_in_its_mirror_events_holds_up_no_other_device` | `6438469`, `d8035dd` |
+| 3 | `set_mirror` attached to the state before its entry existed; a change in between was dropped and the older value published | Fixed. The entry (a placeholder, for a new one) comes first; the value read when attaching counts only if not older; re-bound to another state, it forgets the old revisions. Test `a_change_while_a_mirror_is_bound_is_not_lost` (a test-only point after attaching) | `d9317ae` |
+| 4 | `Subscription::feeds` counted a second edge after a fed state was dropped, and could count for a subscription that had ended | Fixed. Counted under the state's lock, as `unsubscribe` takes it back. Test `a_subscription_feeding_states_is_one_edge_until_it_ends` | `c0e5067` |
+| 5 | The updater took `http://`, so anyone on the way could serve a DLL with its own hash | Fixed. `ParsedUrl::parse` takes `https://` only; plain HTTP under `#[cfg(test)]` alone (`PLAIN_HTTP`); HTTPS-to-HTTP redirects refused. In plugins.md and the `[update]` texts | `7019d09` |
+| 6 | Any plugin, also a `.toml` data plugin or an `http` client, could set `srs.plugins.updatable`, whose `path` is the file that is replaced | Fixed structurally. `Srs::updatable` takes only the row of the plugin `srs` (the host); no other plugin may have that name | `71e0ffa` |
+| 7 | `<plugin>.dll.tmp` / `.old` left in the plugins folder by an srs that died mid-swap were offered to loaders | Fixed. Downloads wait in `.srs-update` inside the plugins folder (same volume, not looked into for plugins); the DLL is replaced in one rename, with no `.old` | `4c63d4f` |
+| 8 | With `allow_remote`, any `Host` passed, so DNS rebinding passed the origin check | Fixed. `Host` must be `localhost`, an address (a loopback one without `allow_remote`) or one of the new `[http] names` | `829c2cb` |
+| 9 | HTTP connection threads were not tied to the plugin and could call into a stopped `http` | Fixed. Calls go through `Engine::enter`, which `shutdown` closes first; it waits for the calls under way and shuts the sockets down. Windows does not wake a blocked `recv` for a shutdown (checked), so a thread waiting for its client is not waited for: it leaves the plugin alone when it wakes. Test `a_connection_left_waiting_does_not_call_in_once_http_has_stopped` | `a4922ea` |
+| 10 | A WebSocket read timeout mid-frame was taken as idle, which desynced the stream | Fixed. Only the first byte of a frame may time out; later, the socket closes with 1002. Test `a_frame_that_stalls_half_way_closes_the_socket` | `029827f` |
+
+**Finding 2 and priorities.** The hub stays at normal priority (`795b270`). What it posts is not raised, but it runs on the frame parser's delivery thread, which is raised for good once it has rebuilt answers, so the records it sets (`mirror.commands`, `mux.<dev>.commands`) now reach their observers raised: section 19's open item 3, for one more observer. CPU outside the game did not change measurably (table below). A normal-priority thread now posts to a raised thread on the input path every 2 ms, and `post_marked` woke the delivery thread while holding the queue lock: woken that way, the raised thread can take the CPU from the poster and then wait for the lock until the busy threads let the poster run again. `d8035dd` wakes it after unlocking. Evidence, not proof: before it, single io4 input-to-read samples of 19-132 ms in 3 of 15 loaded runs of srs-chusan-native (two with a build running alongside); the base had one of 95 ms in 21 such runs; after it, at most 3.6 ms in 7 loaded runs.
+
+**iobench**, `7bb14eb` (base) vs `d8035dd` (new), `srs-mai2-native` and `srs-chusan-native`, back to back in one session in the order base idle, new idle, base loaded, new loaded, new idle, base idle, new loaded, base loaded (16 busy threads). Two runs each, the plugin changes after `d8035dd` are off this path; cells p50 / p99 / p99.9 / max in us, the two runs as a range.
+
+| Scenario | Metric | base idle | new idle | base loaded | new loaded |
+|---|---|---|---|---|---|
+| srs-mai2-native | io4_e2e | 480-502 / 973-1004 / 991-1004 / 991-1004 | 530-578 / 1002-1011 / 1006-1014 / 1006-1014 | 520-523 / 999 / 1000 / 1000 | 484-540 / 1006-1131 / 1273-3611 / 1273-3611 |
+|  | io4_read_rtt | 1 / 9 / 44-45 / 64-69 | 1-2 / 8-12 / 59-77 / 85-196 | 1 / 7-9 / 41-51 / 50-271 | 1 / 8-9 / 46-57 / 73-100 |
+|  | led_e2e | 60-67 / 117-126 / 139-326 | 67-71 / 144-201 / 154-321 | 72-74 / 105-179 / 170-370 | 75-77 / 149-151 / 187-353 |
+|  | CPU outside the game | 3.7-4.1 % | 4.2-6.2 % | 2.8-2.9 % | 2.4-2.5 % |
+| srs-chusan-native | io4_e2e | 528-556 / 994-996 / 1014-1174 / 1014-1174 | 493-536 / 1003-1006 / 1007-1008 / 1007-1008 | 419-550 / 981-1122 / 994-95452 / 994-95452 | 507-508 / 1000-1010 / 1120-1162 / 1120-1162 |
+|  | io4_read_rtt | 1 / 8-10 / 42-44 / 55-81 | 1 / 8 / 32-50 / 51-70 | 1 / 9-10 / 38-51 / 46-62 | 1 / 8-10 / 48-52 / 56-63 |
+|  | slider_e2e | 506-594 / 1058-1178 / 1184-1192 | 523-588 / 1156-1166 / 1448-1833 | 491-540 / 997-1006 / 1014-1252 | 496-559 / 1008-1020 / 1014-1031 |
+|  | led_e2e | 62-71 / 156-329 / 258-380 | 62-77 / 137-156 / 260-633 | 44-49 / 82-107 / 123-198 | 46-54 / 80-117 / 240-265 |
+|  | CPU outside the game | 3.3-6.9 % | 5.9-6.1 % | 5.9-9.0 % | 2.7-3.8 % |
+
+(`led_e2e` and `slider_e2e` have 200 and 150 samples, so their p99.9 is their maximum and is given once.) No regression: the medians and p99 are within the run-to-run spread, as are the single maxima (3.6 ms new, 95 ms base).
+
+**Left open**
+1. Records of reads answered from a mirror before a game write now reach the command log through the frame parser's queue, while the write's own record is made on the IPC thread; the log may show the write first.
+2. A connection thread that waits for its client goes on waiting after `http` stops, up to the read timeout (5 s for a request, a ping interval for a WebSocket), and then leaves without calling in.
+3. The 95 ms base sample and the 19-132 ms samples before `d8035dd` are not located further.
