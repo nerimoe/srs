@@ -235,16 +235,16 @@
   <div class="brand">
     <span id="status-dot" class="dot"></span>
     <span>srs Bus WebUI</span>
-    <span id="session-label" class="ctrl-id">connecting...</span>
+    <span id="session-label" class="ctrl-id"></span>
   </div>
   <div class="controls-bar">
     <div class="tabs">
-      <button id="tab-game" class="active" type="button">Game View</button>
-      <button id="tab-hw" type="button">Hardware View</button>
+      <button id="tab-game" class="active" type="button"></button>
+      <button id="tab-hw" type="button"></button>
     </div>
-    <input id="search" type="search" placeholder="Filter..." />
-    <label class="chk"><input id="show-advanced" type="checkbox" /> Advanced</label>
-    <select id="lang-select" title="Language">
+    <input id="search" type="search" />
+    <label class="chk"><input id="show-advanced" type="checkbox" /> <span id="advanced-label"></span></label>
+    <select id="lang-select">
       <option value="en">EN</option>
       <option value="zh">中文</option>
       <option value="ja">日本語</option>
@@ -252,12 +252,17 @@
   </div>
 </header>
 <main id="app">
-  <div class="empty">Connecting to /api/ws...</div>
+  <div class="empty" id="connecting"></div>
 </main>
 <script>
 (() => {
   const UI_LABEL = "webui";
   const LONG_VALUE_CHARS = 120;
+  // The page's own words, `{ key: { en: { name, doc }, zh: ..., ja: ... } }` like the texts of
+  // controls, filled in by the webui plugin.
+  const UI_TEXTS = /*SRS_UI_TEXTS*/{};
+  // The language of srs (`srs.language`), followed until one is picked here.
+  const LANGUAGE_ID = "srs.language";
 
   const stateMap = new Map();
   let graph = { seq: 0, services: [], members: [], connections: [] };
@@ -305,7 +310,10 @@
   const $lang = document.getElementById("lang-select");
   const $adv = document.getElementById("show-advanced");
   const $search = document.getElementById("search");
+  const $advLabel = document.getElementById("advanced-label");
+  let sessionStatus = "connecting"; // a key of UI_TEXTS, or null once connected
   $lang.value = lang;
+  applyPageTexts();
 
   function detectLang() {
     const nav = (navigator.language || "en").toLowerCase();
@@ -316,7 +324,7 @@
 
   $tabGame.onclick = () => { activeView = "game"; updateTabs(); syncUI(); };
   $tabHw.onclick = () => { activeView = "hw"; updateTabs(); syncUI(); };
-  $lang.onchange = () => { $lang.dataset.userSet = "1"; lang = $lang.value; syncUI(); };
+  $lang.onchange = () => { $lang.dataset.userSet = "1"; setLang($lang.value); };
   $adv.onchange = () => { showAdvanced = $adv.checked; syncUI(); };
   $search.oninput = () => { searchTerm = $search.value.trim().toLowerCase(); syncUI(); };
 
@@ -337,6 +345,32 @@
       if (texts[k] && texts[k].name) return texts[k];
     }
     return { name: fallbackName, doc: "" };
+  }
+
+  /** The page's own word for `key` in the current language. */
+  function t(key) {
+    return pickTextMap(UI_TEXTS[key], key).name;
+  }
+
+  function setLang(next) {
+    if (next === lang) return;
+    lang = next;
+    $lang.value = lang;
+    applyPageTexts();
+    syncUI();
+  }
+
+  /** The words that are not part of a view. */
+  function applyPageTexts() {
+    document.documentElement.lang = lang;
+    $tabGame.textContent = t("game_view");
+    $tabHw.textContent = t("hardware_view");
+    $search.placeholder = t("filter");
+    $advLabel.textContent = t("advanced");
+    $lang.title = t("language");
+    if (sessionStatus) $session.textContent = t(sessionStatus);
+    const connecting = document.getElementById("connecting");
+    if (connecting) connecting.textContent = t("connecting_ws");
   }
 
   function localizedText(ctrl, fallback) {
@@ -466,7 +500,7 @@
     if (entries.length === 0) {
       const empty = document.createElement("span");
       empty.className = "src-pill idle";
-      empty.textContent = "no connections";
+      empty.textContent = t("no_connections");
       container.appendChild(empty);
       return;
     }
@@ -485,7 +519,7 @@
       if (viaId) {
         const viaSpan = document.createElement("span");
         viaSpan.className = "src-via";
-        viaSpan.textContent = `via ${viaId}`;
+        viaSpan.textContent = `${t("via")} ${viaId}`;
         pill.appendChild(viaSpan);
       }
 
@@ -495,12 +529,12 @@
         const valSpan = document.createElement("span");
         valSpan.textContent = `: ${shownVal}`;
         pill.appendChild(valSpan);
-        pill.title = `${who}${viaId ? ` (via ${viaId})` : ""}: ${fullVal}`;
+        pill.title = `${who}${viaId ? ` (${t("via")} ${viaId})` : ""}: ${fullVal}`;
       } else {
         const idleSpan = document.createElement("span");
-        idleSpan.textContent = "· idle";
+        idleSpan.textContent = `· ${t("idle")}`;
         pill.appendChild(idleSpan);
-        pill.title = `${who}${viaId ? ` (via ${viaId})` : ""} (connected, idle)`;
+        pill.title = `${who}${viaId ? ` (${t("via")} ${viaId})` : ""} (${t("connected_idle")})`;
       }
       container.appendChild(pill);
     }
@@ -612,10 +646,7 @@
   function applyBusLanguage(langState) {
     if (langState && langState.value && langState.value.text && $lang.dataset.userSet !== "1") {
       const busLang = langState.value.text;
-      if (["en", "zh", "ja"].includes(busLang)) {
-        lang = busLang;
-        $lang.value = lang;
-      }
+      if (["en", "zh", "ja"].includes(busLang)) setLang(busLang);
     }
   }
 
@@ -640,6 +671,7 @@
       if (idx >= 0) entry.sources[idx] = row;
       else entry.sources.push(row);
     }
+    if (ev.id === LANGUAGE_ID) applyBusLanguage(entry);
     if (ev.data !== null) {
       const m = (graph.members || []).find(x => x.id === ev.id);
       if (m && m.control && m.control.kind === "pulse") {
@@ -651,6 +683,7 @@
 
   function desiredSubscriptionIds() {
     const want = new Set();
+    if ($lang.dataset.userSet !== "1") want.add(LANGUAGE_ID);
     const members = graph.members || [];
     if (activeView === "game") {
       for (const m of members) {
@@ -808,13 +841,11 @@
     headLeft.append(nameEl, idEl);
     const badgeEl = document.createElement("span");
     badgeEl.className = "badge";
-    badgeEl.textContent = kind;
     head.append(headLeft, badgeEl);
 
     const valueRow = document.createElement("div");
     valueRow.className = "value-row";
     const valueLabel = document.createElement("span");
-    valueLabel.textContent = "value";
     const valueStrongEl = document.createElement("strong");
     valueRow.append(valueLabel, valueStrongEl);
 
@@ -864,7 +895,6 @@
       toggleBtn.className = "small-btn";
       toggleBtn.type = "button";
       toggleBtn.dataset.action = "toggle";
-      toggleBtn.title = "Toggle hold";
       toggleBtn.addEventListener("click", () => {
         if (latchMode.has(m.id)) {
           latchMode.delete(m.id);
@@ -882,7 +912,6 @@
       pulseBtn.className = "btn-pad";
       pulseBtn.type = "button";
       pulseBtn.dataset.action = "pulse";
-      pulseBtn.textContent = "Trigger Pulse";
       pulseBtn.addEventListener("click", () => sendControl(m.id, {}));
       widget.appendChild(pulseBtn);
     } else if (kind === "pressure" || kind === "axis" || kind === "analog") {
@@ -918,7 +947,6 @@
       relBtn.className = "small-btn";
       relBtn.type = "button";
       relBtn.dataset.action = "release";
-      relBtn.textContent = "Rel";
       relBtn.addEventListener("click", () => {
         cancelRangeSend(m.id);
         draggingRanges.delete(m.id);
@@ -940,11 +968,16 @@
     obj = {
       el,
       member: m,
+      kind,
       nameEl,
+      badgeEl,
+      valueLabel,
       valueStrongEl,
       holdBtn,
       toggleBtn,
+      pulseBtn,
       rangeEl,
+      relBtn,
       chainEl,
       sourcesEl,
     };
@@ -957,6 +990,11 @@
     const txt = localizedText(m.control, m.name);
     obj.nameEl.textContent = txt.name;
     obj.nameEl.title = txt.doc || "";
+    obj.badgeEl.textContent = t(`kind_${obj.kind}`);
+    obj.valueLabel.textContent = t("value");
+    if (obj.toggleBtn) obj.toggleBtn.title = t("toggle_hold");
+    if (obj.pulseBtn) obj.pulseBtn.textContent = t("trigger_pulse");
+    if (obj.relBtn) obj.relBtn.textContent = t("release");
     const chain = refChain(m, graphIndex.memberByKey);
     if (chain.length > 1) {
       obj.chainEl.style.display = "";
@@ -975,15 +1013,15 @@
     obj.el.classList.toggle("active", active);
 
     const valStr = ctrl.kind === "pulse"
-      ? `pulses: ${pulseCounts.get(m.id) || 0}`
+      ? `${t("pulses")}: ${pulseCounts.get(m.id) || 0}`
       : formatPayload(val);
     obj.valueStrongEl.textContent = valStr;
     obj.valueStrongEl.title = valStr;
 
     if (obj.holdBtn && obj.toggleBtn) {
       const latched = latchMode.has(m.id);
-      obj.holdBtn.textContent = latched ? "Latched (click release)" : "Hold / Click";
-      obj.toggleBtn.textContent = latched ? "Unlatch" : "Latch";
+      obj.holdBtn.textContent = latched ? t("latched") : t("hold");
+      obj.toggleBtn.textContent = latched ? t("unlatch") : t("latch");
     }
     if (obj.rangeEl && !draggingRanges.has(m.id)) {
       const cur = val && typeof val.control_value === "number" ? val.control_value : 0;
@@ -1010,7 +1048,7 @@
     activeGameCardsById.clear();
     activeHwRowsById.clear();
     if (described.length === 0) {
-      showEmpty("No described controls match the current filter. Enable a game plugin or check Advanced.");
+      showEmpty(t("no_controls"));
       return;
     }
 
@@ -1036,11 +1074,11 @@
       const list = byService.get(svcName);
       const svcObj = getOrCreateServiceBlock(svcName);
       svcObj.titleNameEl.textContent = svcName;
-      svcObj.metaEl.textContent = `provider: ${svcProviders.get(svcName) || svcName}`;
+      svcObj.metaEl.textContent = `${t("provider")}: ${svcProviders.get(svcName) || svcName}`;
 
       const groups = new Map();
       for (const m of list) {
-        const g = m.control.group || "default";
+        const g = m.control.group || "";
         if (!groups.has(g)) groups.set(g, []);
         groups.get(g).push(m);
       }
@@ -1054,7 +1092,7 @@
       for (const [groupId, items] of groupEntries) {
         items.sort((a, b) => a.control.order - b.control.order || a.name.localeCompare(b.name));
         const grpObj = getOrCreateGroupBlock(svcName, groupId);
-        grpObj.titleEl.textContent = localizedGroupName(items, groupId);
+        grpObj.titleEl.textContent = groupId ? localizedGroupName(items, groupId) : t("other_controls");
 
         const cardEls = [];
         for (const m of items) {
@@ -1072,6 +1110,8 @@
     }
     syncChildren($app, serviceEls);
   }
+
+  const HW_COLUMNS = ["root_member", "merge", "merged_value", "referrers", "connections_sources"];
 
   function getOrCreateHwSection(bucketKey, titleText) {
     let obj = hwSectionPool.get(bucketKey);
@@ -1092,19 +1132,17 @@
 
       const thead = document.createElement("thead");
       const hr = document.createElement("tr");
-      for (const label of ["Root Member", "Merge", "Merged Value", "Referrers", "Connections & Sources"]) {
-        const th = document.createElement("th");
-        th.textContent = label;
-        hr.appendChild(th);
-      }
+      const ths = HW_COLUMNS.map(() => document.createElement("th"));
+      hr.append(...ths);
       thead.appendChild(hr);
       const tbody = document.createElement("tbody");
       table.append(colgroup, thead, tbody);
       el.append(titleEl, table);
-      obj = { el, titleEl, tbody };
+      obj = { el, titleEl, ths, tbody };
       hwSectionPool.set(bucketKey, obj);
     }
     obj.titleEl.textContent = titleText;
+    obj.ths.forEach((th, i) => { th.textContent = t(HW_COLUMNS[i]); });
     return obj;
   }
 
@@ -1196,7 +1234,7 @@
     obj.valPreview.classList.toggle("clamped", isLong && !expanded);
     if (isLong) {
       obj.valToggle.style.display = "";
-      obj.valToggle.textContent = expanded ? "Collapse" : "Show all";
+      obj.valToggle.textContent = expanded ? t("collapse") : t("show_all");
     } else {
       obj.valToggle.style.display = "none";
     }
@@ -1233,7 +1271,7 @@
     internalRoots.sort((a, b) => a.id.localeCompare(b.id));
 
     if (describedRoots.length === 0 && internalRoots.length === 0) {
-      showEmpty("No root state members match the filter.");
+      showEmpty(t("no_roots"));
       return;
     }
 
@@ -1244,7 +1282,7 @@
 
     const sectionEls = [];
     if (describedRoots.length > 0) {
-      const sec = getOrCreateHwSection("hw", "Hardware Controls");
+      const sec = getOrCreateHwSection("hw", t("hardware_controls"));
       const rows = [];
       for (const root of describedRoots) {
         const row = getOrCreateHwRow(root);
@@ -1257,7 +1295,7 @@
       sectionEls.push(sec.el);
     }
     if (internalRoots.length > 0) {
-      const sec = getOrCreateHwSection("internal", "Internal / Undescribed States");
+      const sec = getOrCreateHwSection("internal", t("internal_states"));
       const rows = [];
       for (const root of internalRoots) {
         const row = getOrCreateHwRow(root);
@@ -1312,17 +1350,12 @@
         reconnectDelayMs = 250;
         wsLabel = msg.label;
         $dot.classList.add("live");
+        sessionStatus = null;
         $session.textContent = `${wsLabel} (${UI_LABEL})`;
         clearLocalHeldState(false);
         subscribedIds.clear();
         stateMap.clear();
         knownSeq = 0;
-        if ($lang.dataset.userSet !== "1") {
-          fetch("/api/states/srs/language")
-            .then(r => (r.ok ? r.json() : null))
-            .then(s => { if (s) applyBusLanguage(s); })
-            .catch(() => {});
-        }
         scheduleGraphRefresh();
       } else if (msg.type === "topology") {
         if (typeof msg.seq === "number" && msg.seq <= knownSeq) return;
@@ -1338,7 +1371,8 @@
       wsConnected = false;
       subscribedIds.clear();
       $dot.classList.remove("live");
-      $session.textContent = "reconnecting...";
+      sessionStatus = "reconnecting";
+      $session.textContent = t(sessionStatus);
       clearLocalHeldState(false);
       scheduleReconnect();
     };

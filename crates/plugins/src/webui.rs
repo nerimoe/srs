@@ -2,12 +2,126 @@
 //! cabinet-agnostic web UI driven completely by `/api/graph`, `/api/states`, and `/api/ws`.
 //! Uses only the public [`srs_plugin`] SDK.
 
+use serde_json::{json, Map, Value};
 use srs_plugin::plugin::register;
+use srs_plugin::settings::Text;
 use srs_plugin::{config, service, Ctx, Flow, Plugin, Registrar, Result, Update};
 
 pub const ALL: [fn(&mut Registrar<'_>); 1] = [register::<WebUi>];
 
 const HTML: &str = include_str!("webui.html");
+
+/// Where the page takes its words from.
+const TEXTS_SLOT: &str = "/*SRS_UI_TEXTS*/{}";
+
+/// The page's own words, `(key, [(language, text)])`, in the languages that control and setting
+/// texts come in. The page picks them by `srs.language` as it picks those of controls, and follows
+/// when it changes.
+const WORDS: &[(&str, &[(&str, &str)])] = &[
+    ("connecting", &[("en", "connecting..."), ("zh", "连接中…"), ("ja", "接続中…")]),
+    ("reconnecting", &[("en", "reconnecting..."), ("zh", "重新连接中…"), ("ja", "再接続中…")]),
+    (
+        "connecting_ws",
+        &[("en", "Connecting to /api/ws..."), ("zh", "正在连接 /api/ws…"), ("ja", "/api/ws に接続中…")],
+    ),
+    ("game_view", &[("en", "Game View"), ("zh", "游戏视图"), ("ja", "ゲームビュー")]),
+    ("hardware_view", &[("en", "Hardware View"), ("zh", "硬件视图"), ("ja", "ハードウェアビュー")]),
+    ("filter", &[("en", "Filter..."), ("zh", "筛选…"), ("ja", "絞り込み…")]),
+    ("advanced", &[("en", "Advanced"), ("zh", "高级"), ("ja", "詳細")]),
+    ("language", &[("en", "Language"), ("zh", "语言"), ("ja", "言語")]),
+    ("no_connections", &[("en", "no connections"), ("zh", "无连接"), ("ja", "接続なし")]),
+    ("via", &[("en", "via"), ("zh", "经由"), ("ja", "経由")]),
+    ("idle", &[("en", "idle"), ("zh", "空闲"), ("ja", "待機中")]),
+    ("connected_idle", &[("en", "connected, idle"), ("zh", "已连接，空闲"), ("ja", "接続済み・待機中")]),
+    ("value", &[("en", "value"), ("zh", "值"), ("ja", "値")]),
+    ("toggle_hold", &[("en", "Toggle hold"), ("zh", "切换保持"), ("ja", "押しっぱなしを切り替え")]),
+    ("trigger_pulse", &[("en", "Trigger Pulse"), ("zh", "触发脉冲"), ("ja", "パルスを送る")]),
+    ("release", &[("en", "Rel"), ("zh", "释放"), ("ja", "離す")]),
+    ("pulses", &[("en", "pulses"), ("zh", "脉冲数"), ("ja", "パルス数")]),
+    ("hold", &[("en", "Hold / Click"), ("zh", "按住 / 点击"), ("ja", "押す / クリック")]),
+    (
+        "latched",
+        &[("en", "Latched (click release)"), ("zh", "已锁定（点击释放）"), ("ja", "固定中（クリックで解除）")],
+    ),
+    ("latch", &[("en", "Latch"), ("zh", "锁定"), ("ja", "固定")]),
+    ("unlatch", &[("en", "Unlatch"), ("zh", "解锁"), ("ja", "固定解除")]),
+    (
+        "no_controls",
+        &[
+            ("en", "No described controls match the current filter. Enable a game plugin or check Advanced."),
+            ("zh", "没有符合当前筛选的控件。请启用游戏插件，或勾选“高级”。"),
+            ("ja", "現在の絞り込みに一致するコントロールはありません。ゲームプラグインを有効にするか、「詳細」をオンにしてください。"),
+        ],
+    ),
+    ("provider", &[("en", "provider"), ("zh", "提供者"), ("ja", "提供元")]),
+    ("other_controls", &[("en", "Other"), ("zh", "其他"), ("ja", "その他")]),
+    ("root_member", &[("en", "Root Member"), ("zh", "根成员"), ("ja", "ルートメンバー")]),
+    ("merge", &[("en", "Merge"), ("zh", "合并"), ("ja", "合成")]),
+    ("merged_value", &[("en", "Merged Value"), ("zh", "合并值"), ("ja", "合成値")]),
+    ("referrers", &[("en", "Referrers"), ("zh", "引用者"), ("ja", "参照元")]),
+    (
+        "connections_sources",
+        &[("en", "Connections & Sources"), ("zh", "连接与来源"), ("ja", "接続とソース")],
+    ),
+    ("collapse", &[("en", "Collapse"), ("zh", "收起"), ("ja", "折りたたむ")]),
+    ("show_all", &[("en", "Show all"), ("zh", "全部显示"), ("ja", "すべて表示")]),
+    (
+        "no_roots",
+        &[
+            ("en", "No root state members match the filter."),
+            ("zh", "没有符合筛选的根状态成员。"),
+            ("ja", "絞り込みに一致するルート状態メンバーはありません。"),
+        ],
+    ),
+    (
+        "hardware_controls",
+        &[("en", "Hardware Controls"), ("zh", "硬件控件"), ("ja", "ハードウェアコントロール")],
+    ),
+    (
+        "internal_states",
+        &[
+            ("en", "Internal / Undescribed States"),
+            ("zh", "内部 / 未描述的状态"),
+            ("ja", "内部 / 説明のない状態"),
+        ],
+    ),
+    ("kind_button", &[("en", "button"), ("zh", "按钮"), ("ja", "ボタン")]),
+    ("kind_pressure", &[("en", "pressure"), ("zh", "压力"), ("ja", "圧力")]),
+    ("kind_axis", &[("en", "axis"), ("zh", "轴"), ("ja", "軸")]),
+    ("kind_analog", &[("en", "analog"), ("zh", "模拟量"), ("ja", "アナログ")]),
+    ("kind_pulse", &[("en", "pulse"), ("zh", "脉冲"), ("ja", "パルス")]),
+];
+
+/// The words as [`Text`]s, by key.
+fn words() -> impl Iterator<Item = (&'static str, Vec<Text>)> {
+    WORDS.iter().map(|(key, texts)| {
+        let texts = texts
+            .iter()
+            .map(|(lang, name)| Text {
+                lang: (*lang).into(),
+                name: (*name).into(),
+                doc: String::new(),
+            })
+            .collect();
+        (*key, texts)
+    })
+}
+
+/// `{ key: { lang: { name, doc } } }`, the shape `/api/graph` gives the texts of controls in.
+fn words_json() -> Value {
+    let mut out = Map::new();
+    for (key, texts) in words() {
+        let by_lang: Map<String, Value> =
+            texts.into_iter().map(|t| (t.lang, json!({ "name": t.name, "doc": t.doc }))).collect();
+        out.insert(key.into(), Value::Object(by_lang));
+    }
+    Value::Object(out)
+}
+
+/// The page with its words.
+fn page() -> String {
+    HTML.replacen(TEXTS_SLOT, &words_json().to_string(), 1)
+}
 
 service! {
     pub struct Http("http");
@@ -39,12 +153,13 @@ impl Plugin for WebUi {
     type Uses = Http;
 
     fn start(_: Ctx, _: Settings, http: Http) -> Result<Self> {
+        let html = page();
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            HTML.len()
+            html.len()
         );
         let mut response = head.into_bytes();
-        response.extend_from_slice(HTML.as_bytes());
+        response.extend_from_slice(html.as_bytes());
 
         http.hook("request")?.attach(move |hook| {
             let req = match std::str::from_utf8(hook.data()) {
@@ -108,6 +223,59 @@ mod tests {
         let code: u16 =
             head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
         (code, payload.to_string())
+    }
+
+    #[test]
+    fn every_word_of_the_page_is_there_in_every_language() {
+        assert_eq!(HTML.matches(TEXTS_SLOT).count(), 1);
+        let keys: Vec<_> = WORDS.iter().map(|(key, _)| *key).collect();
+        let mut unique = keys.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len(), "a key twice");
+        for (key, texts) in words() {
+            for lang in ["en", "zh", "ja"] {
+                assert!(
+                    texts.iter().any(|t| t.lang == lang && !t.name.trim().is_empty()),
+                    "'{key}' has no {lang} text"
+                );
+            }
+        }
+
+        // Every word the page asks for: t("key"), and the kinds of controls as t(`kind_${..}`).
+        let script = HTML.split("<script>").nth(1).unwrap();
+        let mut asked = 0;
+        for (at, _) in script.match_indices("t(\"") {
+            let before = script[..at].chars().next_back().unwrap_or(' ');
+            if before.is_alphanumeric() || before == '_' || before == '.' || before == '$' {
+                continue; // createElement("span") and the like
+            }
+            let key = script[at + 3..].split('"').next().unwrap();
+            assert!(keys.contains(&key), "the page asks for '{key}', which is not in WORDS");
+            asked += 1;
+        }
+        assert!(asked >= 25, "only {asked} words asked for");
+        // And every word is used: by t("key"), or as "key" given to t() later (columns, status).
+        for key in &keys {
+            let used = key.starts_with("kind_") || script.contains(&format!("\"{key}\""));
+            assert!(used, "'{key}' is not used by the page");
+        }
+        for kind in ["button", "pressure", "axis", "analog", "pulse"] {
+            assert!(keys.contains(&format!("kind_{kind}").as_str()), "kind_{kind}");
+        }
+        // And no English is left in what the page shows.
+        for english in ["Game View", "Trigger Pulse", "Connections & Sources", "· idle", "\"Rel\""] {
+            assert!(!HTML.contains(english), "'{english}' is still in the page");
+        }
+
+        let served = page();
+        assert!(!served.contains(TEXTS_SLOT));
+        let start = served.find("const UI_TEXTS = ").unwrap() + "const UI_TEXTS = ".len();
+        let end = start + served[start..].find(";\n").unwrap();
+        let texts: Value = serde_json::from_str(served[start..end].trim_end_matches('\r')).unwrap();
+        assert_eq!(texts["game_view"]["zh"]["name"], "游戏视图");
+        assert_eq!(texts["game_view"]["ja"]["name"], "ゲームビュー");
+        assert_eq!(texts["idle"]["en"], json!({ "name": "idle", "doc": "" }));
     }
 
     #[test]
