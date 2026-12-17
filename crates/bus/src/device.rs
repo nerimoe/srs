@@ -53,9 +53,11 @@ pub trait RawDevice: Send + Sync {
     fn write_behind(&self, _data: &[u8], _out: &mut [u8], _max_age: Duration) -> Option<usize> {
         None
     }
-    /// Delivers a locally-answered mirror read or write-behind event drained from SHM.
+    /// Delivers a locally-answered mirror read or write-behind event drained from SHM, on the
+    /// claiming plugin's own thread (see [`Plugin`]), as state updates are.
     fn on_mirror_event(&self, _event: &MirrorEvent<'_>) {}
-    /// Reports ring-buffer overflow drops (`delta` new drops, `total` cumulative for this device).
+    /// Reports ring-buffer overflow drops (`delta` new drops, `total` cumulative for this device),
+    /// on the claiming plugin's own thread.
     fn on_mirror_overflow(&self, _delta: u64, _total: u64) {}
 }
 
@@ -107,6 +109,16 @@ pub trait MirrorSink: Send + Sync {
     /// Whether the answer in `slot` is being rebuilt, see [`State::is_pending`]. Readers of a
     /// pending slot may wait a moment for the new answer. Clearing a slot ends this, too.
     fn set_pending(&self, _slot: usize, _pending: bool) {}
+}
+
+/// A mirror read or write-behind that a game process answered by itself, see [`MirrorEvent`].
+pub(crate) struct RecordedEvent {
+    pub slot_idx: usize,
+    pub kind: MirrorKind,
+    pub code: u32,
+    pub write_behind: bool,
+    pub req: Vec<u8>,
+    pub reply: Vec<u8>,
 }
 
 struct SlotBinding {
@@ -530,51 +542,50 @@ impl Device {
             .map(|e| e.latest.clone())
     }
 
-    /// Dispatches one drained SHM ring event to the currently claiming `RawDevice`.
-    pub(crate) fn dispatch_mirror_event(
-        &self,
-        slot_idx: usize,
-        kind: MirrorKind,
-        code: u32,
-        write_behind: bool,
-        req: &[u8],
-        reply: &[u8],
-    ) {
-        let mut name_buf = [0u8; 64];
-        let mut name_len = 0usize;
-        {
-            let m = self.mirrors.read().unwrap();
-            if let Some(w) = self.winner_plugin() {
-                let w_ptr = Arc::as_ptr(&w) as usize;
-                if let Some(entry) = m
-                    .entries
-                    .iter()
-                    .find(|e| Arc::as_ptr(&e.owner) as usize == w_ptr && e.slot_idx == slot_idx)
-                {
-                    let b = entry.name.as_bytes();
-                    name_len = b.len().min(name_buf.len());
-                    name_buf[..name_len].copy_from_slice(&b[..name_len]);
-                }
+    /// Hands what a game process answered from the mirrors by itself (`events`, drained from its
+    /// ring) and how many such records the ring had to drop (`dropped`) to the claiming plugin, on
+    /// that plugin's own thread, as state updates are: the caller is a thread of the core that
+    /// keeps the mirrors of every device alive, and a plugin that blocks must not hold it up.
+    pub(crate) fn post_mirror_events(&self, events: Vec<RecordedEvent>, dropped: u64) {
+        if events.is_empty() && dropped == 0 {
+            return;
+        }
+        let total =
+            self.overflow_total.fetch_add(dropped, Ordering::Relaxed).saturating_add(dropped);
+        let m = self.mirrors.read().unwrap();
+        let Some((plugin, raw)) = self.winner_claim() else {
+            return;
+        };
+        let mut names: [String; MAX_MIRROR_SLOTS] = Default::default();
+        for e in m.entries.iter().filter(|e| Arc::ptr_eq(&e.owner, &plugin)) {
+            if events.iter().any(|ev| ev.slot_idx == e.slot_idx) {
+                names[e.slot_idx].clone_from(&e.name);
             }
         }
-        let Some(raw) = self.raw() else {
-            return;
-        };
-        let slot_name = std::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
-        let event = MirrorEvent { slot_idx, slot_name, kind, code, write_behind, req, reply };
-        raw.on_mirror_event(&event);
+        drop(m);
+        plugin.post(move || {
+            for ev in &events {
+                let slot_name = names.get(ev.slot_idx).map_or("", String::as_str);
+                raw.on_mirror_event(&MirrorEvent {
+                    slot_idx: ev.slot_idx,
+                    slot_name,
+                    kind: ev.kind,
+                    code: ev.code,
+                    write_behind: ev.write_behind,
+                    req: &ev.req,
+                    reply: &ev.reply,
+                });
+            }
+            if dropped > 0 {
+                raw.on_mirror_overflow(dropped, total);
+            }
+        });
     }
 
-    /// Accumulates and reports mirror ring overflow drops to the currently claiming `RawDevice`.
-    pub(crate) fn dispatch_mirror_overflow(&self, delta: u64) {
-        if delta == 0 {
-            return;
-        }
-        let total = self.overflow_total.fetch_add(delta, Ordering::Relaxed).saturating_add(delta);
-        let Some(raw) = self.raw() else {
-            return;
-        };
-        raw.on_mirror_overflow(delta, total);
+    /// The highest-priority live plugin claiming this channel, and its `RawDevice`.
+    fn winner_claim(&self) -> Option<(Arc<Plugin>, Arc<dyn RawDevice>)> {
+        let claims = self.claims.read().unwrap();
+        claims.iter().rev().find(|(p, _)| p.alive()).map(|(p, raw)| (p.clone(), raw.clone()))
     }
 
     /// True when at least one live plugin has claimed this raw transport.

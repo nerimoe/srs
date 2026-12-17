@@ -238,6 +238,8 @@ typedef struct srs_raw_device {
     /* Return S_FALSE for the usual behavior. */
     HRESULT (*on_ioctl)(void *user_data, uint32_t code, const uint8_t *data, size_t len,
                         uint8_t *out, size_t out_cap, size_t *out_len);
+    /* What the game process answered from a mirror by itself, or wrote behind, told afterwards
+       and on the plugin's own thread, as state updates are. So is on_mirror_overflow. */
     void (*on_mirror_event)(void *user_data, const srs_mirror_event *event);
     void (*on_mirror_overflow)(void *user_data, uint64_t delta, uint64_t total);
     HRESULT (*on_write_behind)(void *user_data, const uint8_t *data, size_t len);

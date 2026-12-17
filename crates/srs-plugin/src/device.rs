@@ -46,9 +46,11 @@ pub trait RawDevice: Send + Sync + 'static {
     ) -> Option<std::result::Result<usize, HResult>> {
         None
     }
-    /// Called asynchronously when the hook answers a request from a mirror or emits a write-behind.
+    /// Called after the hook has answered a request from a mirror or sent a write behind, on the
+    /// plugin's own thread, as state updates are.
     fn on_mirror_event(&self, _event: &MirrorEvent<'_>) {}
-    /// Called asynchronously when the hook's shared-memory mirror event ring overflows.
+    /// Called when the hook's shared-memory mirror event ring has overflowed, on the plugin's own
+    /// thread.
     fn on_mirror_overflow(&self, _delta: u64, _total: u64) {}
 }
 

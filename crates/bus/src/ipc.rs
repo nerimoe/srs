@@ -45,7 +45,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use winhook::dprintf;
 
-use crate::device::{Claimed, Device, MirrorSink, RawDevice, Transport};
+use crate::device::{Claimed, Device, MirrorSink, RawDevice, RecordedEvent, Transport};
 use crate::mirror::{
     decode_request, format_reply_into, matches_key, MirrorKind, MirrorQuery, ShmMirrorSpec,
     WireFraming, MAX_MIRROR_SLOTS, MIRROR_MAX_LEN, MIRROR_PENDING_WAIT, MIRROR_RING_CAP,
@@ -1099,8 +1099,9 @@ impl ClientMirror {
         }
     }
 
-    /// Drains locally-answered read/write-behind events and overflow drops from SHM.
-    /// Returns `true` if a full batch was processed and more events may still be pending.
+    /// Drains locally-answered read/write-behind events and overflow drops from SHM, and hands them
+    /// to the claiming plugin's own thread. Returns `true` if a full batch was processed and more
+    /// events may still be pending.
     fn drain(&self) -> bool {
         let shm = self.shm.shm();
         if shm.magic.load(Ordering::Acquire) != MIRROR_SHM_MAGIC {
@@ -1114,44 +1115,33 @@ impl ClientMirror {
             return false;
         };
 
-        let mut drained = 0usize;
         let mut head = shm.ring_head.load(Ordering::Relaxed);
         let tail = shm.ring_tail.load(Ordering::Acquire);
-        let available = tail.wrapping_sub(head) as usize;
-        if available > 0 {
-            let take = available.min(MIRROR_RING_CAP);
-            for _ in 0..take {
-                let idx = (head as usize) % MIRROR_RING_CAP;
-                let ev = unsafe { *shm.ring_events.0[idx].get() };
-                head = head.wrapping_add(1);
-                let kind = MirrorKind::from_u8(ev.kind).unwrap_or(MirrorKind::None);
-                let write_behind = (ev.flags & MIRROR_EVENT_FLAG_WRITE_BEHIND) != 0;
-                let rlen = (ev.req_len as usize).min(MIRROR_MAX_LEN);
-                let plen = (ev.reply_len as usize).min(MIRROR_MAX_LEN);
-                device.dispatch_mirror_event(
-                    ev.slot_idx as usize,
-                    kind,
-                    ev.code,
-                    write_behind,
-                    &ev.req[..rlen],
-                    &ev.reply[..plen],
-                );
-                drained += 1;
-            }
+        let take = (tail.wrapping_sub(head) as usize).min(MIRROR_RING_CAP);
+        let mut events = Vec::with_capacity(take);
+        for _ in 0..take {
+            let idx = (head as usize) % MIRROR_RING_CAP;
+            let ev = unsafe { &*shm.ring_events.0[idx].get() };
+            let rlen = (ev.req_len as usize).min(MIRROR_MAX_LEN);
+            let plen = (ev.reply_len as usize).min(MIRROR_MAX_LEN);
+            events.push(RecordedEvent {
+                slot_idx: ev.slot_idx as usize,
+                kind: MirrorKind::from_u8(ev.kind).unwrap_or(MirrorKind::None),
+                code: ev.code,
+                write_behind: (ev.flags & MIRROR_EVENT_FLAG_WRITE_BEHIND) != 0,
+                req: ev.req[..rlen].to_vec(),
+                reply: ev.reply[..plen].to_vec(),
+            });
+            head = head.wrapping_add(1);
+        }
+        if take > 0 {
             shm.ring_head.store(head, Ordering::Release);
         }
 
         let dropped = shm.ring_dropped.load(Ordering::Acquire);
-        let prev = self.last_dropped.load(Ordering::Relaxed);
-        if dropped > prev
-            && self
-                .last_dropped
-                .compare_exchange(prev, dropped, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            device.dispatch_mirror_overflow(dropped - prev);
-        }
-        drained >= MIRROR_RING_CAP && head != shm.ring_tail.load(Ordering::Acquire)
+        let prev = self.last_dropped.swap(dropped, Ordering::AcqRel);
+        device.post_mirror_events(events, dropped.saturating_sub(prev));
+        take >= MIRROR_RING_CAP && head != shm.ring_tail.load(Ordering::Acquire)
     }
 
     fn apply_slot_locked(
@@ -1255,7 +1245,8 @@ impl MirrorSink for ClientMirror {
 }
 
 /// Server-wide low-frequency heartbeat keeping unchanged mirrors from timing out while `srs`
-/// is healthy.
+/// is healthy. It also drains the event rings, and hands what it finds to the claiming plugins'
+/// own threads: it never runs plugin code, so a plugin that blocks stops no heartbeat.
 struct MirrorHub {
     sinks: Mutex<Vec<Weak<ClientMirror>>>,
     wake: Condvar,
@@ -2261,5 +2252,65 @@ mod tests {
         dev.write(|| {});
         assert!(!dev.pending(), "and not, once rebuilt");
         dev.bus.remove_plugin(&dev.plugin);
+    }
+
+    /// Blocks in its mirror events until let go, or records them.
+    struct Events {
+        gate: Option<Mutex<mpsc::Receiver<()>>>,
+        seen: Mutex<mpsc::Sender<String>>,
+    }
+
+    impl RawDevice for Events {
+        fn on_mirror_event(&self, event: &crate::MirrorEvent<'_>) {
+            if let Some(gate) = &self.gate {
+                let _ = gate.lock().unwrap().recv();
+            }
+            let _ = self.seen.lock().unwrap().send(event.slot_name.to_string());
+        }
+    }
+
+    #[test]
+    fn a_plugin_blocked_in_its_mirror_events_holds_up_no_other_device() {
+        let (let_go, gate) = mpsc::channel();
+        let (blocked_seen, blocked_saw) = mpsc::channel();
+        let (seen, saw) = mpsc::channel();
+        let gate = Some(Mutex::new(gate));
+        let blocked =
+            attached("blocked", Arc::new(Events { gate, seen: Mutex::new(blocked_seen) }));
+        let other = attached("other", Arc::new(Events { gate: None, seen: Mutex::new(seen) }));
+        let hub = Arc::new(MirrorHub::new());
+        hub.register(&blocked.cs);
+        hub.register(&other.cs);
+        let running = Arc::clone(&hub);
+        let heartbeat = std::thread::spawn(move || running.run());
+
+        let ring = Mutex::new(());
+        let read = |dev: &Attached| {
+            let (mut out, max_age) = ([0u8; 16], Duration::from_secs(3));
+            dev.game.shm().read_query(Some(&ring), MirrorQuery::HidRead, &mut out, 0, max_age)
+        };
+        // The first plugin blocks in its callback for this read.
+        assert_eq!(read(&blocked), Some(3));
+        std::thread::sleep(Duration::from_millis(50));
+        let touched = || other.game.shm().slots[0].updated_qpc.load(Ordering::Acquire);
+        let before = touched();
+
+        // The other device's reads still reach its plugin, and its answers are kept alive.
+        for _ in 0..3 {
+            assert_eq!(read(&other), Some(3));
+            assert_eq!(saw.recv_timeout(Duration::from_secs(2)).as_deref(), Ok("a"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while touched() == before {
+            assert!(Instant::now() < deadline, "the heartbeat stopped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let_go.send(()).unwrap();
+        assert_eq!(blocked_saw.recv_timeout(Duration::from_secs(2)).as_deref(), Ok("a"));
+        hub.stop();
+        heartbeat.join().unwrap();
+        blocked.bus.remove_plugin(&blocked.plugin);
+        other.bus.remove_plugin(&other.plugin);
     }
 }
