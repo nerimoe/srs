@@ -417,8 +417,11 @@ impl Plugin {
                     }
                     match queue.jobs.front().map(|next| next.raised) {
                         Some(raised) => {
-                            if !raised {
-                                queue.drop_carried();
+                            // A raised job posted while the lane was carried for an earlier one
+                            // did not raise it again: a job in between may have dropped it since.
+                            match raised {
+                                true => queue.carry(),
+                                false => queue.drop_carried(),
                             }
                             break queue.jobs.pop_front().unwrap();
                         }
@@ -443,5 +446,52 @@ impl Plugin {
         let (tx, rx) = std::sync::mpsc::channel();
         self.post(move || _ = tx.send(()));
         let _ = rx.recv();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn priority() -> i32 {
+        unsafe { GetThreadPriority(GetCurrentThread()) }
+    }
+
+    #[test]
+    fn a_raised_job_after_a_normal_one_still_runs_raised() {
+        let bus = crate::Bus::default();
+        let plugin = bus.add_plugin("p", "p").unwrap();
+        let post_raised = |job: Box<dyn FnOnce() + Send>| {
+            let plugin = plugin.clone();
+            std::thread::spawn(move || {
+                set_priority(unsafe { GetCurrentThread() }, THREAD_PRIORITY_HIGHEST);
+                assert!(plugin.post(job));
+            })
+            .join()
+            .unwrap();
+        };
+        let (gate, wait) = mpsc::channel::<()>();
+        let (seen, saw) = mpsc::channel::<(&str, i32)>();
+        // Queued at once, behind the first: raised, normal, raised.
+        let a = seen.clone();
+        post_raised(Box::new(move || {
+            wait.recv().unwrap();
+            a.send(("a", priority())).unwrap();
+        }));
+        let b = seen.clone();
+        assert!(plugin.post(move || b.send(("b", priority())).unwrap()));
+        post_raised(Box::new(move || seen.send(("c", priority())).unwrap()));
+        gate.send(()).unwrap();
+
+        let seen: Vec<_> = (0..3).map(|_| saw.recv().unwrap()).collect();
+        assert_eq!(
+            seen,
+            [
+                ("a", THREAD_PRIORITY_HIGHEST),
+                ("b", THREAD_PRIORITY_NORMAL),
+                ("c", THREAD_PRIORITY_HIGHEST)
+            ]
+        );
     }
 }
