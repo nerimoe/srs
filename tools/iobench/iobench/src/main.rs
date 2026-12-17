@@ -412,7 +412,8 @@ fn run_scenario(
             ScenarioKind::SegatoolsMai2 => unreachable!(),
         }
         let toml_path = run_dir.join("srs.toml");
-        fs::write(&toml_path, srs_toml(sc.kind)).map_err(|e| e.to_string())?;
+        let extra = std::env::var("IOBENCH_SRS_EXTRA").unwrap_or_default().replace("\\n", "\n");
+        fs::write(&toml_path, srs_toml(sc.kind) + "\n" + &extra).map_err(|e| e.to_string())?;
 
         let mut c = Command::new(&paths.srs_exe);
         c.env("SRS_AUTO", "0")
@@ -692,6 +693,17 @@ fn format_report(results: &[RunResult]) -> String {
             "{:<24} {:<22} {:.0} ms in {:.0} ms ({:.1} %)\n",
             r.name, "cpu_without_load", r.cpu_ms, r.wall_ms, r.cpu_pct
         ));
+        if let Some(game) = r.metrics.get("game_cpu_ms").and_then(|v| v.parse::<f64>().ok()) {
+            // srs.exe and its DLL host, or segatools' inject.exe: what is not the game process.
+            let outside = (r.cpu_ms - game).max(0.0);
+            out.push_str(&format!(
+                "{:<24} {:<22} {:.0} ms ({:.1} %)\n",
+                r.name,
+                "cpu_outside_game",
+                outside,
+                outside * 100.0 / r.wall_ms
+            ));
+        }
     }
 
     out.push_str("\n[Raw Metrics]\n");

@@ -1387,10 +1387,13 @@ fn run() -> Result<(), String> {
     }
 
     lines.insert(1, format!("backend_sleep_1ms_us={}", shm.get().backend_sleep_1ms_us.load(Ordering::Acquire)));
-    if let Some(load) = load {
+    let load_cpu_ms = load.map_or(0.0, |load| load.stop());
+    if args.load > 0 {
         lines.push(format!("load_threads={}", args.load));
-        lines.push(format!("load_cpu_ms={:.1}", load.stop()));
+        lines.push(format!("load_cpu_ms={load_cpu_ms:.1}"));
     }
+    // Of the game process, without the busy threads: the bench, and the hook or segatools in it.
+    lines.push(format!("game_cpu_ms={:.1}", shared::process_cpu_ms() - load_cpu_ms));
 
     shm.get().shutdown.store(1, Ordering::Release);
     ev_io4.signal();

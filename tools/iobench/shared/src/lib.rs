@@ -599,6 +599,26 @@ pub fn bench_io_thread() {
     set_thread_priority(IO_PRIORITY.load(Ordering::Relaxed) as i32);
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetProcessTimes(
+        process: HANDLE,
+        creation: *mut u64,
+        exit: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
+}
+
+/// CPU time of this process so far, in ms.
+pub fn process_cpu_ms() -> f64 {
+    let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return 0.0;
+    }
+    (k + u) as f64 / 10_000.0
+}
+
 /// CPU time of the calling thread in ms.
 pub fn thread_cpu_ms() -> f64 {
     let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
