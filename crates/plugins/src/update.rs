@@ -22,9 +22,11 @@ use srs_plugin::srs::{Srs, Updatable};
 use srs_plugin::{config, Ctx, Plugin, Result, Stop, Update as PluginUpdate};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    HTTP_STATUS_OK, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts, HTTP_STATUS_OK, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 use winhook::dprintf;
 
@@ -60,16 +62,19 @@ config! {
     pub struct Settings {
         #[name(en = "Manifest URL", zh = "更新清单地址", ja = "更新マニフェスト URL")]
         #[doc(
-            en = "JSON manifest describing the latest srs.exe (such as GitHub Releases update.json). Empty: srs.exe is not updated, plugins still are.",
-            zh = "描述最新版 srs.exe 的 JSON 清单地址（如 GitHub Releases 的 update.json）。留空则不更新 srs.exe，插件照常更新。",
-            ja = "最新の srs.exe を示す JSON マニフェストの URL（GitHub Releases の update.json など）。空欄にすると srs.exe は更新せず、プラグインは更新します。",
+            en = "JSON manifest describing the latest srs.exe (such as GitHub Releases update.json), an https:// address. Empty: srs.exe is not updated, plugins still are.",
+            zh = "描述最新版 srs.exe 的 JSON 清单地址（如 GitHub Releases 的 update.json），须为 https:// 地址。留空则不更新 srs.exe，插件照常更新。",
+            ja = "最新の srs.exe を示す JSON マニフェストの URL（GitHub Releases の update.json など）。https:// のアドレスに限ります。空欄にすると srs.exe は更新せず、プラグインは更新します。",
         )]
         url: String = "https://github.com/nerimoe/srs/releases/latest/download/update.json",
         #[name(en = "Mirror", zh = "镜像", ja = "ミラー")]
         #[doc(
-            en = "Put in front of every address that updates are downloaded from, such as https://ghproxy.net/ for a GitHub proxy. Empty to download directly.",
-            zh = "加在每个下载更新的地址前面，例如 GitHub 代理 https://ghproxy.net/。留空则直接下载。",
-            ja = "更新をダウンロードするすべてのアドレスの前に付けます。GitHub のプロキシなら https://ghproxy.net/ など。空欄なら直接ダウンロードします。",
+            en = "Put in front of every address that updates are downloaded from, such as https://ghproxy.net/ for a GitHub proxy. Empty to download directly.
+                  Updates come over https only, through a mirror, too: the checksum comes the same way as the file, so over plain http anyone on the way could hand over a file of theirs.",
+            zh = "加在每个下载更新的地址前面，例如 GitHub 代理 https://ghproxy.net/。留空则直接下载。
+                  更新只经 https 下载，经镜像也一样：校验值与文件来自同一条路，用明文 http 时途中任何人都能换上自己的文件。",
+            ja = "更新をダウンロードするすべてのアドレスの前に付けます。GitHub のプロキシなら https://ghproxy.net/ など。空欄なら直接ダウンロードします。
+                  更新は https でのみダウンロードし、ミラー経由でも同じです。チェックサムはファイルと同じ経路で届くため、平文の http では途中の誰でも自分のファイルにすり替えられます。",
         )]
         mirror: String = "",
         #[name(en = "Not to update", zh = "不更新", ja = "更新しない")]
@@ -404,6 +409,11 @@ fn should_update(
     true
 }
 
+/// Updates are downloaded over HTTPS only, manifests, files and through a mirror alike: the SHA-256
+/// in a manifest comes the same way as the file it vouches for, so over plain HTTP anyone on the
+/// way could hand over a file of theirs, with its hash. Only the tests serve plain HTTP, on this PC.
+const PLAIN_HTTP: bool = cfg!(test);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedUrl {
     https: bool,
@@ -414,14 +424,19 @@ struct ParsedUrl {
 
 impl ParsedUrl {
     fn parse(raw: &str) -> std::result::Result<Self, String> {
+        Self::parse_allowing(raw, PLAIN_HTTP)
+    }
+
+    /// [`Self::parse`], with or without plain HTTP, see [`PLAIN_HTTP`].
+    fn parse_allowing(raw: &str, plain_http: bool) -> std::result::Result<Self, String> {
         let trimmed = raw.trim();
         let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
         let (https, rest) = if let Some(r) = no_frag.strip_prefix("https://") {
             (true, r)
-        } else if let Some(r) = no_frag.strip_prefix("http://") {
+        } else if let Some(r) = no_frag.strip_prefix("http://").filter(|_| plain_http) {
             (false, r)
         } else {
-            return Err(format!("unsupported update URL scheme: '{trimmed}'"));
+            return Err(format!("updates are only downloaded over https, not from '{trimmed}'"));
         };
         let (authority, path_raw) = match rest.find(['/', '?']) {
             Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -558,6 +573,13 @@ fn http_get(
     }
     let session = HInternet(session_raw);
     unsafe { WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000) };
+    // Nor does a redirect lead from HTTPS to plain HTTP (WinHTTP's default, said here anyway).
+    let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    let size = std::mem::size_of_val(&policy) as u32;
+    let option = WINHTTP_OPTION_REDIRECT_POLICY;
+    if unsafe { WinHttpSetOption(session.0, option, (&raw const policy).cast(), size) } == 0 {
+        return Err(winhttp_error("WinHttpSetOption"));
+    }
 
     let host_w = to_wide(&parsed.host);
     let connect_raw = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0) };
@@ -1093,6 +1115,16 @@ mod tests {
 
         assert!(ParsedUrl::parse("ftp://example.com/a").is_err());
         assert!(ParsedUrl::parse("https://user@example.com/a").is_err());
+
+        // Outside of tests, nothing over plain HTTP: not a manifest, not a file, not a mirror.
+        let srs = |url: &str| ParsedUrl::parse_allowing(url, false);
+        assert!(srs("https://example.com/u.json").is_ok());
+        let err = srs("http://example.com/u.json").unwrap_err();
+        assert!(err.contains("https"), "{err}");
+        assert!(srs("http://127.0.0.1:8080/ext.dll").is_err());
+        assert!(srs(&mirrored("http://ghproxy.example/", "https://example.com/u.json")).is_err());
+        let file = resolve_url("https://example.com/a/u.json", "http://example.com/ext.dll");
+        assert!(srs(&file.unwrap()).is_err());
 
         let base = "https://github.com/nerimoe/srs/releases/download/v0.1.0/update.json?x=1";
         assert_eq!(
