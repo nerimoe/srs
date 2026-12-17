@@ -218,6 +218,9 @@ pub struct StateSource<'a> {
 pub struct StateUpdate<'a> {
     pub plugin_id: u32,
     pub plugin_name: &'a CStr,
+    /// The connection that set or released, as in [`StateSource::conn_id`] and
+    /// [`ConnectionInfo::id`]: one plugin may hold several with the same label.
+    pub conn_id: u64,
     pub label: &'a CStr,
     /// `Some(bytes)` on `set`, `None` on `release` / connection close / plugin stop.
     pub data: Option<&'a [u8]>,
@@ -385,6 +388,7 @@ impl StateInner {
             return;
         }
         let plugin_id = conn.plugin.id as u32;
+        let conn_id = conn.id;
         let plugin_name = conn.plugin.c_name.clone();
         let label = conn.c_label.clone();
         for sub in &self.subs {
@@ -402,6 +406,7 @@ impl StateInner {
                 callback(StateUpdate {
                     plugin_id,
                     plugin_name: &plugin_name,
+                    conn_id,
                     label: &label,
                     data: data.as_deref(),
                     value: value.as_deref(),
@@ -1230,6 +1235,7 @@ impl State {
                     callback(StateUpdate {
                         plugin_id: u.plugin_id,
                         plugin_name: u.plugin_name,
+                        conn_id: u.conn_id,
                         label: u.label,
                         data: decoded_data.as_deref(),
                         value: decoded_value.as_deref(),
@@ -1253,6 +1259,7 @@ impl State {
                         continue;
                     }
                     let plugin_id = entry.conn.plugin.id as u32;
+                    let conn_id = entry.conn.id;
                     let plugin_name = entry.conn.plugin.c_name.clone();
                     let label = entry.conn.c_label.clone();
                     let data = Some(entry.data.clone());
@@ -1263,6 +1270,7 @@ impl State {
                         cb(StateUpdate {
                             plugin_id,
                             plugin_name: &plugin_name,
+                            conn_id,
                             label: &label,
                             data: data.as_deref(),
                             value: value.as_deref(),

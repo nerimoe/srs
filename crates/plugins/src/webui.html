@@ -438,12 +438,7 @@
     const usedSourceIdx = new Set();
     const entries = [];
     for (const c of conns) {
-      let matchIdx = liveSources.findIndex((s, i) => !usedSourceIdx.has(i) && s.conn != null && s.conn === c.id);
-      if (matchIdx < 0) {
-        matchIdx = liveSources.findIndex(
-          (s, i) => !usedSourceIdx.has(i) && s.plugin_id === c.plugin_id && s.label === c.label
-        );
-      }
+      const matchIdx = liveSources.findIndex((s, i) => !usedSourceIdx.has(i) && s.conn === c.id);
       if (matchIdx >= 0) {
         usedSourceIdx.add(matchIdx);
         entries.push({ conn: c, source: liveSources[matchIdx], active: true });
@@ -631,15 +626,14 @@
       stateMap.set(ev.id, entry);
     }
     entry.value = ev.value;
-    const idx = (entry.sources || []).findIndex(
-      s => s.plugin_id === ev.source.plugin_id && s.label === ev.source.label
-    );
+    const idx = (entry.sources || []).findIndex(s => s.conn === ev.source.conn);
     if (ev.data === null) {
       if (idx >= 0) entry.sources.splice(idx, 1);
     } else {
       const row = {
         plugin_id: ev.source.plugin_id,
         plugin_name: ev.source.plugin_name,
+        conn: ev.source.conn,
         label: ev.source.label,
         data: ev.data,
       };

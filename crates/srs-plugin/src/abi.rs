@@ -255,6 +255,7 @@ pub type StateUpdateFn = unsafe extern "C" fn(
     user_data: *mut c_void,
     source_id: u32,
     source_name: Str,
+    conn: u64,
     label: Str,
     data: *const u8,
     data_len: usize,

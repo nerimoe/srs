@@ -494,6 +494,7 @@ fn state_update_callback(cb: StateUpdateFn, cleanup: Arc<UserDataBox>) -> bus::S
                 cleanup.user_data.get(),
                 u.plugin_id,
                 u.plugin_name.as_ptr(),
+                u.conn_id,
                 u.label.as_ptr(),
                 dp,
                 dl,
@@ -1689,6 +1690,52 @@ mod tests {
     }
 
     #[test]
+    fn state_updates_tell_connections_with_the_same_label_apart() {
+        use srs_plugin::MergeMode;
+
+        let t = TestBus::new("", "");
+        let (owner, owner_ctx) = t.plugin_with("shell", &["demo"], &[]);
+        let (_writer, writer_ctx) = t.plugin_with("writer", &[], &["demo"]);
+        let svc = owner_ctx.provide("demo").unwrap();
+        let keys = svc.state("keys", MergeMode::Or).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        keys.subscribe(false, move |u| {
+            s.lock().unwrap().push((u.plugin_id, u.conn, u.label.to_string(), u.data.is_some()));
+        })
+        .unwrap();
+
+        let demo = writer_ctx.service("demo").unwrap();
+        let (a, b) = (demo.state_as("keys", "pad").unwrap(), demo.state_as("keys", "pad").unwrap());
+        a.set(&[1]);
+        b.set(&[2]);
+        let mut sources = Vec::new();
+        keys.sources(|src| sources.push((src.conn, src.data.to_vec())));
+        sources.sort();
+        assert_eq!(sources.len(), 2);
+        assert_ne!(sources[0].0, sources[1].0);
+        let conn_of = |data: u8| sources.iter().find(|(_, d)| d == &[data]).unwrap().0;
+        drop(b);
+        owner.flush();
+
+        let id = writer_ctx.id();
+        let pad = || "pad".to_string();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (id, conn_of(1), pad(), true),
+                (id, conn_of(2), pad(), true),
+                (id, conn_of(2), pad(), false)
+            ],
+            "which of the two set, and which one went away"
+        );
+        let mut connections = owner_ctx.graph().connections();
+        connections.retain(|c| c.via_member == "keys");
+        assert_eq!(connections.iter().map(|c| c.id).collect::<Vec<_>>(), [conn_of(1)]);
+        drop(a);
+    }
+
+    #[test]
     fn services_hooks_and_states_work_across_c_abi() {
         use srs_plugin::MergeMode;
 
@@ -1714,8 +1761,8 @@ mod tests {
         broadcast
             .subscribe(false, move |u| {
                 s1.lock().unwrap().push((
-                    u.source.0,
-                    u.source.2.to_string(),
+                    u.plugin_id,
+                    u.label.to_string(),
                     u.data.map(|d| d.to_vec()),
                 ));
             })
@@ -2320,9 +2367,9 @@ mod tests {
         switches
             .subscribe(false, move |u| {
                 seen_clone.lock().unwrap().push((
-                    u.source.0,
-                    u.source.1.to_string(),
-                    u.source.2.to_string(),
+                    u.plugin_id,
+                    u.plugin_name.to_string(),
+                    u.label.to_string(),
                     u.data.map(|d| d.to_vec()),
                     u.value.map(|v| v.to_vec()),
                     u.changed,
@@ -2355,8 +2402,8 @@ mod tests {
             .unwrap()
             .subscribe(false, move |u| {
                 decoded_clone.lock().unwrap().push((
-                    u.source.0,
-                    u.source.2.to_string(),
+                    u.plugin_id,
+                    u.label.to_string(),
                     u.data.map(|d| d.to_vec()),
                     u.value.map(|v| v.to_vec()),
                     u.changed,
@@ -2612,6 +2659,7 @@ mod tests {
             _: *mut c_void,
             _: u32,
             _: *const c_char,
+            _: u64,
             _: *const c_char,
             _: *const u8,
             _: usize,

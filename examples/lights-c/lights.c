@@ -14,14 +14,16 @@ static int show_light;
 /* State subscribers (`srs_state_subscribe`) run asynchronously on a thread of this plugin, so they
    may take their time without blocking anyone else. A real plugin would talk to an LED strip here. */
 static void on_led(
-        void *user_data, uint32_t source_id, const char *source_name, const char *label,
-        const uint8_t *rgb, size_t len, const uint8_t *value, size_t value_len, int32_t changed)
+        void *user_data, uint32_t source_id, const char *source_name, uint64_t conn,
+        const char *label, const uint8_t *rgb, size_t len, const uint8_t *value, size_t value_len,
+        int32_t changed)
 {
     char text[64];
 
     (void) user_data;
     (void) source_id;
     (void) source_name;
+    (void) conn;
     (void) label;
     (void) value;
     (void) value_len;
@@ -33,12 +35,14 @@ static void on_led(
 }
 
 static void on_card(
-        void *user_data, uint32_t source_id, const char *source_name, const char *label,
-        const uint8_t *card, size_t len, const uint8_t *value, size_t value_len, int32_t changed)
+        void *user_data, uint32_t source_id, const char *source_name, uint64_t conn,
+        const char *label, const uint8_t *card, size_t len, const uint8_t *value, size_t value_len,
+        int32_t changed)
 {
     /* The same function listens to both states; user_data tells them apart. */
     (void) source_id;
     (void) source_name;
+    (void) conn;
     (void) label;
     (void) len;
     (void) value;

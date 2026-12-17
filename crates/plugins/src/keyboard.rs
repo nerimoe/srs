@@ -1750,8 +1750,8 @@ mod tests {
                 exp.state("coin", MergeMode::Latest)?.subscribe(false, move |u| {
                     if let Some(data) = u.data {
                         seen.lock().unwrap().push((
-                            u.source.0,
-                            u.source.2.to_string(),
+                            u.plugin_id,
+                            u.label.to_string(),
                             data.to_vec(),
                         ));
                     }

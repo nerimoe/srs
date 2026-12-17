@@ -345,8 +345,13 @@ pub struct StateSource<'a> {
 
 /// Asynchronous state change notification delivered to subscribers.
 pub struct StateUpdate<'a> {
-    /// `(plugin_id, plugin_name, label)` of the connection that updated or released.
-    pub source: (u32, &'a str, &'a str),
+    /// The connection that set or released, identified as in [`StateSource`] and
+    /// [`graph::ConnectionInfo`]: `conn` tells apart two connections of one plugin with the
+    /// same label.
+    pub plugin_id: u32,
+    pub plugin_name: &'a str,
+    pub conn: u64,
+    pub label: &'a str,
     /// New source bytes (`None` if the connection was released or closed).
     pub data: Option<&'a [u8]>,
     /// Merged state value right after this update (`None` if no sources remain).
@@ -1480,6 +1485,7 @@ impl State {
             user_data: *mut c_void,
             source_id: u32,
             source_name: abi::Str,
+            conn: u64,
             label: abi::Str,
             data: *const u8,
             data_len: usize,
@@ -1499,7 +1505,10 @@ impl State {
             let value = if value.is_null() { None } else { Some(slice(value, value_len)) };
             guard(user_data, (), |f: &F| {
                 f(StateUpdate {
-                    source: (source_id, source_name, label),
+                    plugin_id: source_id,
+                    plugin_name: source_name,
+                    conn,
+                    label,
                     data,
                     value,
                     changed: changed != 0,

@@ -44,7 +44,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 
 | 原语 | 语义 | 典型用途 |
 | :--- | :--- | :--- |
-| **`State`** | 多源状态 + 内核同步合并 + 异步更新：提供 `set(data)`、`release()`、零分配 `value()` 与 `sources()` 枚举，以及 `subscribe(replay, cb) -> Subscription`（投递 `StateUpdate { source, data, value, changed }` 到订阅方自带队列，有界丢最旧；`replay = true` 先补发当前每个源；每次 `set` 都会投递并附带 `changed` 标记供只关心结果变化者过滤；丢弃 `Subscription` 不取消，仅 `cancel()` 或插件停止时结束并安全释放回调；无订阅者时零通知开销） | `io4` 开关/摇杆/投币/按键边沿/快照触发 `refresh`、`nfc` `card`/`scan`/通知、`net` `dns_rules`、`devices` `declare`、灯光、`srs.hook.ready`、`srs.settings.declared`、`exit`、`mux` `snapshot` |
+| **`State`** | 多源状态 + 内核同步合并 + 异步更新：提供 `set(data)`、`release()`、零分配 `value()` 与 `sources()` 枚举，以及 `subscribe(replay, cb) -> Subscription`（投递 `StateUpdate { plugin_id, plugin_name, conn, label, data, value, changed }`（`conn` 即 `sources()` 与 `connections()` 中的连接 ID，同一插件同名标签的多个连接也能区分）到订阅方自带队列，有界丢最旧；`replay = true` 先补发当前每个源；每次 `set` 都会投递并附带 `changed` 标记供只关心结果变化者过滤；丢弃 `Subscription` 不取消，仅 `cancel()` 或插件停止时结束并安全释放回调；无订阅者时零通知开销） | `io4` 开关/摇杆/投币/按键边沿/快照触发 `refresh`、`nfc` `card`/`scan`/通知、`net` `dns_rules`、`devices` `declare`、灯光、`srs.hook.ready`、`srs.settings.declared`、`exit`、`mux` `snapshot` |
 | **`Hook`** | 单条有序链：返回 `Flow::Continue`（传递/改写）或 `Flow::Stop`（接管截断）；服务默认实现排在链尾。`Export::hook` / `exclusive_hook` 返回拥有调用与摘除权的 `Hook`，`Interface::hook` 返回只读的 `HookRef` | `mux.<设备>` `command`、`nfc` `emulate`、`io4` `frame`、`net` `dns_resolve`、`http` `request` |
 
 总线提供完整图谱枚举（服务、成员、`merge_mode`、引用边与声明式 `RefTransform`、描述字节、活跃连接）和 `topology_wait_changed` 变更通知；SDK 将其封装为只读 `Ctx::graph()`（`Graph`）。

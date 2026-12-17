@@ -598,6 +598,7 @@ impl Engine {
                             "source": {
                                 "plugin_id": src.plugin_id,
                                 "plugin_name": src.plugin_name,
+                                "conn": src.conn,
                                 "label": src.label,
                             },
                             "data": encode_payload(src.data, control.as_ref()),
@@ -801,9 +802,10 @@ fn subscribe_state(engine: &Arc<Engine>, info: &MemberInfo, state: &State) -> Op
                 "service": svc,
                 "member": mem,
                 "source": {
-                    "plugin_id": u.source.0,
-                    "plugin_name": u.source.1,
-                    "label": u.source.2,
+                    "plugin_id": u.plugin_id,
+                    "plugin_name": u.plugin_name,
+                    "conn": u.conn,
+                    "label": u.label,
                 },
                 "data": u.data.map(|b| encode_payload(b, control.as_ref())),
                 "value": u.value.map(|b| encode_payload(b, control.as_ref())),
@@ -2280,6 +2282,9 @@ mod tests {
         assert_eq!(ev["source"]["label"], "my-pad");
         assert_eq!(ev["value"]["control_value"], 1);
         assert_eq!(ev["changed"], true);
+        let (_, graph) = http_request(addr, "GET", "/api/graph", None);
+        let pad = graph["connections"].as_array().unwrap().iter().find(|c| c["label"] == "my-pad");
+        assert_eq!(ev["source"]["conn"], pad.unwrap()["id"], "the connection, as in the graph");
 
         let (code, sw_state) = http_request(addr, "GET", "/api/states/io4/switches", None);
         assert_eq!(code, 200);

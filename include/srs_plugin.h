@@ -249,10 +249,12 @@ typedef void (*srs_value_fn)(void *user_data, const uint8_t *data, size_t len);
 typedef void (*srs_source_fn)(
         void *user_data, uint32_t plugin_id, const char *plugin_name, uint64_t conn,
         const char *label, uint64_t rev, uint64_t changed_rev, const uint8_t *data, size_t len);
+/* `conn` is the connection that set or released, as in `srs_source_fn` and
+   `srs_connection_enum_fn`: one plugin may hold several with the same label. */
 typedef void (*srs_state_update_fn)(
-        void *user_data, uint32_t source_id, const char *source_name, const char *label,
-        const uint8_t *data, size_t data_len, const uint8_t *value, size_t value_len,
-        int32_t changed);
+        void *user_data, uint32_t source_id, const char *source_name, uint64_t conn,
+        const char *label, const uint8_t *data, size_t data_len, const uint8_t *value,
+        size_t value_len, int32_t changed);
 typedef void (*srs_service_enum_fn)(
         void *user_data, const char *name, uint32_t provider_id, const char *provider_name);
 typedef void (*srs_member_enum_fn)(
