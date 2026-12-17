@@ -2,8 +2,9 @@
 //! callbacks deliver on another. One message each; numbers are little endian.
 //!
 //! - Hello, from the host once the DLL is loaded: `ok: u8`, then why not, as text.
-//! - Call: `name length: u16`, name, `count: u8`, then each argument: `kind: u8`, `value: u32`,
-//!   and the bytes of a buffer, `value` being their length (or the number, or the callback's).
+//! - Call: `raised: u8` (the caller runs raised, see [`Call::raised`]), `name length: u16`, name,
+//!   `count: u8`, then each argument: `kind: u8`, `value: u32`, and the bytes of a buffer, `value`
+//!   being their length (or the number, or the callback's).
 //! - Answer: `found: u8`, `returned: u32`, then the contents of each `Out` buffer, in order.
 //! - Callback: its bytes.
 
@@ -33,10 +34,20 @@ impl Owned {
     }
 }
 
+/// A call as the host has it.
+pub struct Call {
+    /// The thread of srs that calls runs raised: it is on the game's path, and the host, which
+    /// runs the call for it, is then, too.
+    pub raised: bool,
+    pub name: String,
+    pub args: Vec<Owned>,
+}
+
 /// For srs, which calls.
 #[cfg_attr(target_pointer_width = "32", allow(dead_code))]
-pub fn call(name: &str, args: &[Arg<'_>]) -> Vec<u8> {
+pub fn call(raised: bool, name: &str, args: &[Arg<'_>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
+    out.push(raised as u8);
     out.extend_from_slice(&(name.len() as u16).to_le_bytes());
     out.extend_from_slice(name.as_bytes());
     out.push(args.len() as u8);
@@ -73,8 +84,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub fn read_call(data: &[u8]) -> Option<(String, Vec<Owned>)> {
+pub fn read_call(data: &[u8]) -> Option<Call> {
     let mut r = Reader(data);
+    let raised = r.u8()? != 0;
     let len = r.u16()? as usize;
     let name = String::from_utf8(r.bytes(len)?.to_vec()).ok()?;
     let count = r.u8()?;
@@ -89,7 +101,7 @@ pub fn read_call(data: &[u8]) -> Option<(String, Vec<Owned>)> {
             _ => return None,
         });
     }
-    Some((name, args))
+    Some(Call { raised, name, args })
 }
 
 pub fn answer(returned: Option<u32>, args: &[Owned]) -> Vec<u8> {
@@ -124,8 +136,10 @@ mod tests {
     #[test]
     fn calls_and_answers_make_it_across() {
         let (mut a, mut b) = ([1u8, 2], [0u8; 3]);
-        let wire = call("f", &[Arg::Int(7), Arg::In(&a), Arg::Out(&mut b), Arg::Callback(32)]);
-        let (name, mut owned) = read_call(&wire).unwrap();
+        let wire =
+            call(true, "f", &[Arg::Int(7), Arg::In(&a), Arg::Out(&mut b), Arg::Callback(32)]);
+        let Call { raised, name, args: mut owned } = read_call(&wire).unwrap();
+        assert!(raised);
         assert_eq!(name, "f");
         if let Owned::Out(data) = &mut owned[2] {
             data.copy_from_slice(&[9, 8, 7]);

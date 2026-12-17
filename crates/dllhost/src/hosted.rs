@@ -19,11 +19,20 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_READMODE_MESSAGE};
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetCurrentThread, GetThreadPriority, ResumeThread, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW, THREAD_PRIORITY_HIGHEST,
 };
 
 use crate::{pipe, wire, Arg, Dll, Handler};
+
+/// Whether the calling thread runs raised, which the host then does for the call, see
+/// [`wire::Call::raised`].
+fn runs_raised() -> bool {
+    /// What `GetThreadPriority` returns on failure.
+    const ERROR_RETURN: i32 = i32::MAX;
+    let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+    priority != ERROR_RETURN && priority >= THREAD_PRIORITY_HIGHEST
+}
 
 /// How long the host may take to load the DLL.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -159,7 +168,7 @@ impl Dll for Hosted {
             return None;
         }
         let calls = self.calls.lock().unwrap();
-        if !pipe::write(*calls as HANDLE, &wire::call(name, args)) {
+        if !pipe::write(*calls as HANDLE, &wire::call(runs_raised(), name, args)) {
             return None;
         }
         wire::read_answer(&pipe::read(*calls as HANDLE)?, args)

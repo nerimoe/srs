@@ -18,9 +18,11 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::ExitProcess;
+use windows_sys::Win32::System::Threading::{
+    ExitProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 
-use crate::wire::{self, Owned};
+use crate::wire;
 use crate::{pipe, Arg, Dll, Local};
 
 fn listen(base: &str, which: &str, access: u32) -> Option<HANDLE> {
@@ -114,10 +116,17 @@ fn run(args: &str) -> Option<()> {
         pipe::write(*events as HANDLE, data);
     }));
 
+    let mut raised = false;
     while let Some(message) = pipe::read(calls) {
-        let (name, mut owned) = wire::read_call(&message)?;
+        let wire::Call { raised: caller_raised, name, args: mut owned } =
+            wire::read_call(&message)?;
+        if caller_raised && !raised {
+            // This thread is the caller's other half: it runs as the caller does, from now on.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+            raised = true;
+        }
         let returned = {
-            let mut args: Vec<Arg<'_>> = owned.iter_mut().map(Owned::as_arg).collect();
+            let mut args: Vec<Arg<'_>> = owned.iter_mut().map(wire::Owned::as_arg).collect();
             dll.call(&name, &mut args)
         };
         if !pipe::write(calls, &wire::answer(returned, &owned)) {
