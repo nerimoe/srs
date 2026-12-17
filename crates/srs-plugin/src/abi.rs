@@ -348,6 +348,14 @@ pub struct Api {
     ) -> H,
     pub state_has_subscribers: unsafe extern "C" fn(state: H) -> i32,
     pub state_unsubscribe: unsafe extern "C" fn(sub: H),
+    /// Declares that the callback of `sub` may set `target` (one of the plugin's own state
+    /// handles): answers mirrored from `target` count as pending until the callback has run.
+    pub subscription_feeds: unsafe extern "C" fn(sub: H, target: H) -> HResult,
+    /// Every change of `state` writes `payload` to `target` (one of the plugin's own state
+    /// handles), synchronously and by the core. Returns the forward, NULL on failure.
+    pub state_forward:
+        unsafe extern "C" fn(state: H, target: H, payload: *const u8, len: usize) -> H,
+    pub state_unforward: unsafe extern "C" fn(forward: H),
 
     pub add_ref: unsafe extern "C" fn(
         export: H,
@@ -595,6 +603,6 @@ mod tests {
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [392, 88, 80, 96, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [416, 88, 80, 96, 32, 56]));
     }
 }

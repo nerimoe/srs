@@ -117,11 +117,14 @@ impl Commands {
     /// Notifies the frame parser whether upstream handlers allow fast device snapshots (`true`)
     /// or require live per-command dispatch (`false`).
     pub fn notify_snapshot(&self, enabled: bool) {
-        if self.iface.has("snapshot") {
-            if let Ok(state) = self.iface.state("snapshot") {
-                state.set(&[u8::from(enabled)]);
-            }
+        if let Some(state) = self.snapshot_state() {
+            state.set(&[u8::from(enabled)]);
         }
+    }
+
+    /// Where the frame parser learns about snapshots, if it mirrors any.
+    pub(crate) fn snapshot_state(&self) -> Option<State> {
+        self.iface.has("snapshot").then(|| self.iface.state("snapshot").ok()).flatten()
     }
 }
 
@@ -224,6 +227,26 @@ impl Handlers {
     pub fn refresh(&self) -> Result<()> {
         if self.iface.has("refresh") {
             self.iface.state("refresh")?.set(&[]);
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the mirrored answers whenever `state` changes: for states that the answers are
+    /// made from. srs itself asks for the rebuild, at once, and the game waits a moment for the
+    /// new answers instead of reading the old ones.
+    pub fn refresh_on(&self, state: &State) -> Result<()> {
+        if self.iface.has("refresh") {
+            state.forward_to(&self.iface.state("refresh")?, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Declares that the callback of `subscription` may call [`Self::refresh`]: for answers made
+    /// from what the callback works out, such as a count. The game then waits a moment for the
+    /// new answers from the moment the subscription gets an update until the callback is done.
+    pub fn refresh_after(&self, subscription: &Subscription) -> Result<()> {
+        if self.iface.has("refresh") {
+            subscription.feeds(&self.iface.state("refresh")?)?;
         }
         Ok(())
     }
@@ -557,18 +580,27 @@ impl Dispatcher {
     }
 
     /// Registers a handler invoked when upstream mux availability for fast device snapshots
-    /// changes or a refresh is requested.
-    pub fn on_snapshot(&self, f: impl Fn(bool) + Send + Sync + 'static) -> Result<Subscription> {
+    /// changes or a refresh is requested. It [feeds](Subscription::feeds) the answer states of
+    /// `answers`: the handler is what rebuilds them.
+    pub fn on_snapshot(
+        &self,
+        answers: &[&State],
+        f: impl Fn(bool) + Send + Sync + 'static,
+    ) -> Result<Subscription> {
         let iface = self.export.as_interface();
         let state = self
             .export
             .state("snapshot", MergeMode::Latest)
             .or_else(|_| iface.state("snapshot"))?;
-        state.subscribe(false, move |u| {
+        let subscription = state.subscribe(false, move |u| {
             if let Some(data) = u.data {
                 f(data.first().copied().unwrap_or(0) != 0);
             }
-        })
+        })?;
+        for answer in answers {
+            subscription.feeds(answer)?;
+        }
+        Ok(subscription)
     }
 
     /// Returns `true` when `SRS_LOG_COMMANDS` logging is active.

@@ -402,10 +402,7 @@ impl Emulator for NfcReader {
         let card_detected = svc.state("nfc.card.detected", MergeMode::Latest)?;
         let card_removed = svc.state("nfc.card.removed", MergeMode::Latest)?;
         for st in [&cards, &scan, &polling_changed, &card_detected, &card_removed] {
-            let r = commands.clone();
-            st.subscribe(false, move |_| {
-                let _ = r.refresh();
-            })?;
+            commands.refresh_on(st)?;
         }
         let snapshots = commands.snapshot_publisher();
 

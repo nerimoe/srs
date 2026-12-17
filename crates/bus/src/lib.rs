@@ -20,7 +20,7 @@ use winhook::dprintf;
 
 pub use device::{Claimed, Device, MirrorSink, RawDevice, Transport};
 pub use interface::{
-    ChangeWatch, Connection, ConnectionInfo, Hook, HookBuf, HookFlow, HookFn, HookOutcome,
+    ChangeWatch, Connection, ConnectionInfo, Forward, Hook, HookBuf, HookFlow, HookFn, HookOutcome,
     Interface, Member, MemberInfo, MemberKind, MergeMode, RefTransform, ServiceInfo, State,
     StateSource, StateUpdate, StateUpdateFn, Subscription,
 };
@@ -1494,6 +1494,154 @@ mod tests {
         assert_eq!(dev.mirror_value("poll"), None);
         assert!(!sink.0.lock().unwrap().active);
         assert_eq!(first_slot(&sink), None);
+    }
+
+    /// A state of its own service for `plugin`, and its connection to it.
+    fn own_state(
+        bus: &Bus,
+        plugin: &Arc<Plugin>,
+        service: &str,
+        name: &str,
+        mode: MergeMode,
+    ) -> (Arc<State>, Arc<Connection>) {
+        let svc = bus.provide_service(plugin, service).unwrap();
+        svc.add(name, Member::State(Arc::new(State::new(mode))));
+        let (state, conn) = bus.connect_state(plugin, &svc, name, "").unwrap();
+        (state, conn)
+    }
+
+    #[test]
+    fn forwards_pulse_synchronously_and_end_with_their_plugin() {
+        let bus = Bus::default();
+        let [a, b] = ["a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
+        let (src, src_conn) = own_state(&bus, &a, "a", "src", MergeMode::Latest);
+        let (sig, sig_conn) = own_state(&bus, &b, "b", "sig", MergeMode::Latest);
+        let pulses = || {
+            let mut rev = 0;
+            sig.for_each_source(|s| rev = s.rev);
+            rev
+        };
+
+        let forward = src.forward(sig_conn.clone(), sig.clone(), b"x").unwrap();
+        src.set_with(&src_conn, b"1");
+        assert_eq!(sig.value_bytes().as_deref(), Some(&b"x"[..]), "at once, as b");
+        let after_set = pulses();
+        src.set_with(&src_conn, b"1");
+        assert!(pulses() > after_set, "every set, also of the same bytes");
+        let after_same = pulses();
+        src.remove_connection(src_conn.id);
+        assert!(pulses() > after_same, "and a source going away");
+
+        // A forward back to where it came from stops instead of going round forever.
+        let (back, back_conn) = (src.clone(), src_conn.clone());
+        let circle = sig.forward(back_conn, back, b"y").unwrap();
+        src.set_with(&src_conn, b"2");
+        drop(circle);
+
+        drop(forward);
+        let before = pulses();
+        src.set_with(&src_conn, b"3");
+        assert_eq!(pulses(), before, "gone with its handle");
+
+        let _kept = src.forward(sig_conn, sig.clone(), b"x").unwrap();
+        bus.remove_plugin(&b);
+        src.set_with(&src_conn, b"4");
+        assert_eq!(pulses(), 0, "gone with its plugin");
+    }
+
+    #[test]
+    fn pending_lasts_from_the_change_until_the_feeding_callback_has_run() {
+        #[derive(Default)]
+        struct Sink {
+            pending: Mutex<bool>,
+            slot: Mutex<Option<Vec<u8>>>,
+        }
+        impl MirrorSink for Sink {
+            fn set_active(&self, _: bool) {}
+            fn set_slot(&self, _: usize, spec: Option<&ShmMirrorSpec>, data: Option<&[u8]>) {
+                *self.slot.lock().unwrap() = spec.and(data).map(<[u8]>::to_vec);
+                if data.is_none() {
+                    *self.pending.lock().unwrap() = false;
+                }
+            }
+            fn set_pending(&self, _: usize, pending: bool) {
+                *self.pending.lock().unwrap() = pending;
+            }
+        }
+        let wait_for = |what: &str, cond: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cond() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::yield_now();
+            }
+        };
+
+        // input -> (forward by "mux") -> signal -> (feeding subscription of "frame") -> answer
+        let bus = Bus::default();
+        let dev = bus.add_device("dev");
+        let sink = Arc::new(Sink::default());
+        dev.attach_mirror_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn MirrorSink>);
+        let [frame, mux, input] = ["frame", "mux", "input"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&frame, "frame").unwrap();
+        svc.add("signal", Member::State(Arc::new(State::new(MergeMode::Latest))));
+        svc.add("answer", Member::State(Arc::new(State::new(MergeMode::Highest))));
+        let (answer, answer_conn) = bus.connect_state(&frame, &svc, "answer", "").unwrap();
+        let (signal, mux_conn) = bus.connect_state(&mux, &svc, "signal", "").unwrap();
+        let (button, button_conn) = own_state(&bus, &input, "input", "button", MergeMode::Or);
+        let _forward = button.forward(mux_conn, signal.clone(), &[1]).unwrap();
+
+        let device = bus.device(&frame, "dev").unwrap();
+        assert!(device.claim(&frame, Arc::new(DummyRaw)));
+        device.set_mirror(&frame, "a", &MirrorSpec::hid_read(), Some(&answer)).unwrap();
+        answer.set_with(&answer_conn, b"old");
+        assert_eq!(sink.slot.lock().unwrap().as_deref(), Some(&b"old"[..]));
+
+        // The callback rebuilds the answer once it is let through.
+        let (go, gate) = mpsc::channel::<&'static [u8]>();
+        let gate = Mutex::new(gate);
+        let (rebuilder, conn) = (answer.clone(), answer_conn.clone());
+        let callback: StateUpdateFn = Arc::new(move |_| {
+            let bytes = gate.lock().unwrap().recv().unwrap_or(b"");
+            rebuilder.set_with(&conn, bytes);
+        });
+        let subscription = signal.subscribe(&frame, false, callback).unwrap();
+        subscription.feeds(&answer);
+
+        button.set_with(&button_conn, &[1]);
+        assert!(*sink.pending.lock().unwrap(), "pending before set returns");
+        assert!(answer.is_pending());
+        go.send(b"new").unwrap();
+        wait_for("cleared after the callback", &|| !*sink.pending.lock().unwrap());
+        assert_eq!(sink.slot.lock().unwrap().as_deref(), Some(&b"new"[..]));
+
+        // The same answer again clears it just as well.
+        button.set_with(&button_conn, &[0]);
+        assert!(*sink.pending.lock().unwrap());
+        go.send(b"new").unwrap();
+        wait_for("cleared after the same answer", &|| !*sink.pending.lock().unwrap());
+
+        // Releasing the mirror clears the slot, and the answer is no longer told about.
+        button.set_with(&button_conn, &[1]);
+        device.set_mirror(&frame, "a", &MirrorSpec::hid_read(), None).unwrap();
+        assert_eq!(*sink.slot.lock().unwrap(), None);
+        go.send(b"newer").unwrap();
+        wait_for("not pending any more", &|| !answer.is_pending());
+        device.set_mirror(&frame, "a", &MirrorSpec::hid_read(), Some(&answer)).unwrap();
+        assert!(!*sink.pending.lock().unwrap());
+
+        // When the producer stops, what was queued for it is dropped with its marks.
+        button.set_with(&button_conn, &[0]);
+        button.set_with(&button_conn, &[1]);
+        assert!(*sink.pending.lock().unwrap());
+        std::thread::scope(|s| {
+            let stopping = s.spawn(|| bus.remove_plugin(&frame));
+            wait_for("stopping", &|| !frame.alive());
+            go.send(b"last").unwrap();
+            stopping.join().unwrap();
+        });
+        assert!(!answer.is_pending());
+        assert!(!*sink.pending.lock().unwrap());
+        assert_eq!(*sink.slot.lock().unwrap(), None);
     }
 
     #[test]

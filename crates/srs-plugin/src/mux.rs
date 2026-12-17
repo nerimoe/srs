@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use crate::abi::{CCommand, NOBODY};
 use crate::command::{raw_command, run, CommandRecord, Commands, Wait, OP_CLOSE, OP_OPEN};
 use crate::{
-    panic_message, slice, Ctx, Export, Flow, Hook, MergeMode, Result, State, THREAD_TIMEOUT,
+    panic_message, slice, Ctx, Export, Flow, Forward, Hook, MergeMode, Result, State,
+    THREAD_TIMEOUT,
 };
 
 /// How long a command may take. Games give up on a device that does not answer for 2 seconds, often for
@@ -45,7 +46,7 @@ pub fn serve_mux_waiting(
     let dropped = svc.state("commands.dropped", MergeMode::Latest)?;
     dropped.set(&0u64.to_le_bytes());
     let per_read = svc.state("mirror.per_read", MergeMode::Keyed)?;
-    let _refresh = svc.state("refresh", MergeMode::Latest)?;
+    let refresh = svc.state("refresh", MergeMode::Latest)?;
     let mux = Arc::new(Multiplexer {
         ctx,
         svc,
@@ -56,6 +57,8 @@ pub fn serve_mux_waiting(
         log: svc.state("commands", MergeMode::Latest)?,
         dropped,
         per_read: per_read.clone(),
+        refresh,
+        refreshing: Mutex::new(None),
         holders: Mutex::default(),
         holders_rev: AtomicU64::new(0),
         kept: Mutex::default(),
@@ -81,10 +84,6 @@ pub fn serve_mux_waiting(
     let per_read_mux = mux.clone();
     per_read.subscribe(true, move |_| {
         per_read_mux.sync_snapshot(true);
-    })?;
-    let refresh_mux = mux.clone();
-    _refresh.subscribe(false, move |_| {
-        refresh_mux.sync_snapshot(true);
     })?;
     let mirror_cmds = mux.clone();
     commands.iface().state("mirror.commands")?.subscribe(false, move |u| {
@@ -150,6 +149,10 @@ struct Multiplexer {
     log: State,
     dropped: State,
     per_read: State,
+    /// Asks for the answers to be rebuilt, see [`Handlers::refresh`](crate::command::Handlers).
+    refresh: State,
+    /// While snapshots are on, every `refresh` asks the frame parser to rebuild them.
+    refreshing: Mutex<Option<Forward>>,
     /// By unit and address: holding the card reader does not hold its LED board.
     holders: Mutex<BTreeMap<(u32, u32), u32>>,
     holders_rev: AtomicU64,
@@ -241,12 +244,23 @@ impl Multiplexer {
     fn sync_snapshot(&self, force_refresh: bool) {
         let can = self.can_snapshot();
         let mut last = self.snapshot_sent.lock().unwrap();
+        let mut refreshing = self.refreshing.lock().unwrap();
         if !can {
+            if let Some(forward) = refreshing.take() {
+                forward.cancel();
+            }
             if *last != Some(false) {
                 *last = Some(false);
                 self.commands.notify_snapshot(false);
             }
-        } else if force_refresh || *last != Some(true) {
+            return;
+        }
+        // Before the rebuild below, so that no change falls in between.
+        if refreshing.is_none() {
+            let snapshot = self.commands.snapshot_state();
+            *refreshing = snapshot.and_then(|s| self.refresh.forward_to(&s, &[1]).ok());
+        }
+        if force_refresh || *last != Some(true) {
             *last = Some(true);
             self.commands.notify_snapshot(true);
         }

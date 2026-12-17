@@ -165,10 +165,7 @@ impl Emulator for Io4Board {
             for bit in 0..16 {
                 let name = format!("switch.{group}.{bit}");
                 let state = iface.state(&name, MergeMode::Or)?;
-                let r = commands.clone();
-                state.subscribe(false, move |_| {
-                    let _ = r.refresh();
-                })?;
+                commands.refresh_on(&state)?;
                 iface.describe(
                     &name,
                     &Control::button()
@@ -224,7 +221,7 @@ impl Emulator for Io4Board {
         let counter = coins.clone();
         let coin_ev = coin_inserted;
         let coin_refresh = commands.clone();
-        iface.state("coin", MergeMode::Latest)?.subscribe(false, move |u| {
+        let coin_counter = iface.state("coin", MergeMode::Latest)?.subscribe(false, move |u| {
             let Some(data) = u.data else { return };
             let (chute, added) = match *data {
                 [chute @ 0..=1, a, b] => (chute, u16::from_le_bytes([a, b])),
@@ -240,6 +237,7 @@ impl Emulator for Io4Board {
             }
             let _ = coin_refresh.refresh();
         })?;
+        commands.refresh_after(&coin_counter)?;
         iface.describe(
             "coin",
             &Control::pulse()
@@ -269,10 +267,7 @@ impl Emulator for Io4Board {
                     .order(i as u16)
                     .text("en", &format!("ADC {i}"), ""),
             )?;
-            let r = commands.clone();
-            state.subscribe(false, move |_| {
-                let _ = r.refresh();
-            })?;
+            commands.refresh_on(&state)?;
             adcs.push(state);
         }
         let mut spinners = Vec::with_capacity(4);
@@ -288,10 +283,7 @@ impl Emulator for Io4Board {
                     .order(i as u16)
                     .text("en", &format!("Spinner {i}"), ""),
             )?;
-            let r = commands.clone();
-            state.subscribe(false, move |_| {
-                let _ = r.refresh();
-            })?;
+            commands.refresh_on(&state)?;
             spinners.push(state);
         }
 
@@ -299,10 +291,7 @@ impl Emulator for Io4Board {
         let active_low = iface.state("active_low", MergeMode::Highest)?;
         let unique = iface.state("unique", MergeMode::Latest)?;
         for s in [&switches, &active_low, &unique] {
-            let r = commands.clone();
-            s.subscribe(false, move |_| {
-                let _ = r.refresh();
-            })?;
+            commands.refresh_on(s)?;
         }
         let watch_hook = frame_hook;
         let watch_cmds = commands.clone();
@@ -864,5 +853,90 @@ mod tests {
         assert!(t.bus.remove_plugin(&ext_emu));
         assert!(t.bus.remove_plugin(&mux_plugin));
         assert!(t.bus.remove_plugin(&frame_plugin));
+    }
+
+    /// How long a switch takes from `set` to the mirror slot, through `emulate.io4`, `mux.io4`
+    /// and `frame.io4`. A measurement, not a check: `cargo test --release -p plugins
+    /// propagation_latency -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn propagation_latency() {
+        use std::sync::atomic::AtomicU64;
+        use std::time::{Duration, Instant};
+
+        use bus::{MirrorSink, ShmMirrorSpec};
+        use srs_plugin::command::{serve_mux, Commands, Dispatcher, Mux};
+        use srs_plugin::Import;
+
+        /// The switch word of the last published report, and when it came.
+        struct Sink {
+            epoch: Instant,
+            switches: AtomicU64,
+        }
+        impl MirrorSink for Sink {
+            fn set_active(&self, _: bool) {}
+            fn set_slot(&self, _: usize, spec: Option<&ShmMirrorSpec>, data: Option<&[u8]>) {
+                if let (Some(_), Some(b)) = (spec, data) {
+                    let at = self.epoch.elapsed().as_nanos() as u64;
+                    let word = u64::from(words(b, 29)[0]);
+                    self.switches.store((at << 16) | word, Ordering::Release);
+                }
+            }
+        }
+
+        let t = crate::host::test::TestBus::new("SDEZ", "");
+        let (_frame_plugin, frame_ctx) = t.plugin_with("frame.io4", &["frame.io4"], &[]);
+        let transport = srs_plugin::device::Transport::Hid {
+            path: r"\\?\hid#io4".into(),
+            report_len: 64,
+            period_us: 1000,
+        };
+        let sdk_dev = frame_ctx.register_transport("io4", &transport).unwrap();
+        let bus_dev = t.bus.find_device("io4").unwrap();
+        let sink = Arc::new(Sink { epoch: Instant::now(), switches: AtomicU64::new(0) });
+        bus_dev.attach_mirror_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn MirrorSink>);
+        let disp = Dispatcher::provide(frame_ctx, "frame.io4", &[]).unwrap();
+        sdk_dev.claim(crate::frame::Io4Board::attach(disp, sdk_dev).unwrap()).unwrap();
+        let (_mux_plugin, mux_ctx) = t.plugin_with("mux.io4", &["mux.io4"], &["frame.io4"]);
+        let frame = Commands::new(mux_ctx.service("frame.io4").unwrap()).unwrap();
+        serve_mux(mux_ctx, "mux.io4", frame).unwrap();
+        let (_emu_plugin, emu_ctx) = t.plugin_with("emulate.io4", &["io4"], &["mux.io4"]);
+        let cmds = emu_ctx.service_as::<Mux<Io4>>().unwrap();
+        Io4Board::init(emu_ctx, (*cmds).clone(), emu_ctx.provide("io4").unwrap(), Settings {})
+            .unwrap();
+        let (_, test_ctx) = t.plugin_with("tester", &[], &["io4"]);
+        let io4 = Io4::new(test_ctx.service("io4").unwrap()).unwrap();
+        let sw = io4.switch(0, 2).unwrap();
+        let mut samples = Vec::new();
+        let mut rng = 0x1234_5678_u64;
+        for i in 0..2000u32 {
+            let on = i % 2 == 0;
+            let want = if on { 1 << 2 } else { 0 };
+            // Like a player: the threads on the way are asleep when the input comes.
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            std::thread::sleep(Duration::from_micros(500 + (rng >> 33) % 1500));
+            let start = sink.epoch.elapsed().as_nanos() as u64;
+            sw.set(on);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let cur = sink.switches.load(Ordering::Acquire);
+                if cur & 0xFFFF == want && cur >> 16 >= start {
+                    samples.push(((cur >> 16) - start) as f64 / 1000.0);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no publish");
+                std::hint::spin_loop();
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        let at = |p: f64| samples[((samples.len() - 1) as f64 * p) as usize];
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        println!(
+            "set -> mirror (us): p50 {:.1} p90 {:.1} p99 {:.1} max {:.1} mean {mean:.1}",
+            at(0.5),
+            at(0.9),
+            at(0.99),
+            at(1.0)
+        );
     }
 }

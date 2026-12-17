@@ -83,6 +83,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 - **泛化设备覆盖与跳过说明**：
   - 已启用镜像/流式/write-behind：`io4`（HID 读报告，1 kHz 节拍）、`hwmon`（CPU 温度 IOCTL `0x8000_6000`）、`nfc`（仅在轮询中且无卡/无扫卡/无卡会话时镜像空闲 `0x42 card_detect` 并按声明式字节位置修补序号，LED `0x80`/`0x81`/`0x82` 走有序 write-behind；预构建严格不消耗刷卡事件）、`slider`（扫条开启后以协议流周期本地按 1 kHz 生成 36 字节扫描报告，`0x02 set_led` 走 write-behind）、`led15070` / `led15093`（应答标志/地址就绪后的灯光更新包走固定应答补丁 write-behind，后续任意同步控制指令自动先刷空异步队列）。
   - 跳过镜像的设备与原因：`nusec`（计费 NVRAM/日志读取带状态变更、多 KB 载荷超 256 B 上限、低频启动调用）、`vfd`（无帧头内联文本流 + 大图位图写入、无高频热循环）、`net`（`dns_resolve` 键为任意无界域名字符串、`get_netenv` 仅启动查询一次）。
+- **转发与待定应答（`State::forward_to`、`Subscription::feeds`）**：应答由哪些 `State` 生成一律显式声明，不靠名字推断。`Handlers::refresh_on(&state)` 让内核在该状态每次变化时同步写入 `mux.<dev>.refresh`（不经过任何线程），镜像开启时 `mux` 再把 `refresh` 转发到 `frame.<dev>.snapshot`；回调需先算出结果再刷新的订阅（如投币计数）用 `Handlers::refresh_after(&subscription)` 声明；`frame` 的 `Dispatcher::on_snapshot(answers, f)` 声明它重建哪些 `answer.<name>`。状态变化时，内核沿这些转发与供给订阅找到受影响的镜像应答，在 `set` 返回前把它们标为“待定”，直到每个供给回调处理完这次变化（或其投递被丢弃）为止。游戏读到待定应答时最多等待 `MIRROR_PENDING_WAIT`（100 µs）取新应答，之后照读当前值，因此不会读到变化发生前的旧应答，`srs` 卡住或退出也只让一次读取多等这么久；无待定时读取仍约 1 µs 且零分配。
 - **外部时变输入说明**：`mux.<dev>` 提供单一 `refresh` 状态（`Handlers::refresh()`），任何依赖时间或外部状态的 `frame`/`command`/`reply` 处理器可在值变化时写入 `mux.<dev>.refresh`；纯连发/宏推荐直接在插件定时器线程写入 `io4`/游戏 `State`。
 - `nfc`：`State("card")` 或 `card_file` 给出一张卡，经 `Hook("emulate")` 改写后模拟成完整的卡。因此提供改写的插件对所有只给卡号的插件都有效。
 - `net`：声明式规则写入 `State("dns_rules")`，动态拦截挂 `Hook("dns_resolve")`（改写后 `Continue` 或直接返回结果 `Stop`）。

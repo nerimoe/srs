@@ -133,6 +133,7 @@ typedef struct srs_interface { const srs_api *api; } srs_interface;
 typedef struct srs_exported { const srs_api *api; } srs_exported;
 typedef struct srs_state { const srs_api *api; } srs_state;
 typedef struct srs_subscription { const srs_api *api; } srs_subscription;
+typedef struct srs_forward { const srs_api *api; } srs_forward;
 typedef struct srs_device { const srs_api *api; } srs_device;
 typedef struct srs_hook { const srs_api *api; } srs_hook;
 typedef struct srs_hook_ref { const srs_api *api; } srs_hook_ref;
@@ -345,6 +346,10 @@ struct srs_api {
             srs_drop_fn drop_user_data);
     int32_t (*state_has_subscribers)(srs_state *);
     void (*state_unsubscribe)(srs_subscription *);
+    HRESULT (*subscription_feeds)(srs_subscription *, srs_state *target);
+    srs_forward *(*state_forward)(
+            srs_state *, srs_state *target, const uint8_t *payload, size_t len);
+    void (*state_unforward)(srs_forward *);
 
     HRESULT (*add_ref)(
             srs_exported *, const char *name, void *target_service, const char *target_member,
@@ -524,6 +529,32 @@ static inline void srs_state_unsubscribe(srs_subscription *sub)
 {
     if (sub) {
         sub->api->state_unsubscribe(sub);
+    }
+}
+
+/* Declares that the callback of `sub` may set `target`, one of the plugin's own state handles.
+   Answers that the game side mirrors from `target` then count as being rebuilt from the moment the
+   subscription gets an update until the callback has returned, so the game waits a moment for them
+   instead of reading the old ones. */
+static inline HRESULT srs_subscription_feeds(srs_subscription *sub, srs_state *target)
+{
+    return sub->api->subscription_feeds(sub, target);
+}
+
+/* Every change of `state` (a set, or a source going away) writes `payload` to `target`, one of the
+   plugin's own state handles, synchronously and by srs itself: like subscribing and setting
+   `target` in the callback, without waiting for a thread. Meant for signals, such as asking a
+   multiplexer to rebuild its answers. Ends with `srs_state_unforward` or when the plugin stops. */
+static inline srs_forward *srs_state_forward(
+        srs_state *state, srs_state *target, const uint8_t *payload, size_t len)
+{
+    return state->api->state_forward(state, target, payload, len);
+}
+
+static inline void srs_state_unforward(srs_forward *forward)
+{
+    if (forward) {
+        forward->api->state_unforward(forward);
     }
 }
 

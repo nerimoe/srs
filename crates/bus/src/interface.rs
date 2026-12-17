@@ -313,7 +313,21 @@ struct Subscriber {
     id: u64,
     plugin: Arc<Plugin>,
     callback: StateUpdateFn,
+    feeds: Arc<Feeds>,
 }
+
+/// The states that a subscription's callback may set, see [`Subscription::feeds`].
+#[derive(Default)]
+struct Feeds(Mutex<Vec<Weak<State>>>);
+
+impl Feeds {
+    fn targets(&self) -> Vec<Arc<State>> {
+        self.0.lock().unwrap().iter().filter_map(Weak::upgrade).collect()
+    }
+}
+
+/// Pending marks for the deliveries of one `set`, by subscriber, see [`State::plan_marks`].
+type JobMarks = Vec<(u64, Vec<PendingMark>)>;
 
 struct StateInner {
     mode: MergeMode,
@@ -357,12 +371,15 @@ impl StateInner {
         changed
     }
 
+    /// Queues the update for every subscriber. A delivery whose callback feeds mirrored answers
+    /// takes their pending marks along, which keeps them pending until the callback has run.
     fn post_update(
         &self,
         conn: &Connection,
         data: Option<Arc<[u8]>>,
         value: Option<Arc<[u8]>>,
         changed: bool,
+        marks: &mut JobMarks,
     ) {
         if self.subs.is_empty() {
             return;
@@ -374,9 +391,13 @@ impl StateInner {
             if !sub.plugin.alive() {
                 continue;
             }
+            let held = match marks.iter_mut().find(|(id, _)| *id == sub.id) {
+                Some((_, held)) => std::mem::take(held),
+                None => Vec::new(),
+            };
             let (plugin_name, label) = (plugin_name.clone(), label.clone());
             let (data, value, callback) = (data.clone(), value.clone(), sub.callback.clone());
-            sub.plugin.post(move || {
+            let job = move || {
                 callback(StateUpdate {
                     plugin_id,
                     plugin_name: &plugin_name,
@@ -385,7 +406,9 @@ impl StateInner {
                     value: value.as_deref(),
                     changed,
                 });
-            });
+                drop(held);
+            };
+            sub.plugin.post(job);
         }
     }
 }
@@ -517,6 +540,29 @@ pub struct Subscription {
     gate: Arc<Gate>,
     plugin: Arc<Plugin>,
     token: Option<HandleToken>,
+    feeds: Arc<Feeds>,
+}
+
+impl Subscription {
+    /// Declares that the callback may set `target`, so that answers mirrored from `target` count
+    /// as pending from the moment this subscription gets an update until its callback has run.
+    pub fn feeds(&self, target: &Arc<State>) {
+        let target = Arc::downgrade(&target.root());
+        let first = {
+            let mut list = self.feeds.0.lock().unwrap();
+            list.retain(|w| w.strong_count() > 0);
+            if list.iter().any(|w| w.ptr_eq(&target)) {
+                return;
+            }
+            list.push(target);
+            list.len() == 1
+        };
+        if first {
+            if let StateKind::Owned { edges, .. } = &self.state.kind {
+                edges.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
 }
 
 impl Drop for Subscription {
@@ -604,6 +650,64 @@ impl Drop for Leave<'_> {
 
 pub(crate) trait StateMirror: Send + Sync {
     fn on_value(&self, rev: u64, value: Option<&[u8]>, changed: bool);
+    /// Whether the state is [pending](State::is_pending) may have changed.
+    fn on_pending(&self);
+}
+
+/// Keeps a mirrored state pending while it exists, see [`State::is_pending`].
+pub(crate) struct PendingMark(Arc<State>);
+
+impl PendingMark {
+    fn new(state: Arc<State>) -> Self {
+        if let StateKind::Owned { pending, mirrors, mirror_count, .. } = &state.kind {
+            pending.fetch_add(1, Ordering::AcqRel);
+            for_each_mirror(mirrors, mirror_count, |m| m.on_pending());
+        }
+        Self(state)
+    }
+}
+
+impl Drop for PendingMark {
+    fn drop(&mut self) {
+        if let StateKind::Owned { pending, mirrors, mirror_count, .. } = &self.0.kind {
+            pending.fetch_sub(1, Ordering::AcqRel);
+            for_each_mirror(mirrors, mirror_count, |m| m.on_pending());
+        }
+    }
+}
+
+/// A pulse that the core writes to `target` as `conn` whenever its source changes, see
+/// [`State::forward`].
+#[derive(Clone)]
+struct ForwardEdge {
+    id: u64,
+    conn: Arc<Connection>,
+    target: Arc<State>,
+    payload: Arc<[u8]>,
+}
+
+/// How deep forwards may set off further forwards on one thread, against cycles.
+const FORWARD_DEPTH: usize = 8;
+
+thread_local! {
+    static FORWARDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A forward declared with [`State::forward`]. Removed when dropped or when its plugin stops.
+pub struct Forward {
+    source: Arc<State>,
+    id: u64,
+    plugin: Arc<Plugin>,
+    token: Option<HandleToken>,
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.plugin.disown_handle(token);
+        }
+        self.source.remove_forward(self.id);
+    }
 }
 
 enum StateKind {
@@ -614,6 +718,13 @@ enum StateKind {
         watch: OnceLock<Arc<ChangeWatch>>,
         mirrors: Mutex<Vec<Weak<dyn StateMirror>>>,
         mirror_count: AtomicUsize,
+        /// Marks that keep this state pending, see [`State::is_pending`].
+        pending: AtomicUsize,
+        /// Copy-on-write, so that a forward may set off others without holding this lock.
+        forwards: Mutex<Arc<[ForwardEdge]>>,
+        /// Forwards, plus subscriptions that feed other states. Without either, a `set` has no
+        /// pending marks to make.
+        edges: AtomicUsize,
     },
     Ref {
         target: Arc<State>,
@@ -644,6 +755,9 @@ impl State {
                 watch: OnceLock::new(),
                 mirrors: Mutex::default(),
                 mirror_count: AtomicUsize::new(0),
+                pending: AtomicUsize::new(0),
+                forwards: Mutex::new(Arc::from([])),
+                edges: AtomicUsize::new(0),
             },
         }
     }
@@ -724,6 +838,122 @@ impl State {
         Some((guard.next_rev, guard.value.clone()))
     }
 
+    /// Whether an answer mirrored from this state is being rebuilt: something it is made from has
+    /// changed, and a subscription that [feeds](Subscription::feeds) it, directly or through
+    /// [forwards](State::forward), has not finished with that change yet.
+    pub fn is_pending(&self) -> bool {
+        match &self.kind {
+            StateKind::Owned { pending, .. } => pending.load(Ordering::Acquire) > 0,
+            StateKind::Ref { target, .. } => target.is_pending(),
+        }
+    }
+
+    /// Makes every change of this state (a `set` or a source going away) write `payload` to
+    /// `target` as `conn`, synchronously and by the core, like a plugin that subscribes and sets
+    /// but without a thread in between. For signals such as "rebuild your answers". Ends when the
+    /// returned [`Forward`] is dropped or `conn`'s plugin stops.
+    pub fn forward(
+        self: &Arc<Self>,
+        conn: Arc<Connection>,
+        target: Arc<State>,
+        payload: &[u8],
+    ) -> Option<Forward> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let source = self.root();
+        let StateKind::Owned { forwards, edges, .. } = &source.kind else {
+            return None;
+        };
+        let plugin = conn.plugin.clone();
+        if !plugin.alive() {
+            return None;
+        }
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let edge = ForwardEdge { id, conn, target, payload: payload.into() };
+        {
+            let mut list = forwards.lock().unwrap();
+            *list = list.iter().cloned().chain([edge]).collect();
+        }
+        edges.fetch_add(1, Ordering::AcqRel);
+        let owner = source.clone();
+        let token = plugin.own_handle(move || owner.remove_forward(id));
+        Some(Forward { source, id, plugin, token })
+    }
+
+    fn remove_forward(&self, id: u64) {
+        let StateKind::Owned { forwards, edges, .. } = &self.kind else {
+            return;
+        };
+        let mut list = forwards.lock().unwrap();
+        if list.iter().any(|e| e.id == id) {
+            *list = list.iter().filter(|e| e.id != id).cloned().collect();
+            edges.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Writes the pulses of this state's forwards, after a change.
+    fn run_forwards(&self) {
+        let StateKind::Owned { forwards, edges, .. } = &self.kind else {
+            return;
+        };
+        if edges.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let list = forwards.lock().unwrap().clone();
+        if list.is_empty() {
+            return;
+        }
+        let depth = FORWARDING.with(|d| d.get());
+        if depth >= FORWARD_DEPTH {
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            if should_warn(&LAST) {
+                dprintf!("Bus: forwards between states go round in circles\n");
+            }
+            return;
+        }
+        FORWARDING.with(|d| d.set(depth + 1));
+        for edge in list.iter() {
+            edge.target.set_with(&edge.conn, &edge.payload);
+        }
+        FORWARDING.with(|d| d.set(depth));
+    }
+
+    /// Marks the mirrored answers that a change of this state leads to as pending: for as long as
+    /// the change is on its way through forwards (the first), and for each feeding subscriber
+    /// until its callback has run (the second).
+    fn plan_marks(&self) -> (Vec<PendingMark>, JobMarks) {
+        let StateKind::Owned { inner, forwards, edges, .. } = &self.kind else {
+            return (Vec::new(), Vec::new());
+        };
+        if edges.load(Ordering::Acquire) == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut answers = Vec::new();
+        let list = forwards.lock().unwrap().clone();
+        for edge in list.iter() {
+            collect_answers(&edge.target, &mut answers, 1);
+        }
+        let marks = answers.into_iter().map(PendingMark::new).collect();
+        let fed: Vec<(u64, Vec<Arc<State>>)> = inner
+            .lock()
+            .unwrap()
+            .subs
+            .iter()
+            .map(|s| (s.id, s.feeds.targets()))
+            .filter(|(_, targets)| !targets.is_empty())
+            .collect();
+        let job_marks = fed
+            .into_iter()
+            .map(|(id, targets)| {
+                let mut answers = Vec::new();
+                for target in &targets {
+                    collect_answers(target, &mut answers, 1);
+                }
+                (id, answers.into_iter().map(PendingMark::new).collect())
+            })
+            .collect();
+        (marks, job_marks)
+    }
+
     /// Stores `data` under `conn`, synchronously recomputes `value`, and queues notifications
     /// asynchronously if there are subscribers. Returns monotonic revision (> 0), or 0 if rejected.
     pub fn set_with(&self, conn: &Arc<Connection>, data: &[u8]) -> u64 {
@@ -732,6 +962,8 @@ impl State {
         }
         match &self.kind {
             StateKind::Owned { inner, entry_count, watch, mirrors, mirror_count, .. } => {
+                // Before the value changes, so that no answer built from it looks current.
+                let (marks, mut job_marks) = self.plan_marks();
                 let (rev, mirror_snap) = {
                     let mut guard = inner.lock().unwrap();
                     if !conn.is_alive() {
@@ -769,17 +1001,21 @@ impl State {
                     entry_count.store(guard.entries.len(), Ordering::Release);
                     let changed = if needs_recompute { guard.recompute() } else { false };
                     let value = guard.value.clone();
-                    guard.post_update(conn, Some(arc_data), value.clone(), changed);
+                    guard.post_update(conn, Some(arc_data), value.clone(), changed, &mut job_marks);
                     let mirror_snap =
                         (mirror_count.load(Ordering::Acquire) > 0).then_some((rev, value, changed));
                     (rev, mirror_snap)
                 };
                 if let Some((rev, value, changed)) = mirror_snap {
-                    notify_mirrors(mirrors, mirror_count, rev, value.as_deref(), changed);
+                    for_each_mirror(mirrors, mirror_count, |m| {
+                        m.on_value(rev, value.as_deref(), changed)
+                    });
                 }
                 if let Some(w) = watch.get() {
                     w.notify();
                 }
+                self.run_forwards();
+                drop(marks);
                 rev
             }
             StateKind::Ref { target, transform } => {
@@ -797,6 +1033,10 @@ impl State {
     pub fn remove_connection(&self, conn_id: u64) {
         match &self.kind {
             StateKind::Owned { inner, entry_count, watch, mirrors, mirror_count, .. } => {
+                if entry_count.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                let (marks, mut job_marks) = self.plan_marks();
                 let mirror_snap = {
                     let mut guard = inner.lock().unwrap();
                     let Some(pos) = guard.entries.iter().position(|e| e.conn.id == conn_id) else {
@@ -809,15 +1049,20 @@ impl State {
                     entry_count.store(guard.entries.len(), Ordering::Release);
                     let changed = guard.recompute();
                     let value = guard.value.clone();
-                    guard.post_update(&removed_entry.conn, None, value.clone(), changed);
+                    let conn = &removed_entry.conn;
+                    guard.post_update(conn, None, value.clone(), changed, &mut job_marks);
                     (mirror_count.load(Ordering::Acquire) > 0).then_some((rev, value, changed))
                 };
                 if let Some((rev, value, changed)) = mirror_snap {
-                    notify_mirrors(mirrors, mirror_count, rev, value.as_deref(), changed);
+                    for_each_mirror(mirrors, mirror_count, |m| {
+                        m.on_value(rev, value.as_deref(), changed)
+                    });
                 }
                 if let Some(w) = watch.get() {
                     w.notify();
                 }
+                self.run_forwards();
+                drop(marks);
             }
             StateKind::Ref { target, .. } => target.remove_connection(conn_id),
         }
@@ -912,7 +1157,8 @@ impl State {
                 }
             }
         });
-        let (state, id) = self.add_subscriber(plugin, replay, callback)?;
+        let feeds = Arc::new(Feeds::default());
+        let (state, id) = self.add_subscriber(plugin, replay, callback, &feeds)?;
         let (owner, closing) = (state.clone(), gate.clone());
         // Bookkeeping that the subscription takes back when it ends first, so that a plugin
         // subscribing and unsubscribing all the time does not pile it up.
@@ -920,7 +1166,7 @@ impl State {
             closing.stop();
             owner.unsubscribe(id);
         });
-        Some(Subscription { state, id, gate, plugin: plugin.clone(), token })
+        Some(Subscription { state, id, gate, plugin: plugin.clone(), token, feeds })
     }
 
     /// Adds a subscriber on the root state. Returns the root and the subscriber's id.
@@ -929,6 +1175,7 @@ impl State {
         plugin: &Arc<Plugin>,
         replay: bool,
         callback: StateUpdateFn,
+        feeds: &Arc<Feeds>,
     ) -> Option<(Arc<State>, u64)> {
         if !plugin.alive() {
             return None;
@@ -994,6 +1241,7 @@ impl State {
                 id: sub_id,
                 plugin: plugin.clone(),
                 callback: wrapped.clone(),
+                feeds: feeds.clone(),
             });
             sub_count.store(guard.subs.len(), Ordering::Release);
 
@@ -1032,15 +1280,23 @@ impl State {
     }
 
     fn unsubscribe(&self, sub_id: u64) {
-        let StateKind::Owned { inner, sub_count, watch, .. } = &self.kind else {
+        let StateKind::Owned { inner, sub_count, watch, edges, .. } = &self.kind else {
             return;
         };
         let removed = {
             let mut guard = inner.lock().unwrap();
-            let before = guard.subs.len();
-            guard.subs.retain(|s| s.id != sub_id);
+            let Some(pos) = guard.subs.iter().position(|s| s.id == sub_id) else {
+                return;
+            };
+            let sub = guard.subs.remove(pos);
             sub_count.store(guard.subs.len(), Ordering::Release);
-            guard.subs.len() != before
+            // Only this removal takes back what `Subscription::feeds` added.
+            let mut fed = sub.feeds.0.lock().unwrap();
+            if !fed.is_empty() {
+                fed.clear();
+                edges.fetch_sub(1, Ordering::AcqRel);
+            }
+            true
         };
         if removed {
             if let Some(w) = watch.get() {
@@ -1078,13 +1334,15 @@ impl State {
     }
 }
 
-fn notify_mirrors(
+/// Calls `f` for every live mirror, outside of the lock, without allocating for up to four.
+fn for_each_mirror(
     mirrors: &Mutex<Vec<Weak<dyn StateMirror>>>,
     mirror_count: &AtomicUsize,
-    rev: u64,
-    value: Option<&[u8]>,
-    changed: bool,
+    f: impl Fn(&dyn StateMirror),
 ) {
+    if mirror_count.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut stack: [Option<Arc<dyn StateMirror>>; 4] = [None, None, None, None];
     let mut stack_len = 0usize;
     let mut overflow: Option<Vec<Arc<dyn StateMirror>>> = None;
@@ -1117,12 +1375,39 @@ fn notify_mirrors(
     }
     if let Some(vec) = overflow {
         for m in vec {
-            m.on_value(rev, value, changed);
+            f(&*m);
         }
     } else {
         for m in stack[..stack_len].iter().flatten() {
-            m.on_value(rev, value, changed);
+            f(&**m);
         }
+    }
+}
+
+/// Adds the mirrored states that a change of `state` leads to, through forwards and feeding
+/// subscriptions, to `out`.
+fn collect_answers(state: &Arc<State>, out: &mut Vec<Arc<State>>, depth: usize) {
+    let root = state.root();
+    let StateKind::Owned { inner, mirror_count, forwards, edges, .. } = &root.kind else {
+        return;
+    };
+    if depth > FORWARD_DEPTH || out.iter().any(|s| Arc::ptr_eq(s, &root)) {
+        return;
+    }
+    if mirror_count.load(Ordering::Acquire) > 0 {
+        out.push(root.clone());
+    }
+    if edges.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let forwards = forwards.lock().unwrap().clone();
+    for edge in forwards.iter() {
+        collect_answers(&edge.target, out, depth + 1);
+    }
+    let fed: Vec<Arc<State>> =
+        inner.lock().unwrap().subs.iter().flat_map(|s| s.feeds.targets()).collect();
+    for target in &fed {
+        collect_answers(target, out, depth + 1);
     }
 }
 

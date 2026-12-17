@@ -104,6 +104,9 @@ pub trait MirrorSink: Send + Sync {
     fn set_active(&self, active: bool);
     /// Writes a consistent mirrored slot `(spec, data)`, or clears/deactivates the slot when `None`.
     fn set_slot(&self, slot: usize, spec: Option<&ShmMirrorSpec>, data: Option<&[u8]>);
+    /// Whether the answer in `slot` is being rebuilt, see [`State::is_pending`]. Readers of a
+    /// pending slot may wait a moment for the new answer. Clearing a slot ends this, too.
+    fn set_pending(&self, _slot: usize, _pending: bool) {}
 }
 
 struct SlotBinding {
@@ -115,6 +118,12 @@ impl StateMirror for SlotBinding {
     fn on_value(&self, rev: u64, value: Option<&[u8]>, changed: bool) {
         if let Some(device) = self.device.upgrade() {
             device.on_mirror_value(self.entry_id, rev, value, changed);
+        }
+    }
+
+    fn on_pending(&self) {
+        if let Some(device) = self.device.upgrade() {
+            device.on_mirror_pending(self.entry_id);
         }
     }
 }
@@ -163,6 +172,16 @@ impl MirrorState {
                     }
                 }
             }
+            true
+        });
+    }
+
+    fn notify_pending(&mut self, slot_idx: usize, pending: bool) {
+        self.sinks.retain(|weak| {
+            let Some(sink) = weak.upgrade() else {
+                return false;
+            };
+            sink.set_pending(slot_idx, pending);
             true
         });
     }
@@ -433,6 +452,20 @@ impl Device {
             } else {
                 m.notify_slot(active, slot_idx, None, None);
             }
+        }
+    }
+
+    /// Tells the sinks whether the answer of `entry_id` is pending. The state is read under the
+    /// lock, so that whoever tells them last tells them how it is now.
+    fn on_mirror_pending(&self, entry_id: u64) {
+        let mut m = self.mirrors.write().unwrap();
+        let Some(entry) = m.entries.iter().find(|e| e.id == entry_id) else {
+            return;
+        };
+        let (owner, slot_idx) = (Arc::as_ptr(&entry.owner) as usize, entry.slot_idx);
+        let pending = entry.valid && entry._state.is_pending();
+        if self.winner_plugin().is_some_and(|w| Arc::as_ptr(&w) as usize == owner) {
+            m.notify_pending(slot_idx, pending);
         }
     }
 

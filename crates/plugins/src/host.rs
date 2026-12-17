@@ -167,6 +167,9 @@ static API: Api = Api {
     state_subscribe,
     state_has_subscribers,
     state_unsubscribe,
+    subscription_feeds,
+    state_forward,
+    state_unforward,
     add_ref,
     set_descriptor,
     add_hook,
@@ -371,6 +374,9 @@ struct StateObject {
 
 /// Owns a bus subscription; dropping it unsubscribes on the bus.
 type SubscriptionObject = Arc<bus::Subscription>;
+
+/// Owns a forward between states; dropping it removes the forward.
+type ForwardObject = Arc<bus::Forward>;
 
 /// The plugin's own, unlabelled handle on `state` (see [`StateObject`]).
 fn own_state(
@@ -823,22 +829,22 @@ unsafe extern "C" fn set_descriptor(
     result(export.inner.set_descriptor(text(name), desc.unwrap_or(&[])))
 }
 
+/// The connection of a state handle, made on first use for an unlabelled one.
+fn connection(state: &InUse<StateObject>) -> Option<Arc<Connection>> {
+    let mut guard = state.inner.conn.lock().unwrap();
+    if guard.is_none() {
+        let iface = &state.inner.iface;
+        let (_, conn) =
+            state.inner.bus.connect_state(state.plugin, iface, &state.inner.member, "")?;
+        *guard = Some(conn);
+    }
+    guard.clone()
+}
+
 unsafe extern "C" fn state_set(state: *mut Handle, data: *const u8, len: usize) -> u64 {
     let state = live!(StateObject, state);
-    let conn = {
-        let mut guard = state.inner.conn.lock().unwrap();
-        if guard.is_none() {
-            let Some((_, conn)) = state.inner.bus.connect_state(
-                state.plugin,
-                &state.inner.iface,
-                &state.inner.member,
-                "",
-            ) else {
-                return 0;
-            };
-            *guard = Some(conn);
-        }
-        guard.as_ref().unwrap().clone()
+    let Some(conn) = connection(&state) else {
+        return 0;
     };
     state.inner.state.set_with(&conn, bytes(data, len))
 }
@@ -927,6 +933,41 @@ unsafe extern "C" fn state_has_subscribers(state: *mut Handle) -> i32 {
 
 unsafe extern "C" fn state_unsubscribe(sub: *mut Handle) {
     drop(take_closable::<SubscriptionObject>(sub, |_| true));
+}
+
+unsafe extern "C" fn subscription_feeds(sub: *mut Handle, target: *mut Handle) -> HRESULT {
+    let sub = live!(SubscriptionObject, sub, E_HANDLE);
+    let target = live!(StateObject, target, E_HANDLE);
+    if !Arc::ptr_eq(sub.plugin, target.plugin) {
+        return E_INVALIDARG;
+    }
+    sub.inner.feeds(&target.inner.state);
+    S_OK
+}
+
+unsafe extern "C" fn state_forward(
+    state: *mut Handle,
+    target: *mut Handle,
+    payload: *const u8,
+    len: usize,
+) -> *mut Handle {
+    let source = live!(StateObject, state);
+    let target = live!(StateObject, target);
+    if !Arc::ptr_eq(source.plugin, target.plugin) {
+        return std::ptr::null_mut();
+    }
+    let Some(conn) = connection(&target) else {
+        return std::ptr::null_mut();
+    };
+    let forward = source.inner.state.forward(conn, target.inner.state.clone(), bytes(payload, len));
+    match forward {
+        Some(forward) => make(target.plugin, Arc::new(forward)),
+        None => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn state_unforward(forward: *mut Handle) {
+    drop(take_closable::<ForwardObject>(forward, |_| true));
 }
 
 unsafe extern "C" fn get_device(

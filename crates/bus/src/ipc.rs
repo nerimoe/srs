@@ -46,8 +46,8 @@ use winhook::dprintf;
 use crate::device::{Claimed, Device, MirrorSink, RawDevice, Transport};
 use crate::mirror::{
     decode_request, format_reply_into, matches_key, MirrorKind, MirrorQuery, ShmMirrorSpec,
-    WireFraming, MAX_MIRROR_SLOTS, MIRROR_MAX_LEN, MIRROR_RING_CAP, MIRROR_SPEC_WORDS,
-    MIRROR_WORDS,
+    WireFraming, MAX_MIRROR_SLOTS, MIRROR_MAX_LEN, MIRROR_PENDING_WAIT, MIRROR_RING_CAP,
+    MIRROR_SPEC_WORDS, MIRROR_WORDS,
 };
 use crate::Bus;
 
@@ -72,7 +72,7 @@ fn qpc_freq() -> i64 {
     })
 }
 
-const MIRROR_SHM_MAGIC: u64 = 0x5352_534D_4952_5232;
+const MIRROR_SHM_MAGIC: u64 = 0x5352_534D_4952_5233;
 const MIRROR_EVENT_FLAG_WRITE_BEHIND: u8 = 1 << 0;
 
 #[repr(C)]
@@ -109,11 +109,14 @@ struct MirrorSlotShm {
     qpc_freq: AtomicI64,
     active: AtomicU32,
     len: AtomicU32,
+    /// While not 0, the answer is being rebuilt, and reads may wait for it until this QPC time.
+    /// Outside the sequence lock: it never makes the data inconsistent.
+    pending_until: AtomicI64,
     spec: [AtomicU64; MIRROR_SPEC_WORDS],
     data: [AtomicU64; MIRROR_WORDS],
 }
 
-const _: () = assert!(std::mem::size_of::<MirrorSlotShm>() == 392);
+const _: () = assert!(std::mem::size_of::<MirrorSlotShm>() == 400);
 
 #[repr(C)]
 struct MirrorShm {
@@ -127,7 +130,7 @@ struct MirrorShm {
 }
 
 const _: () = assert!(
-    std::mem::size_of::<MirrorShm>() == 16 + 392 * MAX_MIRROR_SLOTS + 24 + 528 * MIRROR_RING_CAP
+    std::mem::size_of::<MirrorShm>() == 16 + 400 * MAX_MIRROR_SLOTS + 24 + 528 * MIRROR_RING_CAP
 );
 
 impl MirrorSlotShm {
@@ -157,6 +160,7 @@ impl MirrorSlotShm {
     }
 
     fn deactivate(&self) {
+        self.pending_until.store(0, Ordering::Release);
         if self.seq.load(Ordering::Relaxed) == 0 && self.active.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -165,6 +169,25 @@ impl MirrorSlotShm {
         fence(Ordering::SeqCst);
         self.active.store(0, Ordering::Relaxed);
         self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Waits while the answer is pending, at most [`MIRROR_PENDING_WAIT`] and never past the time
+    /// `srs.exe` gave. Returns whether it waited, so the caller reads the slot again.
+    fn wait_pending(&self, freq: i64) -> bool {
+        let until = self.pending_until.load(Ordering::Acquire);
+        if until == 0 {
+            return false;
+        }
+        let now = qpc_now();
+        let bound = (freq as i128 * MIRROR_PENDING_WAIT.as_nanos() as i128 / 1_000_000_000) as i64;
+        let stop = until.min(now.saturating_add(bound));
+        if now >= stop {
+            return false;
+        }
+        while self.pending_until.load(Ordering::Acquire) != 0 && qpc_now() < stop {
+            std::hint::spin_loop();
+        }
+        true
     }
 
     fn touch(&self, now_qpc: i64, freq: i64) {
@@ -271,11 +294,12 @@ impl MirrorShm {
         let mut unframed_reply = [0u8; MIRROR_MAX_LEN];
         let mut cached_framing: Option<(WireFraming, Option<usize>)> = None;
 
+        let freq = self.qpc_freq.load(Ordering::Relaxed);
         for (slot_idx, slot) in self.slots.iter().enumerate() {
             if slot.seq.load(Ordering::Acquire) == 0 || slot.active.load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            let Some((spec, len)) = slot.read_slot(min_write_gen, max_age, &mut raw_buf) else {
+            let Some((spec, mut len)) = slot.read_slot(min_write_gen, max_age, &mut raw_buf) else {
                 continue;
             };
             let matched_req: Option<&[u8]> = match (query, spec.kind()) {
@@ -315,6 +339,14 @@ impl MirrorShm {
                 _ => None,
             };
             if let Some(req) = matched_req {
+                // An answer being rebuilt is worth a short wait, a write acknowledgement is not.
+                let answer = spec.kind() != MirrorKind::WriteBehind;
+                if answer && slot.wait_pending(freq) {
+                    match slot.read_slot(min_write_gen, max_age, &mut raw_buf) {
+                        Some((fresh, fresh_len)) if fresh == spec => len = fresh_len,
+                        _ => continue,
+                    }
+                }
                 let (enc_len, unframed_len) =
                     format_reply_into(&spec, req, &raw_buf[..len], out, &mut unframed_reply)?;
                 if let Some(lock) = ring_lock {
@@ -1221,6 +1253,22 @@ impl MirrorSink for ClientMirror {
         let st = self.state.lock().unwrap();
         self.apply_slot_locked(&st, slot, spec, data);
     }
+
+    fn set_pending(&self, slot: usize, pending: bool) {
+        let Some(slot) = self.shm.shm().slots.get(slot) else {
+            return;
+        };
+        let st = self.state.lock().unwrap();
+        let until = match pending && st.open && st.active && !st.in_write {
+            true => {
+                let freq = qpc_freq();
+                let wait = freq as i128 * MIRROR_PENDING_WAIT.as_nanos() as i128 / 1_000_000_000;
+                qpc_now().saturating_add(wait as i64).max(1)
+            }
+            false => 0,
+        };
+        slot.pending_until.store(until, Ordering::Release);
+    }
 }
 
 /// Server-wide low-frequency heartbeat keeping unchanged mirrors from timing out while `srs`
@@ -1771,6 +1819,99 @@ mod tests {
         shm.magic.store(MIRROR_SHM_MAGIC, Ordering::Release);
         shm.qpc_freq.store(qpc_freq(), Ordering::Release);
         shm
+    }
+
+    /// Counts the allocations of the current thread.
+    mod counting {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static COUNT: Cell<usize> = const { Cell::new(0) };
+        }
+
+        struct Counting;
+
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                COUNT.with(|c| c.set(c.get() + 1));
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static ALLOC: Counting = Counting;
+
+        pub fn count() -> usize {
+            COUNT.with(Cell::get)
+        }
+    }
+
+    #[test]
+    fn reads_of_a_pending_answer_wait_a_bounded_time_and_do_not_allocate() {
+        let shm = alloc_test_shm();
+        let spec = ShmMirrorSpec::compile(&MirrorSpec::hid_read()).unwrap();
+        shm.slots[0].publish(&spec, &[1, 2, 3], 0, qpc_now(), qpc_freq());
+        let mut out = [0u8; 64];
+        let max_age = Duration::from_secs(3);
+        let read = |out: &mut [u8; 64]| {
+            let started = Instant::now();
+            let n = shm.read_query(None, MirrorQuery::HidRead, out, 0, max_age);
+            (n, started.elapsed())
+        };
+
+        // Nothing pending: no wait, and nothing allocated.
+        read(&mut out);
+        let before = counting::count();
+        for _ in 0..100 {
+            assert_eq!(read(&mut out).0, Some(3));
+        }
+        assert_eq!(counting::count(), before);
+
+        // Pending until long after: waits for [`MIRROR_PENDING_WAIT`], no longer, then takes what
+        // is there, so a dead srs.exe costs a read no more than that.
+        let ticks = |d: Duration| (qpc_freq() as u128 * d.as_nanos() / 1_000_000_000) as i64;
+        shm.slots[0]
+            .pending_until
+            .store(qpc_now() + ticks(Duration::from_secs(60)), Ordering::Release);
+        let before = counting::count();
+        let (n, took) = read(&mut out);
+        assert_eq!(counting::count(), before);
+        assert_eq!((n, &out[..3]), (Some(3), &[1, 2, 3][..]));
+        assert!(took >= MIRROR_PENDING_WAIT && took < Duration::from_millis(50), "{took:?}");
+
+        // A time given by srs.exe that has passed means no wait.
+        shm.slots[0].pending_until.store(qpc_now() - 1, Ordering::Release);
+        assert!(read(&mut out).1 < MIRROR_PENDING_WAIT);
+
+        // A new answer published while a read waits is what that read gets.
+        shm.slots[0]
+            .pending_until
+            .store(qpc_now() + ticks(Duration::from_secs(60)), Ordering::Release);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut out = [0u8; 64];
+                loop {
+                    let (n, _) = read(&mut out);
+                    if out[..3] == [4, 5, 6] {
+                        return n;
+                    }
+                }
+            });
+            shm.slots[0].publish(&spec, &[4, 5, 6], 0, qpc_now(), qpc_freq());
+            shm.slots[0].pending_until.store(0, Ordering::Release);
+            assert_eq!(reader.join().unwrap(), Some(3));
+        });
+
+        // Deactivating a slot ends it.
+        shm.slots[0]
+            .pending_until
+            .store(qpc_now() + ticks(Duration::from_secs(60)), Ordering::Release);
+        shm.slots[0].deactivate();
+        assert_eq!(shm.slots[0].pending_until.load(Ordering::Acquire), 0);
     }
 
     #[test]

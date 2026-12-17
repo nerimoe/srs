@@ -1513,6 +1513,39 @@ impl State {
         }
         Ok(Subscription(H(sub)))
     }
+
+    /// Makes every change of this state (a `set`, or a source going away) write `payload` to
+    /// `target`, synchronously and by srs itself: what subscribing and setting `target` in the
+    /// callback would do, without waiting for a thread. Meant for signals, such as
+    /// [`Handlers::refresh_on`](crate::command::Handlers::refresh_on). `target` must be a handle of
+    /// this plugin.
+    ///
+    /// Dropping the returned [`Forward`] changes nothing (it stays until the plugin or `when` scope
+    /// stops); call [`Forward::cancel`] to end it earlier.
+    pub fn forward_to(&self, target: &State, payload: &[u8]) -> Result<Forward> {
+        let api = self.0 .0.api();
+        let raw = self.raw_handle().0;
+        let forward = unsafe {
+            (api.state_forward)(raw, target.raw_handle().0, payload.as_ptr(), payload.len())
+        };
+        match forward.is_null() {
+            true => err("failed to forward a state"),
+            false => Ok(Forward(H(forward))),
+        }
+    }
+}
+
+/// Handle for a forward returned by [`State::forward_to`].
+///
+/// Dropping this handle changes nothing (the forward lives until the plugin or `when` scope stops).
+/// Call [`Forward::cancel`] to end it earlier.
+pub struct Forward(H);
+
+impl Forward {
+    /// Ends this forward.
+    pub fn cancel(self) {
+        unsafe { (self.0.api().state_unforward)(self.0 .0) };
+    }
 }
 
 /// Handle for a state subscription returned by [`State::subscribe`].
@@ -1522,6 +1555,18 @@ impl State {
 pub struct Subscription(H);
 
 impl Subscription {
+    /// Declares that the callback may set `target`, a handle of this plugin. Answers that the game
+    /// side mirrors from `target` then count as being rebuilt from the moment this subscription
+    /// gets an update until the callback has returned: the game waits a moment for the new answer
+    /// instead of reading the old one.
+    pub fn feeds(&self, target: &State) -> Result<()> {
+        let feeds = self.0.api().subscription_feeds;
+        match unsafe { feeds(self.0 .0, target.raw_handle().0) } {
+            hr if hr < 0 => err("failed to declare what a subscription feeds"),
+            _ => Ok(()),
+        }
+    }
+
     /// Ends this subscription.
     ///
     /// Once this returns, the callback is not running (unless called from inside the callback

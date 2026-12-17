@@ -109,8 +109,9 @@ pub(super) trait Mirrored: RawDevice {
 
 /// Makes `device` follow whether the game side may use its mirrors.
 pub(super) fn follow<D: Mirrored>(commands: &Dispatcher, device: &Arc<D>) -> Result<()> {
+    let answers: Vec<&State> = device.mirrors().answers.iter().map(|(_, state)| state).collect();
     let device = Arc::downgrade(device);
-    commands.on_snapshot(move |enabled| {
+    commands.on_snapshot(&answers, move |enabled| {
         if let Some(device) = device.upgrade() {
             device.mirrors().enabled.store(enabled, Ordering::Release);
             device.sync_mirrors();

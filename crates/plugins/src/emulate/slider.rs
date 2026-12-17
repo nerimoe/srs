@@ -35,17 +35,11 @@ impl Emulator for Slider {
                     .text("zh", &format!("滑条第 {c} 列"), "")
                     .text("ja", &format!("スライダー列 {c}"), ""),
             )?;
-            let r = commands.clone();
-            state.subscribe(false, move |_| {
-                let _ = r.refresh();
-            })?;
+            commands.refresh_on(&state)?;
             columns.push(state);
         }
         let lights = svc.state("slider.lights", MergeMode::Latest)?;
-        let r = commands.clone();
-        touch.subscribe(false, move |_| {
-            let _ = r.refresh();
-        })?;
+        commands.refresh_on(&touch)?;
         let snapshots = commands.snapshot_publisher();
         commands.on_command(move |cmd| {
             match cmd.opcode {
