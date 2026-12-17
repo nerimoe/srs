@@ -967,13 +967,17 @@ impl State {
             return 0;
         }
         match &self.kind {
-            StateKind::Owned { inner, entry_count, watch, mirrors, mirror_count, .. } => {
-                // Before the value changes, so that no answer built from it looks current.
-                let (marks, mut job_marks) = self.plan_marks();
-                if !marks.is_empty() || job_marks.iter().any(|(_, m)| !m.is_empty()) {
-                    // This thread feeds an answer the game reads, as the rebuild threads do.
+            StateKind::Owned {
+                inner, entry_count, watch, mirrors, mirror_count, edges, ..
+            } => {
+                if edges.load(Ordering::Acquire) > 0 {
+                    // Answers the game reads are made from this state, as its forwards and
+                    // feeding subscriptions declare: this thread is on the game's input path, as
+                    // the rebuild threads are, whether the game reads the answers yet or not.
                     crate::plugin::raise_for_game();
                 }
+                // Before the value changes, so that no answer built from it looks current.
+                let (marks, mut job_marks) = self.plan_marks();
                 let (rev, mirror_snap) = {
                     let mut guard = inner.lock().unwrap();
                     if !conn.is_alive() {

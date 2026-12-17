@@ -1689,6 +1689,33 @@ mod tests {
     }
 
     #[test]
+    fn setting_a_state_that_answers_are_made_from_raises_the_thread() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        };
+        let bus = Bus::default();
+        let [mux, input] = ["mux", "input"].map(|n| bus.add_plugin(n, n).unwrap());
+        let (signal, mux_conn) = own_state(&bus, &mux, "mux", "refresh", MergeMode::Latest);
+        let (button, button_conn) = own_state(&bus, &input, "input", "button", MergeMode::Or);
+        let (other, other_conn) = own_state(&bus, &input, "other", "level", MergeMode::Latest);
+        // Declared, though no game reads an answer yet.
+        let _forward = button.forward(mux_conn, signal, &[1]).unwrap();
+
+        let priority_after = |state: &Arc<State>, conn: &Arc<Connection>| {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    state.set_with(conn, &[1]);
+                    thread_priority()
+                })
+                .join()
+                .unwrap()
+            })
+        };
+        assert_eq!(priority_after(&other, &other_conn), THREAD_PRIORITY_NORMAL);
+        assert_eq!(priority_after(&button, &button_conn), THREAD_PRIORITY_HIGHEST);
+    }
+
+    #[test]
     fn a_mirror_bound_while_its_answer_is_pending_is_pending() {
         /// Per slot: (published, pending).
         #[derive(Default)]

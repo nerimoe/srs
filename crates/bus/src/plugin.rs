@@ -19,10 +19,11 @@ thread_local! {
 
 /// Raises the priority of the calling thread for good: it is on a path the game waits for. That
 /// is a thread that carries the game's I/O (the hook's and srs's ends of a device connection), or
-/// one on the way of an input to a mirrored answer that the game reads, see
-/// [`crate::State::is_pending`]: it rebuilds answers or sets what they are built from. At normal
-/// priority, the game's own busy threads (normal and above normal) keep such a thread from running
-/// for milliseconds.
+/// one on the way of an input to a mirrored answer that the game reads: it sets a state that
+/// answers are made from (one with forwards or feeding subscriptions, see [`crate::State::forward`]
+/// and [`crate::Subscription::feeds`]), or rebuilds answers (see [`crate::State::is_pending`]). At
+/// normal priority, the game's own busy threads (normal and above normal) keep such a thread from
+/// running for milliseconds.
 pub(crate) fn raise_for_game() {
     if !RAISED.with(|r| r.replace(true)) {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };

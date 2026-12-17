@@ -19,7 +19,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
         let buttons = ButtonMask(mai2.interface.state_as("buttons", "mai2io")?);
         let io = poll_io.clone();
         ctx.spawn("poll", move |stop| {
-            let mut last = (0u8, 0u16, 0u16);
+            let mut last = None;
             io.poll_loop(stop, || {
                 if io.hr("poll", &mut []).is_none_or(|hr| hr < 0) {
                     return;
@@ -34,15 +34,15 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                 }
                 let op_bits = now_op & (OPBTN_TEST | OPBTN_SERVICE);
                 let now = (op_bits, now_p1, now_p2);
-                if last != now {
-                    if last.0 != op_bits {
+                if last != Some(now) {
+                    if last.is_none_or(|(op_was, ..)| op_was != op_bits) {
                         op[0].set(now_op & OPBTN_TEST != 0);
                         op[1].set(now_op & OPBTN_SERVICE != 0);
                     }
-                    if last.1 != now_p1 || last.2 != now_p2 {
+                    if last.is_none_or(|(_, p1, p2)| p1 != now_p1 || p2 != now_p2) {
                         buttons.set((now_p1 as u32 & 0x1FF) | ((now_p2 as u32 & 0x1FF) << 9));
                     }
-                    last = now;
+                    last = Some(now);
                 }
             });
         })
