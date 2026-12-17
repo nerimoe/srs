@@ -272,8 +272,10 @@ mod tests {
         let served = page();
         assert!(!served.contains(TEXTS_SLOT));
         let start = served.find("const UI_TEXTS = ").unwrap() + "const UI_TEXTS = ".len();
-        let end = start + served[start..].find(";\n").unwrap();
-        let texts: Value = serde_json::from_str(served[start..end].trim_end_matches('\r')).unwrap();
+        // The line ends with ";\n" or, checked out with CRLF, ";\r\n".
+        let end = start + served[start..].find('\n').unwrap();
+        let line = served[start..end].trim_end_matches('\r').trim_end_matches(';');
+        let texts: Value = serde_json::from_str(line).unwrap();
         assert_eq!(texts["game_view"]["zh"]["name"], "游戏视图");
         assert_eq!(texts["game_view"]["ja"]["name"], "ゲームビュー");
         assert_eq!(texts["idle"]["en"], json!({ "name": "idle", "doc": "" }));
