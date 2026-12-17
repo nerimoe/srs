@@ -142,14 +142,13 @@ struct MirrorEntry {
 }
 
 impl MirrorEntry {
-    /// Publishes the answer to `sink`, pending if it is being rebuilt right now: a slot that is
-    /// (re)published while a rebuild is under way would otherwise not be marked until the next
-    /// change. The caller holds the `mirrors` lock, under which pending changes are told, too.
+    /// Publishes the answer to `sink` with whether it is being rebuilt right now, which is how a
+    /// slot is published every time: a slot (re)published while a rebuild is under way would
+    /// otherwise not be marked until the next change, and one that a game's write had cleared would
+    /// lose its mark. The caller holds the `mirrors` lock, under which pending changes are told, too.
     fn publish(&self, sink: &dyn MirrorSink) {
         sink.set_slot(self.slot_idx, Some(&self.spec), Some(&self.latest));
-        if self._state.is_pending() {
-            sink.set_pending(self.slot_idx, true);
-        }
+        sink.set_pending(self.slot_idx, self._state.is_pending());
     }
 }
 
@@ -163,29 +162,35 @@ struct MirrorState {
 }
 
 impl MirrorState {
+    /// Brings `sink` up to date, the one way every sink is: all slots cleared, whether the device
+    /// is claimed, and the answers of `winner` (`Plugin` address), see [`MirrorEntry::publish`].
+    fn sync_sink(&self, sink: &dyn MirrorSink, active: bool, winner: Option<usize>) {
+        for slot in 0..MAX_MIRROR_SLOTS {
+            sink.set_slot(slot, None, None);
+        }
+        sink.set_active(active);
+        let Some(winner) = winner.filter(|_| active) else {
+            return;
+        };
+        for e in &self.entries {
+            if Arc::as_ptr(&e.owner) as usize == winner && e.valid {
+                e.publish(sink);
+            }
+        }
+    }
+
     fn sync_all_sinks(&mut self, active: bool, winner: Option<&Arc<Plugin>>) {
         let winner_ptr = winner.map(|p| Arc::as_ptr(p) as usize);
         self.last_winner = winner_ptr;
-        self.sinks.retain(|weak| {
+        let mut sinks = std::mem::take(&mut self.sinks);
+        sinks.retain(|weak| {
             let Some(sink) = weak.upgrade() else {
                 return false;
             };
-            // Always clear all slots before updating active/repopulating on handover or close.
-            for slot in 0..MAX_MIRROR_SLOTS {
-                sink.set_slot(slot, None, None);
-            }
-            sink.set_active(active);
-            if active {
-                if let Some(w_ptr) = winner_ptr {
-                    for e in &self.entries {
-                        if Arc::as_ptr(&e.owner) as usize == w_ptr && e.valid {
-                            e.publish(&*sink);
-                        }
-                    }
-                }
-            }
+            self.sync_sink(&*sink, active, winner_ptr);
             true
         });
+        self.sinks = sinks;
     }
 
     fn notify_pending(&mut self, slot_idx: usize, pending: bool) {
@@ -496,48 +501,23 @@ impl Device {
     /// Registers a mirror sink and synchronizes it with the current claim/mirror state.
     pub fn attach_mirror_sink(&self, sink: Weak<dyn MirrorSink>) {
         let mut m = self.mirrors.write().unwrap();
-        let winner = self.winner_plugin();
-        let active = winner.is_some();
         if let Some(live) = sink.upgrade() {
-            for slot in 0..MAX_MIRROR_SLOTS {
-                live.set_slot(slot, None, None);
-            }
-            live.set_active(active);
-            if let Some(w) = &winner {
-                let w_ptr = Arc::as_ptr(w) as usize;
-                for e in &m.entries {
-                    if Arc::as_ptr(&e.owner) as usize == w_ptr && e.valid {
-                        e.publish(&*live);
-                    }
-                }
-            }
+            let winner = self.winner_plugin();
+            let winner_ptr = winner.as_ref().map(|w| Arc::as_ptr(w) as usize);
+            m.sync_sink(&*live, winner.is_some(), winner_ptr);
         }
         m.sinks.retain(|s| s.strong_count() > 0);
         m.sinks.push(sink);
     }
 
-    /// Reads all active winning mirrors under the `Device::mirrors` lock with zero allocations.
-    pub fn with_mirrors<R>(
-        &self,
-        f: impl FnOnce(bool, u64, &[Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS]) -> R,
-    ) -> R {
+    /// Brings `sink` up to date as [`Self::attach_mirror_sink`] does, after `prepare` has run under
+    /// the same lock, for the sink to change what it takes (a device opened, a write finished).
+    pub(crate) fn sync_sink(&self, sink: &dyn MirrorSink, prepare: impl FnOnce()) {
         let m = self.mirrors.read().unwrap();
+        prepare();
         let winner = self.winner_plugin();
-        let active = winner.is_some();
-        let mut slots: [Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS] =
-            [None; MAX_MIRROR_SLOTS];
-        if let Some(w) = &winner {
-            let w_ptr = Arc::as_ptr(w) as usize;
-            for e in &m.entries {
-                if Arc::as_ptr(&e.owner) as usize == w_ptr
-                    && e.valid
-                    && e.slot_idx < MAX_MIRROR_SLOTS
-                {
-                    slots[e.slot_idx] = Some((e.spec, e.latest.as_slice()));
-                }
-            }
-        }
-        f(active, m.rev, &slots)
+        let winner_ptr = winner.as_ref().map(|w| Arc::as_ptr(w) as usize);
+        m.sync_sink(sink, winner.is_some(), winner_ptr);
     }
 
     #[cfg(test)]

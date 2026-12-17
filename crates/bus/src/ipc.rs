@@ -1185,44 +1185,25 @@ impl ClientMirror {
         }
     }
 
-    fn set_open(
-        &self,
-        open: bool,
-        active: bool,
-        slots: &[Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS],
-    ) {
-        let mut st = self.state.lock().unwrap();
-        st.open = open;
-        st.active = active;
-        for (idx, entry) in slots.iter().enumerate() {
-            match entry {
-                Some((spec, bytes)) => self.apply_slot_locked(&st, idx, Some(spec), Some(bytes)),
-                None => self.apply_slot_locked(&st, idx, None, None),
-            }
-        }
+    /// The game opened the device: the mirrors may be used. Republished by the caller, see
+    /// [`Device::sync_sink`].
+    fn open(&self) {
+        self.state.lock().unwrap().open = true;
     }
 
+    /// A game write is on its way to srs: nothing may be read from the mirrors until it is done.
     fn begin_write(&self) {
         let mut st = self.state.lock().unwrap();
         st.in_write = true;
         self.deactivate_all_slots();
     }
 
-    fn finish_write(
-        &self,
-        active: bool,
-        slots: &[Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS],
-    ) {
+    /// The game write is done: reads may use what is published from now on. Republished by the
+    /// caller, see [`Device::sync_sink`].
+    fn end_write(&self) {
         let mut st = self.state.lock().unwrap();
         st.in_write = false;
         st.write_gen = st.write_gen.saturating_add(1);
-        st.active = active;
-        for (idx, entry) in slots.iter().enumerate() {
-            match entry {
-                Some((spec, bytes)) => self.apply_slot_locked(&st, idx, Some(spec), Some(bytes)),
-                None => self.apply_slot_locked(&st, idx, None, None),
-            }
-        }
     }
 
     fn deactivate(&self) {
@@ -1379,9 +1360,7 @@ fn serve_device(
                 let hr = raw.as_ref().map_or(S_OK, |r| r.on_open());
                 if hr >= 0 {
                     if let Some(cs) = &cs {
-                        device.with_mirrors(|active, _, slots| {
-                            cs.set_open(true, active, slots);
-                        });
+                        device.sync_sink(&**cs, || cs.open());
                     }
                 }
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
@@ -1400,13 +1379,11 @@ fn serve_device(
             MSG_RAW_WRITE => {
                 if let Some(cs) = &cs {
                     cs.drain();
-                    device.with_mirrors(|_, _, _| cs.begin_write());
+                    cs.begin_write();
                 }
                 let hr = raw.as_ref().map_or(S_OK, |r| r.on_write(&req[1..]));
                 if let Some(cs) = &cs {
-                    device.with_mirrors(|active, _, slots| {
-                        cs.finish_write(active, slots);
-                    });
+                    device.sync_sink(&**cs, || cs.end_write());
                 }
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
             }
@@ -2195,34 +2172,94 @@ mod tests {
         assert_eq!(ev.reply[5], 0x31);
     }
 
-    #[test]
-    fn finish_write_preserves_valid_slots_when_write_does_not_bump_mirror_rev() {
+    /// A bus whose plugin `frame` claims device `dev` with `raw` and mirrors its state `answer`,
+    /// set to `[1, 2, 3]`, and a game process attached to the device: srs's end of its mirror
+    /// page, registered with the device as a sink, and the game's end.
+    struct Attached {
+        bus: Bus,
+        device: Arc<Device>,
+        plugin: Arc<crate::Plugin>,
+        answer: Arc<crate::State>,
+        cs: Arc<ClientMirror>,
+        game: MappedMirror,
+    }
+
+    fn attached(id: &str, raw: Arc<dyn RawDevice>) -> Attached {
+        use crate::{Member, MergeMode, State};
+        let bus = Bus::default();
+        let device = bus.add_device(id);
+        let plugin = bus.add_plugin(id, id).unwrap();
+        let svc = bus.provide_service(&plugin, id).unwrap();
+        svc.add("answer", Member::State(Arc::new(State::new(MergeMode::Highest))));
+        let (answer, conn) = bus.connect_state(&plugin, &svc, "answer", "").unwrap();
+        answer.set_with(&conn, &[1, 2, 3]);
+        let claimed = bus.device(&plugin, id).unwrap();
+        assert!(claimed.claim(&plugin, raw));
+        claimed.set_mirror(&plugin, "a", &MirrorSpec::hid_read(), Some(&answer)).unwrap();
+
         let sec = UserSecurity::current_user().unwrap();
         let (name, server_map) = MappedMirror::create(&sec).unwrap();
-        let client_map = MappedMirror::open(&name).unwrap();
-        let client = ClientMirror::new(server_map, Weak::new());
+        let game = MappedMirror::open(&name).unwrap();
+        let cs = Arc::new(ClientMirror::new(server_map, Arc::downgrade(&device)));
+        device.attach_mirror_sink(Arc::downgrade(&cs) as Weak<dyn MirrorSink>);
+        device.sync_sink(&*cs, || cs.open());
+        Attached { bus, device, plugin, answer, cs, game }
+    }
 
-        let spec = ShmMirrorSpec::compile(&MirrorSpec::hid_read()).unwrap();
-        let data = [0x01u8, 0x02, 0x03];
-        let mut slots: [Option<(ShmMirrorSpec, &[u8])>; MAX_MIRROR_SLOTS] =
-            [None; MAX_MIRROR_SLOTS];
-        slots[0] = Some((spec, &data));
+    impl Attached {
+        fn read(&self) -> Option<Vec<u8>> {
+            let mut out = [0u8; 16];
+            let max_age = Duration::from_secs(3);
+            let n = self.game.shm().read_query(None, MirrorQuery::HidRead, &mut out, 0, max_age)?;
+            Some(out[..n].to_vec())
+        }
 
-        client.set_open(true, true, &slots);
-        assert_eq!(client_map.shm().slots[0].active.load(Ordering::Acquire), 1);
+        fn pending(&self) -> bool {
+            self.game.shm().slots[0].pending_until.load(Ordering::Acquire) != 0
+        }
 
-        client.begin_write();
-        assert_eq!(client_map.shm().slots[0].active.load(Ordering::Acquire), 0);
+        /// What `serve_device` does around a game write that srs answers itself.
+        fn write(&self, during: impl FnOnce()) {
+            self.cs.drain();
+            self.cs.begin_write();
+            during();
+            self.device.sync_sink(&*self.cs, || self.cs.end_write());
+        }
+    }
 
-        // Republish currently valid slots after write completes cleanly.
-        client.finish_write(true, &slots);
-        assert_eq!(client_map.shm().slots[0].active.load(Ordering::Acquire), 1);
+    struct Quiet;
+    impl RawDevice for Quiet {}
 
-        let mut out = [0u8; 16];
-        let n = client_map
-            .shm()
-            .read_query(None, MirrorQuery::HidRead, &mut out, 0, Duration::from_secs(3))
-            .unwrap();
-        assert_eq!(&out[..n], &data);
+    #[test]
+    fn finish_write_preserves_valid_slots_when_write_does_not_bump_mirror_rev() {
+        let dev = attached("dev", Arc::new(Quiet));
+        assert_eq!(dev.read().as_deref(), Some(&[1, 2, 3][..]));
+        dev.cs.begin_write();
+        assert_eq!(dev.read(), None, "srs answers reads while the write is on its way");
+        dev.device.sync_sink(&*dev.cs, || dev.cs.end_write());
+        assert_eq!(dev.read().as_deref(), Some(&[1, 2, 3][..]));
+    }
+
+    #[test]
+    fn a_game_write_keeps_the_answers_pending() {
+        let dev = attached("dev", Arc::new(Quiet));
+        let rebuild = crate::interface::PendingMark::new(dev.answer.root());
+        assert!(dev.pending());
+
+        // Pending before the write, and marked while it was on its way: both still pending.
+        dev.write(|| {});
+        assert!(dev.pending(), "pending before the write");
+        drop(rebuild);
+        assert!(!dev.pending());
+        let mut rebuild = None;
+        dev.write(|| rebuild = Some(crate::interface::PendingMark::new(dev.answer.root())));
+        assert!(dev.pending(), "marked during the write");
+        assert_eq!(dev.read().as_deref(), Some(&[1, 2, 3][..]));
+
+        drop(rebuild);
+        assert!(!dev.pending());
+        dev.write(|| {});
+        assert!(!dev.pending(), "and not, once rebuilt");
+        dev.bus.remove_plugin(&dev.plugin);
     }
 }

@@ -664,7 +664,7 @@ pub(crate) trait StateMirror: Send + Sync {
 pub(crate) struct PendingMark(Arc<State>);
 
 impl PendingMark {
-    fn new(state: Arc<State>) -> Self {
+    pub(crate) fn new(state: Arc<State>) -> Self {
         if let StateKind::Owned { pending, mirrors, mirror_count, .. } = &state.kind {
             pending.fetch_add(1, Ordering::AcqRel);
             for_each_mirror(mirrors, mirror_count, |m| m.on_pending());
