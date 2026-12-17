@@ -636,8 +636,11 @@ fn main() {
         Scenario { name: "srs-chusan-native", profile: "chusan", kind: ScenarioKind::SrsChusanNative },
     ];
 
+    // `IOBENCH_ONLY=srs-chusan-native,srs-mai2-native` runs only those scenarios.
+    let only = std::env::var("IOBENCH_ONLY").unwrap_or_default();
+    let wanted = |name: &str| only.is_empty() || only.split(',').any(|n| n.trim() == name);
     let mut results = Vec::new();
-    for (idx, sc) in scenarios.iter().enumerate() {
+    for (idx, sc) in scenarios.iter().enumerate().filter(|(_, sc)| wanted(sc.name)) {
         eprintln!("[{}/{}] Running {}...", idx + 1, scenarios.len(), sc.name);
         match run_scenario(&paths, sc, idx + 1) {
             Ok(res) => {
