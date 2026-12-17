@@ -359,89 +359,100 @@ impl Device {
         let shm_spec = ShmMirrorSpec::compile(spec)?;
         let root_state = target_state.root();
 
-        let entry_id = {
+        // The entry is there before the state is attached: a change in between finds it, and the
+        // value read when attaching counts only if nothing newer has arrived since.
+        let (entry_id, binding, first_for_plugin, added) = {
             let mut m = self.mirrors.write().unwrap();
             m.next_id = m.next_id.wrapping_add(1).max(1);
-            m.next_id
-        };
-        let binding = Arc::new(SlotBinding { device: Arc::downgrade(self), entry_id });
-        let (init_rev, init_val) = root_state
-            .attach_mirror(Arc::downgrade(&binding) as Weak<dyn StateMirror>)
-            .ok_or_else(|| "cannot attach mirror to target state".to_string())?;
-
-        let mut m = self.mirrors.write().unwrap();
-        let first_for_plugin = !m.entries.iter().any(|e| Arc::ptr_eq(&e.owner, plugin));
-        let winner = self.winner_plugin();
-        let is_win = winner.as_ref().is_some_and(|w| Arc::ptr_eq(w, plugin));
-        let active = winner.is_some();
-
-        let (pos, slot_idx, valid) = if let Some(pos) =
-            m.entries.iter().position(|e| Arc::ptr_eq(&e.owner, plugin) && e.name == name)
-        {
-            let entry = &mut m.entries[pos];
-            entry.id = entry_id;
-            entry.spec = shm_spec;
-            entry._state = root_state;
-            entry._binding = binding;
-            if init_rev >= entry.last_state_rev {
-                entry.last_state_rev = init_rev;
-                match init_val.as_deref() {
-                    Some(bytes) => {
-                        entry.latest.clear();
-                        entry.latest.extend_from_slice(bytes);
-                        entry.valid = true;
-                    }
-                    None => {
+            let entry_id = m.next_id;
+            let binding = Arc::new(SlotBinding { device: Arc::downgrade(self), entry_id });
+            let first_for_plugin = !m.entries.iter().any(|e| Arc::ptr_eq(&e.owner, plugin));
+            let existing =
+                m.entries.iter_mut().find(|e| Arc::ptr_eq(&e.owner, plugin) && e.name == name);
+            let added = match existing {
+                Some(entry) => {
+                    if !Arc::ptr_eq(&entry._state, &root_state) {
+                        // Revisions of another state say nothing about this one.
+                        entry.last_state_rev = 0;
                         entry.latest.clear();
                         entry.valid = false;
                     }
+                    entry.id = entry_id;
+                    entry.spec = shm_spec;
+                    entry._state = root_state.clone();
+                    entry._binding = binding.clone();
+                    false
                 }
-            }
-            let (idx, valid) = (entry.slot_idx, entry.valid);
-            m.rev = m.rev.wrapping_add(1);
-            (pos, idx, valid)
-        } else {
-            let mut used = [false; MAX_MIRROR_SLOTS];
-            for e in &m.entries {
-                if Arc::ptr_eq(&e.owner, plugin) && e.slot_idx < MAX_MIRROR_SLOTS {
-                    used[e.slot_idx] = true;
+                None => {
+                    let mut used = [false; MAX_MIRROR_SLOTS];
+                    for e in &m.entries {
+                        if Arc::ptr_eq(&e.owner, plugin) && e.slot_idx < MAX_MIRROR_SLOTS {
+                            used[e.slot_idx] = true;
+                        }
+                    }
+                    let Some(slot_idx) = used.iter().position(|&u| !u) else {
+                        return Err(format!(
+                            "exceeded {MAX_MIRROR_SLOTS} mirror slots on '{}'",
+                            self.id
+                        ));
+                    };
+                    m.entries.push(MirrorEntry {
+                        id: entry_id,
+                        owner: plugin.clone(),
+                        name: name.to_string(),
+                        slot_idx,
+                        spec: shm_spec,
+                        _state: root_state.clone(),
+                        last_state_rev: 0,
+                        valid: false,
+                        latest: Vec::new(),
+                        _binding: binding.clone(),
+                    });
+                    true
                 }
-            }
-            let Some(slot_idx) = used.iter().position(|&u| !u) else {
-                return Err(format!("exceeded {MAX_MIRROR_SLOTS} mirror slots on '{}'", self.id));
             };
-            let (valid, latest) = match init_val.as_deref() {
-                Some(bytes) => (true, bytes.to_vec()),
-                None => (false, Vec::new()),
-            };
-            m.entries.push(MirrorEntry {
-                id: entry_id,
-                owner: plugin.clone(),
-                name: name.to_string(),
-                slot_idx,
-                spec: shm_spec,
-                _state: root_state,
-                last_state_rev: init_rev,
-                valid,
-                latest,
-                _binding: binding,
-            });
             m.rev = m.rev.wrapping_add(1);
-            (m.entries.len() - 1, slot_idx, valid)
+            (entry_id, binding, first_for_plugin, added)
         };
+        if first_for_plugin {
+            let (dev, owner) = (self.clone(), plugin.clone());
+            plugin.own(move || dev.remove_mirrors_of(&owner));
+        }
+        let attached = root_state.attach_mirror(Arc::downgrade(&binding) as Weak<dyn StateMirror>);
+        #[cfg(test)]
+        tests::after_attach();
 
-        if is_win {
+        let mut m = self.mirrors.write().unwrap();
+        // Not there any more if the mirror was released or bound again meanwhile.
+        let Some(pos) = m.entries.iter().position(|e| e.id == entry_id) else {
+            return Ok(());
+        };
+        let Some((init_rev, init_val)) = attached else {
+            if added {
+                m.entries.remove(pos);
+            }
+            return Err("cannot attach mirror to target state".into());
+        };
+        let entry = &mut m.entries[pos];
+        if init_rev >= entry.last_state_rev {
+            entry.last_state_rev = init_rev;
+            entry.latest.clear();
+            entry.valid = init_val.is_some();
+            if let Some(bytes) = init_val.as_deref() {
+                entry.latest.extend_from_slice(bytes);
+            }
+        }
+        let (slot_idx, valid) = (entry.slot_idx, entry.valid);
+        m.rev = m.rev.wrapping_add(1);
+        let winner = self.winner_plugin();
+        let active = winner.is_some();
+        if winner.is_some_and(|w| Arc::ptr_eq(&w, plugin)) {
             match valid {
                 true => m.notify_entry(active, pos),
                 false => m.notify_slot(active, slot_idx, None, None),
             }
         }
         drop(m);
-
-        if first_for_plugin {
-            let (dev, owner) = (self.clone(), plugin.clone());
-            plugin.own(move || dev.remove_mirrors_of(&owner));
-        }
         Ok(())
     }
 
@@ -606,5 +617,63 @@ impl Device {
     pub fn claimants(&self) -> Vec<Arc<Plugin>> {
         let claims = self.claims.read().unwrap();
         claims.iter().rev().map(|(p, _)| p.clone()).filter(|p| p.alive()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::{Bus, Member, MergeMode};
+
+    thread_local! {
+        static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    /// Runs what a test put there, in [`Device::set_mirror`] between attaching the mirror to its
+    /// state and taking the value read then.
+    pub(super) fn after_attach() {
+        if let Some(f) = BETWEEN.with(|b| b.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    struct Quiet;
+    impl RawDevice for Quiet {}
+
+    #[test]
+    fn a_change_while_a_mirror_is_bound_is_not_lost() {
+        let bus = Bus::default();
+        let device = bus.add_device("dev");
+        let plugin = bus.add_plugin("frame", "frame").unwrap();
+        let svc = bus.provide_service(&plugin, "frame").unwrap();
+        svc.add("answer", Member::State(Arc::new(State::new(MergeMode::Highest))));
+        let (answer, conn) = bus.connect_state(&plugin, &svc, "answer", "").unwrap();
+        answer.set_with(&conn, b"old");
+        let claimed = bus.device(&plugin, "dev").unwrap();
+        assert!(claimed.claim(&plugin, Arc::new(Quiet)));
+
+        // Changed right after the mirror was attached, before the value read then is taken: that
+        // value is older than the change and must not replace it.
+        let (state, writer) = (answer.clone(), conn.clone());
+        BETWEEN.with(|b| {
+            *b.borrow_mut() = Some(Box::new(move || _ = state.set_with(&writer, b"new")));
+        });
+        let spec = MirrorSpec::hid_read();
+        claimed.set_mirror(&plugin, "a", &spec, Some(&answer)).unwrap();
+        assert_eq!(device.mirror_value("a").as_deref(), Some(&b"new"[..]));
+
+        // The same when it is bound again, to another state.
+        svc.add("other", Member::State(Arc::new(State::new(MergeMode::Highest))));
+        let (other, other_conn) = bus.connect_state(&plugin, &svc, "other", "").unwrap();
+        other.set_with(&other_conn, b"other");
+        let (state, writer) = (other.clone(), other_conn.clone());
+        BETWEEN.with(|b| {
+            *b.borrow_mut() = Some(Box::new(move || _ = state.set_with(&writer, b"newer")));
+        });
+        claimed.set_mirror(&plugin, "a", &spec, Some(&other)).unwrap();
+        assert_eq!(device.mirror_value("a").as_deref(), Some(&b"newer"[..]));
+        bus.remove_plugin(&plugin);
     }
 }
