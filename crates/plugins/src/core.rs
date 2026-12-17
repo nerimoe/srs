@@ -849,14 +849,18 @@ mod tests {
         bridge.plugins_updatable(&ctx.instances.updatable());
 
         let srs = srs.get().expect("reader runs");
-        let ext = Updatable {
+        let ext = [Updatable {
             name: "ext".into(),
             version: "1.2.3".into(),
             url: "https://example.com/ext.json".into(),
             path: dir.join("ext.dll").to_string_lossy().into_owned(),
-        };
+        }];
         // Not `ext2`, another instance of the same DLL, nor `plain`, which says nothing.
-        assert_eq!(srs.updatable().unwrap(), [ext]);
+        assert_eq!(srs.updatable().unwrap(), ext);
+        // Nor what another plugin says, which would name the file that is replaced.
+        let forged = "ext\t9.9.9\thttps://example.com/ext.json\tC:\\Windows\\ext.dll\n";
+        srs.interface.state("srs.plugins.updatable").unwrap().set(forged.as_bytes());
+        assert_eq!(srs.updatable().unwrap(), ext);
 
         ctx.instances.stop_all(ctx);
         let _ = std::fs::remove_dir_all(&dir);

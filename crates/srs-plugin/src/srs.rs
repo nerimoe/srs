@@ -4,6 +4,9 @@ use std::ops::Deref;
 
 use crate::{Flow, Import, Interface, Result, State, Subscription};
 
+/// The plugin that is srs itself, and offers [`Srs`]. Other plugins cannot have its name.
+const SRS: &str = "srs";
+
 /// What srs itself offers (`"srs"`): what it was started with, and a way to end it.
 #[derive(Clone, Copy)]
 pub struct Srs {
@@ -79,9 +82,18 @@ impl Srs {
     /// The plugins from DLLs that say where their updates are ([`Plugin::UPDATE_URL`]), each DLL
     /// once, whether they run or not.
     ///
+    /// Only what srs itself says counts: an updater replaces the DLLs named here, and any plugin
+    /// may set a state of a service, also one written by a `.toml` in the plugins folder or over
+    /// the `http` API. No other plugin can be called `srs`.
+    ///
     /// [`Plugin::UPDATE_URL`]: crate::Plugin::UPDATE_URL
     pub fn updatable(&self) -> Result<Vec<Updatable>> {
-        let text = self.text("srs.plugins.updatable")?;
+        let mut text = String::new();
+        self.interface.state("srs.plugins.updatable")?.sources(|source| {
+            if source.plugin_name == SRS {
+                text = String::from_utf8_lossy(source.data).into_owned();
+            }
+        });
         let plugin = |line: &str| {
             let mut fields = line.split('\t').map(String::from);
             let mut next = || fields.next();
