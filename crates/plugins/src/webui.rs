@@ -264,7 +264,8 @@ mod tests {
             assert!(keys.contains(&format!("kind_{kind}").as_str()), "kind_{kind}");
         }
         // And no English is left in what the page shows.
-        for english in ["Game View", "Trigger Pulse", "Connections & Sources", "· idle", "\"Rel\""] {
+        for english in ["Game View", "Trigger Pulse", "Connections & Sources", "· idle", "\"Rel\""]
+        {
             assert!(!HTML.contains(english), "'{english}' is still in the page");
         }
 
