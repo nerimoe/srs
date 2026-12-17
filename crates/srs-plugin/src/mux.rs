@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use crate::abi::{CCommand, NOBODY};
 use crate::command::{raw_command, run, CommandRecord, Commands, Wait, OP_CLOSE, OP_OPEN};
 use crate::{
-    panic_message, slice, Ctx, Export, Flow, Forward, Hook, MergeMode, Result, State,
-    THREAD_TIMEOUT,
+    panic_message, raise_thread_priority, slice, Ctx, Export, Flow, Forward, Hook, MergeMode,
+    Result, State, THREAD_TIMEOUT,
 };
 
 /// How long a command may take. Games give up on a device that does not answer for 2 seconds, often for
@@ -21,6 +21,10 @@ pub(crate) const TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// How often a [`Wait`] is asked again.
 const AGAIN_EVERY: Duration = Duration::from_millis(10);
+
+/// How long whoever asks the worker looks out for the answer before it sleeps. Most answers take
+/// less, and waking a sleeping thread takes tens of microseconds.
+const SPIN_FOR_ANSWER: Duration = Duration::from_micros(100);
 
 /// Offers `service`, which sends every command of `commands` to any number of plugins, see
 /// [`Handlers`](crate::command::Handlers).
@@ -174,6 +178,8 @@ struct ActiveWorker {
 struct Worker {
     job: Mutex<Job>,
     changed: Condvar,
+    /// Jobs finished so far, for whoever waits for one without the lock.
+    finished: AtomicU64,
 }
 
 impl Worker {
@@ -229,6 +235,8 @@ impl Multiplexer {
         let label = format!("{}-commands", self.ctx.name());
         let handle = std::thread::Builder::new().name(label).spawn(move || {
             let ctx = mux.ctx;
+            // The game, or a rebuild of the answers it reads, waits for this thread.
+            raise_thread_priority();
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| mux.work(worker))) {
                 ctx.log(format!("a thread panicked: {}", panic_message(&*panic)));
             }
@@ -403,6 +411,13 @@ impl Multiplexer {
         job.data.extend_from_slice(unsafe { slice(raw.data, raw.len) });
         job.out.resize(raw.out_cap, 0);
         worker.changed.notify_all();
+        let seen = worker.finished.load(Ordering::Acquire);
+        drop(job);
+        let spin_until = Instant::now() + SPIN_FOR_ANSWER;
+        while worker.finished.load(Ordering::Acquire) == seen && Instant::now() < spin_until {
+            std::hint::spin_loop();
+        }
+        let mut job = worker.job.lock().unwrap();
         while job.phase != Phase::Done {
             if job.closed {
                 return Some(false);
@@ -527,6 +542,7 @@ impl Multiplexer {
                 (job.data, job.out) = (data, out);
                 job.phase = Phase::Idle;
             }
+            worker.finished.fetch_add(1, Ordering::Release);
             worker.changed.notify_all();
         }
     }

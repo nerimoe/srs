@@ -397,6 +397,7 @@ impl StateInner {
             };
             let (plugin_name, label) = (plugin_name.clone(), label.clone());
             let (data, value, callback) = (data.clone(), value.clone(), sub.callback.clone());
+            let marked = !held.is_empty();
             let job = move || {
                 callback(StateUpdate {
                     plugin_id,
@@ -408,7 +409,7 @@ impl StateInner {
                 });
                 drop(held);
             };
-            sub.plugin.post(job);
+            sub.plugin.post_marked(job, marked);
         }
     }
 }

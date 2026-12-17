@@ -690,6 +690,20 @@ impl<T: Clone> When<T> {
 /// How long a thread may take to notice that it has to stop.
 pub(crate) const THREAD_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Raises the priority of the calling thread, for one that the game waits for.
+pub(crate) fn raise_thread_priority() {
+    #[cfg(windows)]
+    {
+        const THREAD_PRIORITY_HIGHEST: i32 = 2;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+        }
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
+}
+
 #[cfg(windows)]
 mod win_wait {
     use std::ffi::c_void;

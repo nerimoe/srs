@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use winhook::dprintf;
 
 /// Messages waiting for one plugin. Beyond that the oldest are dropped.
@@ -15,9 +18,14 @@ const STOP_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 100 } else 
 type Job = Box<dyn FnOnce() + Send>;
 type StopFn = Box<dyn FnOnce() -> bool + Send>;
 
+/// How long a thread that has just rebuilt a mirrored answer looks out for the next change before
+/// it sleeps: changes come in bursts, and waking a sleeping thread takes tens of microseconds.
+const SPIN_AFTER_MARKED: Duration = Duration::from_micros(50);
+
 #[derive(Default)]
 struct Queue {
-    jobs: VecDeque<Job>,
+    /// With whether the job keeps a mirrored answer pending, see `State::is_pending`.
+    jobs: VecDeque<(Job, bool)>,
     started: bool,
     overflowing: bool,
     closed: bool,
@@ -103,6 +111,8 @@ pub struct Plugin {
     owned: Mutex<Owned>,
     queue: Mutex<Queue>,
     ready: Condvar,
+    /// Jobs posted so far, for a thread that waits for the next without the lock.
+    posted: AtomicU64,
 }
 
 impl Plugin {
@@ -121,6 +131,7 @@ impl Plugin {
             owned: Mutex::default(),
             queue: Mutex::default(),
             ready: Condvar::new(),
+            posted: AtomicU64::new(0),
         }
     }
 
@@ -265,6 +276,17 @@ impl Plugin {
 
     /// Runs `job` on the plugin's thread. Never blocks. Returns `false` if already closed.
     pub(crate) fn post(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) -> bool {
+        self.post_marked(job, false)
+    }
+
+    /// [`Self::post`], for a job that keeps a mirrored answer pending until it has run. The thread
+    /// that runs such jobs rebuilds answers that the game waits for, so it runs at a raised
+    /// priority and looks out for the next change a moment before it sleeps.
+    pub(crate) fn post_marked(
+        self: &Arc<Self>,
+        job: impl FnOnce() + Send + 'static,
+        marked: bool,
+    ) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if queue.closed {
             return false;
@@ -276,7 +298,8 @@ impl Plugin {
                 dprintf!("Plugins: {} does not keep up, dropping messages for it\n", self.file);
             }
         }
-        queue.jobs.push_back(Box::new(job));
+        queue.jobs.push_back((Box::new(job), marked));
+        self.posted.fetch_add(1, Ordering::Release);
         if !queue.started {
             queue.started = true;
             let plugin = self.clone();
@@ -287,8 +310,16 @@ impl Plugin {
     }
 
     fn work(self: Arc<Self>) {
+        let mut raised = false;
+        let mut spin_until: Option<Instant> = None;
         loop {
-            let job = {
+            if let Some(until) = spin_until.take() {
+                let seen = self.posted.load(Ordering::Acquire);
+                while self.posted.load(Ordering::Acquire) == seen && Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+            }
+            let (job, marked) = {
                 let mut queue = self.queue.lock().unwrap();
                 loop {
                     if queue.closed {
@@ -301,8 +332,15 @@ impl Plugin {
                     queue = self.ready.wait(queue).unwrap();
                 }
             };
+            if marked && !raised {
+                raised = true;
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+            }
             if let Some(_entered) = self.enter() {
                 job();
+            }
+            if marked {
+                spin_until = Some(Instant::now() + SPIN_AFTER_MARKED);
             }
         }
     }

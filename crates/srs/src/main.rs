@@ -190,22 +190,43 @@ fn fail(e: impl std::fmt::Display) -> ! {
 }
 
 #[cfg(windows)]
-struct TimerPeriod;
+struct Timing;
 
 #[cfg(windows)]
-impl TimerPeriod {
+impl Timing {
+    /// Also keeps Windows from treating srs as a background process that may run slowly and
+    /// wake late: its console is usually hidden behind the game, which waits for it.
     fn new() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        };
         #[link(name = "winmm")]
         extern "system" {
             fn timeBeginPeriod(period: u32) -> u32;
         }
-        unsafe { timeBeginPeriod(1) };
+        let never_throttled = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&never_throttled as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+            timeBeginPeriod(1);
+        }
         Self
     }
 }
 
 #[cfg(windows)]
-impl Drop for TimerPeriod {
+impl Drop for Timing {
     fn drop(&mut self) {
         #[link(name = "winmm")]
         extern "system" {
@@ -273,7 +294,7 @@ fn main() {
 
     // Hooks connect here, also those of processes that plugins start, so it comes first.
     #[cfg(windows)]
-    let _timer_period = TimerPeriod::new();
+    let _timing = Timing::new();
     let handshake = bus::ipc::Handshake {
         hello: Arc::new(move || host.handshake()),
         // Hooks get the settings of `srs`, which are for them, and what plugins say of the cabinet.
@@ -293,7 +314,7 @@ fn main() {
     drop(server);
     host.stop();
     #[cfg(windows)]
-    drop(_timer_period);
+    drop(_timing);
     winhook::log::flush();
     std::process::exit(code as i32);
 }
