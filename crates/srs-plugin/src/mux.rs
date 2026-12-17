@@ -22,10 +22,6 @@ pub(crate) const TIMEOUT: Duration = Duration::from_millis(1500);
 /// How often a [`Wait`] is asked again.
 const AGAIN_EVERY: Duration = Duration::from_millis(10);
 
-/// How long whoever asks the worker looks out for the answer before it sleeps. Most answers take
-/// less, and waking a sleeping thread takes tens of microseconds.
-const SPIN_FOR_ANSWER: Duration = Duration::from_micros(100);
-
 /// Offers `service`, which sends every command of `commands` to any number of plugins, see
 /// [`Handlers`](crate::command::Handlers).
 ///
@@ -178,8 +174,6 @@ struct ActiveWorker {
 struct Worker {
     job: Mutex<Job>,
     changed: Condvar,
-    /// Jobs finished so far, for whoever waits for one without the lock.
-    finished: AtomicU64,
 }
 
 impl Worker {
@@ -411,13 +405,6 @@ impl Multiplexer {
         job.data.extend_from_slice(unsafe { slice(raw.data, raw.len) });
         job.out.resize(raw.out_cap, 0);
         worker.changed.notify_all();
-        let seen = worker.finished.load(Ordering::Acquire);
-        drop(job);
-        let spin_until = Instant::now() + SPIN_FOR_ANSWER;
-        while worker.finished.load(Ordering::Acquire) == seen && Instant::now() < spin_until {
-            std::hint::spin_loop();
-        }
-        let mut job = worker.job.lock().unwrap();
         while job.phase != Phase::Done {
             if job.closed {
                 return Some(false);
@@ -542,7 +529,6 @@ impl Multiplexer {
                 (job.data, job.out) = (data, out);
                 job.phase = Phase::Idle;
             }
-            worker.finished.fetch_add(1, Ordering::Release);
             worker.changed.notify_all();
         }
     }
