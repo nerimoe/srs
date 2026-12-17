@@ -41,6 +41,20 @@ pub fn encode_frame(dest: &mut Vec<u8>, body: &[u8]) {
     let _ = FRAMING.encode_vec(body, dest);
 }
 
+/// The parts of a request, as `decode_frame` returns it: address, sequence, command and payload.
+pub fn split(frame: &[u8]) -> Option<(u8, u8, u8, &[u8])> {
+    let &[_, addr, seq, code, len, ref payload @ ..] = frame else {
+        return None;
+    };
+    Some((addr, seq, code, &payload[..payload.len().min(len as usize)]))
+}
+
+/// The body of an answer to the request `seq` for `code` at `addr`, as the board makes it.
+pub fn reply_body(addr: u8, seq: u8, code: u8, status: u8, payload: &[u8]) -> Vec<u8> {
+    let n = payload.len() as u8;
+    [&[6 + n, addr, seq, code, status, n][..], payload].concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

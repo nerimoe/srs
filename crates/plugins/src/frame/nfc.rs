@@ -6,10 +6,11 @@ use windows_sys::Win32::Foundation::S_OK;
 
 use srs_plugin::command::Dispatcher;
 use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice};
-use srs_plugin::{Result as PluginResult, State};
+use srs_plugin::Result as PluginResult;
 use srs_sega as builtin;
 use winhook::dprintf;
 
+use super::mirror::{follow, Mirrored, Mirrors};
 use super::sg;
 
 const ADDR_NFC: u8 = 0x00;
@@ -58,144 +59,57 @@ pub const COMMANDS: &[(u32, &str)] = &[
     (0xF5, "led_to_normal_mode"),
 ];
 
-struct MirrorStates {
-    card_detect: State,
-    led_set: State,
-    led_rgb: State,
-    led_thinca: State,
-}
-
 pub struct Reader {
     commands: Dispatcher,
-    mirrors: Option<MirrorStates>,
+    mirrors: Mirrors,
     received: Mutex<Vec<u8>>,
     readable: Mutex<VecDeque<u8>>,
-}
-
-/// Claimable NFC raw device backed by a shared [`Reader`].
-pub struct RawReader(Arc<Reader>);
-
-impl RawDevice for RawReader {
-    fn on_open(&self) -> HRESULT {
-        self.0.on_open()
-    }
-    fn on_close(&self) {
-        self.0.on_close()
-    }
-    fn on_write(&self, data: &[u8]) -> HRESULT {
-        self.0.on_write(data)
-    }
-    fn on_write_behind(&self, data: &[u8]) -> HRESULT {
-        self.0.on_write_behind(data)
-    }
-    fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
-        self.0.on_read(out)
-    }
-    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        self.0.on_mirror_event(event);
-    }
-    fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        self.0.on_mirror_overflow(delta, total);
-    }
 }
 
 impl Reader {
     #[cfg(test)]
     pub fn new(commands: Dispatcher) -> Self {
-        Self { commands, mirrors: None, received: Mutex::default(), readable: Mutex::default() }
+        let mirrors = Mirrors::detached(&commands);
+        Self { commands, mirrors, received: Mutex::default(), readable: Mutex::default() }
     }
 
-    pub fn attach(commands: Dispatcher, device: Device) -> PluginResult<RawReader> {
-        let card_detect = commands.answer_state("card_detect")?;
-        let led_set = commands.answer_state("led_set")?;
-        let led_rgb = commands.answer_state("led_rgb")?;
-        let led_thinca = commands.answer_state("led_thinca")?;
-
+    pub fn attach(commands: Dispatcher, device: Device) -> PluginResult<Arc<Self>> {
+        let mirrors =
+            Mirrors::new(&commands, "", &["card_detect", "led_set", "led_rgb", "led_thinca"])?;
         let framing = super::sdk_framing(sg::FRAMING);
-        device.mirror(
-            "card_detect",
-            &MirrorSpec::serial_req(
+        let led = |opcode: u32| {
+            MirrorSpec::write_behind(
                 framing,
-                &[5, ADDR_NFC, 0, OP_CARD_DETECT as u8, 0],
-                &[0xFF, 0xFF, 0x00, 0xFF, 0xFF],
-            )
-            .with_exact_len(5)
-            .with_patch(2, 2, 1),
-            &card_detect,
-        )?;
-        device.mirror(
-            "led_set",
-            &MirrorSpec::write_behind(
-                framing,
-                &[0, ADDR_LED, 0, OP_LED_SET as u8],
+                &[0, ADDR_LED, 0, opcode as u8],
                 &[0x00, 0xFF, 0x00, 0xFF],
             )
-            .with_patch(2, 2, 1),
-            &led_set,
+        };
+        mirrors.bind(
+            &device,
+            &[
+                (
+                    "card_detect",
+                    MirrorSpec::serial_req(
+                        framing,
+                        &[5, ADDR_NFC, 0, OP_CARD_DETECT as u8, 0],
+                        &[0xFF, 0xFF, 0x00, 0xFF, 0xFF],
+                    )
+                    .with_exact_len(5)
+                    .with_patch(2, 2, 1),
+                ),
+                ("led_set", led(OP_LED_SET).with_patch(2, 2, 1)),
+                ("led_rgb", led(OP_LED_RGB)),
+                ("led_thinca", led(OP_LED_THINCA)),
+            ],
         )?;
-        device.mirror(
-            "led_rgb",
-            &MirrorSpec::write_behind(
-                framing,
-                &[0, ADDR_LED, 0, OP_LED_RGB as u8],
-                &[0x00, 0xFF, 0x00, 0xFF],
-            ),
-            &led_rgb,
-        )?;
-        device.mirror(
-            "led_thinca",
-            &MirrorSpec::write_behind(
-                framing,
-                &[0, ADDR_LED, 0, OP_LED_THINCA as u8],
-                &[0x00, 0xFF, 0x00, 0xFF],
-            ),
-            &led_thinca,
-        )?;
-
         let reader = Arc::new(Self {
             commands: commands.clone(),
-            mirrors: Some(MirrorStates { card_detect, led_set, led_rgb, led_thinca }),
+            mirrors,
             received: Mutex::default(),
             readable: Mutex::default(),
         });
-        let watcher = Arc::downgrade(&reader);
-        commands.on_snapshot(move |enabled| {
-            if let Some(r) = watcher.upgrade() {
-                r.on_snapshot(enabled);
-            }
-        })?;
-        Ok(RawReader(reader))
-    }
-
-    fn on_snapshot(&self, enabled: bool) {
-        let Some(m) = &self.mirrors else {
-            return;
-        };
-        if !enabled {
-            m.card_detect.release();
-            m.led_set.release();
-            m.led_rgb.release();
-            m.led_thinca.release();
-            return;
-        }
-        m.led_set.set(&[6, ADDR_LED, 0, OP_LED_SET as u8, STATUS_OK, 0]);
-        m.led_rgb.set(&[]);
-        m.led_thinca.set(&[]);
-        let mut out = [0u8; MAX_REPLY];
-        let ans = self.commands.dispatch_mirror_build(
-            0,
-            ADDR_NFC as u32,
-            OP_CARD_DETECT,
-            &[],
-            &mut out,
-            STATUS_OK as u32,
-            true,
-        );
-        if ans.answered && ans.status == 0 && ans.len == 1 && out[0] == 0 {
-            m.card_detect.set(&[7, ADDR_NFC, 0, OP_CARD_DETECT as u8, STATUS_OK, 1, 0]);
-        } else {
-            m.card_detect.release();
-        }
+        follow(&commands, &reader)?;
+        Ok(reader)
     }
 
     pub fn process(&self, received: &mut Vec<u8>) -> Vec<u8> {
@@ -220,10 +134,9 @@ impl Reader {
     }
 
     fn run_frame(&self, frame: &[u8], prebuild: bool) -> Option<Vec<u8>> {
-        let &[_, addr @ (ADDR_NFC | ADDR_LED), seq, code, len, ref payload @ ..] = frame else {
+        let (addr @ (ADDR_NFC | ADDR_LED), seq, code, payload) = sg::split(frame)? else {
             return None;
         };
-        let payload = &payload[..payload.len().min(len as usize)];
         let opcode = code as u32;
         let preset_reply = !(addr == ADDR_LED && matches!(opcode, OP_LED_RGB | OP_LED_THINCA));
 
@@ -251,8 +164,7 @@ impl Reader {
             dprintf!("NFC {addr:02x}: Unimplemented command {code:02x}\n");
             (STATUS_INVALID_COMMAND, &[][..])
         };
-        let n = slice.len() as u8;
-        Some([&[6 + n, addr, seq, code, status, n], slice].concat())
+        Some(sg::reply_body(addr, seq, code, status, slice))
     }
 
     fn on_write_behind(&self, data: &[u8]) -> HRESULT {
@@ -269,39 +181,46 @@ impl Reader {
         }
         S_OK
     }
+}
 
-    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        if event.write_behind {
-            let &[_, addr, _, code, dlen, ref rest @ ..] = event.req else {
-                return;
-            };
-            let req_payload = &rest[..rest.len().min(dlen as usize)];
-            let status = event.reply.get(4).copied().unwrap_or(STATUS_OK) as u32;
-            let rep_payload = event.reply.get(6..).unwrap_or(&[]);
-            self.commands.record_mirrored(
-                0,
-                addr as u32,
-                code as u32,
-                req_payload,
-                rep_payload,
-                status,
-            );
-        } else if event.slot_name == "card_detect" {
-            let status = event.reply.get(4).copied().unwrap_or(STATUS_OK) as u32;
-            let rep_payload = event.reply.get(6..).unwrap_or(&[]);
-            self.commands.record_mirrored(
-                0,
-                ADDR_NFC as u32,
-                OP_CARD_DETECT,
-                &[],
-                rep_payload,
-                status,
-            );
+impl Mirrored for Reader {
+    fn mirrors(&self) -> &Mirrors {
+        &self.mirrors
+    }
+
+    fn publish(&self) {
+        let m = &self.mirrors;
+        m.set("led_set", &sg::reply_body(ADDR_LED, 0, OP_LED_SET as u8, STATUS_OK, &[]));
+        m.set("led_rgb", &[]);
+        m.set("led_thinca", &[]);
+        let mut out = [0u8; MAX_REPLY];
+        let answer = self.commands.dispatch_mirror_build(
+            0,
+            ADDR_NFC as u32,
+            OP_CARD_DETECT,
+            &[],
+            &mut out,
+            STATUS_OK as u32,
+            true,
+        );
+        if answer.answered && answer.status == 0 && out[..answer.len] == [0] {
+            let idle = sg::reply_body(ADDR_NFC, 0, OP_CARD_DETECT as u8, STATUS_OK, &[0]);
+            m.set("card_detect", &idle);
+        } else {
+            m.release("card_detect");
         }
     }
 
-    fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        self.commands.record_mirror_overflow(delta, total);
+    fn recorded(&self, event: &MirrorEvent<'_>) {
+        let status = event.reply.get(4).copied().unwrap_or(STATUS_OK) as u32;
+        let reply = event.reply.get(6..).unwrap_or(&[]);
+        if event.write_behind {
+            if let Some((addr, _, code, payload)) = sg::split(event.req) {
+                self.mirrors.record(0, addr as u32, code as u32, payload, reply, status);
+            }
+        } else if event.slot_name == "card_detect" {
+            self.mirrors.record(0, ADDR_NFC as u32, OP_CARD_DETECT, &[], reply, status);
+        }
     }
 }
 
@@ -314,9 +233,7 @@ impl RawDevice for Reader {
     }
 
     fn on_close(&self) {
-        if let Some(m) = &self.mirrors {
-            m.card_detect.release();
-        }
+        self.mirrors.release("card_detect");
         self.commands.opened(0, false);
     }
 
@@ -346,10 +263,10 @@ impl RawDevice for Reader {
     }
 
     fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        Reader::on_mirror_event(self, event);
+        self.recorded(event);
     }
 
     fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        Reader::on_mirror_overflow(self, delta, total);
+        self.overflowed(delta, total);
     }
 }

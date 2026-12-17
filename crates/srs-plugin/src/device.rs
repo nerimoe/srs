@@ -52,6 +52,39 @@ pub trait RawDevice: Send + Sync + 'static {
     fn on_mirror_overflow(&self, _delta: u64, _total: u64) {}
 }
 
+/// A device that several parts share, such as a plugin and the handles it hands out.
+impl<T: RawDevice + ?Sized> RawDevice for std::sync::Arc<T> {
+    fn on_open(&self) -> HResult {
+        (**self).on_open()
+    }
+    fn on_close(&self) {
+        (**self).on_close()
+    }
+    fn on_write(&self, data: &[u8]) -> HResult {
+        (**self).on_write(data)
+    }
+    fn on_write_behind(&self, data: &[u8]) -> HResult {
+        (**self).on_write_behind(data)
+    }
+    fn on_read(&self, out: &mut [u8]) -> std::result::Result<usize, HResult> {
+        (**self).on_read(out)
+    }
+    fn on_ioctl(
+        &self,
+        code: u32,
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Option<std::result::Result<usize, HResult>> {
+        (**self).on_ioctl(code, data, out)
+    }
+    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
+        (**self).on_mirror_event(event)
+    }
+    fn on_mirror_overflow(&self, delta: u64, total: u64) {
+        (**self).on_mirror_overflow(delta, total)
+    }
+}
+
 /// Handle to the `devices` service (cabinet device registry & alias resolver).
 ///
 /// Plugins that need raw OS devices (for `claim` or direct-command IOCTLs) declare

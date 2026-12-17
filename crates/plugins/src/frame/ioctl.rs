@@ -1,47 +1,57 @@
 //! Devices without frames: every IOCTL is a command already.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::command::Dispatcher;
 use srs_plugin::device::{Device, MirrorEvent, MirrorKind, MirrorSpec, RawDevice};
-use srs_plugin::{Result as PluginResult, State};
+use srs_plugin::Result as PluginResult;
+
+use super::mirror::{follow, Mirrored, Mirrors};
 
 pub struct Ioctls {
     commands: Dispatcher,
-    mirror_slot: Option<(u32, State)>,
-    enabled: Arc<AtomicBool>,
+    mirrors: Mirrors,
+    /// The request that is mirrored, if any.
+    mirrored: u32,
 }
 
 impl Ioctls {
     pub fn new(commands: Dispatcher) -> Self {
-        Self { commands, mirror_slot: None, enabled: Arc::new(AtomicBool::new(false)) }
+        let mirrors = Mirrors::detached(&commands);
+        Self { commands, mirrors, mirrored: 0 }
     }
 
-    pub fn hwmon(commands: Dispatcher, device: Device) -> PluginResult<Self> {
+    pub fn hwmon(commands: Dispatcher, device: Device) -> PluginResult<Arc<Self>> {
         let code = HWMON[0].0;
-        let state = commands.answer_state("cpu_temp")?;
-        device.mirror("cpu_temp", &MirrorSpec::ioctl(code), &state)?;
-        let enabled = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&enabled);
-        let st = state.clone();
-        let build = commands.clone();
-        commands.on_snapshot(move |on| {
-            flag.store(on, Ordering::Release);
-            if !on {
-                st.release();
-                return;
-            }
-            let mut out = [0u8; 64];
-            let ans = build.dispatch_mirror_build(0, 0, code, &[], &mut out, 0, true);
-            if ans.answered && ans.status == 0 {
-                st.set(&out[..ans.len]);
-            } else {
-                st.release();
-            }
-        })?;
-        Ok(Self { commands, mirror_slot: Some((code, state)), enabled })
+        let mirrors = Mirrors::new(&commands, "", &["cpu_temp"])?;
+        mirrors.bind(&device, &[("cpu_temp", MirrorSpec::ioctl(code))])?;
+        let this = Arc::new(Self { commands: commands.clone(), mirrors, mirrored: code });
+        follow(&commands, &this)?;
+        Ok(this)
+    }
+}
+
+impl Mirrored for Ioctls {
+    fn mirrors(&self) -> &Mirrors {
+        &self.mirrors
+    }
+
+    fn publish(&self) {
+        let mut out = [0u8; 64];
+        let answer =
+            self.commands.dispatch_mirror_build(0, 0, self.mirrored, &[], &mut out, 0, true);
+        if answer.answered && answer.status == 0 {
+            self.mirrors.set("cpu_temp", &out[..answer.len]);
+        } else {
+            self.mirrors.release("cpu_temp");
+        }
+    }
+
+    fn recorded(&self, event: &MirrorEvent<'_>) {
+        if event.kind == MirrorKind::Ioctl {
+            self.mirrors.record(0, 0, event.code, event.req, event.reply, 0);
+        }
     }
 }
 
@@ -53,10 +63,8 @@ impl RawDevice for Ioctls {
 
     fn on_close(&self) {
         self.commands.opened(0, false);
-        if let Some((_, st)) = &self.mirror_slot {
-            if !self.enabled.load(Ordering::Acquire) {
-                st.release();
-            }
+        if !self.mirrors.enabled() {
+            self.mirrors.release_all();
         }
     }
 
@@ -78,13 +86,11 @@ impl RawDevice for Ioctls {
     }
 
     fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        if event.kind == MirrorKind::Ioctl {
-            self.commands.record_mirrored(0, 0, event.code, event.req, event.reply, 0);
-        }
+        self.recorded(event);
     }
 
     fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        self.commands.record_mirror_overflow(delta, total);
+        self.overflowed(delta, total);
     }
 }
 

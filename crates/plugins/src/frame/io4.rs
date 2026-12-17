@@ -1,13 +1,14 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use srs_plugin::command::Dispatcher;
 use srs_plugin::device::{Device, MirrorEvent, MirrorKind, MirrorSpec, RawDevice};
-use srs_plugin::State;
 use srs_sega as builtin;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, E_FAIL, S_OK};
 use winhook::{dprintf, hr_from_win32};
+
+use super::mirror::{follow, Mirrored, Mirrors};
 
 const IOCTL_HID_GET_MANUFACTURER_STRING: u32 = (0x0B << 16) | (110 << 2) | 2;
 const IOCTL_HID_GET_PRODUCT_STRING: u32 = (0x0B << 16) | (111 << 2) | 2;
@@ -36,121 +37,44 @@ pub const COMMANDS: &[(u32, &str)] = &[
 
 pub struct Board {
     commands: Dispatcher,
-    answer_poll: State,
-    snapshot_enabled: AtomicBool,
+    mirrors: Mirrors,
     system_status: AtomicU8,
     poll_buf: Mutex<[u8; REPORT_LEN]>,
-}
-
-/// Claimable IO4 raw device handle backed by a shared [`Board`].
-pub struct RawBoard(Arc<Board>);
-
-impl RawDevice for RawBoard {
-    fn on_open(&self) -> HRESULT {
-        self.0.on_open()
-    }
-
-    fn on_close(&self) {
-        self.0.on_close();
-    }
-
-    fn on_write(&self, data: &[u8]) -> HRESULT {
-        self.0.on_write(data)
-    }
-
-    fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
-        self.0.on_read(out)
-    }
-
-    fn on_ioctl(&self, code: u32, input: &[u8], out: &mut [u8]) -> Option<Result<usize, HRESULT>> {
-        self.0.on_ioctl(code, input, out)
-    }
-
-    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        self.0.on_mirror_event(event);
-    }
-
-    fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        self.0.on_mirror_overflow(delta, total);
-    }
 }
 
 impl Board {
     #[cfg(test)]
     pub fn new(commands: Dispatcher) -> Self {
-        let answer_poll = commands.answer_state("poll").expect("answer.poll state");
+        let mirrors = Mirrors::new(&commands, "", &["poll"]).expect("answer.poll state");
         Self {
             commands,
-            answer_poll,
-            snapshot_enabled: AtomicBool::new(false),
+            mirrors,
             system_status: AtomicU8::new(0x02),
             poll_buf: Mutex::new([0u8; REPORT_LEN]),
         }
     }
 
-    pub fn attach(commands: Dispatcher, device: Device) -> srs_plugin::Result<RawBoard> {
-        let answer_poll = commands.answer_state("poll")?;
-        device.mirror("poll", &MirrorSpec::hid_read(), &answer_poll)?;
+    pub fn attach(commands: Dispatcher, device: Device) -> srs_plugin::Result<Arc<Self>> {
+        let mirrors = Mirrors::new(&commands, "", &["poll"])?;
+        mirrors.bind(&device, &[("poll", MirrorSpec::hid_read())])?;
         let board = Arc::new(Self {
             commands: commands.clone(),
-            answer_poll,
-            snapshot_enabled: AtomicBool::new(false),
+            mirrors,
             system_status: AtomicU8::new(0x02),
             poll_buf: Mutex::new([0u8; REPORT_LEN]),
         });
-        let watcher = Arc::downgrade(&board);
-        commands.on_snapshot(move |enabled| {
-            if let Some(board) = watcher.upgrade() {
-                board.on_snapshot(enabled);
-            }
-        })?;
-        Ok(RawBoard(board))
+        follow(&commands, &board)?;
+        Ok(board)
     }
 
     fn clear_snapshot(&self) {
-        self.answer_poll.release();
+        self.mirrors.release_all();
     }
 
     fn publish_snapshot_bytes(&self, report: &[u8]) {
-        if self.snapshot_enabled.load(Ordering::Acquire) {
-            self.answer_poll.set(report);
+        if self.mirrors.enabled() {
+            self.mirrors.set("poll", report);
         }
-    }
-
-    fn on_snapshot(&self, enabled: bool) {
-        self.snapshot_enabled.store(enabled, Ordering::Release);
-        if enabled {
-            self.refresh_snapshot();
-        } else {
-            self.clear_snapshot();
-        }
-    }
-
-    fn refresh_snapshot(&self) {
-        if !self.snapshot_enabled.load(Ordering::Acquire) {
-            self.clear_snapshot();
-            return;
-        }
-        let mut buf = self.poll_buf.lock().unwrap();
-        match self.poll_slice_preview(&mut buf[..]) {
-            Ok(true) => {
-                if self.snapshot_enabled.load(Ordering::Acquire) {
-                    self.answer_poll.set(&buf[..REPORT_LEN]);
-                }
-            }
-            _ => self.clear_snapshot(),
-        }
-    }
-
-    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        if event.kind == MirrorKind::HidRead && event.slot_name == "poll" {
-            let status = [self.system_status.load(Ordering::Relaxed)];
-            self.commands.record_mirrored(0, 0, OP_POLL, &status, event.reply, 0);
-        }
-    }
-
-    fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        self.commands.record_mirror_overflow(delta, total);
     }
 
     #[cfg(test)]
@@ -212,15 +136,36 @@ impl Board {
             self.clear_snapshot();
             return hr_from_win32(answer.status);
         }
-        self.refresh_snapshot();
+        self.sync_mirrors();
         S_OK
+    }
+}
+
+impl Mirrored for Board {
+    fn mirrors(&self) -> &Mirrors {
+        &self.mirrors
+    }
+
+    fn publish(&self) {
+        let mut buf = self.poll_buf.lock().unwrap();
+        match self.poll_slice_preview(&mut buf[..]) {
+            Ok(true) => self.mirrors.set("poll", &buf[..REPORT_LEN]),
+            _ => self.clear_snapshot(),
+        }
+    }
+
+    fn recorded(&self, event: &MirrorEvent<'_>) {
+        if event.kind == MirrorKind::HidRead && event.slot_name == "poll" {
+            let status = [self.system_status.load(Ordering::Relaxed)];
+            self.mirrors.record(0, 0, OP_POLL, &status, event.reply, 0);
+        }
     }
 }
 
 impl RawDevice for Board {
     fn on_open(&self) -> HRESULT {
         self.commands.opened(0, true);
-        self.refresh_snapshot();
+        self.sync_mirrors();
         S_OK
     }
 
@@ -264,5 +209,13 @@ impl RawDevice for Board {
             return Some(Err(hr_from_win32(answer.status)));
         }
         Some(Ok(answer.len))
+    }
+
+    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
+        self.recorded(event);
+    }
+
+    fn on_mirror_overflow(&self, delta: u64, total: u64) {
+        self.overflowed(delta, total);
     }
 }

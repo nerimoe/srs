@@ -12,9 +12,11 @@ use windows_sys::Win32::Foundation::S_OK;
 
 use srs_plugin::command::Dispatcher;
 use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice};
-use srs_plugin::{Result as PluginResult, State};
+use srs_plugin::Result as PluginResult;
 use srs_sega as builtin;
 use winhook::dprintf;
+
+use super::mirror::{follow, Mirrored, Mirrors};
 
 const FRAME_SYNC: u8 = 0xFF;
 
@@ -65,14 +67,26 @@ fn decode_frame(src: &mut Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 
-fn encode_frame(dest: &mut Vec<u8>, cmd: u8, payload: &[u8]) {
-    let mut body = [0u8; 259];
+/// Command and payload of a frame, as `decode_frame` returns it.
+fn split(frame: &[u8]) -> Option<(u8, &[u8])> {
+    let [_, cmd, _, payload @ ..] = frame else {
+        return None;
+    };
+    Some((*cmd, payload))
+}
+
+/// The body of a frame, in `buf`.
+fn frame_body<'a>(buf: &'a mut [u8; 259], cmd: u8, payload: &[u8]) -> &'a [u8] {
     let n = 3 + payload.len();
-    body[0] = FRAME_SYNC;
-    body[1] = cmd;
-    body[2] = payload.len() as u8;
-    body[3..n].copy_from_slice(payload);
-    let _ = FRAMING.encode_vec(&body[..n], dest);
+    buf[0] = FRAME_SYNC;
+    buf[1] = cmd;
+    buf[2] = payload.len() as u8;
+    buf[3..n].copy_from_slice(payload);
+    &buf[..n]
+}
+
+fn encode_frame(dest: &mut Vec<u8>, cmd: u8, payload: &[u8]) {
+    let _ = FRAMING.encode_vec(frame_body(&mut [0u8; 259], cmd, payload), dest);
 }
 
 /// What the slider does when nobody says otherwise: these are not answered.
@@ -87,120 +101,43 @@ struct Link {
     scanning: Option<Instant>,
 }
 
-struct SliderMirrors {
-    scan: State,
-    set_led: State,
-}
-
 pub struct Slider {
     commands: Dispatcher,
-    mirrors: Option<SliderMirrors>,
-    snapshot_enabled: AtomicBool,
+    mirrors: Mirrors,
     scan_active: AtomicBool,
     link: Mutex<Link>,
-}
-
-/// Claimable slider raw device backed by a shared [`Slider`].
-pub struct RawSlider(Arc<Slider>);
-
-impl RawDevice for RawSlider {
-    fn on_open(&self) -> HRESULT {
-        self.0.on_open()
-    }
-    fn on_close(&self) {
-        self.0.on_close()
-    }
-    fn on_write(&self, data: &[u8]) -> HRESULT {
-        self.0.on_write(data)
-    }
-    fn on_write_behind(&self, data: &[u8]) -> HRESULT {
-        self.0.on_write_behind(data)
-    }
-    fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
-        self.0.on_read(out)
-    }
-    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        self.0.on_mirror_event(event);
-    }
-    fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        self.0.on_mirror_overflow(delta, total);
-    }
 }
 
 impl Slider {
     #[cfg(test)]
     pub fn new(commands: Dispatcher) -> Self {
         let link = Link { received: Vec::new(), readable: VecDeque::new(), scanning: None };
-        Self {
-            commands,
-            mirrors: None,
-            snapshot_enabled: AtomicBool::new(false),
-            scan_active: AtomicBool::new(false),
-            link: Mutex::new(link),
-        }
+        let mirrors = Mirrors::detached(&commands);
+        Self { commands, mirrors, scan_active: AtomicBool::new(false), link: Mutex::new(link) }
     }
 
-    pub fn attach(commands: Dispatcher, device: Device) -> PluginResult<RawSlider> {
-        let scan = commands.answer_state("scan")?;
-        let set_led = commands.answer_state("set_led")?;
+    pub fn attach(commands: Dispatcher, device: Device) -> PluginResult<Arc<Self>> {
+        let mirrors = Mirrors::new(&commands, "", &["scan", "set_led"])?;
         let framing = super::sdk_framing(FRAMING);
-        device.mirror(
-            "scan",
-            &MirrorSpec::serial_stream(framing, REPORT_EVERY.as_micros() as u32),
-            &scan,
-        )?;
-        device.mirror(
-            "set_led",
-            &MirrorSpec::write_behind(framing, &[FRAME_SYNC, OP_SET_LED], &[0xFF, 0xFF]),
-            &set_led,
+        mirrors.bind(
+            &device,
+            &[
+                ("scan", MirrorSpec::serial_stream(framing, REPORT_EVERY.as_micros() as u32)),
+                (
+                    "set_led",
+                    MirrorSpec::write_behind(framing, &[FRAME_SYNC, OP_SET_LED], &[0xFF, 0xFF]),
+                ),
+            ],
         )?;
         let link = Link { received: Vec::new(), readable: VecDeque::new(), scanning: None };
         let slider = Arc::new(Self {
             commands: commands.clone(),
-            mirrors: Some(SliderMirrors { scan, set_led }),
-            snapshot_enabled: AtomicBool::new(false),
+            mirrors,
             scan_active: AtomicBool::new(false),
             link: Mutex::new(link),
         });
-        let watcher = Arc::downgrade(&slider);
-        commands.on_snapshot(move |enabled| {
-            if let Some(s) = watcher.upgrade() {
-                s.on_snapshot(enabled);
-            }
-        })?;
-        Ok(RawSlider(slider))
-    }
-
-    fn on_snapshot(&self, enabled: bool) {
-        self.snapshot_enabled.store(enabled, Ordering::Release);
-        self.sync_mirrors();
-    }
-
-    fn sync_mirrors(&self) {
-        let Some(m) = &self.mirrors else {
-            return;
-        };
-        if !self.snapshot_enabled.load(Ordering::Acquire) {
-            m.scan.release();
-            m.set_led.release();
-            return;
-        }
-        m.set_led.set(&[]);
-        if !self.scan_active.load(Ordering::Acquire) {
-            m.scan.release();
-            return;
-        }
-        let mut out = [0u8; MAX_REPLY];
-        let ans =
-            self.commands.dispatch_mirror_build(0, 0, OP_REPORT as u32, &[], &mut out, 0, true);
-        if ans.answered && ans.reply {
-            let mut body = Vec::with_capacity(3 + ans.len);
-            body.extend_from_slice(&[FRAME_SYNC, OP_REPORT, ans.len as u8]);
-            body.extend_from_slice(&out[..ans.len]);
-            m.scan.set(&body);
-        } else {
-            m.scan.release();
-        }
+        follow(&commands, &slider)?;
+        Ok(slider)
     }
 
     fn run(&self, opcode: u8, payload: &[u8], link: &mut Link) {
@@ -234,7 +171,9 @@ impl Slider {
     fn take_in(&self, data: &[u8], link: &mut Link) {
         link.received.extend_from_slice(data);
         while let Some(frame) = decode_frame(&mut link.received) {
-            self.run(frame[1], &frame[3..], link);
+            if let Some((opcode, payload)) = split(&frame) {
+                self.run(opcode, payload, link);
+            }
         }
     }
 
@@ -259,7 +198,9 @@ impl Slider {
         let mut link = self.link.lock().unwrap();
         link.received.extend_from_slice(data);
         while let Some(frame) = decode_frame(&mut link.received) {
-            let (opcode, payload) = (frame[1], &frame[3..]);
+            let Some((opcode, payload)) = split(&frame) else {
+                continue;
+            };
             let mut out = [0u8; MAX_REPLY];
             let _ = self.commands.dispatch_mirror_build(
                 0,
@@ -273,20 +214,39 @@ impl Slider {
         }
         S_OK
     }
+}
 
-    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        if event.write_behind {
-            let opcode = event.req.get(1).copied().unwrap_or(OP_SET_LED) as u32;
-            let payload = event.req.get(3..).unwrap_or(&[]);
-            self.commands.record_mirrored(0, 0, opcode, payload, &[], 0);
-        } else if event.slot_name == "scan" {
-            let payload = event.reply.get(3..).unwrap_or(&[]);
-            self.commands.record_mirrored(0, 0, OP_REPORT as u32, &[], payload, 0);
+impl Mirrored for Slider {
+    fn mirrors(&self) -> &Mirrors {
+        &self.mirrors
+    }
+
+    fn publish(&self) {
+        self.mirrors.set("set_led", &[]);
+        if !self.scan_active.load(Ordering::Acquire) {
+            self.mirrors.release("scan");
+            return;
+        }
+        let mut out = [0u8; MAX_REPLY];
+        let ans =
+            self.commands.dispatch_mirror_build(0, 0, OP_REPORT as u32, &[], &mut out, 0, true);
+        if ans.answered && ans.reply {
+            let body = frame_body(&mut [0u8; 259], OP_REPORT, &out[..ans.len]).to_vec();
+            self.mirrors.set("scan", &body);
+        } else {
+            self.mirrors.release("scan");
         }
     }
 
-    fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        self.commands.record_mirror_overflow(delta, total);
+    fn recorded(&self, event: &MirrorEvent<'_>) {
+        if event.write_behind {
+            if let Some((opcode, payload)) = split(event.req) {
+                self.mirrors.record(0, 0, opcode as u32, payload, &[], 0);
+            }
+        } else if event.slot_name == "scan" {
+            let payload = event.reply.get(3..).unwrap_or(&[]);
+            self.mirrors.record(0, 0, OP_REPORT as u32, &[], payload, 0);
+        }
     }
 }
 
@@ -333,11 +293,11 @@ impl RawDevice for Slider {
     }
 
     fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        Slider::on_mirror_event(self, event);
+        self.recorded(event);
     }
 
     fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        Slider::on_mirror_overflow(self, delta, total);
+        self.overflowed(delta, total);
     }
 }
 

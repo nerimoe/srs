@@ -10,10 +10,11 @@ use windows_sys::Win32::Foundation::S_OK;
 
 use srs_plugin::command::Dispatcher;
 use srs_plugin::device::{Device, MirrorEvent, MirrorSpec, RawDevice};
-use srs_plugin::{Result as PluginResult, State};
+use srs_plugin::Result as PluginResult;
 use winhook::dprintf;
 
 use super::led15070::{decode_frame, encode_frame, FRAME_SYNC, FRAMING};
+use super::mirror::{follow, Mirrored, Mirrors};
 
 const STATUS_OK: u8 = 0x01;
 const REPORT_OK: u8 = 0x01;
@@ -53,6 +54,21 @@ fn can_be_quiet(opcode: u8) -> bool {
     matches!(opcode, 0x3F | 0x80..=0x86)
 }
 
+/// Destination, source, opcode and payload of a request, as `decode_frame` returns it.
+fn split(frame: &[u8]) -> Option<(u8, u8, u8, &[u8])> {
+    let [_, dest, src, _, opcode, payload @ ..] = frame else {
+        return None;
+    };
+    Some((*dest, *src, *opcode, payload))
+}
+
+/// The body of the answer to `opcode`, sent to `to` from `from`.
+fn reply_body(to: u8, from: u8, opcode: u8, status: u8, payload: &[u8]) -> Vec<u8> {
+    let mut body = vec![FRAME_SYNC, to, from, 3 + payload.len() as u8, status, opcode, REPORT_OK];
+    body.extend(payload);
+    body
+}
+
 pub struct Board {
     commands: Dispatcher,
     unit: u32,
@@ -60,139 +76,72 @@ pub struct Board {
     /// and says what it now does in its answer, which is what counts here.
     responds: AtomicBool,
     addr: AtomicU8,
-    snapshot_enabled: AtomicBool,
     device: Option<Device>,
-    wb_states: Mutex<Vec<(&'static str, bool, u8, u8, State)>>,
+    mirrors: Mirrors,
     received: Mutex<Vec<u8>>,
     readable: Mutex<VecDeque<u8>>,
 }
 
-/// Claimable LED15093 raw device backed by a shared [`Board`].
-pub struct RawBoard(Arc<Board>);
-
-impl RawDevice for RawBoard {
-    fn on_open(&self) -> HRESULT {
-        self.0.on_open()
-    }
-    fn on_close(&self) {
-        self.0.on_close()
-    }
-    fn on_write(&self, data: &[u8]) -> HRESULT {
-        self.0.on_write(data)
-    }
-    fn on_write_behind(&self, data: &[u8]) -> HRESULT {
-        self.0.on_write_behind(data)
-    }
-    fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
-        self.0.on_read(out)
-    }
-    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        self.0.on_mirror_event(event);
-    }
-    fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        self.0.on_mirror_overflow(delta, total);
-    }
-}
+/// The requests that are mirrored: `(name, spoken to all boards, opcode, mask of the opcode)`.
+const MIRRORED: [(&str, bool, u8, u8); 6] = [
+    ("u_3f", false, 0x3F, 0xFF),
+    ("u_80_83", false, 0x80, 0xFC),
+    ("u_84_85", false, 0x84, 0xFE),
+    ("b_3f", true, 0x3F, 0xFF),
+    ("b_80_83", true, 0x80, 0xFC),
+    ("b_84_85", true, 0x84, 0xFE),
+];
 
 impl Board {
     #[cfg(test)]
     pub fn new(commands: Dispatcher, unit: u32) -> Self {
+        let mirrors = Mirrors::detached(&commands);
         Self {
             commands,
             unit,
             responds: AtomicBool::new(true),
             addr: AtomicU8::new(BOARD_ADDR),
-            snapshot_enabled: AtomicBool::new(false),
             device: None,
-            wb_states: Mutex::default(),
+            mirrors,
             received: Mutex::new(Vec::new()),
             readable: Mutex::new(VecDeque::new()),
         }
     }
 
-    pub fn attach(commands: Dispatcher, device: Device, unit: u32) -> PluginResult<RawBoard> {
-        let defs: [(&'static str, bool, u8, u8); 6] = [
-            ("u_3f", false, 0x3F, 0xFF),
-            ("u_80_83", false, 0x80, 0xFC),
-            ("u_84_85", false, 0x84, 0xFE),
-            ("b_3f", true, 0x3F, 0xFF),
-            ("b_80_83", true, 0x80, 0xFC),
-            ("b_84_85", true, 0x84, 0xFE),
-        ];
-        let mut states = Vec::with_capacity(defs.len());
-        for (name, broadcast, op, mask) in defs {
-            let st = commands.answer_state(&format!("u{unit}.{name}"))?;
-            states.push((name, broadcast, op, mask, st));
-        }
+    pub fn attach(commands: Dispatcher, device: Device, unit: u32) -> PluginResult<Arc<Self>> {
+        let mirrors = Mirrors::new(&commands, &format!("u{unit}."), &MIRRORED.map(|m| m.0))?;
         let board = Arc::new(Self {
             commands: commands.clone(),
             unit,
             responds: AtomicBool::new(true),
             addr: AtomicU8::new(BOARD_ADDR),
-            snapshot_enabled: AtomicBool::new(false),
             device: Some(device),
-            wb_states: Mutex::new(states),
+            mirrors,
             received: Mutex::new(Vec::new()),
             readable: Mutex::new(VecDeque::new()),
         });
         board.bind_mirrors()?;
-        let watcher = Arc::downgrade(&board);
-        commands.on_snapshot(move |enabled| {
-            if let Some(b) = watcher.upgrade() {
-                b.on_snapshot(enabled);
-            }
-        })?;
-        Ok(RawBoard(board))
+        follow(&commands, &board)?;
+        Ok(board)
     }
 
+    /// Says which requests are for this board, which depends on the address it has now.
     fn bind_mirrors(&self) -> PluginResult<()> {
-        let Some(device) = self.device else {
+        let Some(device) = &self.device else {
             return Ok(());
         };
         let addr = self.addr.load(Ordering::Acquire);
-        let states = self.wb_states.lock().unwrap();
         let framing = super::sdk_framing(FRAMING);
-        for (name, broadcast, op, op_mask, st) in &*states {
-            let dest = if *broadcast { 0 } else { addr };
+        let specs = MIRRORED.map(|(name, broadcast, op, op_mask)| {
+            let dest = if broadcast { 0 } else { addr };
             let spec = MirrorSpec::write_behind(
                 framing,
-                &[FRAME_SYNC, dest, 0, 0, *op],
-                &[0xFF, 0xFF, 0, 0, *op_mask],
-            )
-            .with_patch(2, 1, 1)
-            .with_patch(4, 5, 1);
-            device.mirror(name, &spec, st)?;
-        }
-        Ok(())
-    }
-
-    fn on_snapshot(&self, enabled: bool) {
-        self.snapshot_enabled.store(enabled, Ordering::Release);
-        self.sync_mirrors();
-    }
-
-    fn sync_mirrors(&self) {
-        let states = self.wb_states.lock().unwrap();
-        if states.is_empty() {
-            return;
-        }
-        if !self.snapshot_enabled.load(Ordering::Acquire) {
-            for (_, _, _, _, st) in &*states {
-                st.release();
-            }
-            return;
-        }
-        let addr = self.addr.load(Ordering::Acquire);
-        if self.responds.load(Ordering::Acquire) {
-            let ack = [FRAME_SYNC, 0, addr, 3, STATUS_OK, 0, REPORT_OK];
-            for (_, _, _, _, st) in &*states {
-                st.set(&ack);
-            }
-        } else {
-            for (_, _, _, _, st) in &*states {
-                st.set(&[]);
-            }
-        }
+                &[FRAME_SYNC, dest, 0, 0, op],
+                &[0xFF, 0xFF, 0, 0, op_mask],
+            );
+            (name, spec.with_patch(2, 1, 1).with_patch(4, 5, 1))
+        });
+        self.mirrors.bind(device, &specs)
     }
 
     pub fn process(&self, received: &mut Vec<u8>) -> Vec<u8> {
@@ -207,21 +156,21 @@ impl Board {
     }
 
     fn run(&self, frame: &[u8], tx: &mut Vec<u8>) {
-        let [_, dest, src, _, opcode, payload @ ..] = frame else {
+        let Some((dest, src, opcode, payload)) = split(frame) else {
             return;
         };
-        let preset_reply = !can_be_quiet(*opcode) || self.responds.load(Ordering::Relaxed);
+        let preset_reply = !can_be_quiet(opcode) || self.responds.load(Ordering::Relaxed);
         let mut out = [0u8; MAX_REPLY];
         let answer = self.commands.dispatch(
             self.unit,
-            *opcode as u32,
+            opcode as u32,
             payload,
             &mut out,
             STATUS_OK as u32,
             preset_reply,
         );
         let mut dirty = false;
-        match (*opcode, payload) {
+        match (opcode, payload) {
             (OP_RESET, _) => {
                 self.responds.store(true, Ordering::Relaxed);
                 dirty = true;
@@ -244,11 +193,8 @@ impl Board {
             dprintf!("LED 15093: Unhandled command {opcode:02x}\n");
         } else if answer.reply {
             // Spoken to on all addresses, it answers from its own.
-            let from = if *dest == 0 { self.addr.load(Ordering::Relaxed) } else { *dest };
-            let len = 3 + answer.len as u8;
-            let mut body = vec![FRAME_SYNC, *src, from, len];
-            body.extend([answer.status as u8, *opcode, REPORT_OK]);
-            body.extend(&out[..answer.len]);
+            let from = if dest == 0 { self.addr.load(Ordering::Relaxed) } else { dest };
+            let body = reply_body(src, from, opcode, answer.status as u8, &out[..answer.len]);
             encode_frame(tx, &body);
         }
     }
@@ -259,16 +205,16 @@ impl Board {
         loop {
             match decode_frame(&mut received) {
                 Ok(Some(frame)) => {
-                    let [_, _, _, _, opcode, payload @ ..] = &frame[..] else {
+                    let Some((_, _, opcode, payload)) = split(&frame) else {
                         continue;
                     };
                     let preset_reply =
-                        !can_be_quiet(*opcode) || self.responds.load(Ordering::Relaxed);
+                        !can_be_quiet(opcode) || self.responds.load(Ordering::Relaxed);
                     let mut out = [0u8; MAX_REPLY];
                     let _ = self.commands.dispatch_mirror_build(
                         self.unit,
                         0,
-                        *opcode as u32,
+                        opcode as u32,
                         payload,
                         &mut out,
                         STATUS_OK as u32,
@@ -281,20 +227,29 @@ impl Board {
         }
         S_OK
     }
+}
 
-    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        if !event.write_behind {
-            return;
+impl Mirrored for Board {
+    fn mirrors(&self) -> &Mirrors {
+        &self.mirrors
+    }
+
+    fn publish(&self) {
+        match self.responds.load(Ordering::Acquire) {
+            true => {
+                let from = self.addr.load(Ordering::Acquire);
+                self.mirrors.set_all(&reply_body(0, from, 0, STATUS_OK, &[]));
+            }
+            false => self.mirrors.set_all(&[]),
         }
-        let &[_, _, _, _, opcode, ref payload @ ..] = event.req else {
+    }
+
+    fn recorded(&self, event: &MirrorEvent<'_>) {
+        let Some((_, _, opcode, payload)) = split(event.req).filter(|_| event.write_behind) else {
             return;
         };
         let status = event.reply.get(4).copied().unwrap_or(STATUS_OK) as u32;
-        self.commands.record_mirrored(self.unit, 0, opcode as u32, payload, &[], status);
-    }
-
-    fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        self.commands.record_mirror_overflow(delta, total);
+        self.mirrors.record(self.unit, 0, opcode as u32, payload, &[], status);
     }
 }
 
@@ -337,11 +292,11 @@ impl RawDevice for Board {
     }
 
     fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        Board::on_mirror_event(self, event);
+        self.recorded(event);
     }
 
     fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        Board::on_mirror_overflow(self, delta, total);
+        self.overflowed(delta, total);
     }
 }
 
