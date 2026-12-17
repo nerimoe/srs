@@ -1299,8 +1299,6 @@ impl MirrorHub {
     }
 
     fn run(&self) {
-        // It hands on what the game read and wrote from the mirrors, and keeps them alive.
-        crate::plugin::raise_for_game();
         let mut last_touch = Instant::now();
         while !self.stopped.load(Ordering::Acquire) {
             let mut more = false;

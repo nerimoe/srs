@@ -63,9 +63,10 @@ struct Queued {
 
 /// How the delivery thread runs. What a raised thread posts is on the game's path as much as that
 /// thread is: an output of the game on its way to the plugin that shows it, or an input on its way
-/// to an answer. The delivery thread takes over the raised priority for as long as it has such
-/// jobs; it is raised before it is woken, as at normal priority the game's busy threads keep it
-/// from even getting to raise itself.
+/// to an answer. The delivery thread takes over the raised priority until it next runs a job that
+/// is not raised; it is raised before it is woken, as at normal priority the game's busy threads
+/// keep it from even getting to raise itself. Waiting costs nothing at either priority, so a thread
+/// that only gets raised jobs never changes its priority again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Lane {
     #[default]
@@ -98,7 +99,7 @@ impl Queue {
         }
     }
 
-    /// On the delivery thread: back to normal priority once no raised job comes next. Under the
+    /// On the delivery thread: back to normal priority before a job that is not raised. Under the
     /// lock, so that a raise for a job posted meanwhile is not undone.
     fn drop_carried(&mut self) {
         if self.lane != Lane::Carried {
@@ -423,7 +424,6 @@ impl Plugin {
                         }
                         None => {
                             queue.overflowing = false;
-                            queue.drop_carried();
                             queue = self.ready.wait(queue).unwrap();
                         }
                     }
