@@ -758,6 +758,9 @@ impl Instances {
         for mistake in config::strays(&doc, &names) {
             self.tell(mistake);
         }
+        for mistake in doc.unread() {
+            self.tell(mistake);
+        }
     }
 
     fn tell(&self, mistake: String) {

@@ -86,11 +86,14 @@ pub struct TomlDoc {
     entries: BTreeMap<String, TomlValue>,
     /// Keys something asked for, to find the misspelled ones.
     used: Mutex<BTreeSet<String>>,
+    /// What `parse` could not read: the line, and the key if the line has one. Never the value,
+    /// which may be a secret.
+    unread: Vec<(usize, Option<String>)>,
 }
 
 impl TomlDoc {
     pub fn from_entries(entries: impl IntoIterator<Item = (String, TomlValue)>) -> Self {
-        Self { entries: entries.into_iter().collect(), used: Mutex::default() }
+        Self { entries: entries.into_iter().collect(), ..Self::default() }
     }
 
     /// All settings, for sending them to another process.
@@ -122,10 +125,13 @@ impl TomlDoc {
         let mut section = String::new();
         let mut pending_key: Option<String> = None;
         let mut pending_val = String::new();
+        let mut pending_line = 0;
         let mut bracket_depth: i32 = 0;
+        let mut unread = Vec::new();
 
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-        for raw_line in src.lines() {
+        for (number, raw_line) in src.lines().enumerate() {
+            let number = number + 1;
             let line = strip_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
@@ -136,8 +142,9 @@ impl TomlDoc {
                 pending_val.push_str(line);
                 bracket_depth += count_brackets(line);
                 if bracket_depth <= 0 {
-                    if let Some(val) = parse_value(pending_val.trim()) {
-                        entries.insert(key.clone(), val);
+                    match parse_value(pending_val.trim()) {
+                        Some(val) => _ = entries.insert(key.clone(), val),
+                        None => unread.push((pending_line, Some(key.clone()))),
                     }
                     pending_key = None;
                     pending_val.clear();
@@ -152,6 +159,7 @@ impl TomlDoc {
             }
 
             let Some(eq) = line.find('=') else {
+                unread.push((number, None));
                 continue;
             };
             let k = line[..eq].trim();
@@ -163,13 +171,34 @@ impl TomlDoc {
             if depth > 0 {
                 pending_key = Some(full_key);
                 pending_val = v_str.to_string();
+                pending_line = number;
                 bracket_depth = depth;
-            } else if let Some(val) = parse_value(v_str) {
-                entries.insert(full_key, val);
+            } else {
+                match parse_value(v_str) {
+                    Some(val) => _ = entries.insert(full_key, val),
+                    None => unread.push((number, Some(full_key))),
+                }
             }
         }
+        // A list that is never closed.
+        if let Some(key) = pending_key {
+            unread.push((pending_line, Some(key)));
+        }
 
-        Self { entries, used: Mutex::default() }
+        Self { entries, used: Mutex::default(), unread }
+    }
+
+    /// What is wrong with each line that could not be read, which is left out of the settings.
+    pub fn unread(&self) -> Vec<String> {
+        let say = |(line, key): &(usize, Option<String>)| {
+            match key {
+            Some(key) => format!(
+                "line {line}: the value of '{key}' cannot be read, so it is not set (text goes in quotes: key = \"text\")"
+            ),
+            None => format!("line {line} cannot be read: it is neither '[section]' nor 'key = value'"),
+        }
+        };
+        self.unread.iter().map(say).collect()
     }
 
     /// What is in `[table]`, with keys relative to it.
@@ -446,6 +475,20 @@ fn split_array_items(s: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_that_cannot_be_read_are_told_without_their_values() {
+        let doc =
+            TomlDoc::parse("[hinata]\nserverUrl=https://x/ws\nok = \"yes\"\nwhat\nlist = [1,\n2\n");
+        assert_eq!(doc.get_str("hinata.ok", ""), "yes");
+        let unread = doc.unread();
+        assert_eq!(unread.len(), 3, "{unread:?}");
+        assert!(unread[0].starts_with("line 2: the value of 'hinata.serverUrl'"), "{unread:?}");
+        assert!(unread[1].starts_with("line 4 cannot be read"), "{unread:?}");
+        assert!(unread[2].starts_with("line 5: the value of 'hinata.list'"), "{unread:?}");
+        assert!(!unread.concat().contains("https"), "{unread:?}");
+        assert!(TomlDoc::parse("# all\n[a]\nb = 1\nc = [\n 1,\n 2,\n]\n").unread().is_empty());
+    }
 
     #[test]
     fn parses_tables_arrays_hex_and_comments() {
