@@ -1050,6 +1050,25 @@ mod tests {
         all
     }
 
+    /// What is registered once every plugin has handled what was posted to it, and what that
+    /// posted in turn: no round of that changes it any more.
+    fn settled(context: &Context) -> Vec<(String, String)> {
+        let mut before = registrations(context);
+        for _ in 0..20 {
+            for name in context.instances.running() {
+                if let Some(plugin) = context.bus.find_plugin(&name) {
+                    plugin.flush();
+                }
+            }
+            let now = registrations(context);
+            if now == before {
+                return now;
+            }
+            before = now;
+        }
+        panic!("what is registered does not settle: {before:?}");
+    }
+
     #[test]
     fn built_in_plugins_leave_nothing_behind_and_come_back() {
         let dir = std::env::temp_dir().join(format!("srs_instances_{}", std::process::id()));
@@ -1062,17 +1081,7 @@ mod tests {
             let host = Host::new(bus, crate::Core { config: config.clone(), ..Default::default() });
             host.start();
             let context = host.context();
-            // Threads of plugins write their first values a little after they start (the
-            // snapshot of io4, for one), so take what is there once nothing changes any more.
-            // Other tests may keep the machine busy, so it has to stay the same for a while.
-            let mut before = registrations(context);
-            let (mut same, deadline) = (0, std::time::Instant::now() + Duration::from_secs(5));
-            while same < 3 && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(100));
-                let now = registrations(context);
-                same = if now == before { same + 1 } else { 0 };
-                before = now;
-            }
+            let before = settled(context);
             let names = context.instances.running();
             assert!(
                 names.len() >= 12 && before.iter().any(|(what, _)| what == "dev.nfc"),
@@ -1086,11 +1095,7 @@ mod tests {
                 assert!(owners.all(|owner| left.contains(&owner)), "{name}");
                 context.instances.switch(context, name, true);
                 assert_eq!(context.instances.running(), names, "{name}");
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while std::time::Instant::now() < deadline && registrations(context) != before {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                assert_eq!(registrations(context), before, "{name}");
+                assert_eq!(settled(context), before, "{name}");
             }
             context.instances.stop_all(context);
             assert_eq!(registrations(context), []);

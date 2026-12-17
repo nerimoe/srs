@@ -142,6 +142,40 @@ fn poll_io4(io4: &Handle) -> Vec<u8> {
     report
 }
 
+/// Runs `step` until srs.exe has logged `needle`, see [`run_logged`]. What the game does happens
+/// on this side of the IPC, so this is how it knows that the other side has caught up.
+fn until_logged(needle: &str, mut step: impl FnMut()) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string("srs.stderr").unwrap_or_default();
+        if log.contains(needle) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "srs.exe never logged {needle:?}:\n{log}");
+        step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Runs the fake game `game` under srs.exe in `dir`, which writes its log to `srs.stderr` there so
+/// that the game can read it. Returns whether it succeeded, and the log.
+fn run_logged(dir: &TestDir, game: &str) -> (bool, String) {
+    let log = std::fs::File::create(dir.0.join("srs.stderr")).expect("create srs.stderr");
+    let status = Command::new(srs_exe())
+        .current_dir(&dir.0)
+        .env("SRS_PLUGINS", dir.0.join("plugins"))
+        .env("SRS_LOG_STDERR", "1")
+        .env("SRS_LOG_COMMANDS", "1")
+        .env("SRS_UPDATE", "0")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", game, "--nocapture"])
+        .stderr(log)
+        .status()
+        .expect("run srs.exe");
+    let log = std::fs::read_to_string(dir.0.join("srs.stderr")).unwrap_or_default();
+    (status.success(), log)
+}
+
 fn nfc_cmd(nfc: &Handle, code: u8, payload: &[u8]) -> (u8, Vec<u8>) {
     write_bytes(nfc, &sg_encode(0, 1, code, payload));
     let reply = read_bytes(nfc, 256);
@@ -244,9 +278,13 @@ fn fake_game_live_config() {
     }
     edit("gen = 1\nenable = false", "gen = 3");
     wait_for(b"\x94");
-    // A device that the game already knows changes the next time it starts.
+    // A device that the game already knows changes the next time it starts. Meanwhile the reader
+    // must keep answering, while the new config is read.
     edit("[devices.vfd]\nenable = true", "[devices.vfd]\nenable = false");
-    std::thread::sleep(Duration::from_millis(700));
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_millis(700) {
+        assert_eq!(version(), b"\x94");
+    }
     wait_for(b"\x94");
 
     let slowest = io4.join().unwrap();
@@ -265,7 +303,12 @@ fn fake_game_stuck_nfc() {
     });
 
     // Wait until the NFC request is blocked inside the plugin in srs.exe.
-    std::thread::sleep(Duration::from_millis(100));
+    let marker = std::env::var("SRS_TEST_NFC_STALLED").expect("SRS_TEST_NFC_STALLED");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !Path::new(&marker).exists() {
+        assert!(Instant::now() < deadline, "the nfc request never reached the plugin");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 
     let io4 = open_device(r"$io4\vid_0ca3");
     let start = Instant::now();
@@ -408,12 +451,11 @@ fn fake_game_io4_mirror_and_fallback() {
 fn fake_game_io4_mirror_observe() {
     let io4 = open_device(r"$io4\vid_0ca3");
     write_bytes(&io4, &[0x10, 0x01]);
-    std::thread::sleep(Duration::from_millis(30));
-    for _ in 0..5 {
+    // The reports follow the write, and srs.exe has seen them answered by the mirror.
+    until_logged("test_plugin: io4_done: op=0x100 mirrored=true", || {
         let r = poll_io4(&io4);
         assert_eq!(r[33], 0x30, "unexpected io4 report: {r:02x?}");
-    }
-    std::thread::sleep(Duration::from_millis(30));
+    });
 }
 
 #[test]
@@ -473,19 +515,24 @@ fn fake_game_device_mirrors_sdez() {
     for _ in 0..3 {
         assert_eq!(ioctl_bytes(&hwmon, GET_CPU_TEMP, &[], 4), 52u32.to_le_bytes());
     }
+    until_logged("frame.hwmon: get_cpu_temp[0] [] -> [mirror]", || {
+        assert_eq!(ioctl_bytes(&hwmon, GET_CPU_TEMP, &[], 4), 52u32.to_le_bytes());
+    });
 
     // 2. NFC start_polling -> idle card_detect (with SG sequence patching including 0xE0/0xD0),
     //    plus LED RGB write-behind (`0x08`, `0x81`).
     let nfc = open_device(r"\\.\COM1");
     assert_eq!(nfc_cmd(&nfc, 0x40, &[]).0, 0);
-    // Give async snapshot watcher 20ms to publish `card_detect` & `led_*` mirror slots.
-    std::thread::sleep(Duration::from_millis(30));
-    for seq in [7u8, 0xD0, 0xE0] {
-        write_bytes(&nfc, &sg_encode(0, seq, 0x42, &[]));
-        let raw = read_bytes(&nfc, 64);
-        assert_eq!(sg_decode_full(&raw), (0, seq, 0x42, 0, vec![0]));
-    }
+    // The mirror slots are published as srs.exe learns that polling has started.
+    until_logged("frame.nfc: card_detect[0] [] -> [mirror] status=0 [00]", || {
+        for seq in [7u8, 0xD0, 0xE0] {
+            write_bytes(&nfc, &sg_encode(0, seq, 0x42, &[]));
+            let raw = read_bytes(&nfc, 64);
+            assert_eq!(sg_decode_full(&raw), (0, seq, 0x42, 0, vec![0]));
+        }
+    });
     write_bytes(&nfc, &sg_encode(8, 1, 0x81, &[10, 20, 30]));
+    until_logged("frame.nfc: led_rgb@08[0] [0a, 14, 1e] -> [mirror]", || {});
 
     // 3. LED15070 reset (sync, enables acks) -> 0x31 write-behind returns patched ack immediately.
     let led0 = open_device(r"\\.\COM21");
@@ -508,7 +555,7 @@ fn fake_game_device_mirrors_sdez() {
     write_bytes(&led0, &led_req(0xF1, &[]));
     let st = read_bytes(&led0, 64);
     assert_eq!(st[5], 0xF1);
-    std::thread::sleep(Duration::from_millis(30));
+    until_logged("frame.led15070: set_normal_8bit[0]", || {});
 }
 
 #[test]
@@ -549,7 +596,11 @@ fn fake_game_device_mirrors_sdhd() {
         assert!(Instant::now() < deadline, "never received slider stream report");
     };
     assert_eq!((report[0], report[1], report[2]), (0xFF, 0x01, 32));
+    until_logged("frame.slider: report[0] [] -> [mirror]", || {
+        read_bytes(&slider, 128);
+    });
     write_bytes(&slider, &slider_req(0x02, &[0x28; 97]));
+    until_logged("frame.slider: set_led[0]", || {});
 
     // 2. LED15093 set_imm_led write-behind (`0x82`).
     let led = open_device(r"\\.\COM20");
@@ -563,7 +614,7 @@ fn fake_game_device_mirrors_sdhd() {
     write_bytes(&led, &wire);
     let ack = read_bytes(&led, 64);
     assert_eq!(ack[..7], [0xE0, 0x01, 0x02, 0x03, 0x01, 0x82, 0x01]);
-    std::thread::sleep(Duration::from_millis(30));
+    until_logged("frame.led15093: set_imm_led[0]", || {});
 }
 
 fn sg_decode_full(raw: &[u8]) -> (u8, u8, u8, u8, Vec<u8>) {
@@ -831,6 +882,7 @@ fn stuck_nfc_handler_does_not_delay_io4() {
         .env("SRS_PLUGINS", dir.0.join("plugins"))
         .env("SRS_LOG_STDERR", "1")
         .env("SRS_UPDATE", "0")
+        .env("SRS_TEST_NFC_STALLED", dir.0.join("nfc_stalled"))
         .arg(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "fake_game_stuck_nfc", "--nocapture"])
         .output()
@@ -1019,18 +1071,8 @@ fn io4_mirror_observes_commands_and_logs_without_disabling_fast_path() {
     dir.write_config(&format!(
         "{BASE_CONFIG}\n[emulate.io4]\nenable = true\n\n[test_plugin]\nlog_io4 = true\n"
     ));
-    let out = Command::new(srs_exe())
-        .current_dir(&dir.0)
-        .env("SRS_PLUGINS", dir.0.join("plugins"))
-        .env("SRS_LOG_STDERR", "1")
-        .env("SRS_LOG_COMMANDS", "1")
-        .env("SRS_UPDATE", "0")
-        .arg(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "fake_game_io4_mirror_observe", "--nocapture"])
-        .output()
-        .expect("run srs.exe");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "srs.exe failed ({:?})\nstderr:\n{stderr}", out.status.code());
+    let (ok, stderr) = run_logged(&dir, "fake_game_io4_mirror_observe");
+    assert!(ok, "srs.exe failed\nstderr:\n{stderr}");
     assert!(
         stderr.contains("frame.io4: poll[0]") && stderr.contains("[mirror]"),
         "expected [mirror] SRS_LOG_COMMANDS output:\n{stderr}"
@@ -1055,25 +1097,15 @@ fn io4_mux_chain_mirrors_and_per_read_opt_out_work_end_to_end() {
 
 #[test]
 fn other_device_mirrors_and_write_behind_work_end_to_end() {
-    let run_logged = |name: &str, cfg: &str, game: &str| -> String {
+    let run_game = |name: &str, cfg: &str, game: &str| -> String {
         let dir = TestDir::new(name);
         dir.write_config(cfg);
-        let out = Command::new(srs_exe())
-            .current_dir(&dir.0)
-            .env("SRS_PLUGINS", dir.0.join("plugins"))
-            .env("SRS_LOG_STDERR", "1")
-            .env("SRS_LOG_COMMANDS", "1")
-            .env("SRS_UPDATE", "0")
-            .arg(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", game, "--nocapture"])
-            .output()
-            .expect("run srs.exe");
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(out.status.success(), "{game} failed ({:?})\nstderr:\n{stderr}", out.status.code());
+        let (ok, stderr) = run_logged(&dir, game);
+        assert!(ok, "{game} failed\nstderr:\n{stderr}");
         stderr
     };
 
-    let sdez = run_logged("dev_mirrors_sdez", BASE_CONFIG, "fake_game_device_mirrors_sdez");
+    let sdez = run_game("dev_mirrors_sdez", BASE_CONFIG, "fake_game_device_mirrors_sdez");
     assert!(sdez.contains("frame.hwmon: get_cpu_temp[0] [] -> [mirror]"), "{sdez}");
     assert!(sdez.contains("frame.nfc: card_detect[0] [] -> [mirror] status=0 [00]"), "{sdez}");
     assert!(sdez.contains("frame.nfc: led_rgb@08[0] [0a, 14, 1e] -> [mirror]"), "{sdez}");
@@ -1087,7 +1119,7 @@ fn other_device_mirrors_and_write_behind_work_end_to_end() {
             "game_id = \"SDHD\"\nplatform_id = \"ACA2\"",
         )
     );
-    let sdhd = run_logged("dev_mirrors_sdhd", &sdhd_cfg, "fake_game_device_mirrors_sdhd");
+    let sdhd = run_game("dev_mirrors_sdhd", &sdhd_cfg, "fake_game_device_mirrors_sdhd");
     assert!(sdhd.contains("frame.slider: report[0] [] -> [mirror]"), "{sdhd}");
     assert!(sdhd.contains("frame.slider: set_led[0]"), "{sdhd}");
     assert!(sdhd.contains("frame.led15093: set_imm_led[0]"), "{sdhd}");

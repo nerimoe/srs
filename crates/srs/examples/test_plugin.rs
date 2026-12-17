@@ -94,6 +94,10 @@ impl Plugin for TestPlugin {
         if stall_ms > 0 {
             mux.on_command(move |cmd| match cmd.opcode {
                 0x030 => {
+                    // Tells the test that the command is in here, see `fake_game_stuck_nfc`.
+                    if let Some(marker) = std::env::var_os("SRS_TEST_NFC_STALLED") {
+                        let _ = std::fs::write(marker, b"");
+                    }
                     std::thread::sleep(Duration::from_millis(stall_ms));
                     cmd.reply(b"STALLED");
                     srs_plugin::Flow::Stop
