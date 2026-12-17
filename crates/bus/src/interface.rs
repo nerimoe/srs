@@ -972,7 +972,7 @@ impl State {
                 let (marks, mut job_marks) = self.plan_marks();
                 if !marks.is_empty() || job_marks.iter().any(|(_, m)| !m.is_empty()) {
                     // This thread feeds an answer the game reads, as the rebuild threads do.
-                    crate::plugin::raise_input_thread();
+                    crate::plugin::raise_for_game();
                 }
                 let (rev, mirror_snap) = {
                     let mut guard = inner.lock().unwrap();
@@ -1286,6 +1286,7 @@ impl State {
             sub_id
         };
 
+        plugin.start_delivery();
         if let Some(w) = watch.get() {
             w.notify();
         }

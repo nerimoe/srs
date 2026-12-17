@@ -1644,6 +1644,50 @@ mod tests {
         assert_eq!(*sink.slot.lock().unwrap(), None);
     }
 
+    fn thread_priority() -> i32 {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        unsafe { GetThreadPriority(GetCurrentThread()) }
+    }
+
+    fn set_thread_priority(priority: i32) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
+
+    #[test]
+    fn deliveries_run_at_the_priority_of_the_thread_that_posted_them() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        };
+        let bus = Bus::default();
+        let [producer, consumer] = ["out", "show"].map(|n| bus.add_plugin(n, n).unwrap());
+        let (state, conn) = own_state(&bus, &producer, "out", "lights", MergeMode::Latest);
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let callback: StateUpdateFn = Arc::new(move |u| {
+            let _ = tx.lock().unwrap().send((u.data.map(<[u8]>::to_vec), thread_priority()));
+        });
+        let _subscription = state.subscribe(&consumer, false, callback).unwrap();
+        let delivered = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let set_at = |priority: i32, data: &'static [u8]| {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    set_thread_priority(priority);
+                    state.set_with(&conn, data);
+                });
+            });
+        };
+        set_at(THREAD_PRIORITY_NORMAL, b"a");
+        assert_eq!(delivered(), (Some(b"a".to_vec()), THREAD_PRIORITY_NORMAL));
+        // An output of the game, say, on its way from a thread on the game's path.
+        set_at(THREAD_PRIORITY_HIGHEST, b"b");
+        assert_eq!(delivered(), (Some(b"b".to_vec()), THREAD_PRIORITY_HIGHEST));
+        // And back once there is nothing raised to deliver.
+        set_at(THREAD_PRIORITY_NORMAL, b"c");
+        assert_eq!(delivered(), (Some(b"c".to_vec()), THREAD_PRIORITY_NORMAL));
+    }
+
     #[test]
     fn a_mirror_bound_while_its_answer_is_pending_is_pending() {
         /// Per slot: (published, pending).

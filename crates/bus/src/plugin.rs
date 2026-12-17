@@ -1,25 +1,46 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
+use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    THREAD_PRIORITY_NORMAL,
 };
 use winhook::dprintf;
 
-/// Raises the priority of the calling thread, once: it is on the way of an input to a mirrored
-/// answer that the game reads, see [`crate::State::is_pending`]. Such a thread rebuilds answers or
-/// sets what they are built from; at normal priority, the game's own busy threads (normal and
-/// above normal) keep it from running for milliseconds.
-pub(crate) fn raise_input_thread() {
-    thread_local! {
-        static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
+thread_local! {
+    static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Raises the priority of the calling thread for good: it is on a path the game waits for. That
+/// is a thread that carries the game's I/O (the hook's and srs's ends of a device connection), or
+/// one on the way of an input to a mirrored answer that the game reads, see
+/// [`crate::State::is_pending`]: it rebuilds answers or sets what they are built from. At normal
+/// priority, the game's own busy threads (normal and above normal) keep such a thread from running
+/// for milliseconds.
+pub(crate) fn raise_for_game() {
     if !RAISED.with(|r| r.replace(true)) {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     }
+}
+
+/// Whether the calling thread runs raised, however it got there: by [`raise_for_game`], as a
+/// delivery thread running what such a thread posted, or as a plugin's own thread on the game's
+/// path (the multiplexer's worker, for one).
+fn runs_raised() -> bool {
+    /// What `GetThreadPriority` returns on failure.
+    const ERROR_RETURN: i32 = i32::MAX;
+    let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+    priority != ERROR_RETURN && priority >= THREAD_PRIORITY_HIGHEST
+}
+
+fn set_priority(thread: HANDLE, priority: i32) {
+    unsafe { SetThreadPriority(thread, priority) };
 }
 
 /// Messages waiting for one plugin. Beyond that the oldest are dropped.
@@ -31,13 +52,64 @@ const STOP_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 100 } else 
 type Job = Box<dyn FnOnce() + Send>;
 type StopFn = Box<dyn FnOnce() -> bool + Send>;
 
+struct Queued {
+    job: Job,
+    /// It keeps a mirrored answer pending, see `State::is_pending`.
+    marked: bool,
+    /// The thread that posted it ran raised, see [`Lane`].
+    raised: bool,
+}
+
+/// How the delivery thread runs. What a raised thread posts is on the game's path as much as that
+/// thread is: an output of the game on its way to the plugin that shows it, or an input on its way
+/// to an answer. The delivery thread takes over the raised priority for as long as it has such
+/// jobs; it is raised before it is woken, as at normal priority the game's busy threads keep it
+/// from even getting to raise itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Lane {
+    #[default]
+    Normal,
+    /// For the raised jobs in the queue.
+    Carried,
+    /// For good, see [`raise_for_game`].
+    Raised,
+}
+
 #[derive(Default)]
 struct Queue {
-    /// With whether the job keeps a mirrored answer pending, see `State::is_pending`.
-    jobs: VecDeque<(Job, bool)>,
-    started: bool,
+    jobs: VecDeque<Queued>,
+    /// The delivery thread, once started.
+    thread: Option<JoinHandle<()>>,
+    lane: Lane,
     overflowing: bool,
     closed: bool,
+}
+
+impl Queue {
+    /// Raises the delivery thread for a raised job, before it is woken.
+    fn carry(&mut self) {
+        if self.lane != Lane::Normal {
+            return;
+        }
+        if let Some(thread) = &self.thread {
+            set_priority(thread.as_raw_handle() as HANDLE, THREAD_PRIORITY_HIGHEST);
+            self.lane = Lane::Carried;
+        }
+    }
+
+    /// On the delivery thread: back to normal priority once no raised job comes next. Under the
+    /// lock, so that a raise for a job posted meanwhile is not undone.
+    fn drop_carried(&mut self) {
+        if self.lane != Lane::Carried {
+            return;
+        }
+        if RAISED.with(|r| r.get()) {
+            self.lane = Lane::Raised;
+            return;
+        }
+        set_priority(unsafe { GetCurrentThread() }, THREAD_PRIORITY_NORMAL);
+        self.lane = Lane::Normal;
+    }
 }
 
 /// Set in `Plugin::gate` once the plugin is stopping. The rest counts calls into it.
@@ -288,11 +360,14 @@ impl Plugin {
     /// [`Self::post`], for a job that keeps a mirrored answer pending until it has run. The thread
     /// that runs such jobs rebuilds answers that the game waits for, so it runs at a raised
     /// priority from then on.
+    ///
+    /// Either way, a job posted by a thread that runs raised is run raised, see [`Lane`].
     pub(crate) fn post_marked(
         self: &Arc<Self>,
         job: impl FnOnce() + Send + 'static,
         marked: bool,
     ) -> bool {
+        let raised = marked || runs_raised();
         let mut queue = self.queue.lock().unwrap();
         if queue.closed {
             return false;
@@ -304,33 +379,57 @@ impl Plugin {
                 dprintf!("Plugins: {} does not keep up, dropping messages for it\n", self.file);
             }
         }
-        queue.jobs.push_back((Box::new(job), marked));
-        if !queue.started {
-            queue.started = true;
-            let plugin = self.clone();
-            std::thread::spawn(move || plugin.work());
+        queue.jobs.push_back(Queued { job: Box::new(job), marked, raised });
+        self.start_delivery_locked(&mut queue);
+        if raised {
+            queue.carry();
         }
         self.ready.notify_one();
         true
     }
 
+    /// Starts the thread that delivers messages to the plugin, if it has none yet. For a
+    /// subscriber, before the first update: a thread started under load takes tens of ms to run
+    /// its first instruction, and the update would wait for that.
+    pub(crate) fn start_delivery(self: &Arc<Self>) {
+        let mut queue = self.queue.lock().unwrap();
+        if !queue.closed {
+            self.start_delivery_locked(&mut queue);
+        }
+    }
+
+    fn start_delivery_locked(self: &Arc<Self>, queue: &mut Queue) {
+        if queue.thread.is_none() {
+            let plugin = self.clone();
+            queue.thread = Some(std::thread::spawn(move || plugin.work()));
+        }
+    }
+
     fn work(self: Arc<Self>) {
         loop {
-            let (job, marked) = {
+            let Queued { job, marked, .. } = {
                 let mut queue = self.queue.lock().unwrap();
                 loop {
                     if queue.closed {
                         return;
                     }
-                    if let Some(job) = queue.jobs.pop_front() {
-                        break job;
+                    match queue.jobs.front().map(|next| next.raised) {
+                        Some(raised) => {
+                            if !raised {
+                                queue.drop_carried();
+                            }
+                            break queue.jobs.pop_front().unwrap();
+                        }
+                        None => {
+                            queue.overflowing = false;
+                            queue.drop_carried();
+                            queue = self.ready.wait(queue).unwrap();
+                        }
                     }
-                    queue.overflowing = false;
-                    queue = self.ready.wait(queue).unwrap();
                 }
             };
             if marked {
-                raise_input_thread();
+                raise_for_game();
             }
             if let Some(_entered) = self.enter() {
                 job();

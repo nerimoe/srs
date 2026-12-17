@@ -8,7 +8,9 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -1297,6 +1299,8 @@ impl MirrorHub {
     }
 
     fn run(&self) {
+        // It hands on what the game read and wrote from the mirrors, and keeps them alive.
+        crate::plugin::raise_for_game();
         let mut last_touch = Instant::now();
         while !self.stopped.load(Ordering::Acquire) {
             let mut more = false;
@@ -1356,6 +1360,8 @@ fn serve_device(
     device: &Arc<Device>,
     cs: Option<Arc<ClientMirror>>,
 ) {
+    // The game waits for this thread, or hands its writes to plugins through it.
+    crate::plugin::raise_for_game();
     let _deactivate = DeactivateGuard(cs.clone());
     let mut handler = Handler { bus, id: &device.id, last: None, open: false, gone: false };
     let mut reply_buf = [0u8; INLINE_BUF];
@@ -1570,12 +1576,9 @@ impl Client {
         } else {
             None
         };
-        Ok(Arc::new(RemoteRaw {
-            pipe: Arc::new(Mutex::new(pipe)),
-            shm,
-            ring_lock: Mutex::new(()),
-            wb_tx: Mutex::new(None),
-        }))
+        let pipe = Arc::new(Mutex::new(pipe));
+        let write_behind = shm.as_ref().and_then(|_| WriteBehind::start(&pipe));
+        Ok(Arc::new(RemoteRaw { pipe, shm, ring_lock: Mutex::new(()), write_behind }))
     }
 }
 
@@ -1631,55 +1634,82 @@ struct RemoteRaw {
     pipe: Arc<Mutex<PipeHandle>>,
     shm: Option<MappedMirror>,
     ring_lock: Mutex<()>,
-    wb_tx: Mutex<Option<mpsc::Sender<WriteBehindJob>>>,
+    /// With a mirror, as only a mirror acknowledges writes behind.
+    write_behind: Option<WriteBehind>,
+}
+
+/// The thread that hands the game's writes on to srs after the game got their acknowledgement.
+/// It starts with the device's connection: a thread started under load takes tens of ms to run its
+/// first instruction, and the first writes of the game would wait for that.
+struct WriteBehind {
+    tx: mpsc::Sender<WriteBehindJob>,
+    /// Writes not yet handed on.
+    pending: Arc<AtomicUsize>,
+}
+
+impl WriteBehind {
+    fn start(pipe: &Arc<Mutex<PipeHandle>>) -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        let pipe = Arc::clone(pipe);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let done = pending.clone();
+        let spawned = std::thread::Builder::new().name("srs-wb".into()).spawn(move || {
+            // It carries the game's writes to srs.
+            crate::plugin::raise_for_game();
+            for job in rx {
+                match job {
+                    WriteBehindJob::Write(data) => {
+                        let pipe = pipe.lock().unwrap();
+                        let mut stack = [0u8; INLINE_BUF];
+                        let total = 1 + data.len();
+                        let _ = if total <= stack.len() {
+                            stack[0] = MSG_RAW_WRITE_BEHIND;
+                            stack[1..total].copy_from_slice(&data);
+                            transact_message(pipe.0, &stack[..total])
+                        } else {
+                            let mut req = Vec::with_capacity(total);
+                            req.push(MSG_RAW_WRITE_BEHIND);
+                            req.extend_from_slice(&data);
+                            transact_message(pipe.0, &req)
+                        };
+                        done.fetch_sub(1, Ordering::Release);
+                    }
+                    WriteBehindJob::Flush(flushed) => {
+                        let _ = flushed.send(());
+                    }
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            dprintf!("IPC: cannot start the write-behind thread: {e}\n");
+            return None;
+        }
+        Some(Self { tx, pending })
+    }
+
+    fn send(&self, data: &[u8]) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(WriteBehindJob::Write(data.to_vec())).is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Waits until the writes so far have been handed on.
+    fn flush(&self) {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let (done_tx, done_rx) = mpsc::channel();
+        if self.tx.send(WriteBehindJob::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv();
+        }
+    }
 }
 
 impl RemoteRaw {
-    fn ensure_wb_sender(&self) -> mpsc::Sender<WriteBehindJob> {
-        let mut guard = self.wb_tx.lock().unwrap();
-        if let Some(tx) = &*guard {
-            return tx.clone();
-        }
-        let (tx, rx) = mpsc::channel();
-        let pipe = Arc::clone(&self.pipe);
-        std::thread::Builder::new()
-            .name("srs-wb".into())
-            .spawn(move || {
-                for job in rx {
-                    match job {
-                        WriteBehindJob::Write(data) => {
-                            let pipe = pipe.lock().unwrap();
-                            let mut stack = [0u8; INLINE_BUF];
-                            let total = 1 + data.len();
-                            let _ = if total <= stack.len() {
-                                stack[0] = MSG_RAW_WRITE_BEHIND;
-                                stack[1..total].copy_from_slice(&data);
-                                transact_message(pipe.0, &stack[..total])
-                            } else {
-                                let mut req = Vec::with_capacity(total);
-                                req.push(MSG_RAW_WRITE_BEHIND);
-                                req.extend_from_slice(&data);
-                                transact_message(pipe.0, &req)
-                            };
-                        }
-                        WriteBehindJob::Flush(done) => {
-                            let _ = done.send(());
-                        }
-                    }
-                }
-            })
-            .expect("spawn write-behind worker");
-        *guard = Some(tx.clone());
-        tx
-    }
-
     fn flush_write_behind(&self) {
-        let tx = self.wb_tx.lock().unwrap().clone();
-        if let Some(tx) = tx {
-            let (done_tx, done_rx) = mpsc::channel();
-            if tx.send(WriteBehindJob::Flush(done_tx)).is_ok() {
-                let _ = done_rx.recv();
-            }
+        if let Some(write_behind) = &self.write_behind {
+            write_behind.flush();
         }
     }
 }
@@ -1791,6 +1821,7 @@ impl RawDevice for RemoteRaw {
     }
 
     fn write_behind(&self, data: &[u8], out: &mut [u8], max_age: Duration) -> Option<usize> {
+        let write_behind = self.write_behind.as_ref()?;
         let shm = self.shm.as_ref()?.shm();
         let ack_len = shm.read_query(
             Some(&self.ring_lock),
@@ -1799,8 +1830,7 @@ impl RawDevice for RemoteRaw {
             0,
             max_age,
         )?;
-        let tx = self.ensure_wb_sender();
-        let _ = tx.send(WriteBehindJob::Write(data.to_vec()));
+        write_behind.send(data);
         Some(ack_len)
     }
 }
