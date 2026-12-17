@@ -200,3 +200,132 @@ CPU (whole job: srs, game, DLL host) stays within the run-to-run spread; bench_g
 3. Re-binding a mirror while its answer is pending does not mark the new slot until the next change.
 4. `led_write` p50 on `srs-chusan-native` rose from 13-15 to 24-25 us (a non-blocking write-behind in the game process; the other scenarios moved within noise). Likely the raised-priority srs threads now take the P-cores more often, so the game thread lands on an E-core more often; not investigated further.
 5. The concurrent io4 RTT number measures the bench's warm-up burst, see above; pacing the warm-up in `bench_game` would make it a mirror measurement again.
+
+
+### 18. Under load, and the rest of the open items
+
+Task list of this round: make the latency hold when the game keeps every core busy (1), measure concurrent reads again (2), legacy DLL input-to-read (3), `led_write` on `srs-chusan-native` (4), pending on re-bind (5), connection identity in state updates (6), webui language (7).
+
+**Measuring under load (`6ff5eaa`, `01529dd`, `6a3e733`, `564a670`).** iobench got the options the round needed, run the same for segatools and srs:
+
+| Option / metric | What |
+|---|---|
+| `IOBENCH_LOAD=<n>` / `cores` | n busy threads in the game process, alternately at normal and above-normal priority, the way a game's render and worker threads compete for every core. Their CPU time is left out of the CPU figures. |
+| `IOBENCH_LONG=<k>` | k times the trials of the latency measurements (k = 7: 1050 input changes per scenario, enough for p99.9). |
+| `p999`, tails table | p50 / p99 / p99.9 / max of io4_e2e, io4_read_rtt, conc_io4_read_rtt, slider_e2e and `slider_interval_us` (time between two scan reports the game got; the cadence behind slider_report_hz). |
+| `slider_reader_cpu_pct` | CPU of the thread reading the scan reports. It does nothing but block in the game's `ReadFile`, so this is what the hook's paced wait costs in the game. |
+| `cpu_outside_game` | CPU of the job minus the game process (srs.exe and its DLL host, or inject.exe). The job total was dominated by the bench's own spinning. |
+| `led_write_{p,e}core_us` | LED writes split by the type of core they started on. |
+| `IOBENCH_IO_PRIORITY`, `IOBENCH_THROTTLED`, `IOBENCH_SRS_EXTRA` | Old behaviour of the bench's I/O threads (normal priority) and of power throttling (see task 4); extra `srs.toml` lines. |
+
+The bench's I/O threads now run at `THREAD_PRIORITY_HIGHEST`: they stand for the game's input thread, and under load a reader at normal priority measures how the load starves the reader itself. Warm-up reads are paced at 1 ms (task 2), and every HID read is paced 1 ms from the *end* of the previous read instead of its start: counted from the start, a reader whose read once waited for the next report (one per ms, like the hardware) stayed a period early, and every read waited ~0.8 ms until a scheduling hiccup broke the phase. Under load whole runs went like that, in both builds (io4_read_rtt p99 ~860 us); counted from the end, no read is early. Comparisons below are made with the same bench sources in both trees (the baseline worktree got this round's `tools/iobench`; `bench_srs_plugin` is built against each tree's own SDK, as the update struct changed).
+
+**What the load showed at `2abc46c`.** Native srs held (io4_e2e p99.9 ~1.2 ms, segatools 25 ms in the same run), but:
+- `srs-mai2-legacy`: 58 polls/s instead of 1000, io4_e2e p50 14.6 ms, p99 29.9 ms. The legacy poll thread runs at normal priority and waits on a timer; above-normal busy threads on every core keep it from running.
+- Paced HID reads were completed (report copied, game's event set) by a hook thread that was raised only during the pacing wait.
+- LED writes reach plugins 0.1-0.2 s late (p99), see *Left open*.
+
+**What changed**
+
+| Commit | Change |
+|---|---|
+| `bb2089c` | A thread whose `set` marks a mirrored answer pending is on the game's input path, like the rebuild threads, and is raised to `THREAD_PRIORITY_HIGHEST` the first time (`State::set_with` walks the declared forward and feeding edges for the pending marks anyway; `plugin::raise_input_thread`). Generic: it covers legacy pollers, the keyboard fallback and any plugin's input thread by the edges they set along, never by name, and it changes nothing for threads that do not feed a mirror. The hook's own HID threads (fetch, completion of paced reads) run raised for their lifetime instead of only during the wait. |
+| `48c269f`, `bdffb0e` | The spin tail of the hook's pacing wait is a running estimate of the 99.5th percentile of how late the timer wakes (shared by the pacing threads of the process, 50-750 us) instead of a fixed 750 us. |
+
+*Generic and rule 3:* no new code runs on another plugin's thread; only the priority of threads already on the path changes, decided by declared edges.
+
+**MMCSS was measured and rejected.** A probe thread (high-resolution waitable timer, 2000 waits each of 250/500/900 us, with `timeBeginPeriod(1)`, 16 busy threads as above) registered with `AvSetMmThreadCharacteristicsW("Games")` or `"Pro Audio"` woke late by p99 1.4-37 ms and **max 2-17 s**: MMCSS demotes its threads while the reserve for other work runs, and the busy normal threads then starve them. At plain `THREAD_PRIORITY_HIGHEST` the same probe stayed at p99 0.8-1.3 ms, max 2.0 ms; at normal priority p99 1.3-5 ms, max 28 ms. A set+revert costs 3-6 us, cheap enough per pacing wait, but the stalls rule it out for srs's threads and the hook alike.
+
+**The timer, and the adaptive spin tail.** On this machine the high-resolution waitable timer wakes 0.15-0.6 ms late at p50 and up to 1-2 ms at p99 when idle (from deep C-states), regardless of priority; under load the CPUs are awake and it is punctual. A fixed 750 us tail is too short idle and too long under load. Measured on the chusan scenarios (trials x7, report interval p99 / p99.9 us, CPU of the reading thread):
+
+| Spin tail | idle | 16 busy threads |
+|---|---|---|
+| fixed 750 us (`bb2089c`) | 1327-1342 / 1880-2019, 39-46 % | 1065-1079 / 1227-1243, 41-49 % |
+| p98, up to 1.5 ms | 1011-1012 / 1158-1183, **98-100 %** | 1082-1141 / 1223-1378, 25-33 % |
+| p99.5, up to 750 us (kept) | 1164-1300 / 1795-1893, 40-41 % | 1078-1107 / 1234-1239, 36-37 % |
+
+Uncapped, the tail followed the idle timer to 1.5 ms and spun a whole core of the game for a p99 of 1012 instead of ~1330 us; that is not worth a core. Capped at 750 us nothing changes idle, and under load the game gets 6-12 % of a core back at the same p99.9. On a machine with a punctual timer the tail falls toward 50 us.
+
+**Fewer hops.** Not done: the two remaining wakes on the rebuild path are the frame parser's delivery thread (its code builds the requests and publishes the answers) and the mux worker (handler chain of other plugins). Either merge would run one plugin's code on another's thread. Both are raised, and under load the propagation is no longer what the tail is made of (native io4_e2e p99.9 1.13-1.21 ms against a 1 ms read period).
+
+**Task 2, concurrent io4 read RTT.** Paced warm-up and end-of-read pacing, see above: conc_io4_read_rtt p99 3-5 us (was ~950), p99.9 33-62 us, idle and loaded, in both builds.
+
+**Task 3, legacy input-to-read (~1100 vs ~500 us).** Neither option is worth it here, by data:
+- (b) Higher `poll_rate_hz`: the SDK's periodic wait is a timer wait, and with this timer `2000` gives 1070-1120 polls/s and `4000` gives 1720-1760. At "4000": io4_e2e p50 1030-1160 -> 750-890 us, p99 2.2-2.4 -> 1.6-1.8 ms; CPU outside the game 10-14 % -> 16-19 % for the x86 DLL (hosted, a pipe round trip per poll), x64 within noise. A real 4 kHz needs a spinning wait. Raising the default also calls a real hardware DLL's poll (which may do blocking I/O) 1.75 times as often for everyone. The setting stays at 1000; users who want it can raise it.
+- (a) Aligning the poll to the game's read: the poll would have to happen within ~100-200 us before the read to gain (delay = time to the next poll + the lead; a lead of 0.75 ms is worse than today's random phase on average). With a timer that wakes 0.25-1 ms late, srs can only hit that by spinning the poller, which costs more than (b). No thread is awake at that moment otherwise: the io4 reads that legacy inputs feed are served inline without any wait in the hook. Not implemented.
+
+**Task 4, `led_write` p50 13-15 -> 24-25 us on `srs-chusan-native`.** Not caused by srs. With the bench's thread at normal priority as before, 161 of 200 writes started on an E-core (p50 14.8 us) and 39 on a P-core (p50 8.7 us). Windows treats the windowless bench game as a background process and power-throttles it onto the E-cores; since srs.exe opted out of throttling in `66ef81e`, its threads win the P-cores. A game runs in the foreground with a visible window and is not throttled: with bench_game opted out as such a game would be, all 200 writes ran on P-cores, p50 8.1-8.3 us. bench_game now does that (`IOBENCH_THROTTLED` for the old behaviour); led_write p50 is 5-11 us in all srs scenarios below.
+
+**Task 5 (`b6169c3`).** Publishing a slot marks it pending if its state is, under the `mirrors` lock that pending changes are told under: re-binding after a clear, binding under another name, a handover, and a game process that attaches its sink while a rebuild runs. Test `a_mirror_bound_while_its_answer_is_pending_is_pending` (fails without the fix at "bound again").
+
+**Task 6 (`68be0ee`).** `StateUpdate` carries the connection id that `sources()` and `connections()` use: `bus::StateUpdate::conn_id`, `uint64_t conn` after the plugin name in `srs_state_update_fn` (where `srs_source_fn` has it), and the SDK's `StateUpdate { plugin_id, plugin_name, conn, label, .. }` like `StateSource` instead of a tuple. http sends `source.conn`; webui matches updates to sources and sources to connections by it only. `ABI_VERSION` stays 1 (layouts change freely before release). Tests: `state_updates_tell_connections_with_the_same_label_apart`, and the http WebSocket test checks the event's `conn` against `/api/graph`.
+
+**Task 7 (`496bc50`).** The page's own words are `settings::Text` lists in en/zh/ja in `webui.rs`, served in the `{ lang: { name, doc } }` shape `/api/graph` uses for control texts, and picked by the page with the same `pickTextMap`. The page subscribes to `srs.language` instead of fetching it once, so it follows a change of `[srs] language` live. Checked in a browser against srs: zh from `srs.toml`, a live switch to ja (Game and Hardware View), en picked in the page.
+
+**iobench, `2abc46c` (base) vs `564a670` (new)**, back to back in one session: base idle, new idle, base loaded (16 busy threads), new loaded. Trials x7. Cells p50 / p99 / p99.9 / max in us unless noted. segatools is the same code in both columns and shows the noise.
+
+| Scenario | Metric (us, p50 / p99 / p99.9 / max) | base idle | new idle | base loaded | new loaded |
+|---|---|---|---|---|---|
+| segatools-mai2 | io4_e2e | 492 / 1016 / 1034 / 1126 | 501 / 1014 / 1048 / 1081 | 682 / 3841 / 25260 / 50894 | 550 / 1030 / 6701 / 24611 |
+|  | io4_read_rtt | 13 / 62 / 151 / 450 | 11 / 56 / 124 / 557 | 17 / 1588 / 6201 / 55530 | 17 / 205 / 1379 / 24184 |
+|  | conc_io4_read_rtt | 12 / 55 / 131 / 223 | 12 / 55 / 123 / 180 | 22 / 2928 / 6458 / 7982 | 22 / 2839 / 7144 / 17129 |
+| | legacy polls/s | 982.47 | 985.51 | 907.71 | 969.76 |
+| | CPU outside the game | 0.0 % | 0.1 % | 0.1 % | 0.1 % |
+| | led_write p50 | 1.9 | 1.8 | 1.6 | 1.5 |
+| | led_e2e p50 / p99 | 1 / 9 | 1 / 6 | 1 / 3 | 1 / 3 |
+| srs-mai2-legacy | io4_e2e | 1096 / 2141 / 2488 / 2545 | 1031 / 2384 / 2716 / 3023 | 14596 / 29930 / 55793 / 57883 | 1020 / 2216 / 2394 / 21841 |
+|  | io4_read_rtt | 1 / 6 / 43 / 188 | 1 / 6 / 46 / 95 | 1 / 4 / 56 / 437 | 1 / 4 / 43 / 319 |
+|  | conc_io4_read_rtt | 1 / 4 / 39 / 100 | 1 / 5 / 52 / 182 | 1 / 3 / 52 / 96 | 1 / 3 / 33 / 59 |
+| | legacy polls/s | 986.88 | 988.79 | 57.96 | 997.47 |
+| | CPU outside the game | 5.6 % | 5.4 % | 2.8 % | 2.6 % |
+| | led_write p50 | 5.5 | 5.4 | 5.9 | 5.5 |
+| | led_e2e p50 / p99 | 58 / 185 | 55 / 304 | 41 / 90946 | 50 / 87586 |
+| srs-mai2-native | io4_e2e | 520 / 994 / 1027 / 1109 | 484 / 1002 / 1143 / 1226 | 496 / 1007 / 1218 / 1398 | 519 / 1003 / 1170 / 8850 |
+|  | io4_read_rtt | 1 / 6 / 56 / 103 | 1 / 6 / 53 / 98 | 1 / 4 / 49 / 88 | 1 / 4 / 51 / 93 |
+|  | conc_io4_read_rtt | 1 / 5 / 46 / 86 | 1 / 4 / 33 / 64 | 1 / 3 / 55 / 98 | 1 / 4 / 37 / 73 |
+| | CPU outside the game | 4.5 % | 3.8 % | 2.8 % | 2.1 % |
+| | led_write p50 | 5.7 | 6.5 | 5.4 | 5.7 |
+| | led_e2e p50 / p99 | 58 / 295 | 61 / 282 | 46 / 105514 | 48 / 145104 |
+| srs-mai2-fastread | io4_e2e | 489 / 995 / 1004 / 1010 | 537 / 996 / 1120 / 1148 | 551 / 1008 / 1415 / 2266 | 518 / 1000 / 1211 / 1231 |
+|  | io4_read_rtt | 1 / 5 / 48 / 255 | 1 / 5 / 43 / 75 | 1 / 4 / 64 / 278 | 1 / 4 / 39 / 245 |
+|  | conc_io4_read_rtt | 1 / 4 / 42 / 77 | 1 / 4 / 32 / 98 | 1 / 4 / 62 / 185 | 1 / 4 / 48 / 66 |
+| | CPU outside the game | 4.1 % | 4.3 % | 3.3 % | 3.2 % |
+| | led_write p50 | 5.2 | 7.4 | 6.1 | 6.2 |
+| | led_e2e p50 / p99 | 50 / 128 | 72 / 322 | 50 / 155507 | 48 / 23602 |
+| srs-chusan-legacy-x86 | io4_e2e | 1117 / 2356 / 2659 / 3064 | 1095 / 2299 / 2807 / 2939 | 1151 / 2303 / 2503 / 2828 | 1127 / 2172 / 2449 / 2456 |
+|  | io4_read_rtt | 1 / 5 / 33 / 62 | 1 / 5 / 36 / 101 | 1 / 4 / 66 / 100 | 1 / 4 / 63 / 100 |
+|  | slider_e2e | 536 / 1196 / 1358 / 1589 | 588 / 1242 / 1564 / 1800 | 507 / 1029 / 1202 / 1246 | 533 / 1028 / 1295 / 1334 |
+|  | slider_interval | 1000 / 1254 / 2053 / 2347 | 1000 / 1298 / 2034 / 2484 | 1000 / 1142 / 1246 / 1329 | 1000 / 1066 / 1222 / 1519 |
+| | slider_report_hz | 1000.01 | 999.94 | 1000.00 | 1000.00 |
+| | slider reader CPU % | 48.9 | 42.1 | 43.6 | 34.7 |
+| | legacy polls/s | 988.27 | 985.99 | 997.41 | 999.70 |
+| | CPU outside the game | 10.9 % | 11.4 % | 10.4 % | 10.3 % |
+| | led_write p50 | 5.1 | 5.8 | 6.1 | 7.2 |
+| | led_e2e p50 / p99 | 68 / 254 | 70 / 322 | 66 / 103352 | 80 / 209402 |
+| srs-chusan-native | io4_e2e | 504 / 998 / 1121 / 1272 | 525 / 1003 / 1119 / 1192 | 518 / 1004 / 1208 / 1220 | 513 / 998 / 1132 / 1219 |
+|  | io4_read_rtt | 1 / 5 / 44 / 94 | 1 / 5 / 38 / 88 | 1 / 4 / 43 / 328 | 1 / 4 / 48 / 88 |
+|  | slider_e2e | 555 / 1196 / 1541 / 1657 | 582 / 1212 / 1633 / 1768 | 518 / 1000 / 1016 / 1066 | 520 / 1000 / 1023 / 1089 |
+|  | slider_interval | 1000 / 1589 / 1917 / 2254 | 1000 / 1560 / 1928 / 2282 | 1000 / 1067 / 1228 / 1425 | 1000 / 1012 / 1090 / 1232 |
+| | slider_report_hz | 1000.00 | 1000.01 | 1000.00 | 1000.00 |
+| | slider reader CPU % | 40.6 | 41.7 | 44.8 | 31.8 |
+| | CPU outside the game | 3.7 % | 4.0 % | 1.7 % | 3.1 % |
+| | led_write p50 | 11.2 | 5.6 | 6.3 | 5.9 |
+| | led_e2e p50 / p99 | 90 / 559 | 54 / 365 | 54 / 193089 | 48 / 158233 |
+
+CPU outside the game under load is lower than idle because the busy threads keep the cores out of idle states. Native io4_e2e has one 8.9 ms and mai2-legacy one 21.8 ms maximum in the loaded run (single samples, p99.9 1.2 / 2.4 ms); not located.
+
+**What holds, and what does not**
+
+By construction, independent of scheduling:
+- A game read of a mirrored answer does not call srs: it copies from shared memory. While the answer is being rebuilt it waits at most `MIRROR_PENDING_WAIT` (100 us, a QPC deadline), then takes what is there. Measured read RTT, all srs scenarios, idle and loaded: p99.9 33-66 us, max 62-437 us.
+- A paced read (HID at the declared period, serial streams) waits for its report like the hardware: at most one period plus how late the timer wakes, with a spin tail of up to 750 us covering 99.5 % of the wakes.
+- A mirrored answer that srs has not kept alive for `STALE` (3 s) is not served; the read falls back to IPC.
+
+Measured, not guaranteed: an input reaches the next read within one read period plus the propagation. Native io4_e2e p99.9 1.0-1.2 ms, idle and with 16 busy threads at normal and above-normal priority (segatools in the same runs: 1.0 ms idle, 6.7-25 ms loaded); legacy p99.9 2.4-2.8 ms (two samplers in series, task 3). This rests on srs's threads on the input path running at `THREAD_PRIORITY_HIGHEST` in a normal-priority process. Windows is not a real-time OS: game threads at `HIGHEST` or `TIME_CRITICAL` busy on every core, a realtime-class process, a driver holding a core (DPCs) or the machine hibernating can delay them without bound, and the maxima above show that single samples do get delayed by several ms. What srs can promise then is the first part: the game's read never blocks on srs for more than 100 us, and it gets the last answer srs managed to publish.
+
+**Left open**
+
+1. LED writes reach plugins 0.1-0.2 s late (p99) under load, in both builds (p99 0.2-0.6 ms idle). The game's write returns at once (led_write p50 5-11 us). Ruled out: the hook's write-behind sender thread and the consumer plugin's delivery thread (raising either changed nothing). Left: the dispatch of game writes to the frame parser in srs.exe, which runs on threads at normal priority; not located further. Outputs feed no mirrored answer, so `raise_input_thread` does not apply, and raising every plugin thread that handles game writes needs its own reasoning.
+2. Single maxima of 8.9 and 21.8 ms in loaded runs (see the table), not located.
+3. Idle, the timer wakes up to 1-2 ms late from deep C-states: slider report interval p99 ~1.3-1.6 ms, p99.9 ~1.9-2.0 ms idle (better under load). Covering it costs a spinning core (measured above).
+4. From section 17: items 1 (a source that sets the same bytes again still rebuilds) and 2 (`MIRROR_PENDING_WAIT` per mirror) remain; 3 (re-bind) is done, 4 (`led_write`) is explained, 5 (concurrent RTT) is done.
