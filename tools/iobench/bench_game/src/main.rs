@@ -295,14 +295,21 @@ fn read_hid_report(h: HANDLE, ev: HANDLE, buf: &mut [u8; 64]) -> Result<(), Stri
 /// that its reads wait for the next report instead of measuring the read itself.
 fn paced_reads(h: HANDLE, ev: HANDLE, buf: &mut [u8; 64], n: usize, freq: i64) -> Result<(), String> {
     for _ in 0..n {
-        let t0 = qpc_now();
         read_hid_report(h, ev, buf)?;
-        let loop_us = qpc_delta_us(t0, qpc_now(), freq);
-        if loop_us < 1000.0 {
-            precise_sleep_us((1000.0 - loop_us) as u64, freq);
-        }
+        pace_after_read(qpc_now(), freq);
     }
     Ok(())
+}
+
+/// Waits until 1 ms after the read that ended at `t1`. Paced from its start instead, a reader
+/// whose read once waited for the device's next report (1 per ms) stays early from then on, and
+/// every read waits ~0.8 ms until a hiccup breaks the phase: the read time measured that phase
+/// rather than the read.
+fn pace_after_read(t1: i64, freq: i64) {
+    let since = qpc_delta_us(t1, qpc_now(), freq);
+    if since < 1000.0 {
+        precise_sleep_us((1000.0 - since) as u64, freq);
+    }
 }
 
 fn wait_flag(deadline_ms: u64, cond: impl Fn() -> bool, what: &str) -> Result<(), String> {
@@ -409,10 +416,7 @@ fn bench_io4(
                 shm_ref.io4_ack_seq.store(seq_now, Ordering::Release);
             }
         }
-        let loop_us = qpc_delta_us(t0, qpc_now(), freq);
-        if loop_us < 1000.0 {
-            precise_sleep_us((1000.0 - loop_us) as u64, freq);
-        }
+        pace_after_read(t1, freq);
     }
 
     let elapsed = t_start.elapsed().as_secs_f64().max(1e-6);
@@ -919,7 +923,6 @@ fn bench_io4_pulse_and_chord(
                 shm_ref.io4_pulse_us.store(0, Ordering::Release);
                 return Err(format!("IO4 pulse trial {trial} timed out"));
             }
-            let t0 = qpc_now();
             read_hid_report(h.0, ovl_ev.0, &mut report)?;
             let t1 = qpc_now();
             let sw0 = u16::from_le_bytes([report[29], report[30]]);
@@ -940,10 +943,7 @@ fn bench_io4_pulse_and_chord(
                     break;
                 }
             }
-            let loop_us = qpc_delta_us(t0, qpc_now(), freq);
-            if loop_us < 1000.0 {
-                precise_sleep_us((1000.0 - loop_us) as u64, freq);
-            }
+            pace_after_read(t1, freq);
         }
         if saw_press {
             pulse_detected += 1;
@@ -1005,7 +1005,6 @@ fn bench_io4_pulse_and_chord(
             shm_ref.io4_cmd_mask.store(1, Ordering::Release);
             return Err(format!("IO4 chord benchmark stalled at {observed}/{CHORD_TRIALS}"));
         }
-        let t0 = qpc_now();
         read_hid_report(h.0, ovl_ev.0, &mut report)?;
         let t1 = qpc_now();
         let sw0 = u16::from_le_bytes([report[29], report[30]]);
@@ -1031,10 +1030,7 @@ fn bench_io4_pulse_and_chord(
                 shm_ref.io4_ack_seq.store(seq_now, Ordering::Release);
             }
         }
-        let loop_us = qpc_delta_us(t0, qpc_now(), freq);
-        if loop_us < 1000.0 {
-            precise_sleep_us((1000.0 - loop_us) as u64, freq);
-        }
+        pace_after_read(t1, freq);
     }
     stop_pacing.store(true, Ordering::Release);
     let _ = pacer.join();
@@ -1265,10 +1261,7 @@ fn bench_mai2_concurrent(
                 shm_ref.io4_ack_seq.store(seq_now, Ordering::Release);
             }
         }
-        let loop_us = qpc_delta_us(t0, qpc_now(), freq);
-        if loop_us < 1000.0 {
-            precise_sleep_us((1000.0 - loop_us) as u64, freq);
-        }
+        pace_after_read(t1, freq);
     }
 
     stop_pacing.store(true, Ordering::Release);
