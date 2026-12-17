@@ -59,6 +59,44 @@ config! {
         )]
         #[advanced]
         allow_remote: bool = false,
+        #[name(en = "Names of this PC", zh = "本机名称", ja = "この PC の名前")]
+        #[doc(
+            en = "Names that other hosts reach this PC by, such as cabinet.lan. Requests must be addressed to this PC: by one of these names, localhost or an address (any address with allow_remote, a loopback address without). Other web pages cannot reach the API by pointing a name of theirs at this PC.",
+            zh = "其他主机访问本机时用的名称，例如 cabinet.lan。请求必须是发给本机的：用这里的名称、localhost 或地址（开启 allow_remote 时任意地址，否则仅回环地址）。别的网页因此无法把它们的域名指向本机来访问接口。",
+            ja = "他のホストがこの PC にアクセスするときの名前（cabinet.lan など）。リクエストはこの PC 宛てである必要があります：ここにある名前、localhost、またはアドレス（allow_remote が有効なら任意のアドレス、無効ならループバックのみ）。ほかの Web ページが自分のドメインをこの PC に向けて API にアクセスすることはできません。",
+        )]
+        #[advanced]
+        names: Vec<String> = [] as [&str; 0],
+    }
+}
+
+/// Which `Host` a request may be addressed to, see [`check_origin`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Hosts {
+    /// Other hosts may reach this PC, by any of its addresses.
+    remote: bool,
+    /// `[http] names`, which other hosts reach it by.
+    names: Vec<String>,
+}
+
+impl Hosts {
+    fn new(settings: &Settings) -> Self {
+        let names = settings.names.iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        Self { remote: settings.allow_remote, names: names.collect() }
+    }
+
+    /// Whether `host` (a `Host` header: name or address, maybe with a port) names this PC:
+    /// `localhost`, one of `names` or an address, which must be a loopback one unless other hosts
+    /// may reach it. Any other name may be one that a web page of another site points at this
+    /// PC (DNS rebinding), and its requests then pass as its own.
+    fn allow(&self, host: &str) -> bool {
+        let name = match host.strip_prefix('[') {
+            Some(rest) => rest.split(']').next().unwrap_or(""),
+            None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+        };
+        name.eq_ignore_ascii_case("localhost")
+            || self.names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            || name.parse::<std::net::IpAddr>().is_ok_and(|ip| self.remote || ip.is_loopback())
     }
 }
 
@@ -93,7 +131,7 @@ impl Plugin for Http {
         listen_state.set(bound_addr.to_string().as_bytes());
         let request_hook = export.hook("request")?;
 
-        let engine = Arc::new(Engine::new(ctx, bound_addr, settings.allow_remote, request_hook));
+        let engine = Arc::new(Engine::new(ctx, bound_addr, Hosts::new(&settings), request_hook));
         engine.sync_topology();
 
         let topo_engine = Arc::clone(&engine);
@@ -112,7 +150,7 @@ impl Plugin for Http {
 
     fn update(&mut self, _: Ctx, settings: Settings) -> Result<Update> {
         if settings.listen != self.settings.listen
-            || settings.allow_remote != self.settings.allow_remote
+            || Hosts::new(&settings) != Hosts::new(&self.settings)
         {
             return Ok(Update::Restart);
         }
@@ -174,8 +212,8 @@ struct WsState {
 struct Engine {
     ctx: Ctx,
     bound_addr: SocketAddr,
-    /// Whether other hosts may reach it; otherwise only requests addressed to this PC count.
-    allow_remote: bool,
+    /// What requests may be addressed to.
+    hosts: Hosts,
     request_hook: Hook,
     stopping: AtomicBool,
     next_id: AtomicU64,
@@ -188,11 +226,11 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(ctx: Ctx, bound_addr: SocketAddr, allow_remote: bool, request_hook: Hook) -> Self {
+    fn new(ctx: Ctx, bound_addr: SocketAddr, hosts: Hosts, request_hook: Hook) -> Self {
         Self {
             ctx,
             bound_addr,
-            allow_remote,
+            hosts,
             request_hook,
             stopping: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
@@ -862,7 +900,7 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
         return;
     };
 
-    if let Err(why) = check_origin(&req, engine.allow_remote) {
+    if let Err(why) = check_origin(&req, &engine.hosts) {
         write_json(&mut stream, 403, &json!({ "error": why }));
         return;
     }
@@ -935,12 +973,13 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
 
 /// Web pages of other sites must neither read the bus (card numbers are on it) nor press buttons,
 /// whether through CORS or by DNS rebinding a name of theirs to this PC. So the API grants no
-/// CORS at all, browsers may only call it from its own pages, and unless other hosts are allowed,
-/// requests must be addressed to this PC by name. Clients that are not browsers send no `Origin`.
-fn check_origin(req: &HttpRequest, allow_remote: bool) -> std::result::Result<(), &'static str> {
+/// CORS at all, browsers may only call it from its own pages, and requests must be addressed to
+/// this PC, see [`Hosts::allow`], also where other hosts may reach it. Clients that are not
+/// browsers send no `Origin`.
+fn check_origin(req: &HttpRequest, hosts: &Hosts) -> std::result::Result<(), &'static str> {
     let host = req.header("host").unwrap_or("");
-    if !allow_remote && !is_local_host(host) {
-        return Err("requests must be addressed to localhost");
+    if !hosts.allow(host) {
+        return Err("requests must be addressed to this PC: localhost, an address or [http] names");
     }
     if let Some(site) = req.header("sec-fetch-site") {
         if site != "same-origin" && site != "none" {
@@ -956,16 +995,6 @@ fn check_origin(req: &HttpRequest, allow_remote: bool) -> std::result::Result<()
         }
     }
     Ok(())
-}
-
-/// Whether `host` (a `Host` header: name or address, maybe with a port) names this PC.
-fn is_local_host(host: &str) -> bool {
-    let name = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or(""),
-        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
-    };
-    name.eq_ignore_ascii_case("localhost")
-        || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn serve_ws(
@@ -2081,17 +2110,28 @@ mod tests {
             headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             body: Vec::new(),
         };
-        let ok =
-            |headers: &[(&str, &str)], remote| super::check_origin(&req(headers), remote).is_ok();
-        assert!(ok(&[("host", "127.0.0.1:48080")], false));
-        assert!(ok(&[("host", "localhost:48080"), ("origin", "http://localhost:48080")], false));
-        assert!(ok(&[("host", "[::1]:48080"), ("sec-fetch-site", "same-origin")], false));
-        assert!(!ok(&[("host", "127.0.0.1:48080"), ("origin", "https://evil.example")], false));
-        assert!(!ok(&[("host", "127.0.0.1:48080"), ("sec-fetch-site", "cross-site")], false));
-        assert!(!ok(&[("host", "evil.example:48080")], false));
-        assert!(!ok(&[], false));
-        assert!(ok(&[("host", "cabinet.lan:48080")], true));
-        assert!(!ok(&[("host", "cabinet.lan:48080"), ("origin", "http://evil.example")], true));
+        let local = Hosts::default();
+        let remote = Hosts { remote: true, names: vec!["Cabinet.lan".into()] };
+        let ok = |headers: &[(&str, &str)], hosts: &Hosts| {
+            super::check_origin(&req(headers), hosts).is_ok()
+        };
+        assert!(ok(&[("host", "127.0.0.1:48080")], &local));
+        assert!(ok(&[("host", "localhost:48080"), ("origin", "http://localhost:48080")], &local));
+        assert!(ok(&[("host", "[::1]:48080"), ("sec-fetch-site", "same-origin")], &local));
+        assert!(!ok(&[("host", "127.0.0.1:48080"), ("origin", "https://evil.example")], &local));
+        assert!(!ok(&[("host", "127.0.0.1:48080"), ("sec-fetch-site", "cross-site")], &local));
+        assert!(!ok(&[("host", "evil.example:48080")], &local));
+        assert!(!ok(&[("host", "192.168.1.5:48080")], &local));
+        assert!(!ok(&[], &local));
+        // Other hosts: by an address of this PC or one of its names.
+        assert!(ok(&[("host", "192.168.1.5:48080")], &remote));
+        assert!(ok(&[("host", "[fe80::1]:48080")], &remote));
+        assert!(ok(&[("host", "cabinet.lan:48080")], &remote));
+        assert!(!ok(&[("host", "cabinet.lan:48080"), ("origin", "http://evil.example")], &remote));
+        // A page of another site whose name now points at this PC, asking from its own origin.
+        let rebound = [("host", "evil.example:48080"), ("origin", "http://evil.example:48080")];
+        assert!(!ok(&rebound, &remote));
+        assert!(!ok(&rebound[..1], &remote));
     }
 
     #[test]
@@ -2347,7 +2387,7 @@ mod tests {
                 let listen = exp.state("listen", MergeMode::Highest)?;
                 listen.set(addr.to_string().as_bytes());
                 let hook = exp.hook("request")?;
-                let mut eng = Engine::new(ctx, addr, false, hook);
+                let mut eng = Engine::new(ctx, addr, Hosts::default(), hook);
                 eng.ping_interval = Duration::from_millis(40);
                 eng.ping_timeout = Duration::from_millis(40);
                 let engine = Arc::new(eng);
