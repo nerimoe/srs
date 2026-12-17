@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 mod wait_timer {
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
     const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
@@ -91,8 +92,7 @@ mod wait_timer {
     }
 
     /// Sleeps until `deadline` using the OS high-resolution waitable timer for the coarse part
-    /// and a short spin tail for the final sub-millisecond to avoid Windows' ~500 us
-    /// waitable-timer overshoot on 1 kHz HID/serial pacing.
+    /// and a spin tail for the rest, as long as the timer may wake late: see [`SpinTail`].
     ///
     /// The calling thread runs at a raised priority meanwhile: once the timer fires, a thread at
     /// normal priority may wait for a CPU for milliseconds, and the report it makes then is late
@@ -137,17 +137,53 @@ mod wait_timer {
     }
 
     fn sleep_until_at_priority(deadline: Instant) {
-        const COARSE_TAIL: Duration = Duration::from_micros(750);
+        let tail = TAIL.get();
         let now = Instant::now();
-        if let Some(rem) = deadline.checked_duration_since(now) {
-            if rem > COARSE_TAIL {
-                high_res_sleep(rem - COARSE_TAIL);
-            }
-        } else {
+        let Some(rem) = deadline.checked_duration_since(now) else {
             return;
+        };
+        if rem > tail {
+            let wake = deadline - tail;
+            high_res_sleep(wake - now);
+            TAIL.woke(Instant::now().saturating_duration_since(wake));
         }
         while Instant::now() < deadline {
             std::hint::spin_loop();
+        }
+    }
+
+    /// How long before a deadline the timer wait ends and the spin begins: a running estimate
+    /// of how late the timer wakes (its 99.5th percentile), so that the wait ends before the
+    /// deadline 199 times in 200. How late depends on the machine and on how busy it is: a busy
+    /// CPU wakes on time, one in a deep idle state late, and some high-resolution timers are
+    /// coarse. At most 750 us: on an idle machine whose timer wakes up to 2 ms late, a tail that
+    /// follows it spins a whole core of the game for every paced read (measured: 99 % of the
+    /// reading thread, for a p99 of the report interval of 1012 instead of 1300 us).
+    pub(super) struct SpinTail(AtomicU32);
+
+    static TAIL: SpinTail = SpinTail::new();
+
+    impl SpinTail {
+        const QUANTILE_STEPS: (u32, u32) = (199, 1); // us up when later, down when not: p99.5
+        const MIN_US: u32 = 50;
+        const MAX_US: u32 = 750;
+
+        pub(super) const fn new() -> Self {
+            Self(AtomicU32::new(750))
+        }
+
+        pub(super) fn get(&self) -> Duration {
+            Duration::from_micros(u64::from(self.0.load(Ordering::Relaxed)))
+        }
+
+        /// The timer woke `late` after it was asked to.
+        pub(super) fn woke(&self, late: Duration) {
+            let late = late.as_micros().min(u128::from(u32::MAX)) as u32;
+            let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tail| {
+                let (up, down) = Self::QUANTILE_STEPS;
+                let next = if late > tail { tail + up } else { tail.saturating_sub(down) };
+                Some(next.clamp(Self::MIN_US, Self::MAX_US))
+            });
         }
     }
 }
@@ -1116,6 +1152,27 @@ mod tests {
         assert_eq!(proxy.try_sync_shm_read(&mut buf), None);
         raw.cur_gen.store(2, Ordering::Release);
         assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(TEST_HID_REPORT_LEN));
+    }
+
+    #[test]
+    fn spin_tail_follows_how_late_the_timer_wakes() {
+        use wait_timer::SpinTail;
+        let tail = SpinTail::new();
+        let mut late = |us: u64, n: usize| {
+            for i in 0..n {
+                // 1 in 300 later than the rest.
+                let us = if i % 300 == 0 { us * 2 } else { us };
+                tail.woke(Duration::from_micros(us));
+            }
+            tail.get().as_micros()
+        };
+        // An exact timer: down to the floor, instead of spinning 750 us of every period.
+        assert_eq!(late(10, 2000), 50);
+        // A coarse one: up to how late it wakes, but not for the rare outlier.
+        let coarse = late(400, 5000);
+        assert!((400..750).contains(&coarse), "{coarse}");
+        // Never more than 750 us.
+        assert_eq!(late(5000, 2000), 750);
     }
 
     #[test]
