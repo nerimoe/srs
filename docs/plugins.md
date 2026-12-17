@@ -82,6 +82,8 @@ More examples are in [examples](../examples).
 
 `config!` describes the settings along with their defaults. srs checks what the user has written against it, reports mistakes such as misspelled keys, and whenever it starts writes `srs.toml` in the order of the declarations, with what each setting is called and what it does, and the defaults of what the user has not set as comments, `# key = value`. Values that are set stay, even when they are the defaults; those that are not follow the defaults as they change.
 
+A plugin that only knows some of its settings while it runs, such as `keyboard` with a key for each control that is there, describes those with `Ctx::describe_settings` (`srs_describe_settings`): they are written to `srs.toml` like the others, take the place of those it has described this way before, and are forgotten when it stops. What is checked and what the plugin gets as its settings stay as registered, so such a plugin registers `*` and fills in those defaults itself.
+
 ```rust
 config! {
     #[name(en = "Card scanner", zh = "扫卡器", ja = "カードスキャナー")]
@@ -292,7 +294,7 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `net` | `State`: `dns_rules`, `netenv`; `Hook`: `dns_resolve`, `get_netenv` | `net.dns.resolved`, `net.netenv.queried` |
 | `led15070` | — | `led15070.fet.updated`, `led15070.dc.updated`, `led15070.gs.updated` |
 | `led15093` | — *(the light boards of CHUNITHM)* | `led15093.updated` |
-| `slider` | `State`: `touch`, `column.1..16` (`Control::pressure` Advanced) *(the slider of CHUNITHM)* | `slider.lights` |
+| `slider` | `State`: `touch`, `column.1..16`, `column.1..16.up`, `column.1..16.down` (`Control::pressure` Advanced) *(the slider of CHUNITHM)* | `slider.lights` |
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
@@ -302,7 +304,7 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `http` | *(off by default; `[http] enable = true`, `listen = "127.0.0.1:48080"`, `allow_remote = false`, `names = []`)* `State`: `listen`; `Hook`: `request` (receives HTTP/1.1 request bytes, return `Flow::Stop` with full HTTP response bytes for custom routes outside `/api/*`). Read-only REST (`/api/graph`, `/api/states`) + single RFC 6455 WebSocket (`/api/ws`) with client-driven ref-counted subscriptions and socket-scoped control inputs. No CORS: browsers may only call or upgrade it from its own pages (`Origin` / `Sec-Fetch-Site` checked), and the `Host` must name this PC: `localhost`, an address (a loopback one unless `allow_remote`) or one of `names`, so that a page of another site cannot reach it by pointing a name of its own at this PC (DNS rebinding), with `allow_remote` neither | — |
 | `webui` | *(off by default; `[webui] enable = true`, `Uses = Http`)* Attaches to `http.hook("request")` to serve a cabinet-agnostic Web UI built dynamically from `/api/graph` and `/api/ws` (subscribing only to displayed controls/ref roots, and internal states only when Advanced is on) | — |
 | `devices` | `State`: `declare` (`MergeMode::Keyed`), which devices the cabinet has and how the game reaches them, one per line (`device::Devices::declare`); of several plugins, the one loaded last counts for a key. io4, nfc, vfd, nusec, hwmon and net are declared by `devices` itself. The game learns them when it starts. Settings: `[devices.<id>] enable = false` only, for a real device. `Hook`: `resolve` (`device::Devices::get(name)` resolves aliases & on-demand `com<N>` ports; a device may be claimed before it is declared; replaceable via `provide("devices")`) | — |
-| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; declarative `Control` refs onto `io4` and `slider`)* `State`: player buttons, `test`, `service`, `mu3` `lever` (`IntConvert` `Axis`), `chusan` `slider.1`..`slider.16`, `coin` (ref onto `io4.coin`), plus undescribed internal refs `buttons` (`BitRemap` mask) and `chusan.touch` | `coin` |
+| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; declarative `Control` refs onto `io4` and `slider`)* `State`: player buttons, `test`, `service`, `mu3` `lever` (`IntConvert` `Axis`), `chusan` `slider.1`..`slider.16` (a column, both of its cells) and `slider.<n>.up`/`.down` (one cell alone), `coin` (ref onto `io4.coin`), plus undescribed internal refs `buttons` (`BitRemap` mask) and `chusan.touch` | `coin` |
 | `launch` | `State`: `game`, the game with its arguments when `[launch]` names none; `game_hook`, `[0]` when the game leaves its devices to amdaemon; `Hook`: `daemon`, run before the processes start, for a plugin that sets what to start first. `State`: `game_dlls`, `daemon_dlls`, more DLLs to load into the game or amdaemon, one path per line, merged with those of `[launch]`; only those of the kind of the process are loaded *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
 | `amdaemon` | `State`: `path`, where amdaemon is (set by `auto`); `change` (`MergeMode::Keyed`), changes to its JSON, one per line, `key = <JSON>`, the plugin loaded last counting for a key. Setting: `delivery`, `server` or `client`, which is DIP switch 1. It gives `launch` the command line and `devices` the card reader | — |
 | `mux.<device>` | `Hook`: `command`, `reply`; `State`: `snapshot` (`MergeMode::Latest`), `mirror.per_read` (`MergeMode::Keyed`), `refresh` (`MergeMode::Latest`). Use `command::Mux` or `srs_on_command` | `commands`, `commands.dropped` |
@@ -378,7 +380,7 @@ Everything is little endian and without padding unless noted. The `srs-sega` cra
 | Name | Payload |
 |---|---|
 | `io4` `switch.<group>.<bit>`, `test`, `service`, and all buttons of `mai2` / `mu3` / `chusan` / `chuni` | `u8`: 1 = pressed |
-| `slider` `column.<n>`, `chusan` `slider.<n>` | `u8`: how hard column `n` (1 to 16, from the left as the player sees it) is pressed, both of its cells |
+| `slider` `column.<n>`, `chusan` `slider.<n>` | `u8`: how hard column `n` (1 to 16, from the left as the player sees it) is pressed, both of its cells. `column.<n>.up`/`.down` and `slider.<n>.up`/`.down`: its upper or its lower cell alone |
 | `io4` `switches`, `active_low`, and `<game>` `buttons` | `[u16; 2]`: one bit per switch of each group (merged by bitwise OR across all plugins; `<game>` `buttons` remaps game button bits atomically onto `io4` `switches`). `active_low` is that of the plugin loaded last |
 | `io4` `adc.<n>`, `spinner.<n>` | `u16` |
 | `io4` `unique` | Up to 29 raw bytes of the report |

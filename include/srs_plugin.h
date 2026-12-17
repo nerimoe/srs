@@ -294,6 +294,16 @@ typedef struct srs_setting {
     int64_t max;
 } srs_setting;
 
+/* What a setting or a section is called and what it does in a language, as with
+   `srs_reg_text`. Only has to be valid during the call. */
+typedef struct srs_setting_text {
+    uint32_t struct_size;
+    const char *key;  /* Of the setting, or of the section */
+    const char *lang; /* "en", "zh", "ja", ... */
+    const char *name;
+    const char *doc;
+} srs_setting_text;
+
 /* The settings have changed. S_OK if the plugin has applied them, S_FALSE to start it again. */
 typedef HRESULT (*srs_update_fn)(void *user_data);
 
@@ -402,6 +412,9 @@ struct srs_api {
     void (*enum_members)(srs_ctx *, const char *service, srs_member_enum_fn, void *user_data);
     void (*enum_connections)(srs_ctx *, srs_connection_enum_fn, void *user_data);
     uint64_t (*topology_wait_changed)(srs_ctx *, uint64_t seen, uint32_t timeout_ms);
+
+    HRESULT (*describe_settings)(srs_ctx *, const srs_setting *settings, size_t count,
+                                 const srs_setting_text *texts, size_t text_count);
 };
 
 /* ---- Basics ---- */
@@ -612,6 +625,17 @@ static inline void srs_enum_connections(
         srs_ctx *ctx, srs_connection_enum_fn callback, void *user_data)
 {
     ctx->api->enum_connections(ctx, callback, user_data);
+}
+
+/* Describes settings that the plugin only knows of while it runs, such as one for each thing that
+   it finds. Users read of them in the config as of those of `srs_reg_setting`, with their
+   defaults. They take the place of those described this way before, and are forgotten when the
+   plugin stops. What is checked and what the plugin gets as its settings stay as registered, so register
+   "*" to go with them and fill in their defaults yourself. */
+static inline HRESULT srs_describe_settings(srs_ctx *ctx, const srs_setting *settings, size_t count,
+                                            const srs_setting_text *texts, size_t text_count)
+{
+    return ctx->api->describe_settings(ctx, settings, count, texts, text_count);
 }
 
 static inline uint64_t srs_topology_seq(srs_ctx *ctx)

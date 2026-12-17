@@ -321,6 +321,8 @@ struct Coordinator {
     /// Keyed by `(full_id, label)` so unchanged connections keep their exact bus handle.
     bound: Mutex<Bound>,
     rebuild_lock: Mutex<()>,
+    /// The presets that the user has been told of, see [`Self::describe_presets`].
+    described: Mutex<Vec<&'static str>>,
     unmatched_user_ids: Mutex<Vec<String>>,
     warned_unmatched: Mutex<BTreeSet<String>>,
     snapshot: RwLock<Arc<Snapshot>>,
@@ -347,6 +349,7 @@ impl Coordinator {
             watched_services: Mutex::default(),
             bound: Mutex::default(),
             rebuild_lock: Mutex::default(),
+            described: Mutex::default(),
             unmatched_user_ids: Mutex::default(),
             warned_unmatched: Mutex::default(),
             snapshot: RwLock::new(Arc::default()),
@@ -458,6 +461,27 @@ impl Coordinator {
         }
     }
 
+    /// Tells the user, in the config, of the preset key of each control that is there now, under
+    /// the name that the control has: a game has its keys in the config, and not those of others.
+    fn describe_presets(&self, services: &[String], members: &[MemberInfo]) {
+        let mut ids = Vec::new();
+        let mut settings = Vec::new();
+        for &(id, key) in PRESETS {
+            let control = resolve_member(id, services, members).and_then(MemberInfo::control);
+            let Some(control) = control else { continue };
+            let mut setting = Setting::new(id, Some(key.to_string()));
+            for text in &control.texts {
+                setting = setting.text(&text.lang, &text.name, &text.doc);
+            }
+            ids.push(id);
+            settings.push(setting);
+        }
+        let mut described = self.described.lock().unwrap();
+        if *described != ids && self.ctx.describe_settings(&settings).is_ok() {
+            *described = ids;
+        }
+    }
+
     /// Reconciles live Graph members and `live_services` with active config bindings.
     fn rebuild(self: &Arc<Self>) {
         let _rebuild_guard = self.rebuild_lock.lock().unwrap();
@@ -477,6 +501,7 @@ impl Coordinator {
         let graph = self.ctx.graph();
         let services: Vec<String> = graph.services().into_iter().map(|s| s.name).collect();
         let members = graph.members(None);
+        self.describe_presets(&services, &members);
 
         struct Resolved<'a> {
             id: &'a str,
@@ -1407,14 +1432,16 @@ mod tests {
                     let exp = ctx.provide("slider")?;
                     let mut keep = vec![exp.state("touch", MergeMode::Max)?];
                     for c in 1..=16 {
-                        let name = format!("column.{c}");
-                        keep.push(exp.state(&name, MergeMode::Max)?);
-                        exp.describe(
-                            &name,
-                            &srs_plugin::control::Control::pressure()
-                                .advanced()
-                                .text("en", &name, ""),
-                        )?;
+                        for part in ["", ".up", ".down"] {
+                            let name = format!("column.{c}{part}");
+                            keep.push(exp.state(&name, MergeMode::Max)?);
+                            exp.describe(
+                                &name,
+                                &srs_plugin::control::Control::pressure()
+                                    .advanced()
+                                    .text("en", &name, ""),
+                            )?;
+                        }
                     }
                     ctx.on_stop(move || drop(keep));
                     Ok(())

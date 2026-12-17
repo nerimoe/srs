@@ -15,9 +15,9 @@ use bus::{
     WireFraming,
 };
 use srs_plugin::abi::{
-    Api, CBitMap, CMirrorEvent, CMirrorSpec, CRawDevice, CTransform, CWireFraming,
-    ConnectionEnumFn, DropFn, Handle, HookFn, InitFn, LoaderFn, MemberEnumFn, ServiceEnumFn,
-    SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION,
+    Api, CBitMap, CMirrorEvent, CMirrorSpec, CRawDevice, CSetting, CSettingText, CTransform,
+    CWireFraming, ConnectionEnumFn, DropFn, Handle, HookFn, InitFn, LoaderFn, MemberEnumFn,
+    ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION,
     CHECKSUM_NEG_SUM, CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR, ESCAPE_ADD, ESCAPE_NONE,
     ESCAPE_SUB, ESCAPE_XOR, FRAMING_DELIMITED, FRAMING_RAW, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
     HOOK_STOP, MIRROR_EVENT_FLAG_WRITE_BEHIND, MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE,
@@ -28,6 +28,8 @@ use srs_plugin::abi::{
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
+
+use crate::config::Setting;
 
 use crate::config::Values;
 use crate::instances::{Instances, Spec};
@@ -115,11 +117,21 @@ impl Context {
 pub struct Live {
     values: RwLock<Arc<Values>>,
     update: Mutex<Option<(UpdateFn, UserData)>>,
+    /// The settings that it has described while it runs, see `describe_settings`.
+    described: Mutex<Arc<[Setting]>>,
 }
 
 impl Live {
     pub fn new(values: Values) -> Self {
-        Self { values: RwLock::new(Arc::new(values)), update: Mutex::default() }
+        Self {
+            values: RwLock::new(Arc::new(values)),
+            update: Mutex::default(),
+            described: Mutex::new(Arc::new([])),
+        }
+    }
+
+    pub fn described(&self) -> Arc<[Setting]> {
+        self.described.lock().unwrap().clone()
     }
 
     pub fn values(&self) -> Values {
@@ -199,6 +211,7 @@ static API: Api = Api {
     enum_members,
     enum_connections,
     topology_wait_changed,
+    describe_settings,
 };
 
 /// A handle together with what it stands for and whose it is.
@@ -1235,6 +1248,33 @@ unsafe extern "C" fn setting_keys(
     let values = ctx.inner.live.values.read().unwrap().clone();
     let keys = values.keys().map(String::as_str).collect::<Vec<_>>().join("\n");
     write_out(write_data, keys.as_ptr(), keys.len());
+}
+
+unsafe extern "C" fn describe_settings(
+    ctx: *mut Handle,
+    settings: *const CSetting,
+    count: usize,
+    texts: *const CSettingText,
+    text_count: usize,
+) -> HRESULT {
+    let ctx = live!(CtxObject, ctx, E_HANDLE);
+    unsafe fn list<'a, T>(at: *const T, count: usize) -> &'a [T] {
+        match at.is_null() {
+            true => &[],
+            false => std::slice::from_raw_parts(at, count),
+        }
+    }
+    let mut described = Vec::new();
+    for setting in list(settings, count) {
+        crate::loader::add_setting(&mut described, setting);
+    }
+    for text in list(texts, text_count) {
+        crate::loader::add_text(&mut described, text.key, text.lang, text.name, text.doc);
+    }
+    *ctx.inner.live.described.lock().unwrap() = described.into();
+    // Whoever writes the config hears of them as of a plugin that has started.
+    ctx.inner.context.notify_settled();
+    S_OK
 }
 
 unsafe extern "C" fn on_update(

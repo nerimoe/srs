@@ -222,6 +222,11 @@ unsafe extern "C" fn reg_use_service(user_data: *mut c_void, name: Str) {
 
 unsafe extern "C" fn reg_add_setting(user_data: *mut c_void, setting: *const CSetting) {
     let Some(setting) = setting.as_ref() else { return };
+    add_setting(&mut (*(user_data as *mut RegistrarState)).settings, setting);
+}
+
+/// Adds what a plugin says of a setting to `settings`.
+pub(crate) unsafe fn add_setting(settings: &mut Vec<Setting>, setting: &CSetting) {
     let default = (!setting.default_value.is_null())
         .then(|| std::slice::from_raw_parts(setting.default_value, setting.default_len));
     let level = match setting.flags {
@@ -229,7 +234,6 @@ unsafe extern "C" fn reg_add_setting(user_data: *mut c_void, setting: *const CSe
         flags if flags & SETTING_ADVANCED != 0 => Level::Advanced,
         _ => Level::Normal,
     };
-    let settings = &mut (*(user_data as *mut RegistrarState)).settings;
     let key = text(setting.key);
     // Texts may have come first.
     let texts = match settings.iter().position(|s| s.key == key && s.kind == SECTION) {
@@ -254,7 +258,17 @@ unsafe extern "C" fn reg_add_text(
     name: Str,
     doc: Str,
 ) {
-    let settings = &mut (*(user_data as *mut RegistrarState)).settings;
+    add_text(&mut (*(user_data as *mut RegistrarState)).settings, key, lang, name, doc);
+}
+
+/// Adds a text to the setting of that key in `settings`, or else to the section.
+pub(crate) unsafe fn add_text(
+    settings: &mut Vec<Setting>,
+    key: Str,
+    lang: Str,
+    name: Str,
+    doc: Str,
+) {
     let (key, lang) = (text(key), text(lang));
     if lang.is_empty() {
         return;

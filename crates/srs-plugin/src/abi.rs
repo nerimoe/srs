@@ -467,6 +467,19 @@ pub struct Api {
     pub enum_connections:
         unsafe extern "C" fn(ctx: H, cb: Option<ConnectionEnumFn>, user_data: *mut c_void),
     pub topology_wait_changed: unsafe extern "C" fn(ctx: H, seen: u64, timeout_ms: u32) -> u64,
+
+    /// Describes settings that the plugin only knows of while it runs, such as one for each thing
+    /// that it finds. Users read of them in the config as of those of `add_setting`, with their
+    /// defaults. They take the place of those that the plugin has described this way before, and
+    /// are forgotten when it stops. What is checked and what `get_setting` gives stay as
+    /// `add_setting` says, so `*` goes with them, and the plugin fills in their defaults itself.
+    pub describe_settings: unsafe extern "C" fn(
+        ctx: H,
+        settings: *const CSetting,
+        count: usize,
+        texts: *const CSettingText,
+        text_count: usize,
+    ) -> HResult,
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -496,6 +509,18 @@ pub struct CSetting {
     /// For numbers
     pub min: i64,
     pub max: i64,
+}
+
+/// What a setting or a section is called and what it does in a language, see `add_text`. Only has
+/// to be valid during the call.
+#[repr(C)]
+pub struct CSettingText {
+    pub struct_size: u32,
+    /// Of the setting, or of the section.
+    pub key: Str,
+    pub lang: Str,
+    pub name: Str,
+    pub doc: Str,
 }
 
 /// Runs once all declared dependencies are ready. May run again after the plugin was stopped.
@@ -606,7 +631,8 @@ mod tests {
             size_of::<super::CRegistrar>(),
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
+            size_of::<super::CSettingText>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [416, 88, 80, 104, 32, 56]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 80, 104, 32, 56, 40]));
     }
 }

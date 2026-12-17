@@ -578,6 +578,59 @@ impl Ctx {
         Settings::of(*self)
     }
 
+    /// Describes settings that the plugin only knows of while it runs, such as one for each thing
+    /// that it finds: users read of them in the config as of those that it has registered, with
+    /// their defaults. They take the place of those described this way before, and are forgotten
+    /// when the plugin stops. What is checked and what [`Self::settings`] gives stay as
+    /// registered, so register `*` to go with them, and fill in their defaults yourself.
+    pub fn describe_settings(&self, settings: &[Setting]) -> Result<()> {
+        use settings::Level;
+        let keys: Vec<CString> = settings.iter().map(|s| c_str(&s.key)).collect();
+        let defaults: Vec<Option<Vec<u8>>> =
+            settings.iter().map(|s| s.default.as_ref().map(|d| d.encode())).collect();
+        let mut described = Vec::new();
+        let mut words = Vec::new();
+        for ((setting, key), default) in settings.iter().zip(&keys).zip(&defaults) {
+            if setting.kind != settings::SECTION {
+                described.push(abi::CSetting {
+                    struct_size: size_of::<abi::CSetting>() as u32,
+                    kind: setting.kind.into(),
+                    flags: match setting.about.level {
+                        Level::Normal => 0,
+                        Level::Advanced => abi::SETTING_ADVANCED,
+                        Level::Hidden => abi::SETTING_HIDDEN,
+                    },
+                    key: key.as_ptr(),
+                    default_value: default.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+                    default_len: default.as_ref().map_or(0, |d| d.len()),
+                    min: setting.range.0,
+                    max: setting.range.1,
+                });
+            }
+            for text in &setting.about.texts {
+                words.push((key, [&text.lang, &text.name, &text.doc].map(|t| c_str(t))));
+            }
+        }
+        let texts: Vec<abi::CSettingText> = words
+            .iter()
+            .map(|(key, [lang, name, doc])| abi::CSettingText {
+                struct_size: size_of::<abi::CSettingText>() as u32,
+                key: key.as_ptr(),
+                lang: lang.as_ptr(),
+                name: name.as_ptr(),
+                doc: doc.as_ptr(),
+            })
+            .collect();
+        let describe = self.0.api().describe_settings;
+        let ctx = self.0 .0;
+        match unsafe {
+            describe(ctx, described.as_ptr(), described.len(), texts.as_ptr(), texts.len())
+        } {
+            hr if hr < 0 => err("cannot describe settings"),
+            _ => Ok(()),
+        }
+    }
+
     /// Runs `f` when the settings have changed. Without this, the plugin starts again.
     pub fn on_update(&self, f: impl Fn() -> Result<Update> + Send + Sync + 'static) -> Result<()> {
         unsafe extern "C" fn call<F: Fn() -> Result<Update>>(user_data: *mut c_void) -> HResult {

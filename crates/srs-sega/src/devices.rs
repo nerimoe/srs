@@ -616,6 +616,16 @@ impl Slider {
         self.state(&format!("column.{column}"))
     }
 
+    /// The upper cell of column `1..=16` alone, as [`Self::column`].
+    pub fn column_up(&self, column: u8) -> Result<State> {
+        self.state(&format!("column.{column}.up"))
+    }
+
+    /// The lower cell of column `1..=16` alone, as [`Self::column`].
+    pub fn column_down(&self, column: u8) -> Result<State> {
+        self.state(&format!("column.{column}.down"))
+    }
+
     /// The slider shows new colors: B, R and G of each of its 31 LEDs, from the right, as the
     /// game sends them.
     pub fn on_lights(

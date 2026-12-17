@@ -155,9 +155,9 @@ game!(ChuniGame, "game.chuni", "chuni", ["SDBT"], CHUNI_IR_BUTTONS, 6, Io4, (), 
 config! {
     #[name(en = "CHUNITHM", zh = "中二节奏", ja = "CHUNITHM")]
     #[doc(
-        en = "What the cabinet of CHUNITHM is like. The controls are called chusan.ir1 to chusan.ir6 and chusan.slider.1 to chusan.slider.16, from the left.",
-        zh = "中二节奏的机台是什么样的。操作的名字是 chusan.ir1 到 chusan.ir6，以及从左往右的 chusan.slider.1 到 chusan.slider.16。",
-        ja = "CHUNITHM の筐体がどういうものか。操作の名前は chusan.ir1 から chusan.ir6、左から chusan.slider.1 から chusan.slider.16 です。",
+        en = "What the cabinet of CHUNITHM is like. The controls are called chusan.ir1 to chusan.ir6 and chusan.slider.1 to chusan.slider.16, from the left. chusan.slider.1.up and chusan.slider.1.down are the upper and the lower half of a column alone.",
+        zh = "中二节奏的机台是什么样的。操作的名字是 chusan.ir1 到 chusan.ir6，以及从左往右的 chusan.slider.1 到 chusan.slider.16。chusan.slider.1.up 和 chusan.slider.1.down 是单独的上半格和下半格。",
+        ja = "CHUNITHM の筐体がどういうものか。操作の名前は chusan.ir1 から chusan.ir6、左から chusan.slider.1 から chusan.slider.16 です。chusan.slider.1.up と chusan.slider.1.down は列の上半分と下半分だけです。",
     )]
     struct ChusanSettings {
         #[name(en = "Kind of cabinet", zh = "机台类型", ja = "筐体の種類")]
@@ -425,19 +425,27 @@ fn start<G: Game + FromGameHandles>(
 
     if let Some(slider) = devices.slider() {
         svc.reference("touch", slider.target("touch"), RefTransform::Identity)?;
-        for column in 1..=SLIDER_COLUMNS as u8 {
-            svc.control(
-                &format!("slider.{column}"),
-                slider.target(&format!("column.{column}")),
-                RefTransform::Identity,
-                Control::pressure()
-                    .group("slider")
-                    .group_texts(GROUP_SLIDER)
-                    .order(5 + column as u16)
-                    .text("en", &format!("Slider {column}"), "")
-                    .text("zh", &format!("滑条 {column}"), "")
-                    .text("ja", &format!("スライダー {column}"), ""),
-            )?;
+        // Each column as a whole, which presses both of its cells, then the cells alone.
+        let parts = [
+            ("", "", "", ""),
+            (".up", ", upper", " 上", " 上"),
+            (".down", ", lower", " 下", " 下"),
+        ];
+        for (at, (part, en, zh, ja)) in parts.into_iter().enumerate() {
+            for column in 1..=SLIDER_COLUMNS {
+                svc.control(
+                    &format!("slider.{column}{part}"),
+                    slider.target(&format!("column.{column}{part}")),
+                    RefTransform::Identity,
+                    Control::pressure()
+                        .group("slider")
+                        .group_texts(GROUP_SLIDER)
+                        .order((5 + at * SLIDER_COLUMNS + column) as u16)
+                        .text("en", &format!("Slider {column}{en}"), "")
+                        .text("zh", &format!("滑条 {column}{zh}"), "")
+                        .text("ja", &format!("スライダー {column}{ja}"), ""),
+                )?;
+            }
         }
     }
     Ok(G::from_handles(active_low, lever_default))

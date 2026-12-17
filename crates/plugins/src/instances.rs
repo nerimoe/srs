@@ -785,8 +785,15 @@ impl Instances {
         let mut running: Vec<&Unit> = units.iter().filter(|u| u.state == State::Running).collect();
         running.sort_by_key(|u| u.spec.order.external);
         let mut all = Vec::new();
-        for spec in running.into_iter().map(|u| &u.spec) {
-            for setting in spec.settings.iter().filter(|s| s.level != config::Level::Hidden) {
+        for unit in running {
+            let spec = &unit.spec;
+            // A `when` scope shares what its plugin has described while it runs.
+            let described = match (&unit.live, unit.parent) {
+                (Some(live), None | Some(Parent::Loader(_))) => live.described(),
+                _ => Arc::new([]),
+            };
+            let settings = spec.settings.iter().chain(described.iter());
+            for setting in settings.filter(|s| s.level != config::Level::Hidden) {
                 let key = match setting.key.as_str() {
                     "" => spec.name.clone(),
                     key => format!("{}.{key}", spec.name),
