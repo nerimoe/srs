@@ -1645,6 +1645,89 @@ mod tests {
     }
 
     #[test]
+    fn a_mirror_bound_while_its_answer_is_pending_is_pending() {
+        /// Per slot: (published, pending).
+        #[derive(Default)]
+        struct Sink(Mutex<[(bool, bool); MAX_MIRROR_SLOTS]>);
+        impl MirrorSink for Sink {
+            fn set_active(&self, _: bool) {}
+            fn set_slot(&self, slot: usize, spec: Option<&ShmMirrorSpec>, data: Option<&[u8]>) {
+                let published = spec.is_some() && data.is_some();
+                let mut slots = self.0.lock().unwrap();
+                slots[slot].0 = published;
+                if !published {
+                    slots[slot].1 = false; // Clearing a slot ends pending, as in the game.
+                }
+            }
+            fn set_pending(&self, slot: usize, pending: bool) {
+                self.0.lock().unwrap()[slot].1 = pending;
+            }
+        }
+        impl Sink {
+            fn slot(&self, slot: usize) -> (bool, bool) {
+                self.0.lock().unwrap()[slot]
+            }
+        }
+
+        // input -> (forward by "mux") -> signal -> (feeding subscription of "frame") -> answer
+        let bus = Bus::default();
+        let dev = bus.add_device("dev");
+        let sink = Arc::new(Sink::default());
+        dev.attach_mirror_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn MirrorSink>);
+        let [frame, mux, input] = ["frame", "mux", "input"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&frame, "frame").unwrap();
+        svc.add("signal", Member::State(Arc::new(State::new(MergeMode::Latest))));
+        svc.add("answer", Member::State(Arc::new(State::new(MergeMode::Highest))));
+        let (answer, answer_conn) = bus.connect_state(&frame, &svc, "answer", "").unwrap();
+        let (signal, mux_conn) = bus.connect_state(&mux, &svc, "signal", "").unwrap();
+        let (button, button_conn) = own_state(&bus, &input, "input", "button", MergeMode::Or);
+        let _forward = button.forward(mux_conn, signal.clone(), &[1]).unwrap();
+        let (go, gate) = mpsc::channel::<&'static [u8]>();
+        let gate = Mutex::new(gate);
+        let (rebuilder, conn) = (answer.clone(), answer_conn.clone());
+        let callback: StateUpdateFn = Arc::new(move |_| {
+            let bytes = gate.lock().unwrap().recv().unwrap_or(b"");
+            rebuilder.set_with(&conn, bytes);
+        });
+        let subscription = signal.subscribe(&frame, false, callback).unwrap();
+        subscription.feeds(&answer);
+
+        let device = bus.device(&frame, "dev").unwrap();
+        assert!(device.claim(&frame, Arc::new(DummyRaw)));
+        let hid = MirrorSpec::hid_read();
+        device.set_mirror(&frame, "a", &hid, Some(&answer)).unwrap();
+        answer.set_with(&answer_conn, b"old");
+        assert_eq!(sink.slot(0), (true, false));
+
+        button.set_with(&button_conn, &[1]);
+        assert_eq!(sink.slot(0), (true, true));
+
+        // Bound again, after the slot was cleared, under another name, and for a game that
+        // attaches only now: all pending until the rebuild is done.
+        device.set_mirror(&frame, "a", &hid, None).unwrap();
+        assert_eq!(sink.slot(0), (false, false));
+        device.set_mirror(&frame, "a", &hid, Some(&answer)).unwrap();
+        assert_eq!(sink.slot(0), (true, true), "bound again");
+        device.set_mirror(&frame, "b", &hid, Some(&answer)).unwrap();
+        assert_eq!(sink.slot(1), (true, true), "another slot");
+        let late = Arc::new(Sink::default());
+        dev.attach_mirror_sink(Arc::downgrade(&late) as std::sync::Weak<dyn MirrorSink>);
+        assert_eq!(late.slot(0), (true, true), "a new game");
+
+        go.send(b"new").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while [sink.slot(0), sink.slot(1), late.slot(0)].iter().any(|s| s.1) {
+            assert!(Instant::now() < deadline, "still pending after the rebuild");
+            std::thread::yield_now();
+        }
+        assert_eq!(dev.mirror_value("a").as_deref(), Some(&b"new"[..]));
+
+        // Not pending: binding marks nothing.
+        device.set_mirror(&frame, "c", &hid, Some(&answer)).unwrap();
+        assert_eq!(sink.slot(2), (true, false));
+    }
+
+    #[test]
     fn disown_handle_drops_bookkeeping_without_running_callback() {
         let bus = Bus::default();
         let plugin = bus.add_plugin("p", "p").unwrap();

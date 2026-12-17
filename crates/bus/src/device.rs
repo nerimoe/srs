@@ -141,6 +141,18 @@ struct MirrorEntry {
     _binding: Arc<SlotBinding>,
 }
 
+impl MirrorEntry {
+    /// Publishes the answer to `sink`, pending if it is being rebuilt right now: a slot that is
+    /// (re)published while a rebuild is under way would otherwise not be marked until the next
+    /// change. The caller holds the `mirrors` lock, under which pending changes are told, too.
+    fn publish(&self, sink: &dyn MirrorSink) {
+        sink.set_slot(self.slot_idx, Some(&self.spec), Some(&self.latest));
+        if self._state.is_pending() {
+            sink.set_pending(self.slot_idx, true);
+        }
+    }
+}
+
 #[derive(Default)]
 struct MirrorState {
     next_id: u64,
@@ -167,7 +179,7 @@ impl MirrorState {
                 if let Some(w_ptr) = winner_ptr {
                     for e in &self.entries {
                         if Arc::as_ptr(&e.owner) as usize == w_ptr && e.valid {
-                            sink.set_slot(e.slot_idx, Some(&e.spec), Some(&e.latest));
+                            e.publish(&*sink);
                         }
                     }
                 }
@@ -182,6 +194,19 @@ impl MirrorState {
                 return false;
             };
             sink.set_pending(slot_idx, pending);
+            true
+        });
+    }
+
+    /// Publishes `entry` to every sink, see [`MirrorEntry::publish`].
+    fn notify_entry(&mut self, active: bool, pos: usize) {
+        let entry = &self.entries[pos];
+        self.sinks.retain(|weak| {
+            let Some(sink) = weak.upgrade() else {
+                return false;
+            };
+            sink.set_active(active);
+            entry.publish(&*sink);
             true
         });
     }
@@ -333,7 +358,7 @@ impl Device {
         let is_win = winner.as_ref().is_some_and(|w| Arc::ptr_eq(w, plugin));
         let active = winner.is_some();
 
-        let (slot_idx, notify_payload) = if let Some(pos) =
+        let (pos, slot_idx, valid) = if let Some(pos) =
             m.entries.iter().position(|e| Arc::ptr_eq(&e.owner, plugin) && e.name == name)
         {
             let entry = &mut m.entries[pos];
@@ -355,10 +380,9 @@ impl Device {
                     }
                 }
             }
-            let idx = entry.slot_idx;
-            let payload = entry.valid.then(|| (entry.spec, entry.latest.clone()));
+            let (idx, valid) = (entry.slot_idx, entry.valid);
             m.rev = m.rev.wrapping_add(1);
-            (idx, payload)
+            (pos, idx, valid)
         } else {
             let mut used = [false; MAX_MIRROR_SLOTS];
             for e in &m.entries {
@@ -382,17 +406,17 @@ impl Device {
                 _state: root_state,
                 last_state_rev: init_rev,
                 valid,
-                latest: latest.clone(),
+                latest,
                 _binding: binding,
             });
             m.rev = m.rev.wrapping_add(1);
-            (slot_idx, valid.then_some((shm_spec, latest)))
+            (m.entries.len() - 1, slot_idx, valid)
         };
 
         if is_win {
-            match notify_payload {
-                Some((spec, bytes)) => m.notify_slot(active, slot_idx, Some(&spec), Some(&bytes)),
-                None => m.notify_slot(active, slot_idx, None, None),
+            match valid {
+                true => m.notify_entry(active, pos),
+                false => m.notify_slot(active, slot_idx, None, None),
             }
         }
         drop(m);
@@ -483,7 +507,7 @@ impl Device {
                 let w_ptr = Arc::as_ptr(w) as usize;
                 for e in &m.entries {
                     if Arc::as_ptr(&e.owner) as usize == w_ptr && e.valid {
-                        live.set_slot(e.slot_idx, Some(&e.spec), Some(&e.latest));
+                        e.publish(&*live);
                     }
                 }
             }
