@@ -43,6 +43,8 @@ pub struct Spec {
     pub resident: bool,
     /// Where its DLL gets new versions from: the URL of an update manifest, or empty.
     pub update_url: String,
+    /// Names that its section had in earlier versions.
+    pub former: Vec<String>,
     /// The DLL, for a plugin from one, which may be replaced.
     pub source: Option<loader::Source>,
     pub init: InitFn,
@@ -776,6 +778,15 @@ impl Instances {
             specs.iter().map(|s| (s.name.as_str(), &s.settings[..])).collect();
         let keys = doc.keys_with_prefix("").into_iter().chain(doc.off().keys().map(String::as_str));
         config::unused(keys, &plugins)
+    }
+
+    /// The sections that have another name now: the former name, and the plugin that says so.
+    pub fn renamed(&self) -> Vec<(String, String)> {
+        let units = self.units.lock().unwrap();
+        let top = units.iter().filter(|u| !matches!(u.parent, Some(Parent::Scope(_))));
+        let renamed =
+            top.flat_map(|u| u.spec.former.iter().map(|old| (old.clone(), u.spec.name.clone())));
+        renamed.collect()
     }
 
     fn tell(&self, mistake: String) {

@@ -329,6 +329,9 @@ typedef struct srs_registrar {
     void (*set_init)(void *opaque, srs_init_fn init, void *init_data);
     /* Where srs looks for new versions of the plugin's DLL: the URL of an update manifest. */
     void (*set_update_url)(void *opaque, const char *url);
+    /* A name that the section of the plugin had in an earlier version. What users have set there and
+       nothing uses any more is moved to the section of the plugin. */
+    void (*add_former_name)(void *opaque, const char *name);
 } srs_registrar;
 
 /* Return S_OK after registering a plugin in `reg`, or S_FALSE if you don't know this file. */
@@ -927,6 +930,13 @@ static inline void srs_reg_on_init(srs_registrar *reg, srs_init_fn init, void *i
 static inline void srs_reg_update_url(srs_registrar *reg, const char *url)
 {
     reg->set_update_url(reg->opaque, url);
+}
+
+/* A name that the section of this plugin had in an earlier version, such as "hinata_srs". srs moves
+   what users have set in `[<name>]`, and nothing uses any more, to the section of the plugin. */
+static inline void srs_reg_former_name(srs_registrar *reg, const char *name)
+{
+    reg->add_former_name(reg->opaque, name);
 }
 
 static inline srs_exported *srs_open_service(srs_ctx *ctx, const char *name)

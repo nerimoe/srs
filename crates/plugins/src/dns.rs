@@ -110,6 +110,7 @@ pub struct Dns {
 
 impl Plugin for Dns {
     const NAME: &'static str = "dns";
+    const FORMERLY: &'static [&'static str] = &["srs.dns"];
     type Config = Settings;
     type Uses = Net;
 

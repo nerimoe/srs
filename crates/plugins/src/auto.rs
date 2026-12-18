@@ -137,6 +137,14 @@ impl Plugin for Auto {
             });
             declared.unused =
                 unused.iter().flat_map(|text| text.lines()).map(str::to_string).collect();
+            let renamed = srs.state("srs.settings.renamed").ok().and_then(|state| {
+                state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()))
+            });
+            let renamed = renamed.iter().flat_map(|text| text.lines());
+            declared.renamed = renamed
+                .filter_map(|line| line.split_once('\t'))
+                .map(|(old, new)| (old.to_string(), new.to_string()))
+                .collect();
             let lang = srs.language().unwrap_or_default();
             let should_refresh = {
                 let mut guard = seen.lock().unwrap();
@@ -220,6 +228,9 @@ pub struct Declared {
     sections: BTreeMap<String, String>,
     /// The keys that nothing uses, see `srs.settings.unused`.
     unused: BTreeSet<String>,
+    /// The sections that have another name now: the former name, and the name. See
+    /// `srs.settings.renamed`.
+    renamed: Vec<(String, String)>,
 }
 
 impl Declared {
@@ -448,7 +459,8 @@ fn brackets(text: &str) -> i32 {
 ///
 /// What nothing uses (`declared.unused`) is turned off: it goes to the end of the file, as
 /// [`OFF_MARK`] lines, so that the file only sets what counts. It comes back by itself once
-/// something uses it again, such as when its plugin is back.
+/// something uses it again, such as when its plugin is back. If its section has another name now
+/// (`declared.renamed`), it goes there instead, unless that is set already.
 fn refresh(
     config_path: &Path,
     declared: &Declared,
@@ -475,19 +487,39 @@ fn refresh(
         return AutoAction::NoOp;
     };
     let set = doc.keys_with_prefix("");
-    let (mut off, mut back) = (BTreeMap::new(), BTreeMap::new());
-    for (key, value) in doc.off() {
-        match declared.unused.contains(key) {
-            true => _ = off.insert(key.as_str(), value),
-            // Unless the player has set it anew in the meantime.
-            false if doc.peek(key).is_none() => _ = back.insert(key.as_str(), value),
-            false => {}
+    // Where a key is now, if its section has another name.
+    let renamed = |key: &str| {
+        declared.renamed.iter().find_map(|(old, new)| {
+            Some(format!("{new}.{}", key.strip_prefix(old.as_str())?.strip_prefix('.')?))
+        })
+    };
+    // What nothing uses, set or turned off before, goes to its new name, or else is turned off.
+    // `gone` are the keys that are set now and will not be.
+    let (mut off, mut back, mut moved) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut gone, mut newly) = (BTreeSet::new(), Vec::new());
+    let was_off = doc.off().iter().map(|(key, value)| (key.as_str(), value, false));
+    let is_set = set.iter().map(|key| (*key, doc.peek(key).expect("listed"), true));
+    for (key, value, set) in was_off.chain(is_set) {
+        if !declared.unused.contains(key) {
+            // In use again, unless the player has set it anew in the meantime.
+            if !set && doc.peek(key).is_none() {
+                back.insert(key.to_string(), value);
+            }
+            continue;
         }
-    }
-    let newly: Vec<&str> =
-        set.iter().copied().filter(|key| declared.unused.contains(*key)).collect();
-    for key in &newly {
-        off.insert(key, doc.peek(key).expect("listed"));
+        if set {
+            gone.insert(key);
+        }
+        match renamed(key).filter(|to| doc.peek(to).is_none() && !moved.contains_key(to)) {
+            Some(to) => {
+                dprintf!("Auto: {key} is {to} now: moved in {}\n", config_path.display());
+                moved.insert(to, value);
+            }
+            None => {
+                off.insert(key, value);
+                newly.extend(set.then_some(key));
+            }
+        }
     }
     if !newly.is_empty() {
         dprintf!(
@@ -497,11 +529,12 @@ fn refresh(
         );
     }
     if !back.is_empty() {
-        let keys: Vec<&str> = back.keys().copied().collect();
+        let keys: Vec<&str> = back.keys().map(String::as_str).collect();
         dprintf!("Auto: {} in use again: back in {}\n", keys.join(", "), config_path.display());
     }
+    back.extend(moved);
     // What is set, as far as the new file goes.
-    let value_of = |key: &str| match off.contains_key(key) {
+    let value_of = |key: &str| match gone.contains(key) {
         true => None,
         false => doc.peek(key).or_else(|| back.get(key).copied()),
     };
@@ -516,10 +549,11 @@ fn refresh(
     // What the player has not set is written as a comment, so that it is plain what they have.
     let defaults: BTreeSet<String> =
         keys.iter().filter(|key| value_of(key).is_none()).map(|key| key.to_string()).collect();
-    let others = set.iter().chain(back.keys()).filter(|key| !entries.iter().any(|e| &e.0 == *key));
+    let others = set.iter().copied().chain(back.keys().map(String::as_str));
     let others: Vec<Default> = others
+        .filter(|key| !entries.iter().any(|e| e.0 == *key))
         .filter_map(|key| {
-            let comment = comments.keys.get(*key).map(|c| uncomment(c)).unwrap_or_default();
+            let comment = comments.keys.get(key).map(|c| uncomment(c)).unwrap_or_default();
             Some((key.to_string(), value_of(key)?.clone(), comment))
         })
         .collect();
@@ -1238,6 +1272,53 @@ mod tests {
             doc.peek("gone.list"),
             Some(&TomlValue::Array(vec![TomlValue::Int(1), TomlValue::Int(2)]))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_set_under_a_former_name_of_a_section_moves_to_the_new_one() {
+        let dir = temp_dir("renamed");
+        let cfg = dir.join("srs.toml");
+        std::fs::write(
+            &cfg,
+            "[srs.keychip]\nid = \"mine\"\nregion = 2\n\n[keychip]\nregion = 4\n\n[old]\nx = 1\n\n\
+             #~ srs.dns.default = \"my.server\"\n",
+        )
+        .unwrap();
+        let text = |key: &str, default: &str| {
+            (key.to_string(), TomlValue::Str(default.into()), String::new())
+        };
+        let declared = Declared {
+            settings: vec![
+                text("keychip.id", "A69E"),
+                ("keychip.region".into(), TomlValue::Int(1), String::new()),
+                text("dns.default", "127.0.0.1"),
+            ],
+            unused: ["srs.keychip.id", "srs.keychip.region", "old.x", "srs.dns.default"]
+                .map(str::to_string)
+                .into(),
+            renamed: [("srs.keychip", "keychip"), ("srs.dns", "dns"), ("srs.netenv", "netenv")]
+                .map(|(old, new)| (old.to_string(), new.to_string()))
+                .into(),
+            ..Declared::default()
+        };
+        let version = version_line("1.2.3", "");
+        assert_eq!(refresh(&cfg, &declared, "en", None, &version), AutoAction::Completed);
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let doc = TomlDoc::parse(&text);
+        // Set under the former name: it is set under the new one, and gone from the old.
+        assert_eq!(doc.peek("keychip.id"), Some(&TomlValue::Str("mine".into())));
+        assert_eq!(doc.peek("srs.keychip.id"), None);
+        assert!(!doc.off().contains_key("srs.keychip.id"), "{text}");
+        // Turned off by an earlier srs that did not know where it belongs: back, under the new one.
+        assert_eq!(doc.peek("dns.default"), Some(&TomlValue::Str("my.server".into())));
+        assert!(!doc.off().contains_key("srs.dns.default"), "{text}");
+        // What the player has set under the new name already counts, and the old one is turned off.
+        assert_eq!(doc.peek("keychip.region"), Some(&TomlValue::Int(4)));
+        assert_eq!(doc.off().get("srs.keychip.region"), Some(&TomlValue::Int(2)));
+        // No new name: turned off.
+        assert_eq!(doc.off().get("old.x"), Some(&TomlValue::Int(1)));
+        assert!(!text.contains("[srs.keychip]") && !text.contains("[old]"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

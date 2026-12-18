@@ -1216,6 +1216,7 @@ unsafe extern "C" fn when(
         uses: services.iter().map(|s| text(*s).to_string()).collect(),
         resident: false,
         update_url: String::new(),
+        former: Vec::new(),
         source: None,
         init,
         init_data: UserData(user_data),

@@ -25,6 +25,9 @@ pub trait Plugin: Sized + Send + 'static {
     /// Where srs looks for new versions of the DLL: the URL of an update manifest, see "Updates" in
     /// `docs/plugins.md`. Empty for none.
     const UPDATE_URL: &'static str = "";
+    /// Names that its section had in earlier versions, such as `hinata_srs`. What users have set
+    /// there, and nothing uses any more, moves to `[<NAME>]` by itself.
+    const FORMERLY: &'static [&'static str] = &[];
 
     /// See [`config!`](crate::config). `()` for none.
     type Config: Config;
@@ -70,6 +73,9 @@ pub fn register<P: Plugin>(reg: &mut Registrar<'_>) {
     }
     if !P::UPDATE_URL.is_empty() {
         reg.update_url(P::UPDATE_URL);
+    }
+    for name in P::FORMERLY {
+        reg.former_name(name);
     }
     for setting in P::Config::describe() {
         reg.setting(&setting);

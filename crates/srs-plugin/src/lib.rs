@@ -1067,6 +1067,14 @@ impl Registrar<'_> {
         self
     }
 
+    /// A name that the section of the plugin had in an earlier version. srs moves what users have
+    /// set in `[<name>]`, and nothing uses any more, to the section of the plugin.
+    pub fn former_name(&mut self, name: impl AsRef<str>) -> &mut Self {
+        let s = c_str(name.as_ref());
+        unsafe { (self.0.add_former_name)(self.0.opaque, s.as_ptr()) };
+        self
+    }
+
     /// Sets the `init` callback that runs once all declared dependencies are available. It runs
     /// again if the plugin is started again after it was stopped.
     pub fn on_init<F>(&mut self, init: F)

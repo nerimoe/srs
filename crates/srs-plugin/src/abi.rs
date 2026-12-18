@@ -557,6 +557,9 @@ pub struct CRegistrar {
     /// Where srs looks for new versions of the plugin's DLL: the URL of an update manifest. Only
     /// for plugins that are a DLL of their own.
     pub set_update_url: unsafe extern "C" fn(opaque: *mut c_void, url: Str),
+    /// A name that the section of the plugin had in an earlier version, such as `hinata_srs`. What
+    /// users have set there and nothing uses any more is moved to the section of the plugin.
+    pub add_former_name: unsafe extern "C" fn(opaque: *mut c_void, name: Str),
 }
 
 /// Entrypoint exported by native plugin DLLs (`srs_plugin_register`).
@@ -633,6 +636,6 @@ mod tests {
             size_of::<super::CSetting>(),
             size_of::<super::CSettingText>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 80, 104, 32, 56, 40]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 80, 112, 32, 56, 40]));
     }
 }

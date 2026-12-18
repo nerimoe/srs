@@ -436,6 +436,7 @@ Defining a hook (`Export::hook` / `Export::exclusive_hook`, or `srs_add_hook`) r
 | `srs.hook.ready` | Nothing |
 | `srs.settings.declared` | A list of `[key, default, comment]` for settings and `[table, comment]` for sections, with comments in the language of the config |
 | `srs.settings.unused` | The keys of the config that nothing uses, one per line: no plugin that srs has, running or not, has said anything about them. Set before `srs.settings.declared`. `auto` turns them off in `srs.toml` (`#~ key = value` at the end), and brings them back once something uses them |
+| `srs.settings.renamed` | The sections that have another name now, one per line: the former name, a tab, the name. A plugin says so with `Plugin::FORMERLY` or `srs_reg_former_name`, e.g. when it has been renamed. `auto` moves what is set under the former name, and nothing uses, to the new one |
 | `launch.process.started` / `launch.process.exited` | `daemon`, `game` or `single`, a tab, command line / exit code in decimal |
 | `commands` of `mux.<device>` | Opcode, unit, address, status (`u32` each), flags `u8` (bit 0 = `answered`, bit 1 = `mirrored`), request length `u16`, request, reply. See `command::CommandRecord` |
 

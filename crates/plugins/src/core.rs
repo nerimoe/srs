@@ -94,6 +94,7 @@ struct SrsHandles {
     hook_ready: State,
     settings_declared: State,
     settings_unused: State,
+    settings_renamed: State,
     registry: State,
     updatable: State,
     handshake: Hook,
@@ -168,6 +169,17 @@ impl CoreBridge {
         let state = self.handles.lock().unwrap().as_ref().map(|h| h.settings_unused.clone());
         if let Some(state) = state {
             state.set(keys.join("\n").as_bytes());
+        }
+    }
+
+    /// The sections that have another name now, one per line: the former name, a tab, the name.
+    /// Before `settings_declared`, too.
+    pub(crate) fn settings_renamed(&self, renamed: &[(String, String)]) {
+        let state = self.handles.lock().unwrap().as_ref().map(|h| h.settings_renamed.clone());
+        if let Some(state) = state {
+            let lines: Vec<String> =
+                renamed.iter().map(|(old, new)| format!("{old}\t{new}")).collect();
+            state.set(lines.join("\n").as_bytes());
         }
     }
 
@@ -560,6 +572,7 @@ impl Srs {
         let hook_ready = svc.state("srs.hook.ready", MergeMode::Latest)?;
         let settings_declared = svc.state("srs.settings.declared", MergeMode::Latest)?;
         let settings_unused = svc.state("srs.settings.unused", MergeMode::Latest)?;
+        let settings_renamed = svc.state("srs.settings.renamed", MergeMode::Latest)?;
         let updatable = svc.state("srs.plugins.updatable", MergeMode::Latest)?;
         let handshake = svc.hook("handshake")?;
         let mut dipsw = Vec::with_capacity(DIPSW as usize);
@@ -579,6 +592,7 @@ impl Srs {
                 hook_ready,
                 settings_declared,
                 settings_unused,
+                settings_renamed,
                 registry,
                 updatable,
                 handshake,
