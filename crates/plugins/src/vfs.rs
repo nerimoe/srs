@@ -3,6 +3,7 @@
 //! (`Srs::set_paths`, `Srs::set_registry`), as any plugin could.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use srs_plugin::srs::{RegValue, Srs};
 use srs_plugin::{config, Ctx, Error, Plugin, Result, Update};
@@ -24,21 +25,21 @@ config! {
             zh = "机台的系统文件，例如 ICF1。",
             ja = "ICF1 などの筐体のシステムファイル。",
         )]
-        amfs: String = "",
+        amfs: String = "amfs",
         #[name(en = "option", zh = "option", ja = "option")]
         #[doc(
             en = "Updates and events, such as A000 or A001.",
             zh = "更新和活动数据，例如 A000、A001。",
             ja = "A000、A001 などのアップデートやイベントのデータ。",
         )]
-        option: String = "",
+        option: String = "option",
         #[name(en = "appdata", zh = "appdata", ja = "appdata")]
         #[doc(
             en = "Where the game keeps what it saves.",
             zh = "游戏保存数据的地方。",
             ja = "ゲームが保存するデータの置き場所。",
         )]
-        appdata: String = "",
+        appdata: String = "appdata",
     }
 }
 
@@ -86,34 +87,57 @@ impl Settings {
     }
 }
 
-/// Tells the game where its drives are, and makes the folders that are missing: the game fills in
-/// appdata, and an empty option is fine. Without an ICF in amfs, amdaemon says so itself (error
-/// 4105).
-fn tell(ctx: Ctx, srs: &Srs, settings: &Settings) -> Result<()> {
-    let home = std::env::var("USERPROFILE").map_or_else(|_| folder("."), |home| folder(&home));
-    let paths = settings.paths(&home)?;
-    for (from, to) in paths.iter().filter(|(_, to)| to.ends_with('\\') && !Path::new(to).is_dir()) {
-        match std::fs::create_dir_all(to) {
-            Ok(()) => ctx.log(format!("made the folder {to} for {from}")),
-            Err(e) => return Err(Error(format!("cannot make the folder {to} for {from}: {e}"))),
-        }
-    }
-    let _ = std::fs::create_dir_all(Path::new(&home).join("temp"));
-    if settings.option.trim().is_empty() {
-        ctx.log("WARNING: option is not set");
-    }
-    let paths: Vec<(&str, &str)> = paths.iter().map(|(from, to)| (*from, to.as_str())).collect();
-    srs.set_paths(&paths)?;
-    // The drives of a cabinet, which the paths above lead to the folders.
-    let drive = |name, drive: &str| {
-        (r"HKLM\SYSTEM\SEGA\SystemProperty\mount", name, RegValue::Text(drive.into()))
-    };
-    srs.set_registry(&[drive("AMFS", r"E:\"), drive("APPDATA", r"Y:\")])
+/// What the plugin goes by.
+#[derive(Clone)]
+struct Shared {
+    ctx: Ctx,
+    srs: Srs,
+    /// The folders that the paths of a cabinet lead to, and the path of each.
+    folders: Arc<Mutex<Vec<(&'static str, String)>>>,
 }
 
-pub struct Vfs {
-    srs: Srs,
+impl Shared {
+    /// Tells the game where its drives are. With folders that are not set, it is told nothing,
+    /// and looks for the drives of a cabinet.
+    fn tell(&self, settings: &Settings) -> Result<()> {
+        let home = std::env::var("USERPROFILE").map_or_else(|_| folder("."), |home| folder(&home));
+        let paths = settings.paths(&home).unwrap_or_else(|Error(why)| {
+            self.ctx.log(format!("ERROR: {why}"));
+            Vec::new()
+        });
+        let told: Vec<(&str, &str)> = paths.iter().map(|(from, to)| (*from, to.as_str())).collect();
+        self.srs.set_paths(&told)?;
+        // The drives of a cabinet, which the paths above lead to the folders.
+        let drive = |name, drive: &str| {
+            (r"HKLM\SYSTEM\SEGA\SystemProperty\mount", name, RegValue::Text(drive.into()))
+        };
+        let drives = [drive("AMFS", r"E:\"), drive("APPDATA", r"Y:\")];
+        self.srs.set_registry(if paths.is_empty() { &[] } else { &drives })?;
+        let mut folders: Vec<_> = paths.into_iter().filter(|(_, to)| to.ends_with('\\')).collect();
+        folders.push(("AppUser\\temp", format!("{home}temp\\")));
+        *self.folders.lock().unwrap() = folders;
+        Ok(())
+    }
+
+    /// Makes the folders that are missing, once a game is there to use them: the game fills in
+    /// appdata, and an empty option is fine. Without an ICF in amfs, amdaemon says so itself
+    /// (error 4105).
+    fn make_folders(&self) {
+        for (from, to) in self.folders.lock().unwrap().iter() {
+            if Path::new(to).is_dir() {
+                continue;
+            }
+            match std::fs::create_dir_all(to) {
+                Ok(()) => self.ctx.log(format!("made the folder {to} for {from}")),
+                Err(e) => {
+                    self.ctx.log(format!("ERROR: cannot make the folder {to} for {from}: {e}"))
+                }
+            }
+        }
+    }
 }
+
+pub struct Vfs(Shared);
 
 impl Plugin for Vfs {
     const NAME: &'static str = "vfs";
@@ -122,13 +146,16 @@ impl Plugin for Vfs {
     type Uses = Srs;
 
     fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
-        tell(ctx, &srs, &settings)?;
-        Ok(Self { srs })
+        let shared = Shared { ctx, srs, folders: Arc::default() };
+        shared.tell(&settings)?;
+        let at_start = shared.clone();
+        srs.on_handshake(move || at_start.make_folders())?;
+        Ok(Self(shared))
     }
 
     /// Games learn where their drives are as they start; the next one learns these.
-    fn update(&mut self, ctx: Ctx, settings: Settings) -> Result<Update> {
-        tell(ctx, &self.srs, &settings)?;
+    fn update(&mut self, _ctx: Ctx, settings: Settings) -> Result<Update> {
+        self.0.tell(&settings)?;
         Ok(Update::Applied)
     }
 }

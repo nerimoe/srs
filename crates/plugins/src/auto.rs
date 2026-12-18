@@ -910,10 +910,6 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
             text("srs.platform.platform_id", &platform_id),
         ],
     ));
-
-    // Where SEGA's games keep their drives, next to them.
-    let vfs = ["amfs", "option", "appdata"].map(|dir| text(&format!("vfs.{dir}"), dir));
-    all.push((&["vfs.amfs"], vfs.into()));
     all
 }
 
