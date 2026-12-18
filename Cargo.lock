@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bus"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys",
  "winhook",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "dllhost"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys",
  "winhook",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "hook"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bus",
  "dllhost",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys",
  "winhook",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "plugins"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bus",
  "dllhost",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "srs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bus",
  "plugins",
@@ -168,11 +168,11 @@ dependencies = [
 
 [[package]]
 name = "srs-plugin"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "srs-sega"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "srs-plugin",
 ]
@@ -269,7 +269,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winhook"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys",
 ]
