@@ -67,8 +67,14 @@ extern "system" fn pre_startup() -> u32 {
         }
     };
 
+    // What plugins make up of the registry: the hook knows no key by itself.
+    for line in doc.get_string_list("registry") {
+        if let Err(why) = winhook::reg::reg_hook_push_line(&line) {
+            dprintf!("Registry: '{line}': {why}\n");
+        }
+    }
     // 1. Arcade OS environment
-    let hr = platform_hook_init(&PlatformConfig::load(&doc), &game_id, &platform_id, self_mod);
+    let hr = platform_hook_init(&PlatformConfig::load(&doc), &game_id, self_mod);
     check("platform", hr);
     // 2. Devices: pure raw Win32 I/O proxies backed by srs.exe over IPC
     match transport::init(&client) {

@@ -90,11 +90,11 @@ impl Config for Disabled {
                     enable = false にするとプラグインは表示内容を受け取れなくなり、本物がなければエラーになるゲームもあります。"),
             ]),
             section("nusec", [
-                ("en", "Keychip", "The keychip that [srs.keychip] describes.
+                ("en", "Keychip", "The keychip that [keychip] describes.
                     enable = false: without a real keychip, the game does not start."),
-                ("zh", "Keychip", "[srs.keychip] 所描述的 keychip。
+                ("zh", "Keychip", "[keychip] 所描述的 keychip。
                     enable = false 时，没有真实的 keychip 游戏就无法启动。"),
-                ("ja", "キーチップ", "[srs.keychip] で設定するキーチップ。
+                ("ja", "キーチップ", "[keychip] で設定するキーチップ。
                     enable = false にすると、本物のキーチップがなければゲームは起動しません。"),
             ]),
             section("hwmon", [

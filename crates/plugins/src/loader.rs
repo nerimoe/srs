@@ -29,7 +29,7 @@ use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::{
     amdaemon, auto, config, data, devices, dns, duolinguo, emulate, frame, games, http, keyboard,
-    launch, legacy, mux, netenv, update, webui,
+    keychip, launch, legacy, mux, netenv, system_info, update, webui,
 };
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
@@ -540,6 +540,8 @@ fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
             register::<amdaemon::Amdaemon>,
             register::<dns::Dns>,
             register::<netenv::Netenv>,
+            register::<keychip::Keychip>,
+            register::<system_info::SystemInfo>,
         ],
         frame::ALL,
         mux::ALL,

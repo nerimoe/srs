@@ -77,11 +77,12 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("netenv", "routersuffix", "netenv.router_suffix", As::Number),
     ("netenv", "macaddr", "netenv.mac_addr", As::Text),
     ("keychip", "enable", "devices.nusec.enable", As::RealDevice),
-    ("keychip", "id", "srs.keychip.id", As::Text),
-    ("keychip", "gameid", "srs.keychip.game_id", As::Text),
-    ("keychip", "platformid", "srs.keychip.platform_id", As::Text),
-    ("keychip", "region", "srs.keychip.region", As::Number),
-    ("keychip", "systemflag", "srs.keychip.system_flag", As::Number),
+    ("keychip", "id", "keychip.id", As::Text),
+    ("keychip", "subnet", "keychip.subnet", As::Text),
+    ("keychip", "gameid", "keychip.game_id", As::Text),
+    ("keychip", "platformid", "keychip.platform_id", As::Text),
+    ("keychip", "region", "keychip.region", As::Number),
+    ("keychip", "systemflag", "keychip.system_flag", As::Number),
     ("keychip", "billingca", "emulate.nusec.billing_ca", As::Text),
     ("keychip", "billingpub", "emulate.nusec.billing_pub", As::Text),
     ("keychip", "billingtype", "emulate.nusec.billing_type", As::Number),
@@ -152,12 +153,6 @@ pub fn import(path: &Path, service: &str) -> Option<Import> {
                         .map(|i| (format!("devices.{board}.{i}.enable"), TomlValue::Bool(on)))
                         .collect()
                 }),
-                // The keychip names the network of the shop, and the game must be in it.
-                ("keychip", "subnet") => Some(
-                    ["srs.keychip.subnet", "netenv.subnet"]
-                        .map(|to| (to.to_string(), TomlValue::Str(value.clone())))
-                        .to_vec(),
-                ),
                 ("slider", "enable") => flag(&value)
                     .map(|on| vec![("devices.slider.enable".into(), TomlValue::Bool(on))]),
                 (_, "path") if section.ends_with("io") => {
@@ -239,9 +234,8 @@ mod tests {
         assert_eq!(get("devices.nfc.enable"), Some(TomlValue::Bool(false)));
         assert_eq!(get("keyboard.nfc.scan"), Some(TomlValue::Str("0x0D".into())));
         assert_eq!(get("devices.nfc.baud"), None);
-        assert_eq!(get("srs.keychip.id"), Some(TomlValue::Str("A69E-01A12345678".into())));
-        assert_eq!(get("srs.keychip.subnet"), Some(TomlValue::Str("192.168.123.0".into())));
-        assert_eq!(get("netenv.subnet"), Some(TomlValue::Str("192.168.123.0".into())));
+        assert_eq!(get("keychip.id"), Some(TomlValue::Str("A69E-01A12345678".into())));
+        assert_eq!(get("keychip.subnet"), Some(TomlValue::Str("192.168.123.0".into())));
         assert_eq!(get("srs.gfx.windowed"), Some(TomlValue::Bool(true)));
         assert_eq!(get("srs.gfx.framed"), Some(TomlValue::Bool(false)));
         assert_eq!(get("srs.gfx.monitor"), Some(TomlValue::Int(1)));

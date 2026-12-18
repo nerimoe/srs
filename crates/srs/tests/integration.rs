@@ -289,6 +289,67 @@ fn fake_game_actual_network() {
     assert_eq!(lookup("localhost").map(|ip| ip.is_loopback()), Some(true));
 }
 
+/// A value of the registry as the game reads it: its type and bytes, or the error.
+fn registry(key: &str, name: &str) -> Result<(u32, Vec<u8>), u32> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExA, RegQueryValueExA, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let (key, name) = (format!("{key}\0"), format!("{name}\0"));
+    let mut handle: HKEY = ptr::null_mut();
+    let opened =
+        unsafe { RegOpenKeyExA(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, KEY_READ, &mut handle) };
+    if opened != 0 {
+        return Err(opened);
+    }
+    let (mut kind, mut data, mut len) = (0u32, [0u8; 256], 256u32);
+    let read = unsafe {
+        RegQueryValueExA(handle, name.as_ptr(), ptr::null(), &mut kind, data.as_mut_ptr(), &mut len)
+    };
+    unsafe { RegCloseKey(handle) };
+    match read {
+        0 => Ok((kind, data[..len as usize].to_vec())),
+        error => Err(error),
+    }
+}
+
+const SYSTEM_PROPERTY: &str = r"SYSTEM\SEGA\SystemProperty";
+
+/// What plugins make up of the registry is what the game finds there.
+#[test]
+#[ignore]
+fn fake_game_registry() {
+    use windows_sys::Win32::System::Registry::{REG_BINARY, REG_DWORD, REG_SZ};
+    let keychip = format!(r"{SYSTEM_PROPERTY}\keychip");
+    assert_eq!(registry(&keychip, "keychipId"), Ok((REG_BINARY, b"A69E-01A00001234".to_vec())));
+    assert_eq!(registry(&keychip, "gameId"), Ok((REG_BINARY, b"SDEZ".to_vec())));
+    assert_eq!(registry(&keychip, "platformId"), Ok((REG_BINARY, b"ACA".to_vec())));
+    assert_eq!(registry(&keychip, "modelType"), Ok((REG_DWORD, vec![1, 0, 0, 0])));
+    assert_eq!(registry(&keychip, "serverIpIpv4"), Ok((REG_BINARY, vec![192, 168, 55, 0])));
+    // Any case, as in the registry.
+    assert_eq!(registry(&keychip.to_uppercase(), "REGION"), Ok((REG_DWORD, vec![1, 0, 0, 0])));
+    let fixed = format!(r"{SYSTEM_PROPERTY}\static");
+    assert_eq!(registry(&fixed, "PlatformName"), Ok((REG_SZ, b"ALLS MX2.1\0".to_vec())));
+    assert_eq!(registry(&fixed, "PlatformId"), Ok((REG_SZ, b"ACA1\0".to_vec())));
+    assert_eq!(registry(SYSTEM_PROPERTY, "OSVersion"), Ok((REG_SZ, b"0_0_0\0".to_vec())));
+    // Listed, but not to be read.
+    assert!(registry(&format!(r"{SYSTEM_PROPERTY}\Master"), "SystemError").is_err());
+    // What a plugin of another kind says: a name with a space, and one more value of a key.
+    let mine = r"SOFTWARE\srs test\a key";
+    assert_eq!(registry(mine, "my value"), Ok((REG_SZ, b"50% of it\0".to_vec())));
+    assert_eq!(registry(&keychip, "extra"), Ok((REG_DWORD, vec![7, 0, 0, 0])));
+    // The shop network is that of the keychip.
+    assert_eq!(adapter_addresses(), ["192.168.55.11"]);
+}
+
+/// Without the plugins, the registry is as it is.
+#[test]
+#[ignore]
+fn fake_game_actual_registry() {
+    assert!(registry(&format!(r"{SYSTEM_PROPERTY}\keychip"), "keychipId").is_err());
+    assert!(registry(&format!(r"{SYSTEM_PROPERTY}\static"), "PlatformName").is_err());
+    assert!(registry(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild").is_ok());
+}
+
 /// Changes the config under way, as a user would, and keeps all devices open.
 #[test]
 #[ignore]
@@ -897,6 +958,31 @@ fn servers_and_the_shop_network_are_plugins_that_can_be_turned_off() {
     for plugin in ["dns", "netenv"] {
         assert!(log.contains(&format!("Plugins: {plugin} is not used: it is disabled")), "{log}");
     }
+}
+
+#[test]
+fn the_registry_that_the_game_sees_is_what_plugins_say() {
+    let dir = TestDir::new("registry");
+    // A plugin without code says more, see `data` in docs/plugins.md.
+    std::fs::write(
+        dir.0.join("plugins").join("more.toml"),
+        "[srs]\nregistry = [\n  'HKLM\\SOFTWARE\\srs%20test\\a%20key\\my%20value sz 50% of it',\n  \
+         'HKLM\\SYSTEM\\SEGA\\SystemProperty\\keychip\\extra dword 7',\n]\n",
+    )
+    .unwrap();
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[keychip]\nid = 'A69E-01A00001234'\nsubnet = '192.168.55.0'\n"
+    ));
+    let log = dir.run("fake_game_registry");
+    assert!(!log.contains("Config: WARNING"), "{log}");
+    assert!(!log.contains("Registry:"), "{log}");
+
+    let dir = TestDir::new("actual_registry");
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[keychip]\nenable = false\n[system_info]\nenable = false\n"
+    ));
+    let log = dir.run("fake_game_actual_registry");
+    assert!(log.contains("Plugins: keychip is not used: it is disabled"), "{log}");
 }
 
 #[test]

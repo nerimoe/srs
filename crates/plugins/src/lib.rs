@@ -18,6 +18,7 @@ mod http;
 mod icf;
 mod instances;
 mod keyboard;
+mod keychip;
 mod keys;
 mod launch;
 mod legacy;
@@ -25,6 +26,7 @@ mod loader;
 mod mux;
 mod netenv;
 mod segatools;
+mod system_info;
 mod update;
 mod webui;
 

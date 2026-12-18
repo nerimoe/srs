@@ -7,6 +7,10 @@
 //! - `State`: `exit`, with a `u32` exit code (`MergeMode::Latest`)
 //! - `State`: `srs.hook.ready`, when a process with the hook has read its settings (`MergeMode::Latest`)
 //! - `State`: `language` of what srs writes to the config, e.g. `zh`
+//! - `State`: `game_id` and `platform_id`, as `[srs.platform]` has them
+//! - `State`: `registry` (`MergeMode::Keyed`), values that games find in the registry of Windows in
+//!   place of what is really there, one per line, see `srs_plugin::srs::RegValue`. The hook gets
+//!   them when a game starts, and knows none by itself
 //! - `State`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
 //!   of `[key, default, comment]` for settings and `[table, comment]` for sections (`MergeMode::Latest`)
 //! - `Hook`: `handshake`, run when a process with the hook connects, before it learns its devices
@@ -90,6 +94,7 @@ struct SrsHandles {
     hook_ready: State,
     settings_declared: State,
     settings_unused: State,
+    registry: State,
     updatable: State,
     handshake: Hook,
     dipsw: Vec<State>,
@@ -122,7 +127,18 @@ impl CoreBridge {
     /// What a process with the hook gets: the settings of `srs`, and what plugins say of the
     /// cabinet.
     pub(crate) fn hook_settings(&self, mut settings: config::Values) -> config::Values {
-        let dipsw = self.handles.lock().unwrap().as_ref().map(|h| h.dipsw.clone());
+        let handles = self.handles.lock().unwrap();
+        let (dipsw, registry) =
+            handles.as_ref().map(|h| (h.dipsw.clone(), h.registry.clone())).unzip();
+        drop(handles);
+        // The values of the registry that plugins make up, one per line.
+        if let Some(lines) = registry.and_then(|state: State| {
+            state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()))
+        }) {
+            let lines = lines.lines().filter(|l| !l.trim().is_empty());
+            let lines = lines.map(|l| TomlValue::Str(l.to_string())).collect();
+            settings.insert("registry".into(), TomlValue::Array(lines));
+        }
         if let Some(dipsw) = dipsw {
             for (idx, state) in dipsw.iter().enumerate() {
                 state.value(|value| {
@@ -218,7 +234,6 @@ config! {
         )]
         plugins: String = "",
         platform: Section<PlatformSettings>,
-        keychip: Section<Keychip>,
         vfs: Section<Vfs>,
         pcbid: Section<Pcbid>,
         system: Section<System>,
@@ -255,72 +270,6 @@ config! {
         )]
         #[advanced]
         platform_id: String = "ACA1",
-    }
-}
-
-config! {
-    #[name(en = "Keychip", zh = "Keychip（加密狗）", ja = "キーチップ")]
-    #[doc(
-        en = "The keychip of the cabinet. Online, servers tell cabinets apart by its serial number.",
-        zh = "机台的 keychip。联网时，服务器靠它的序列号区分各台机器。",
-        ja = "筐体のキーチップ。オンラインでは、サーバーはそのシリアル番号で筐体を見分けます。",
-    )]
-    struct Keychip {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[doc(
-            en = "Off: the game looks for a real keychip, and does not start without one.",
-            zh = "关闭后游戏会寻找真实的 keychip，没有就无法启动。",
-            ja = "オフにするとゲームは本物のキーチップを探し、なければ起動しません。",
-        )]
-        #[advanced]
-        enable: bool = true,
-        #[name(en = "Serial number", zh = "序列号", ja = "シリアル番号")]
-        #[doc(
-            en = "Such as A69E-01A88888888. Servers may give you one of your own.",
-            zh = "例如 A69E-01A88888888。服务器可能会给你一个专用的序列号。",
-            ja = "A69E-01A88888888 のような形式。サーバーから専用のものをもらうこともあります。",
-        )]
-        id: String = "A69E-01A88888888",
-        #[name(en = "Other game ID", zh = "另行指定游戏 ID", ja = "別のゲーム ID")]
-        #[doc(
-            en = "Empty for that of [srs.platform]. Anything the game does not expect only leads to an error.",
-            zh = "留空则使用 [srs.platform] 的。填和游戏不符的值只会让游戏报错。",
-            ja = "空欄なら [srs.platform] のもの。ゲームが想定しない値はエラーになるだけです。",
-        )]
-        #[advanced]
-        game_id: String = "",
-        #[name(en = "Other platform ID", zh = "另行指定平台 ID", ja = "別のプラットフォーム ID")]
-        #[doc(
-            en = "Empty for that of [srs.platform].",
-            zh = "留空则使用 [srs.platform] 的。",
-            ja = "空欄なら [srs.platform] のもの。",
-        )]
-        #[advanced]
-        platform_id: String = "",
-        #[name(en = "Network of the shop", zh = "店铺网段", ja = "店舗のネットワーク")]
-        #[doc(
-            en = "The network the game believes to be in. The same for every cabinet of a shop.",
-            zh = "游戏认为自己所在的局域网。同一店铺的机台要相同。",
-            ja = "ゲームが自分のいると思うネットワーク。同じ店舗の筐体はすべて同じにします。",
-        )]
-        #[advanced]
-        subnet: String = "192.168.100.0",
-        #[name(en = "Region", zh = "地区", ja = "地域")]
-        #[doc(
-            en = "1 Japan, 2 USA, 4 export (Asia), 8 China. Most games go by another setting instead.",
-            zh = "1 日本，2 美国，4 出口版（亚洲），8 中国。多数游戏实际以别处的设置为准。",
-            ja = "1 日本、2 アメリカ、4 輸出版（アジア）、8 中国。多くのゲームは別の設定に従います。",
-        )]
-        #[advanced]
-        region: u32 = 1,
-        #[name(en = "System flags", zh = "系统标志", ja = "システムフラグ")]
-        #[doc(
-            en = "Their meaning is unclear. Changing them has no effect on almost any game.",
-            zh = "含义不明。对绝大多数游戏，改了都没有效果。",
-            ja = "意味ははっきりしていません。ほとんどのゲームでは変えても効果がありません。",
-        )]
-        #[advanced]
-        system_flag: u32 = 0x64,
     }
 }
 
@@ -506,19 +455,11 @@ config! {
 config! {
     #[name(en = "System of the cabinet", zh = "机台系统", ja = "筐体のシステム")]
     #[doc(
-        en = "Settings that the game expects from the system of a cabinet.",
-        zh = "游戏期望机台系统提供的各项设置。",
-        ja = "ゲームが筐体のシステムに期待する設定。",
+        en = "What the game may do to Windows.",
+        zh = "游戏可以对 Windows 做的事。",
+        ja = "ゲームが Windows に対してできること。",
     )]
     struct Misc {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[doc(
-            en = "Off: the game may stop with an error, as it does not find what it expects.",
-            zh = "关闭后游戏可能因为找不到所需的设置而报错。",
-            ja = "オフにすると、期待する設定が見つからずゲームがエラーになることがあります。",
-        )]
-        #[advanced]
-        enable: bool = true,
         #[name(en = "Let the game restart Windows", zh = "允许游戏重启电脑", ja = "Windows の再起動を許可")]
         #[doc(
             en = "Games sometimes restart the cabinet, e.g. after maintenance. Off: that is stopped.",
@@ -567,6 +508,8 @@ config! {
 
 pub struct Srs {
     language: State,
+    /// The IDs of the game and of the kind of cabinet.
+    game: [State; 2],
     #[allow(dead_code)]
     states: Vec<State>,
     bridge: Option<Arc<CoreBridge>>,
@@ -586,6 +529,13 @@ impl Srs {
         let svc = ctx.provide("srs")?;
         let language = svc.state("language", MergeMode::Highest)?;
         language.set(config::language(&settings.language).as_bytes());
+        let game = [
+            svc.state("game_id", MergeMode::Highest)?,
+            svc.state("platform_id", MergeMode::Highest)?,
+        ];
+        game[0].set(settings.platform.game_id.as_bytes());
+        game[1].set(settings.platform.platform_id.as_bytes());
+        let registry = svc.state("registry", MergeMode::Keyed)?;
         let mut states = Vec::new();
         for (name, val) in [
             ("config", core.config.to_string_lossy().as_bytes().to_vec()),
@@ -629,12 +579,13 @@ impl Srs {
                 hook_ready,
                 settings_declared,
                 settings_unused,
+                registry,
                 updatable,
                 handshake,
                 dipsw,
             });
         }
-        Ok(Self { language, states, bridge })
+        Ok(Self { language, game, states, bridge })
     }
 }
 
@@ -665,6 +616,8 @@ impl Plugin for Srs {
     /// The hook gets its settings when a game process starts, and the others don't change.
     fn update(&mut self, _: Ctx, settings: Settings) -> Result<Update> {
         self.language.set(config::language(&settings.language).as_bytes());
+        self.game[0].set(settings.platform.game_id.as_bytes());
+        self.game[1].set(settings.platform.platform_id.as_bytes());
         dprintf!("srs: new [srs.*] settings apply to game processes that start from now on\n");
         Ok(Update::Applied)
     }

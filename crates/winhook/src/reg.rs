@@ -9,7 +9,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExA, RegCreateKeyExW, RegEnumValueA, RegEnumValueW, RegOpenKeyExA,
     RegOpenKeyExW, RegQueryValueExA, RegQueryValueExW, RegSetValueExA, RegSetValueExW, HKEY,
-    REG_BINARY, REG_DWORD, REG_SZ,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_BINARY, REG_DWORD, REG_SZ,
 };
 
 use crate::pe::{hook_table_apply, HookSymbol};
@@ -125,6 +125,53 @@ pub fn reg_hook_push_key(root: HKEY, subkey: &str, values: Vec<RegValueEntry>) {
             st.keys.push(VirtualKey { root: root as isize, subkey_lower, values });
         }
     }
+}
+
+/// A value of the virtual registry as one line of text, which is how srs.exe tells of them:
+/// `<root>\<key>\<name> <kind> <data>`, such as `HKLM\SYSTEM\SEGA\SystemProperty\keychip\region
+/// dword 1`. The root is `HKLM` or `HKCU`. In the path, `%20` is a space and `%25` a `%`. The
+/// kinds: `dword` with a number (`0x` for hex), `sz` with the text up to the end of the line,
+/// `binary` with hex digits, and `void` for a text value that is listed but cannot be read.
+pub fn parse_line(line: &str) -> Result<(HKEY, String, RegValueEntry), String> {
+    let line = line.trim_start();
+    let (path, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let path = path.replace("%20", " ").replace("%25", "%");
+    let (root, path) = path.split_once('\\').ok_or("there is no key")?;
+    let root = match root.to_ascii_uppercase().as_str() {
+        "HKLM" => HKEY_LOCAL_MACHINE,
+        "HKCU" => HKEY_CURRENT_USER,
+        other => return Err(format!("'{other}' is neither HKLM nor HKCU")),
+    };
+    let (key, name) = path.rsplit_once('\\').ok_or("there is no value name")?;
+    let (kind, data) = rest.split_once(' ').unwrap_or((rest, ""));
+    let entry = match kind {
+        "dword" => {
+            let data = data.trim();
+            let number = match data.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => data.parse(),
+            };
+            RegValueEntry::dword(name, number.map_err(|_| format!("'{data}' is not a number"))?)
+        }
+        "sz" => RegValueEntry::sz(name, data),
+        "binary" => {
+            let data = data.trim();
+            let byte =
+                |at: usize| data.get(at..at + 2).and_then(|b| u8::from_str_radix(b, 16).ok());
+            let bytes: Option<Vec<u8>> = (0..data.len()).step_by(2).map(byte).collect();
+            RegValueEntry::binary(name, bytes.ok_or_else(|| format!("'{data}' is not hex"))?)
+        }
+        "void" => RegValueEntry::dynamic(name, REG_SZ, None, None),
+        other => return Err(format!("'{other}' is not a kind of value")),
+    };
+    Ok((root, key.to_string(), entry))
+}
+
+/// Adds the value that `line` describes, see [`parse_line`].
+pub fn reg_hook_push_line(line: &str) -> Result<(), String> {
+    let (root, key, entry) = parse_line(line)?;
+    reg_hook_push_key(root, &key, vec![entry]);
+    Ok(())
 }
 
 unsafe fn wstr_to_string(p: *const u16) -> String {

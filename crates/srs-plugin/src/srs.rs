@@ -130,6 +130,29 @@ impl Srs {
         })
     }
 
+    /// The ID of the game, such as `SDEZ`, as `[srs.platform]` has it.
+    pub fn game_id(&self) -> Result<String> {
+        self.text("game_id")
+    }
+
+    /// The kind of cabinet, such as `ACA1`, as `[srs.platform]` has it.
+    pub fn platform_id(&self) -> Result<String> {
+        self.text("platform_id")
+    }
+
+    /// Makes the game find `values` in the registry of Windows, in place of what is really there:
+    /// each is a key such as `HKLM\SYSTEM\SEGA\SystemProperty\keychip`, the name of a value in
+    /// it, and the value. They replace what this plugin has set before, and are gone when it
+    /// stops. A key that has any such value is all made up: what it does not have is not there.
+    /// Games read them from when they start; of several plugins, the one loaded last counts for a
+    /// value.
+    pub fn set_registry(&self, values: &[(&str, &str, RegValue)]) -> Result<()> {
+        let state = self.interface.state("registry")?;
+        let lines: Vec<String> = values.iter().map(|(key, name, v)| v.line(key, name)).collect();
+        state.set(lines.join("\n").as_bytes());
+        Ok(())
+    }
+
     /// DIP switch `n` (1 to 8) of the cabinet. The hook reads it when the game starts.
     pub fn dipsw(&self, n: u8) -> Result<DipSwitch> {
         self.interface.state(&format!("dipsw.{n}")).map(DipSwitch)
@@ -146,6 +169,36 @@ pub struct Updatable {
     pub url: String,
     /// Its DLL in the plugins folder, not the copy that runs.
     pub path: String,
+}
+
+/// A value of the registry, see [`Srs::set_registry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegValue {
+    Dword(u32),
+    /// Without line breaks.
+    Text(String),
+    Binary(Vec<u8>),
+    /// A text that is listed, but cannot be read.
+    Void,
+}
+
+impl RegValue {
+    /// As the state `registry` of `srs` has it, one value per line:
+    /// `<key>\<name> dword <number>`, `sz <text>`, `binary <hex>` or `void`, with `%20` for a
+    /// space and `%25` for a `%` in the key and the name.
+    pub fn line(&self, key: &str, name: &str) -> String {
+        let path = format!("{}\\{name}", key.trim_end_matches('\\'));
+        let path = path.replace('%', "%25").replace(' ', "%20");
+        match self {
+            Self::Dword(number) => format!("{path} dword {number}"),
+            Self::Text(text) => format!("{path} sz {}", text.replace(['\r', '\n'], " ")),
+            Self::Binary(bytes) => {
+                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                format!("{path} binary {hex}")
+            }
+            Self::Void => format!("{path} void"),
+        }
+    }
 }
 
 /// A DIP switch of the cabinet, see [`Srs::dipsw`].

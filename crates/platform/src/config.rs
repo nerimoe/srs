@@ -1,7 +1,5 @@
 use winhook::toml::TomlDoc;
 
-use crate::keychip::KeychipConfig;
-
 #[derive(Debug, Clone)]
 pub struct VfsConfig {
     pub enable: bool,
@@ -46,7 +44,6 @@ pub struct GfxConfig {
 
 #[derive(Debug, Clone)]
 pub struct MiscConfig {
-    pub enable: bool,
     pub allow_reboot: bool,
 }
 
@@ -63,7 +60,6 @@ pub struct DvdConfig {
 
 #[derive(Debug, Clone)]
 pub struct PlatformConfig {
-    pub keychip: KeychipConfig,
     pub vfs: VfsConfig,
     pub pcbid: PcbidConfig,
     pub system: SystemConfig,
@@ -84,7 +80,6 @@ impl PlatformConfig {
         }
 
         Self {
-            keychip: KeychipConfig::load(doc),
             vfs: VfsConfig {
                 enable: doc.get_bool("vfs.enable", true),
                 amfs: doc.get_str("vfs.amfs", ""),
@@ -113,10 +108,7 @@ impl PlatformConfig {
                 monitor: doc.get_u32("gfx.monitor", 0),
                 dpi_aware: doc.get_bool("gfx.dpi_aware", true),
             },
-            misc: MiscConfig {
-                enable: doc.get_bool("misc.enable", true),
-                allow_reboot: doc.get_bool("misc.allow_reboot", false),
-            },
+            misc: MiscConfig { allow_reboot: doc.get_bool("misc.allow_reboot", false) },
             openssl: OpensslConfig {
                 enable: doc.get_bool("openssl.enable", true),
                 force_override: doc.get_bool("openssl.force_override", false),
