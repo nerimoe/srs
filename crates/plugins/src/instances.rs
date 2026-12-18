@@ -763,6 +763,21 @@ impl Instances {
         }
     }
 
+    /// The settings that nothing uses, whether they are set or turned off (`TomlDoc::off`): no
+    /// plugin that srs has, running or not, has said anything about them.
+    pub fn unused(&self, context: &Context) -> Vec<String> {
+        let doc = context.doc();
+        let specs: Vec<Arc<Spec>> = {
+            let units = self.units.lock().unwrap();
+            let top = units.iter().filter(|u| !matches!(u.parent, Some(Parent::Scope(_))));
+            top.map(|u| u.spec.clone()).collect()
+        };
+        let plugins: Vec<(&str, &[config::Setting])> =
+            specs.iter().map(|s| (s.name.as_str(), &s.settings[..])).collect();
+        let keys = doc.keys_with_prefix("").into_iter().chain(doc.off().keys().map(String::as_str));
+        config::unused(keys, &plugins)
+    }
+
     fn tell(&self, mistake: String) {
         if self.told.lock().unwrap().insert(mistake.clone()) {
             dprintf!("Config: WARNING: {mistake}\n");

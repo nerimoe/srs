@@ -89,6 +89,7 @@ pub(crate) fn set_hooks(hooks: &[String]) {
 struct SrsHandles {
     hook_ready: State,
     settings_declared: State,
+    settings_unused: State,
     updatable: State,
     handshake: Hook,
     dipsw: Vec<State>,
@@ -145,6 +146,15 @@ impl CoreBridge {
 
     /// Tells plugins, such as `auto`, what running plugins say about their settings: what they are
     /// called and what they do, in `lang`, and their defaults.
+    /// The keys of the config that nothing uses, one per line. Before `settings_declared`, which
+    /// is what `auto` waits for.
+    pub(crate) fn settings_unused(&self, keys: &[String]) {
+        let state = self.handles.lock().unwrap().as_ref().map(|h| h.settings_unused.clone());
+        if let Some(state) = state {
+            state.set(keys.join("\n").as_bytes());
+        }
+    }
+
     pub(crate) fn settings_declared(&self, declared: &[Declared]) {
         let state = self.handles.lock().unwrap().as_ref().map(|h| h.settings_declared.clone());
         let Some(state) = state else { return };
@@ -599,6 +609,7 @@ impl Srs {
         }
         let hook_ready = svc.state("srs.hook.ready", MergeMode::Latest)?;
         let settings_declared = svc.state("srs.settings.declared", MergeMode::Latest)?;
+        let settings_unused = svc.state("srs.settings.unused", MergeMode::Latest)?;
         let updatable = svc.state("srs.plugins.updatable", MergeMode::Latest)?;
         let handshake = svc.hook("handshake")?;
         let mut dipsw = Vec::with_capacity(DIPSW as usize);
@@ -614,8 +625,14 @@ impl Srs {
             }
         })?;
         if let Some(bridge) = &bridge {
-            *bridge.handles.lock().unwrap() =
-                Some(SrsHandles { hook_ready, settings_declared, updatable, handshake, dipsw });
+            *bridge.handles.lock().unwrap() = Some(SrsHandles {
+                hook_ready,
+                settings_declared,
+                settings_unused,
+                updatable,
+                handshake,
+                dipsw,
+            });
         }
         Ok(Self { language, states, bridge })
     }

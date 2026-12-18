@@ -143,15 +143,8 @@ pub fn resolve(
         if RESERVED.contains(&key) {
             continue;
         }
-        let described = settings.iter().filter(|s| s.kind != SECTION);
-        // `*` is any key, `urls.*` any key of `[<name>.urls]`.
-        let any = |s: &&Setting| match s.key.strip_suffix('*') {
-            Some(table) => key.len() > table.len() && key.starts_with(table),
-            None => false,
-        };
-        let exact = described.clone().find(|s| s.key == key);
-        let Some(setting) = exact.or_else(|| described.clone().find(any)) else {
-            let known = described.map(|s| s.key.as_str());
+        let Some(setting) = described(settings, key) else {
+            let known = settings.iter().filter(|s| s.kind != SECTION).map(|s| s.key.as_str());
             complaints.push(match similar(key, known) {
                 Some(other) => format!("there is no '{full}', did you mean '{other}'?"),
                 None => format!("nothing uses '{full}'"),
@@ -166,6 +159,44 @@ pub fn resolve(
     (values, complaints)
 }
 
+/// What a plugin has said about `key` of its section, if anything.
+fn described<'a>(settings: &'a [Setting], key: &str) -> Option<&'a Setting> {
+    let described = settings.iter().filter(|s| s.kind != SECTION);
+    // `*` is any key, `urls.*` any key of `[<name>.urls]`.
+    let any = |s: &&Setting| match s.key.strip_suffix('*') {
+        Some(table) => key.len() > table.len() && key.starts_with(table),
+        None => false,
+    };
+    described.clone().find(|s| s.key == key).or_else(|| described.clone().find(any))
+}
+
+/// Which of `keys` nothing uses: no plugin of `plugins` (all there are, running or not) has said
+/// anything about them, and they are not about running a plugin either.
+pub fn unused<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    plugins: &[(&str, &[Setting])],
+) -> Vec<String> {
+    let names: BTreeSet<String> = plugins.iter().map(|(name, _)| name.to_string()).collect();
+    let unused = |full: &&str| match owner(full, &names) {
+        Some(name) => {
+            let key = &full[name.len() + 1..];
+            let settings = plugins.iter().find(|(n, _)| *n == name).map_or(&[][..], |(_, s)| s);
+            !RESERVED.contains(&key) && described(settings, key).is_none()
+        }
+        None => is_stray(full, &names),
+    };
+    keys.filter(unused).map(str::to_string).collect()
+}
+
+/// Whether `key` belongs to no plugin, and is not of srs itself either.
+fn is_stray(key: &str, names: &BTreeSet<String>) -> bool {
+    // `[emulate]` may turn off all of `emulate.*`.
+    let group = key.strip_suffix("enable");
+    !is_core(key)
+        && owner(key, names).is_none()
+        && !group.is_some_and(|group| names.iter().any(|name| name.starts_with(group)))
+}
+
 /// Which plugin a key belongs to. Those of `[srs.*]` belong to the plugin `srs`.
 pub fn owner<'a>(key: &str, names: &'a BTreeSet<String>) -> Option<&'a str> {
     let owns = |name: &&String| key.strip_prefix(name.as_str()).is_some_and(|k| k.starts_with('.'));
@@ -174,14 +205,7 @@ pub fn owner<'a>(key: &str, names: &'a BTreeSet<String>) -> Option<&'a str> {
 
 /// Keys outside `[srs.*]` that belong to no plugin.
 pub fn strays(doc: &TomlDoc, names: &BTreeSet<String>) -> Vec<String> {
-    let stray = |key: &&str| {
-        // `[emulate]` may turn off all of `emulate.*`.
-        let group = key.strip_suffix("enable");
-        !is_core(key)
-            && owner(key, names).is_none()
-            && !group.is_some_and(|group| names.iter().any(|name| name.starts_with(group)))
-    };
-    let strays = doc.keys_with_prefix("").into_iter().filter(stray);
+    let strays = doc.keys_with_prefix("").into_iter().filter(|key| is_stray(key, names));
     strays.map(|key| format!("nothing uses '{key}'")).collect()
 }
 

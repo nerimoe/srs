@@ -89,7 +89,14 @@ pub struct TomlDoc {
     /// What `parse` could not read: the line, and the key if the line has one. Never the value,
     /// which may be a secret.
     unread: Vec<(usize, Option<String>)>,
+    /// Settings that are turned off, see [`OFF_MARK`].
+    off: BTreeMap<String, TomlValue>,
 }
+
+/// What a line starts with that holds a setting that is turned off: `#~ <table>.<key> = <value>`,
+/// with the whole key, wherever the line is. To everything else it is a comment; srs writes such
+/// lines for what nothing uses, and takes them back when something does.
+pub const OFF_MARK: &str = "#~";
 
 impl TomlDoc {
     pub fn from_entries(entries: impl IntoIterator<Item = (String, TomlValue)>) -> Self {
@@ -128,10 +135,20 @@ impl TomlDoc {
         let mut pending_line = 0;
         let mut bracket_depth: i32 = 0;
         let mut unread = Vec::new();
+        let mut off = BTreeMap::new();
 
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         for (number, raw_line) in src.lines().enumerate() {
             let number = number + 1;
+            if let Some(setting) = raw_line.trim().strip_prefix(OFF_MARK) {
+                let pair = strip_comment(setting).split_once('=');
+                if let Some((key, Some(value))) =
+                    pair.map(|(k, v)| (k.trim(), parse_value(v.trim())))
+                {
+                    off.insert(key.to_string(), value);
+                }
+                continue;
+            }
             let line = strip_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
@@ -185,7 +202,12 @@ impl TomlDoc {
             unread.push((pending_line, Some(key)));
         }
 
-        Self { entries, used: Mutex::default(), unread }
+        Self { entries, used: Mutex::default(), unread, off }
+    }
+
+    /// The settings that are turned off, by their whole key.
+    pub fn off(&self) -> &BTreeMap<String, TomlValue> {
+        &self.off
     }
 
     /// What is wrong with each line that could not be read, which is left out of the settings.

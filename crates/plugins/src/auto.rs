@@ -31,7 +31,7 @@ use srs_plugin::srs::Srs;
 use crate::segatools;
 use srs_plugin::{config, Ctx, Plugin, Result, Update};
 use winhook::dprintf;
-use winhook::toml::{TomlDoc, TomlValue};
+use winhook::toml::{TomlDoc, TomlValue, OFF_MARK};
 
 struct GameProfile {
     exe: &'static str,
@@ -130,7 +130,13 @@ impl Plugin for Auto {
         );
         srs.state("srs.settings.declared")?.subscribe(true, move |u| {
             let Some(data) = u.data else { return };
-            let declared = Declared::decode(data);
+            let mut declared = Declared::decode(data);
+            // srs says what nothing uses before it says what is declared.
+            let unused = srs.state("srs.settings.unused").ok().and_then(|state| {
+                state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()))
+            });
+            declared.unused =
+                unused.iter().flat_map(|text| text.lines()).map(str::to_string).collect();
             let lang = srs.language().unwrap_or_default();
             let should_refresh = {
                 let mut guard = seen.lock().unwrap();
@@ -212,6 +218,8 @@ pub struct Declared {
     settings: Vec<Default>,
     /// What users read about a table, by table.
     sections: BTreeMap<String, String>,
+    /// The keys that nothing uses, see `srs.settings.unused`.
+    unused: BTreeSet<String>,
 }
 
 impl Declared {
@@ -382,7 +390,10 @@ impl Comments {
                 depth += brackets(trimmed);
                 continue;
             }
-            if trimmed.starts_with('#') {
+            if trimmed.starts_with(OFF_MARK) {
+                // What is turned off, with what srs says about it above: the caller has them.
+                pending.clear();
+            } else if trimmed.starts_with('#') {
                 // A default that srs writes, with what it says about it above.
                 let default = trimmed.trim_start_matches('#').split_once('=').map(|(key, _)| {
                     let key = key.trim();
@@ -434,6 +445,10 @@ fn brackets(text: &str) -> i32 {
 /// they say about it in `lang`, and what is set or else the default. What no running plugin
 /// declares stays with its comments, next to what is most alike. `note` goes to the top, below
 /// `version`, the first line, which tells which srs wrote the file.
+///
+/// What nothing uses (`declared.unused`) is turned off: it goes to the end of the file, as
+/// [`OFF_MARK`] lines, so that the file only sets what counts. It comes back by itself once
+/// something uses it again, such as when its plugin is back.
 fn refresh(
     config_path: &Path,
     declared: &Declared,
@@ -459,23 +474,53 @@ fn refresh(
         );
         return AutoAction::NoOp;
     };
+    let set = doc.keys_with_prefix("");
+    let (mut off, mut back) = (BTreeMap::new(), BTreeMap::new());
+    for (key, value) in doc.off() {
+        match declared.unused.contains(key) {
+            true => _ = off.insert(key.as_str(), value),
+            // Unless the player has set it anew in the meantime.
+            false if doc.peek(key).is_none() => _ = back.insert(key.as_str(), value),
+            false => {}
+        }
+    }
+    let newly: Vec<&str> =
+        set.iter().copied().filter(|key| declared.unused.contains(*key)).collect();
+    for key in &newly {
+        off.insert(key, doc.peek(key).expect("listed"));
+    }
+    if !newly.is_empty() {
+        dprintf!(
+            "Auto: nothing uses {}: turned off in {}\n",
+            newly.join(", "),
+            config_path.display()
+        );
+    }
+    if !back.is_empty() {
+        let keys: Vec<&str> = back.keys().copied().collect();
+        dprintf!("Auto: {} in use again: back in {}\n", keys.join(", "), config_path.display());
+    }
+    // What is set, as far as the new file goes.
+    let value_of = |key: &str| match off.contains_key(key) {
+        true => None,
+        false => doc.peek(key).or_else(|| back.get(key).copied()),
+    };
     let mut entries: Vec<Default> = declared
         .settings
         .iter()
         .map(|(key, value, comment)| {
-            let value = doc.peek(key).cloned().unwrap_or_else(|| value.clone());
+            let value = value_of(key).cloned().unwrap_or_else(|| value.clone());
             (key.clone(), value, comment.clone())
         })
         .collect();
     // What the player has not set is written as a comment, so that it is plain what they have.
     let defaults: BTreeSet<String> =
-        keys.iter().filter(|key| doc.peek(key).is_none()).map(|key| key.to_string()).collect();
-    let others =
-        doc.keys_with_prefix("").into_iter().filter(|key| !entries.iter().any(|e| &e.0 == key));
+        keys.iter().filter(|key| value_of(key).is_none()).map(|key| key.to_string()).collect();
+    let others = set.iter().chain(back.keys()).filter(|key| !entries.iter().any(|e| &e.0 == *key));
     let others: Vec<Default> = others
-        .map(|key| {
-            let comment = comments.keys.get(key).map(|c| uncomment(c)).unwrap_or_default();
-            (key.to_string(), doc.peek(key).cloned().expect("listed"), comment)
+        .filter_map(|key| {
+            let comment = comments.keys.get(*key).map(|c| uncomment(c)).unwrap_or_default();
+            Some((key.to_string(), value_of(key)?.clone(), comment))
         })
         .collect();
     for other in others {
@@ -507,9 +552,16 @@ fn refresh(
         top.push('\n');
         top.extend(extra.iter().map(|line| format!("{line}\n")));
     }
-    let Some(text) = merge_missing_keys_into_toml(&top, &entries, &sections, &defaults) else {
+    let Some(mut text) = merge_missing_keys_into_toml(&top, &entries, &sections, &defaults) else {
         return AutoAction::NoOp;
     };
+    if !off.is_empty() {
+        text.push('\n');
+        text.extend(off_header(lang).lines().map(|line| format!("# {line}\n")));
+        text.extend(
+            off.iter().map(|(key, value)| format!("{OFF_MARK} {key} = {}\n", toml_value(value))),
+        );
+    }
     let nl = if existing.contains("\r\n") { "\r\n" } else { "\n" };
     let text = text.replace("\r\n", "\n").replace('\n', nl);
     if text == existing {
@@ -518,6 +570,15 @@ fn refresh(
     match write(config_path, &text, "brought the settings and what they mean up to date in") {
         true => AutoAction::Completed,
         false => AutoAction::NoOp,
+    }
+}
+
+/// What srs says above the settings that it has turned off.
+fn off_header(lang: &str) -> &'static str {
+    match crate::config::language(lang) {
+        "zh" => "未使用\n没有任何插件使用下面这些设置，所以 srs 把它们停用了。用到它们的插件回来后，它们会自动恢复。\n想自己恢复某一项，就把它去掉 #~ 写回所属的段里。",
+        "ja" => "未使用\n以下の設定を使うプラグインがないため、srs が無効にしました。使うプラグインが戻れば自動で元に戻ります。\n自分で戻すには、#~ を外して元のセクションに書きます。",
+        _ => "Not in use\nNothing uses these settings, so srs has turned them off. They come back by themselves when the plugin that uses them does.\nTo bring one back yourself, write it into its section without the #~.",
     }
 }
 
@@ -1079,6 +1140,7 @@ mod tests {
                 ("a.on".into(), TomlValue::Bool(true), "启用".into()),
             ],
             sections: [("a".to_string(), "甲".to_string())].into(),
+            ..Declared::default()
         };
         assert_eq!(
             refresh(&cfg, &declared, "zh", None, &version_line("1.2.3", "abcdef0123")),
@@ -1133,6 +1195,49 @@ mod tests {
             AutoAction::NoOp
         );
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "[a]\nport = { x = 1 }\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_nothing_uses_is_turned_off_and_comes_back_with_its_plugin() {
+        let dir = temp_dir("unused");
+        let cfg = dir.join("srs.toml");
+        std::fs::write(
+            &cfg,
+            "[a]\nport = 5\n\n# Mine\n[gone]\nname = \"x # y\"\nlist = [1, 2]\n\n[off]\nenable = false\n",
+        )
+        .unwrap();
+        let settings = vec![("a.port".to_string(), TomlValue::Int(1), "Port".to_string())];
+        let unused = ["gone.name", "gone.list"].map(str::to_string).into();
+        let declared = Declared { settings: settings.clone(), unused, ..Declared::default() };
+        let version = version_line("1.2.3", "");
+        assert_eq!(refresh(&cfg, &declared, "en", None, &version), AutoAction::Completed);
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.ends_with("#~ gone.list = [1, 2]\n#~ gone.name = \"x # y\"\n"), "{text}");
+        assert!(text.contains("# Not in use\n# Nothing uses these settings"), "{text}");
+        assert!(!text.contains("[gone]"), "{text}");
+        // What belongs to a plugin that is off stays.
+        assert!(text.contains("[off]\nenable = false\n"), "{text}");
+        let doc = TomlDoc::parse(&text);
+        assert_eq!(doc.peek("gone.name"), None);
+        assert_eq!(doc.peek("a.port"), Some(&TomlValue::Int(5)));
+        assert_eq!(doc.off().get("gone.name"), Some(&TomlValue::Str("x # y".into())));
+        // As long as nothing uses them, they stay as they are.
+        assert_eq!(refresh(&cfg, &declared, "en", None, &version), AutoAction::NoOp);
+
+        // The plugin is back, and so are its settings: one that it declares, one that it does not.
+        let mut settings = settings;
+        settings.push(("gone.name".into(), TomlValue::Str("default".into()), "Name".into()));
+        let declared = Declared { settings, ..Declared::default() };
+        assert_eq!(refresh(&cfg, &declared, "en", None, &version), AutoAction::Completed);
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(!text.contains(OFF_MARK) && !text.contains("Not in use"), "{text}");
+        let doc = TomlDoc::parse(&text);
+        assert_eq!(doc.peek("gone.name"), Some(&TomlValue::Str("x # y".into())));
+        assert_eq!(
+            doc.peek("gone.list"),
+            Some(&TomlValue::Array(vec![TomlValue::Int(1), TomlValue::Int(2)]))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -571,6 +571,7 @@ impl Host {
         let settled_bridge = Arc::clone(bridge);
         context.set_on_settled(move |ctx| {
             let lang = config::language(&ctx.doc().get_str("srs.language", ""));
+            settled_bridge.settings_unused(&ctx.instances.unused(ctx));
             settled_bridge.settings_declared(&ctx.instances.declared(lang));
             settled_bridge.plugins_updatable(&ctx.instances.updatable());
         });
