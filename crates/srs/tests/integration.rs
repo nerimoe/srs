@@ -230,6 +230,65 @@ fn fake_game_plain_nfc() {
     }
 }
 
+/// Where the game finds `name`, as programs usually ask (`getaddrinfo`).
+fn lookup(name: &str) -> Option<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+    (name, 80).to_socket_addrs().ok()?.next().map(|addr| addr.ip())
+}
+
+/// The addresses of the network cards, as the game sees them.
+fn adapter_addresses() -> Vec<String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetAdaptersInfo, IP_ADAPTER_INFO};
+    let mut size = 0u32;
+    unsafe { GetAdaptersInfo(ptr::null_mut(), &mut size) };
+    let mut buf = vec![0u64; (size as usize).div_ceil(8).max(1)];
+    let first = buf.as_mut_ptr().cast::<IP_ADAPTER_INFO>();
+    if unsafe { GetAdaptersInfo(first, &mut size) } != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut adapter = first.cast_const();
+    while !adapter.is_null() {
+        let text = unsafe { (*adapter).IpAddressList.IpAddress.String };
+        let bytes: Vec<u8> = text.iter().map(|&c| c as u8).take_while(|&c| c != 0).collect();
+        out.push(String::from_utf8_lossy(&bytes).into_owned());
+        adapter = unsafe { (*adapter).Next };
+    }
+    out
+}
+
+/// `[dns]` and `[netenv]` reach the game, and new servers count while it runs.
+#[test]
+#[ignore]
+fn fake_game_shop_network() {
+    let ip = |text: &str| Some(text.parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(adapter_addresses(), ["192.168.77.12"]);
+    assert_eq!(lookup("naominet.jp"), ip("10.9.8.7"));
+    assert_eq!(lookup("NaomiNet.jp"), ip("10.9.8.7"));
+    assert_eq!(lookup("aime.naominet.jp"), ip("10.9.8.8"));
+    assert_eq!(lookup("x.amlog.sys-all.net"), ip("10.9.8.7"));
+    assert_eq!(lookup("mobirouter.loc"), None);
+
+    let text = std::fs::read_to_string("srs.toml").unwrap();
+    assert!(text.contains("10.9.8.7"));
+    std::fs::write("srs.toml", text.replace("10.9.8.7", "10.9.8.6")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while lookup("naominet.jp") != ip("10.9.8.6") {
+        assert!(Instant::now() < deadline, "still the old server");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(lookup("aime.naominet.jp"), ip("10.9.8.8"));
+}
+
+/// Without them, the game sees the network as it is.
+#[test]
+#[ignore]
+fn fake_game_actual_network() {
+    assert!(!adapter_addresses().iter().any(|ip| ip.starts_with("192.168.77.")));
+    assert_ne!(lookup("tenporouter.loc"), Some("10.9.8.7".parse().unwrap()));
+    assert_eq!(lookup("localhost").map(|ip| ip.is_loopback()), Some(true));
+}
+
 /// Changes the config under way, as a user would, and keeps all devices open.
 #[test]
 #[ignore]
@@ -820,6 +879,24 @@ fn plugins_hear_about_missing_services_and_bad_settings() {
     assert!(log.contains("'emulate.nfc.gen' should be a number"), "{log}");
     // Settings of plugins that are off are fine.
     assert_eq!(log.matches("Config: WARNING").count(), 1, "{log}");
+}
+
+#[test]
+fn servers_and_the_shop_network_are_plugins_that_can_be_turned_off() {
+    let network = "default = '10.9.8.7'\naimedb = '10.9.8.8'\n\
+                   [netenv]\nsubnet = '192.168.77.0'\naddr_suffix = 12\n";
+    let dir = TestDir::new("shop_network");
+    dir.write_config(&format!("{BASE_CONFIG}\n[dns]\n{network}"));
+    let log = dir.run("fake_game_shop_network");
+    assert!(!log.contains("Config: WARNING"), "{log}");
+    assert!(!log.contains("starts again"), "{log}");
+
+    let dir = TestDir::new("actual_network");
+    dir.write_config(&format!("{BASE_CONFIG}\n[dns]\nenable = false\n{network}enable = false\n"));
+    let log = dir.run("fake_game_actual_network");
+    for plugin in ["dns", "netenv"] {
+        assert!(log.contains(&format!("Plugins: {plugin} is not used: it is disabled")), "{log}");
+    }
 }
 
 #[test]

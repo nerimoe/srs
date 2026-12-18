@@ -386,8 +386,8 @@ Everything is little endian and without padding unless noted. The `srs-sega` cra
 | `io4` `unique` | Up to 29 raw bytes of the report |
 | `mu3` `lever` | `i16`: left to right |
 | `slider` `touch`, `chusan` `touch` | `[u8; 32]`: how hard each cell is pressed, 0 for not at all (keys press with 128). 16 columns of 2 cells from the right, the upper cell first. What all plugins set is merged, the highest value counts |
-| `net` `dns_rules` | Text, one `from=to` per line. `from` may start with `*`; an empty `to` blocks, `*` leaves the name alone |
-| `net` `netenv` | 23 bytes: local, router and subnet IP (4 each), whether there is a broadcast IP `u8`, broadcast IP (4), MAC (6). IPs are in the usual order |
+| `net` `dns_rules` | Text, one `from=to` per line. `from` may start with `*`; an empty `to` blocks, `*` leaves the name alone. Of the rules of several plugins for one name, those of the plugin loaded last count. The built-in plugin `dns` writes the rules for SEGA's names from `[dns]` |
+| `net` `netenv` | 23 bytes: local, router and subnet IP (4 each), whether there is a broadcast IP `u8`, broadcast IP (4), MAC (6). IPs are in the usual order. The game reads it once, as it starts; without any, it sees the network of the PC. The built-in plugin `netenv` writes it from `[netenv]` |
 | `hwmon` `cpu_temp` | `u32`, as the driver would return it |
 
 **Hooks**
@@ -395,7 +395,7 @@ Everything is little endian and without padding unless noted. The `srs-sega` cra
 | Name | In | Out |
 |---|---|---|
 | `io4` `frame` | The 64-byte IN report (`Io4Frame`) | The same, changed |
-| `net` `dns_resolve` | Host name | With `Stop`: status `u8` (0 = use target, 1 = leave the name alone, 2 = use `[srs.dns]`), target (empty blocks) |
+| `net` `dns_resolve` | Host name | With `Stop`: status `u8` (0 = use target, 1 = leave the name alone), target (empty blocks). A name that nobody says anything about is left alone |
 | `net` `get_netenv` | Nothing | With `Stop`: same as the state `netenv` |
 | `devices` `resolve` | Device name | Device name |
 

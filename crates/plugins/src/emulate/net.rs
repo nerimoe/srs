@@ -12,7 +12,8 @@ const OP_GET_NETENV: u32 = 0x02;
 
 const STATUS_OK: u32 = 0;
 const STATUS_PASSTHROUGH: u32 = 1;
-const STATUS_FALLBACK: u32 = 2;
+/// There is no shop network to pretend.
+const STATUS_NONE: u32 = 2;
 
 const NETENV_LEN: usize = 23;
 
@@ -134,8 +135,8 @@ impl Emulator for Net {
                     }
                     emit_dns_event(&dns_resolved_ev, data[0], cmd.data, target);
                 } else {
-                    cmd.set_status(STATUS_FALLBACK);
-                    emit_dns_event(&dns_resolved_ev, STATUS_FALLBACK as u8, cmd.data, &[]);
+                    cmd.set_status(STATUS_PASSTHROUGH);
+                    emit_dns_event(&dns_resolved_ev, STATUS_PASSTHROUGH as u8, cmd.data, &[]);
                 }
                 Flow::Stop
             }
@@ -148,7 +149,7 @@ impl Emulator for Net {
                         netenv_queried_ev.set(&data);
                     }
                 } else {
-                    cmd.set_status(STATUS_FALLBACK);
+                    cmd.set_status(STATUS_NONE);
                 }
                 Flow::Stop
             }
@@ -173,8 +174,8 @@ mod tests {
         let net = rig.service("net");
         let events = rig.record("net", &["net.dns.resolved", "net.netenv.queried"]);
 
-        // Without any plugin rules, falls back to static `[srs.dns]` config.
-        assert_eq!(resolve(&rig.device, "naominet.jp"), DnsDecision::Fallback);
+        // Without any rules, names are left alone.
+        assert_eq!(resolve(&rig.device, "naominet.jp"), DnsDecision::Passthrough);
 
         // Simple State("dns_rules"): redirect, wildcard block, explicit passthrough.
         let rules = net.state("dns_rules").unwrap();

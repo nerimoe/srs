@@ -1,16 +1,16 @@
-//! Pretends the cabinet sits on an ideal /24 LAN with a reachable router.
+//! Pretends the cabinet sits on an ideal /24 LAN with a reachable router: the one that srs.exe
+//! tells of (its `net` device). It knows no address by itself.
 
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{
     SetLastError, ERROR_BUFFER_OVERFLOW, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
-    ERROR_NOT_SUPPORTED, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, S_FALSE, S_OK,
+    ERROR_NOT_SUPPORTED, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     IF_OPER_STATUS_OPERATIONAL, IF_TYPE_ETHERNET_CSMACD, IP_ADAPTER_ADDRESSES_LH,
@@ -30,8 +30,6 @@ use winhook::dprintf;
 use winhook::pe::{hook_table_apply, HookSymbol};
 use winhook::procaddr::proc_addr_table_push;
 
-use crate::config::NetenvConfig;
-
 #[derive(Clone, Copy)]
 struct NetenvInfo {
     local_ip: Ipv4Addr,
@@ -42,7 +40,7 @@ struct NetenvInfo {
     mac: [u8; 6],
 }
 
-static NETENV: OnceLock<RwLock<NetenvInfo>> = OnceLock::new();
+static NETENV: OnceLock<NetenvInfo> = OnceLock::new();
 static BROADCAST_LOGGED: AtomicBool = AtomicBool::new(false);
 static mut NEXT_SENDTO: *const c_void = ptr::null();
 
@@ -50,28 +48,7 @@ const MTU: u32 = 4200;
 const MIB_IPPROTO_NETMGMT: u32 = 3;
 
 fn env() -> NetenvInfo {
-    *NETENV.get().expect("set before the hooks are installed").read().unwrap()
-}
-
-/// Overrides virtual LAN parameters at runtime (e.g. supplied by the `net` plugin service).
-pub fn set_override(
-    local_ip: Ipv4Addr,
-    router_ip: Ipv4Addr,
-    subnet: Ipv4Addr,
-    broadcast: Option<Ipv4Addr>,
-    mac: [u8; 6],
-) {
-    let info = NetenvInfo { local_ip, router_ip, subnet, broadcast, mac };
-    if let Some(cell) = NETENV.get() {
-        *cell.write().unwrap() = info;
-        dprintf!(
-            "Netenv: Plugin override Virtual LAN {}/24 (gw {})\n",
-            info.local_ip,
-            info.router_ip
-        );
-    } else {
-        let _ = NETENV.set(RwLock::new(info));
-    }
+    *NETENV.get().expect("set before the hooks are installed")
 }
 
 /// An address the way the socket API stores it.
@@ -364,23 +341,18 @@ unsafe extern "system" fn hook_sendto(
     next(socket, buf, len, flags, ptr::addr_of!(dest).cast(), sockaddr_len)
 }
 
-pub fn init(cfg: &NetenvConfig, subnet: u32) -> HRESULT {
-    if !cfg.enable {
-        return S_FALSE;
+/// Makes the game see this network in place of that of the PC. Once: the first one stays.
+pub fn install(
+    local_ip: Ipv4Addr,
+    router_ip: Ipv4Addr,
+    subnet: Ipv4Addr,
+    broadcast: Option<Ipv4Addr>,
+    mac: [u8; 6],
+) {
+    if NETENV.set(NetenvInfo { local_ip, router_ip, subnet, broadcast, mac }).is_err() {
+        return;
     }
-
-    let subnet = Ipv4Addr::from(subnet);
-    let [a, b, c, _] = subnet.octets();
-    let info = NetenvInfo {
-        local_ip: Ipv4Addr::new(a, b, c, cfg.addr_suffix),
-        router_ip: Ipv4Addr::new(a, b, c, cfg.router_suffix),
-        subnet,
-        broadcast: cfg.redirect_broadcast.then_some(cfg.broadcast),
-        mac: cfg.mac_addr,
-    };
-    let cell = NETENV.get_or_init(|| RwLock::new(info));
-    let env = *cell.read().unwrap();
-    dprintf!("Netenv: Virtual LAN {}/24 (gw {})\n", env.local_ip, env.router_ip);
+    dprintf!("Netenv: Virtual LAN {local_ip}/24 (gw {router_ip})\n");
 
     let iphlp_syms = [
         HookSymbol::new("GetAdaptersAddresses", hook_get_adapters_addresses as *const c_void, None),
@@ -396,5 +368,4 @@ pub fn init(cfg: &NetenvConfig, subnet: u32) -> HRESULT {
         hook_table_apply(ptr::null_mut(), "ws2_32.dll", &ws2_syms);
         proc_addr_table_push(ptr::null_mut(), "ws2_32.dll", &ws2_syms);
     }
-    S_OK
 }

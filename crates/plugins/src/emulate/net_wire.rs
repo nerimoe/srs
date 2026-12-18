@@ -9,7 +9,6 @@ pub const OP_DNS_RESOLVE: u32 = 0x01;
 pub const OP_GET_NETENV: u32 = 0x02;
 
 pub const STATUS_OK: u32 = 0;
-pub const STATUS_PASSTHROUGH: u32 = 1;
 
 pub const NETENV_LEN: usize = 23;
 
@@ -39,7 +38,7 @@ pub fn resolve(commands: &Dispatcher, host: &str) -> DnsDecision {
     let mut out = [0u8; 256];
     let res = commands.dispatch(0, OP_DNS_RESOLVE, host.as_bytes(), &mut out, 0, true);
     if !res.answered {
-        return DnsDecision::Fallback;
+        return DnsDecision::Passthrough;
     }
     match res.status {
         STATUS_OK => {
@@ -48,12 +47,11 @@ pub fn resolve(commands: &Dispatcher, host: &str) -> DnsDecision {
             } else {
                 match std::str::from_utf8(&out[..res.len]) {
                     Ok(target) => DnsDecision::Redirect(target.to_string()),
-                    Err(_) => DnsDecision::Fallback,
+                    Err(_) => DnsDecision::Passthrough,
                 }
             }
         }
-        STATUS_PASSTHROUGH => DnsDecision::Passthrough,
-        _ => DnsDecision::Fallback,
+        _ => DnsDecision::Passthrough,
     }
 }
 

@@ -107,11 +107,11 @@ impl Config for Disabled {
             ]),
             section("net", [
                 ("en", "Network", "Lets plugins decide which servers the game reaches.
-                    enable = false: only [srs.dns] does."),
+                    enable = false: the game sees the actual network, and the actual servers."),
                 ("zh", "网络", "让插件决定游戏连接哪些服务器。
-                    enable = false 时只按 [srs.dns] 的设置。"),
+                    enable = false 时游戏看到的是真实的网络和真实的服务器。"),
                 ("ja", "ネットワーク", "ゲームがどのサーバーにつなぐかをプラグインが決められるようにします。
-                    enable = false なら [srs.dns] の設定だけが使われます。"),
+                    enable = false にすると、ゲームは実際のネットワークと本物のサーバーを見ます。"),
             ]),
             section("led15070.0", LIGHTS[0]),
             section("led15070.1", LIGHTS[1]),

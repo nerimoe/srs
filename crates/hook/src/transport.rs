@@ -934,17 +934,15 @@ fn resolve_dns(raw: &dyn RawDevice, host: &str) -> DnsDecision {
             if let Some(target) = resp.strip_prefix(b"redirect\0") {
                 match std::str::from_utf8(target) {
                     Ok(t) => DnsDecision::Redirect(t.to_string()),
-                    Err(_) => DnsDecision::Fallback,
+                    Err(_) => DnsDecision::Passthrough,
                 }
             } else if resp == b"block" {
                 DnsDecision::Block
-            } else if resp == b"passthrough" {
-                DnsDecision::Passthrough
             } else {
-                DnsDecision::Fallback
+                DnsDecision::Passthrough
             }
         }
-        Err(_) => DnsDecision::Fallback,
+        Err(_) => DnsDecision::Passthrough,
     }
 }
 
@@ -1312,7 +1310,7 @@ mod tests {
         assert_eq!(resolve_dns(&raw, "a.example"), DnsDecision::Redirect("127.0.0.10".into()));
         assert_eq!(resolve_dns(&raw, "b.example"), DnsDecision::Block);
         assert_eq!(resolve_dns(&raw, "c.example"), DnsDecision::Passthrough);
-        assert_eq!(resolve_dns(&raw, "d.example"), DnsDecision::Fallback);
+        assert_eq!(resolve_dns(&raw, "d.example"), DnsDecision::Passthrough);
         assert_eq!(
             query_netenv(&raw),
             Some(NetenvOverride {

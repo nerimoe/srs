@@ -15,28 +15,20 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use crate::dprintf;
 use crate::pe::{hook_table_apply, HookSymbol};
 
-#[derive(Clone)]
-struct DnsRule {
-    from_lower: String,
-    to: String, // empty => block (DNS_ERROR_RCODE_NAME_ERROR)
-}
-
-/// Decision returned by a dynamic DNS resolver (e.g. backed by the `net` device/plugin).
+/// What the resolver (the `net` device of srs.exe) says about a name. Nothing here knows any name:
+/// without a resolver, there are no hooks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DnsDecision {
     /// Redirect the query to a different host/IP.
     Redirect(String),
     /// Block resolution (`DNS_ERROR_RCODE_NAME_ERROR` / `WSAHOST_NOT_FOUND`).
     Block,
-    /// Explicitly pass through to Windows DNS without consulting static `[srs.dns]` rules.
+    /// Leave the name to Windows.
     Passthrough,
-    /// Defer to static `[srs.dns]` rules from `srs.toml`.
-    Fallback,
 }
 
 type ResolverFn = Box<dyn Fn(&str) -> DnsDecision + Send + Sync>;
 
-static RULES: OnceLock<Mutex<Vec<DnsRule>>> = OnceLock::new();
 static RESOLVER: OnceLock<Mutex<Option<ResolverFn>>> = OnceLock::new();
 static INIT: OnceLock<()> = OnceLock::new();
 
@@ -49,18 +41,7 @@ static mut NEXT_GETADDRINFO: *const c_void = ptr::null();
 static mut NEXT_GETADDRINFO_W: *const c_void = ptr::null();
 static mut NEXT_WINHTTP_CONNECT: *const c_void = ptr::null();
 
-fn rules() -> &'static Mutex<Vec<DnsRule>> {
-    RULES.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-pub fn dns_hook_push(from: &str, to: Option<&str>) {
-    dns_hook_init();
-    if let Ok(mut g) = rules().lock() {
-        g.push(DnsRule { from_lower: from.to_ascii_lowercase(), to: to.unwrap_or("").to_string() });
-    }
-}
-
-/// Installs a dynamic DNS resolver callback (called before static `[srs.dns]` rules).
+/// Installs the hooks, and the resolver that they ask about every name.
 pub fn dns_hook_set_resolver(f: impl Fn(&str) -> DnsDecision + Send + Sync + 'static) {
     dns_hook_init();
     if let Ok(mut slot) = RESOLVER.get_or_init(|| Mutex::new(None)).lock() {
@@ -68,32 +49,14 @@ pub fn dns_hook_set_resolver(f: impl Fn(&str) -> DnsDecision + Send + Sync + 'st
     }
 }
 
+/// Where `host` goes instead: `Some("")` for nowhere, `None` for where it would by itself.
 fn match_rule(host: &str) -> Option<String> {
-    if let Some(cell) = RESOLVER.get() {
-        if let Ok(guard) = cell.lock() {
-            if let Some(ref resolver) = *guard {
-                match resolver(host) {
-                    DnsDecision::Redirect(to) => return Some(to),
-                    DnsDecision::Block => return Some(String::new()),
-                    DnsDecision::Passthrough => return None,
-                    DnsDecision::Fallback => {}
-                }
-            }
-        }
+    let guard = RESOLVER.get()?.lock().ok()?;
+    match guard.as_ref()?(host) {
+        DnsDecision::Redirect(to) => Some(to),
+        DnsDecision::Block => Some(String::new()),
+        DnsDecision::Passthrough => None,
     }
-    let lower = host.to_ascii_lowercase();
-    let g = rules().lock().ok()?;
-    for r in g.iter() {
-        if r.from_lower == lower {
-            return Some(r.to.clone());
-        }
-        if let Some(suffix) = r.from_lower.strip_prefix('*') {
-            if lower.ends_with(suffix) {
-                return Some(r.to.clone());
-            }
-        }
-    }
-    None
 }
 
 unsafe fn wstr_to_string(p: *const u16) -> String {

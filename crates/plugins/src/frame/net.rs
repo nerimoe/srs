@@ -14,7 +14,6 @@ const OP_DNS_RESOLVE: u32 = 0x01;
 const OP_GET_NETENV: u32 = 0x02;
 
 const STATUS_OK: u32 = 0;
-const STATUS_PASSTHROUGH: u32 = 1;
 const NETENV_LEN: usize = 23;
 
 pub struct NetFrame {
@@ -30,7 +29,7 @@ impl NetFrame {
         let mut reply = [0u8; 256];
         let ans = self.commands.dispatch(0, OP_DNS_RESOLVE, host, &mut reply, 0, true);
         let msg: &[u8] = if !ans.answered {
-            b"fallback"
+            b"passthrough"
         } else {
             match ans.status {
                 STATUS_OK if ans.len == 0 => b"block",
@@ -44,8 +43,7 @@ impl NetFrame {
                     out[prefix.len()..prefix.len() + copy_len].copy_from_slice(&reply[..copy_len]);
                     return prefix.len() + copy_len;
                 }
-                STATUS_PASSTHROUGH => b"passthrough",
-                _ => b"fallback",
+                _ => b"passthrough",
             }
         };
         let n = msg.len().min(out.len());

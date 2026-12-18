@@ -5,7 +5,6 @@
 pub mod amvideo;
 pub mod clock;
 pub mod config;
-pub mod dns;
 pub mod dvd;
 pub mod gfx;
 pub mod keychip;
@@ -41,11 +40,9 @@ pub fn platform_hook_init(
     check!(amvideo::init(&cfg.amvideo, redir_mod));
     check!(gfx::init(&cfg.gfx));
     check!(clock::init(&cfg.clock));
-    check!(dns::init(&cfg.dns));
     check!(dvd::init(&cfg.dvd));
     keychip::init(&cfg.keychip, game_id, platform_id);
     check!(misc::init(&cfg.misc, platform_id));
-    check!(netenv::init(&cfg.netenv, cfg.keychip.subnet));
     check!(pcbid::init(&cfg.pcbid));
     check!(vfs::init(&cfg.vfs, game_id));
     check!(system::init(&cfg.system, &cfg.vfs));

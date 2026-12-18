@@ -87,7 +87,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 - **线程优先级（按线程承载什么决定，不看插件名）**：游戏会等的线程以 `THREAD_PRIORITY_HIGHEST` 运行，否则游戏自己的忙线程（普通与高于普通）能让它们几十毫秒得不到 CPU。它们是：承载游戏 I/O 的线程（hook 的 write-behind 转发线程、`srs` 每个设备连接的 IPC 线程），以及输入路径上的线程——设置带有转发或供给订阅的 `State` 的线程（从第一次设置起，无论游戏是否已在读应答）、运行待定投递的线程、复用器的工作线程。这类线程投递给其他插件的消息按投递者的优先级运行：接收插件的投递线程在被唤醒前提升，到下一条普通消息运行前才回到普通优先级，所以游戏写出的灯光等沿途每一跳都按游戏的路径运行，而观察者插件平时仍是普通优先级。DLL 宿主进程替提升了的调用者运行调用时同样提升。这些线程在路径建立时就已创建（设备连接时、订阅时），不在游戏第一次读写时才创建：负载下新线程要几十毫秒才能执行第一条指令。
 - **外部时变输入说明**：`mux.<dev>` 提供单一 `refresh` 状态（`Handlers::refresh()`），任何依赖时间或外部状态的 `frame`/`command`/`reply` 处理器可在值变化时写入 `mux.<dev>.refresh`；纯连发/宏推荐直接在插件定时器线程写入 `io4`/游戏 `State`。
 - `nfc`：`State("card")` 或 `card_file` 给出一张卡，经 `Hook("emulate")` 改写后模拟成完整的卡。因此提供改写的插件对所有只给卡号的插件都有效。
-- `net`：声明式规则写入 `State("dns_rules")`，动态拦截挂 `Hook("dns_resolve")`（改写后 `Continue` 或直接返回结果 `Stop`）。
+- `net`：声明式规则写入 `State("dns_rules")`，动态拦截挂 `Hook("dns_resolve")`（改写后 `Continue` 或直接返回结果 `Stop`）。hook 里只有拦截和询问的机制，不认识任何域名或地址：没有规则的域名原样放行，没有 `netenv` 状态就不装虚拟局域网的钩子。SEGA 的域名表和店内网段是内置插件 `dns`、`netenv` 的知识，它们和第三方插件一样只是往这两个状态里写值。
 
 ## 4. 插件生命周期、依赖解析与覆盖裁决（ABI 1）
 
@@ -133,6 +133,8 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | **`data`** | 加载器 | 插件目录里的每个 `.toml` 是一个不写代码的插件 `data.<文件名>`：表是服务，键是状态，原样写到总线上（字符串、字符串列表按行、`true`/`false`、字节或字节列表）；`games = [...]` 限定游戏。它在内置插件之后加载，所以它的值优先；放进去就生效，删掉就恢复 |
 | **`duolinguo`** | 加载器 | 在插件目录里认出 duolinguo（中二的 mod，没有导出、含 `duolinguo_init`，不看文件名），把它加进 `launch` 的 `game_dlls`，注入游戏本体，不在 srs 里加载 |
 | **`amdaemon`** | `provides = ["amdaemon"]` | 设置只有 `delivery`（server / client → dipsw1）。状态 `path`（`auto` 给）、`change`（游戏插件给，每行 `key = <JSON>`）。amdaemon 旁边的 JSON 全部交给它，由文件里的 `condition.dipsw` 自己挑；改动写成 JSON 放到 `%LOCALAPPDATA%\srs`、排在最后，经 `launch` 的钩子 `daemon` 交出命令行；游戏握手时按当时的 DIP 开关算出生效的配置，把读卡器的口与速率声明给 `devices`。srs 不往游戏目录写文件 |
+| **`dns`** | `uses = ["net"]` | SEGA 各类服务器的域名表。按 `[dns]`（`default`、`router`、`startup`、`billing`、`aimedb`）把它们写成 `net` 的 `dns_rules`；游戏每次解析都会问，所以改了立即生效。关掉它，游戏连真实的服务器 |
+| **`netenv`** | `uses = ["net"]` | 店内局域网。按 `[netenv]`（网段、本机与路由器编号、MAC、广播转发）写 `net` 的 `netenv`；hook 握手时读一次，改动在游戏下次启动时生效。关掉它，游戏看到的是这台电脑真实的网络 |
 | **`frame.*`（9 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon`、`net` 没有帧，原样转发 |
 | **`mux.*`（9 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |
 | **`emulate.*`（9 个）** | `provides = ["<dev>"]`, `uses = ["mux.<dev>"]` | 内置处理器，管理 `[emulate.<dev>.*]` 配置并提供简单抽象 |

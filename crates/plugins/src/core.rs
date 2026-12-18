@@ -210,8 +210,6 @@ config! {
         platform: Section<PlatformSettings>,
         keychip: Section<Keychip>,
         vfs: Section<Vfs>,
-        dns: Section<Dns>,
-        netenv: Section<Netenv>,
         pcbid: Section<Pcbid>,
         system: Section<System>,
         clock: Section<Clock>,
@@ -353,114 +351,6 @@ config! {
             ja = "ゲームが保存するデータの置き場所。",
         )]
         appdata: String = "",
-    }
-}
-
-config! {
-    #[name(en = "Servers", zh = "服务器", ja = "サーバー")]
-    #[doc(
-        en = "Where the game goes online.",
-        zh = "游戏联网时连接的地方。",
-        ja = "ゲームがオンラインで接続する先。",
-    )]
-    struct Dns {
-        #[name(en = "Server", zh = "服务器", ja = "サーバー")]
-        #[doc(
-            en = "The address of the server for everything the game does online. Your server tells you what to put here.",
-            zh = "游戏所有联网功能都连到这个地址。填你所用服务器提供的地址。",
-            ja = "ゲームのオンライン機能すべての接続先。使うサーバーから案内されたアドレスを書きます。",
-        )]
-        default: String = "127.0.0.1",
-        #[name(en = "Router", zh = "路由器", ja = "ルーター")]
-        #[doc(
-            en = "Only for tenporouter.loc. Empty for the server above.",
-            zh = "仅用于 tenporouter.loc。留空则使用上面的服务器。",
-            ja = "tenporouter.loc 専用。空欄なら上のサーバー。",
-        )]
-        #[advanced]
-        router: String = "",
-        #[name(en = "Startup", zh = "启动认证", ja = "起動時の認証")]
-        #[doc(
-            en = "Only for naominet.jp. Empty for the server above.",
-            zh = "仅用于 naominet.jp。留空则使用上面的服务器。",
-            ja = "naominet.jp 専用。空欄なら上のサーバー。",
-        )]
-        #[advanced]
-        startup: String = "",
-        #[name(en = "Billing", zh = "计费", ja = "課金")]
-        #[doc(
-            en = "Only for ib.naominet.jp. Empty for the server above.",
-            zh = "仅用于 ib.naominet.jp。留空则使用上面的服务器。",
-            ja = "ib.naominet.jp 専用。空欄なら上のサーバー。",
-        )]
-        #[advanced]
-        billing: String = "",
-        #[name(en = "Aime", zh = "Aime", ja = "Aime")]
-        #[doc(
-            en = "Only for aime.naominet.jp, where cards are looked up. Empty for the server above.",
-            zh = "仅用于 aime.naominet.jp，也就是查询卡片的地方。留空则使用上面的服务器。",
-            ja = "aime.naominet.jp（カードの照会先）専用。空欄なら上のサーバー。",
-        )]
-        #[advanced]
-        aimedb: String = "",
-    }
-}
-
-config! {
-    #[name(en = "Network of the shop", zh = "店内网络", ja = "店内ネットワーク")]
-    #[doc(
-        en = "Makes the game believe that it is in the network of a shop. Without it, most games report a network error.",
-        zh = "让游戏以为自己接在店铺的局域网里。没有它，多数游戏会报网络错误。",
-        ja = "ゲームに店舗のネットワークにいると思わせます。これがないと多くのゲームはネットワークエラーになります。",
-    )]
-    struct Netenv {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[doc(
-            en = "Off: the game sees the actual network of this PC.",
-            zh = "关闭后游戏看到的是这台电脑真实的网络。",
-            ja = "オフにするとゲームはこの PC の実際のネットワークを見ます。",
-        )]
-        #[advanced]
-        enable: bool = true,
-        #[name(en = "Number of this cabinet", zh = "本机编号", ja = "この筐体の番号")]
-        #[doc(
-            en = "The last part of its address, e.g. 11 for 192.168.100.11. Different for each cabinet that plays together.",
-            zh = "本机地址的最后一段，例如 11 即 192.168.100.11。一起联机的每台机器都要不同。",
-            ja = "アドレスの最後の部分。例えば 11 なら 192.168.100.11。一緒に遊ぶ筐体ごとに変えます。",
-        )]
-        addr_suffix: u8 = 11,
-        #[name(en = "Number of the router", zh = "路由器编号", ja = "ルーターの番号")]
-        #[doc(
-            en = "The last part of the address of the router of the shop.",
-            zh = "店内路由器地址的最后一段。",
-            ja = "店舗のルーターのアドレスの最後の部分。",
-        )]
-        #[advanced]
-        router_suffix: u8 = 254,
-        #[name(en = "MAC address", zh = "MAC 地址", ja = "MAC アドレス")]
-        #[doc(
-            en = "Empty for that of the network card.",
-            zh = "留空则使用网卡的。",
-            ja = "空欄ならネットワークカードのもの。",
-        )]
-        #[advanced]
-        mac_addr: String = "",
-        #[name(en = "Pass on broadcasts", zh = "转发广播", ja = "ブロードキャストを転送")]
-        #[doc(
-            en = "Sends what the game says to every cabinet of the shop to the broadcast address below, so that cabinets on your network find each other.",
-            zh = "把游戏发给店内所有机台的消息转发到下面的广播地址，让你网络里的机台能互相找到。",
-            ja = "ゲームが店内の全筐体に送るものを下のブロードキャストアドレスへ送り、ネットワーク内の筐体が互いを見つけられるようにします。",
-        )]
-        #[advanced]
-        redirect_broadcast: bool = true,
-        #[name(en = "Broadcast address", zh = "广播地址", ja = "ブロードキャストアドレス")]
-        #[doc(
-            en = "Empty for that of the actual network.",
-            zh = "留空则使用真实网络的。",
-            ja = "空欄なら実際のネットワークのもの。",
-        )]
-        #[advanced]
-        broadcast: String = "",
     }
 }
 
