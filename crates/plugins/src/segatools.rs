@@ -62,10 +62,10 @@ enum As {
 
 /// `[section] key` of segatools, and where it goes in `srs.toml`.
 const MAP: &[(&str, &str, &str, As)] = &[
-    ("vfs", "enable", "srs.vfs.enable", As::Flag),
-    ("vfs", "amfs", "srs.vfs.amfs", As::Text),
-    ("vfs", "option", "srs.vfs.option", As::Text),
-    ("vfs", "appdata", "srs.vfs.appdata", As::Text),
+    ("vfs", "enable", "vfs.enable", As::Flag),
+    ("vfs", "amfs", "vfs.amfs", As::Text),
+    ("vfs", "option", "vfs.option", As::Text),
+    ("vfs", "appdata", "vfs.appdata", As::Text),
     ("dns", "enable", "dns.enable", As::Flag),
     ("dns", "default", "dns.default", As::Text),
     ("dns", "router", "dns.router", As::Text),
@@ -229,8 +229,8 @@ mod tests {
         let import = import(&ini, "mai2").unwrap();
         let get =
             |key: &str| import.settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
-        assert_eq!(get("srs.vfs.amfs"), Some(TomlValue::Str("amfs".into())));
-        assert_eq!(get("srs.vfs.option"), None);
+        assert_eq!(get("vfs.amfs"), Some(TomlValue::Str("amfs".into())));
+        assert_eq!(get("vfs.option"), None);
         assert_eq!(get("devices.nfc.enable"), Some(TomlValue::Bool(false)));
         assert_eq!(get("keyboard.nfc.scan"), Some(TomlValue::Str("0x0D".into())));
         assert_eq!(get("devices.nfc.baud"), None);

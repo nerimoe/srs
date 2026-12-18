@@ -153,6 +153,22 @@ impl Srs {
         Ok(())
     }
 
+    /// Makes the game find the files and folders of each `from` at its `to` instead, such as
+    /// `("E:", r"D:\game\amfs\")`: every path that starts with `from`, whatever the case and the kind
+    /// of slash, as long as `from` ends where a part of the path does. `to` is absolute; with a `\\`
+    /// at its end it is a folder. Of several that fit a path, the longest `from` counts. They
+    /// replace what this plugin has set before, and are gone when it stops. Games go by them from
+    /// when they start; of several plugins, the one loaded last counts for a `from`.
+    pub fn set_paths(&self, paths: &[(&str, &str)]) -> Result<()> {
+        let state = self.interface.state("paths")?;
+        let line = |(from, to): &(&str, &str)| {
+            format!("{} {to}", from.replace('%', "%25").replace(' ', "%20"))
+        };
+        let lines: Vec<String> = paths.iter().map(line).collect();
+        state.set(lines.join("\n").as_bytes());
+        Ok(())
+    }
+
     /// DIP switch `n` (1 to 8) of the cabinet. The hook reads it when the game starts.
     pub fn dipsw(&self, n: u8) -> Result<DipSwitch> {
         self.interface.state(&format!("dipsw.{n}")).map(DipSwitch)

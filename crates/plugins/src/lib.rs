@@ -28,6 +28,7 @@ mod netenv;
 mod segatools;
 mod system_info;
 mod update;
+mod vfs;
 mod webui;
 
 pub use core::Core;

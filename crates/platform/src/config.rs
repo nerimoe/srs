@@ -1,14 +1,6 @@
 use winhook::toml::TomlDoc;
 
 #[derive(Debug, Clone)]
-pub struct VfsConfig {
-    pub enable: bool,
-    pub amfs: String,
-    pub appdata: String,
-    pub option: String,
-}
-
-#[derive(Debug, Clone)]
 pub struct PcbidConfig {
     pub enable: bool,
     pub serial_no: String,
@@ -60,7 +52,6 @@ pub struct DvdConfig {
 
 #[derive(Debug, Clone)]
 pub struct PlatformConfig {
-    pub vfs: VfsConfig,
     pub pcbid: PcbidConfig,
     pub system: SystemConfig,
     pub clock: ClockConfig,
@@ -80,12 +71,6 @@ impl PlatformConfig {
         }
 
         Self {
-            vfs: VfsConfig {
-                enable: doc.get_bool("vfs.enable", true),
-                amfs: doc.get_str("vfs.amfs", ""),
-                appdata: doc.get_str("vfs.appdata", ""),
-                option: doc.get_str("vfs.option", ""),
-            },
             pcbid: PcbidConfig {
                 enable: doc.get_bool("pcbid.enable", true),
                 serial_no: doc.get_str("pcbid.serial_no", "ACAE01A99999999"),

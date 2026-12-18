@@ -37,8 +37,8 @@ pub fn platform_hook_init(cfg: &PlatformConfig, game_id: &str, redir_mod: HMODUL
     check!(dvd::init(&cfg.dvd));
     check!(misc::init(&cfg.misc));
     check!(pcbid::init(&cfg.pcbid));
-    check!(vfs::init(&cfg.vfs, game_id));
-    check!(system::init(&cfg.system, &cfg.vfs));
+    vfs::init(game_id);
+    check!(system::init(&cfg.system));
     check!(openssl::init(&cfg.openssl));
 
     S_OK

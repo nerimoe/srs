@@ -55,6 +55,57 @@ pub fn path_hook_push(transform: PathTransformFn) {
     }
 }
 
+/// Where `src` is when paths that start with `from` are at `to` instead: `None` if it does not
+/// start with it. Case and the kind of slash do not matter. `from` ends where a part of the path
+/// does, or is a drive such as `E:`; a `to` that ends in `\` is a folder that the rest goes into.
+pub fn redirect(src: &str, from: &str, to: &str) -> Option<String> {
+    let src = src.replace('/', "\\");
+    let from = from.replace('/', "\\");
+    let from = if from.len() > 3 { from.trim_end_matches('\\') } else { from.as_str() };
+    let (head, rest) = src.split_at_checked(from.len())?;
+    let whole = rest.is_empty() || rest.starts_with('\\') || from.ends_with([':', '\\']);
+    if !head.eq_ignore_ascii_case(from) || !whole {
+        return None;
+    }
+    let rest = rest.trim_start_matches('\\');
+    Some(match (rest.is_empty(), to.ends_with('\\')) {
+        (true, _) => to.to_string(),
+        (false, true) => format!("{to}{rest}"),
+        (false, false) => format!("{to}\\{rest}"),
+    })
+}
+
+/// A redirection as one line of text, which is how srs.exe tells of them: `<from> <to>`, with
+/// `%20` for a space and `%25` for a `%` in `from`, and `to` up to the end of the line.
+pub fn parse_line(line: &str) -> Result<(String, String), String> {
+    let (from, to) = line.trim().split_once(' ').ok_or("there is no path to go to")?;
+    let from = from.replace("%20", " ").replace("%25", "%");
+    match (from.is_empty(), to.trim().is_empty()) {
+        (false, false) => Ok((from, to.trim().to_string())),
+        _ => Err("a path is empty".into()),
+    }
+}
+
+/// Redirects by the `lines`, see [`parse_line`] and [`redirect`]: of those that fit a path, the one
+/// with the longest `from` counts. Returns what is wrong with the lines that cannot be read.
+pub fn path_hook_push_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let (mut rules, mut wrong) = (Vec::new(), Vec::new());
+    for line in lines {
+        match parse_line(line) {
+            Ok(rule) => rules.push(rule),
+            Err(why) => wrong.push(format!("'{line}': {why}")),
+        }
+    }
+    if rules.is_empty() {
+        return wrong;
+    }
+    rules.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    path_hook_push(Box::new(move |src| {
+        rules.iter().find_map(|(from, to)| redirect(src, from, to))
+    }));
+    wrong
+}
+
 pub fn path_transform(src: &str) -> Option<String> {
     let g = hooks().lock().ok()?;
     for f in g.iter() {

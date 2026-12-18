@@ -341,6 +341,36 @@ fn fake_game_registry() {
     assert_eq!(adapter_addresses(), ["192.168.55.11"]);
 }
 
+/// The drives of a cabinet are the folders of `[vfs]`, and paths that a plugin says lead elsewhere do.
+#[test]
+#[ignore]
+fn fake_game_drives() {
+    use windows_sys::Win32::System::Registry::REG_SZ;
+    let read = |path: &str| std::fs::read_to_string(path).map_err(|e| e.kind());
+    assert_eq!(read(r"E:\ICF1").as_deref(), Ok("system files"));
+    assert_eq!(read("e:/sub/deep.txt").as_deref(), Ok("deep"));
+    assert_eq!(read(r"C:\Mount\Option\A001\data").as_deref(), Ok("an option"));
+    assert_eq!(read(r"Q:\srs test\note.txt").as_deref(), Ok("from a plugin"));
+    // What the game saves is in appdata, which srs has made.
+    std::fs::create_dir_all(r"Y:\SDEZ").unwrap();
+    std::fs::write(r"Y:\SDEZ\save", "saved").unwrap();
+    assert_eq!(std::fs::read_to_string(r"my appdata\SDEZ\save").unwrap(), "saved");
+    std::fs::write(r"E:\tmpIcf.icf", "icf").unwrap();
+    assert_eq!(std::fs::read_to_string(r"my appdata\tmpIcf.icf").unwrap(), "icf");
+    assert!(!std::path::Path::new(r"amfs\tmpIcf.icf").exists());
+    let mount = format!(r"{SYSTEM_PROPERTY}\mount");
+    assert_eq!(registry(&mount, "AMFS"), Ok((REG_SZ, b"E:\\\0".to_vec())));
+    assert_eq!(registry(&mount, "APPDATA"), Ok((REG_SZ, b"Y:\\\0".to_vec())));
+}
+
+/// Without `vfs`, paths are what they are.
+#[test]
+#[ignore]
+fn fake_game_actual_drives() {
+    assert_ne!(std::fs::read_to_string(r"E:\ICF1").ok().as_deref(), Some("system files"));
+    assert!(registry(&format!(r"{SYSTEM_PROPERTY}\mount"), "AMFS").is_err());
+}
+
 /// Without the plugins, the registry is as it is.
 #[test]
 #[ignore]
@@ -861,7 +891,7 @@ const BASE_CONFIG: &str = r#"
 game_id = "SDEZ"
 platform_id = "ACA1"
 
-[srs.vfs]
+[vfs]
 enable = false
 
 [devices.vfd]
@@ -986,6 +1016,36 @@ fn the_registry_that_the_game_sees_is_what_plugins_say() {
 }
 
 #[test]
+fn the_drives_that_the_game_sees_are_what_plugins_say() {
+    let config = BASE_CONFIG.replace("[vfs]\nenable = false\n", "");
+    assert_ne!(config, BASE_CONFIG);
+    let folders = "[vfs]\namfs = 'amfs'\nappdata = 'my appdata'\noption = 'option'\n";
+    let dir = TestDir::new("drives");
+    let at = |path: &str| dir.0.join(path);
+    std::fs::create_dir_all(at("amfs/sub")).unwrap();
+    std::fs::create_dir_all(at("option/A001")).unwrap();
+    std::fs::create_dir_all(at("elsewhere")).unwrap();
+    std::fs::write(at("amfs/ICF1"), "system files").unwrap();
+    std::fs::write(at("amfs/sub/deep.txt"), "deep").unwrap();
+    std::fs::write(at("option/A001/data"), "an option").unwrap();
+    std::fs::write(at("elsewhere/note.txt"), "from a plugin").unwrap();
+    std::fs::write(
+        at("plugins/more.toml"),
+        format!("[srs]\npaths = ['Q:\\srs%20test {}']\n", at("elsewhere").display()),
+    )
+    .unwrap();
+    dir.write_config(&format!("{config}\n{folders}"));
+    let log = dir.run("fake_game_drives");
+    assert!(log.contains("vfs: made the folder") && log.contains("my appdata"), "{log}");
+    assert!(!log.contains("Config: WARNING") && !log.contains("Paths:"), "{log}");
+
+    let dir = TestDir::new("actual_drives");
+    dir.write_config(&format!("{BASE_CONFIG}\n{}", folders.replace("[vfs]\n", "")));
+    let log = dir.run("fake_game_actual_drives");
+    assert!(log.contains("Plugins: vfs is not used: it is disabled"), "{log}");
+}
+
+#[test]
 fn settings_take_effect_while_the_game_runs() {
     let dir = TestDir::new("live_config");
     dir.install_test_plugin();
@@ -1074,9 +1134,8 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
          game = '{exe} --ignored --exact fake_game_second_proc --nocapture'\n\
          typo_launch = 1\n\
          \n\
-         [srs.vfs]\n\
-         enable = false\n\
-         typo_vfs = 'oops'\n"
+         [srs.misc]\n\
+         typo_misc = 'oops'\n"
     ));
 
     let out = Command::new(srs_exe())
@@ -1118,7 +1177,7 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
         "stderr:\n{stderr}"
     );
     assert_eq!(
-        stderr.matches("Config: WARNING: nothing uses 'srs.vfs.typo_vfs'").count(),
+        stderr.matches("Config: WARNING: nothing uses 'srs.misc.typo_misc'").count(),
         1,
         "stderr:\n{stderr}"
     );
@@ -1191,7 +1250,7 @@ fn self_check_outputs_valid_json() {
 fn describe_prints_refs_controls_and_connections() {
     let dir = TestDir::new("describe");
     dir.write_config(
-        "[srs.platform]\ngame_id = 'SDEZ'\nplatform_id = 'ACA1'\n[srs.vfs]\nenable = false\n",
+        "[srs.platform]\ngame_id = 'SDEZ'\nplatform_id = 'ACA1'\n[vfs]\nenable = false\n",
     );
     let out = Command::new(srs_exe())
         .current_dir(&dir.0)

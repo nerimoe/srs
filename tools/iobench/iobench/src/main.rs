@@ -246,7 +246,7 @@ fn srs_toml(kind: ScenarioKind) -> String {
 game_id = "SDEZ"
 platform_id = "ACA1"
 
-[srs.vfs]
+[vfs]
 enable = false
 
 [srs.gfx]
@@ -266,7 +266,7 @@ enable = false
 game_id = "SDEZ"
 platform_id = "ACA1"
 
-[srs.vfs]
+[vfs]
 enable = false
 
 [srs.gfx]
@@ -289,7 +289,7 @@ enable = false
 game_id = "SDHD"
 platform_id = "ACA2"
 
-[srs.vfs]
+[vfs]
 enable = false
 
 [srs.gfx]

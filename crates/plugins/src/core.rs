@@ -11,6 +11,8 @@
 //! - `State`: `registry` (`MergeMode::Keyed`), values that games find in the registry of Windows in
 //!   place of what is really there, one per line, see `srs_plugin::srs::RegValue`. The hook gets
 //!   them when a game starts, and knows none by itself
+//! - `State`: `paths` (`MergeMode::Keyed`), where games find files and folders instead of where
+//!   they look, one `<from> <to>` per line, see `Srs::set_paths`. The same goes for them
 //! - `State`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
 //!   of `[key, default, comment]` for settings and `[table, comment]` for sections (`MergeMode::Latest`)
 //! - `Hook`: `handshake`, run when a process with the hook connects, before it learns its devices
@@ -96,6 +98,7 @@ struct SrsHandles {
     settings_unused: State,
     settings_renamed: State,
     registry: State,
+    paths: State,
     updatable: State,
     handshake: Hook,
     dipsw: Vec<State>,
@@ -129,16 +132,17 @@ impl CoreBridge {
     /// cabinet.
     pub(crate) fn hook_settings(&self, mut settings: config::Values) -> config::Values {
         let handles = self.handles.lock().unwrap();
-        let (dipsw, registry) =
-            handles.as_ref().map(|h| (h.dipsw.clone(), h.registry.clone())).unzip();
+        let dipsw = handles.as_ref().map(|h| h.dipsw.clone());
+        let tables = handles
+            .as_ref()
+            .map(|h| [("registry", h.registry.clone()), ("paths", h.paths.clone())]);
         drop(handles);
-        // The values of the registry that plugins make up, one per line.
-        if let Some(lines) = registry.and_then(|state: State| {
-            state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()))
-        }) {
-            let lines = lines.lines().filter(|l| !l.trim().is_empty());
+        // What plugins make up of the registry and of where files are, one per line.
+        for (name, state) in tables.into_iter().flatten() {
+            let text = state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()));
+            let lines = text.iter().flat_map(|text| text.lines()).filter(|l| !l.trim().is_empty());
             let lines = lines.map(|l| TomlValue::Str(l.to_string())).collect();
-            settings.insert("registry".into(), TomlValue::Array(lines));
+            settings.insert(name.into(), TomlValue::Array(lines));
         }
         if let Some(dipsw) = dipsw {
             for (idx, state) in dipsw.iter().enumerate() {
@@ -246,7 +250,6 @@ config! {
         )]
         plugins: String = "",
         platform: Section<PlatformSettings>,
-        vfs: Section<Vfs>,
         pcbid: Section<Pcbid>,
         system: Section<System>,
         clock: Section<Clock>,
@@ -282,46 +285,6 @@ config! {
         )]
         #[advanced]
         platform_id: String = "ACA1",
-    }
-}
-
-config! {
-    #[name(en = "Game data folders", zh = "游戏数据文件夹", ja = "ゲームデータのフォルダー")]
-    #[doc(
-        en = "The folders that the game takes for the drives of a cabinet, next to the game.",
-        zh = "游戏当作机台各个盘使用的文件夹，相对于游戏所在的位置。",
-        ja = "ゲームが筐体のドライブとして使うフォルダー。ゲームのある場所からの相対パスです。",
-    )]
-    struct Vfs {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[doc(
-            en = "Off: the game looks for the drives of a cabinet, and usually does not find its data.",
-            zh = "关闭后游戏会去找机台上的盘，通常就找不到数据了。",
-            ja = "オフにするとゲームは筐体のドライブを探し、たいていデータが見つからなくなります。",
-        )]
-        #[advanced]
-        enable: bool = true,
-        #[name(en = "amfs", zh = "amfs", ja = "amfs")]
-        #[doc(
-            en = "System files of the cabinet, such as ICF1.",
-            zh = "机台的系统文件，例如 ICF1。",
-            ja = "ICF1 などの筐体のシステムファイル。",
-        )]
-        amfs: String = "",
-        #[name(en = "option", zh = "option", ja = "option")]
-        #[doc(
-            en = "Updates and events, such as A000 or A001.",
-            zh = "更新和活动数据，例如 A000、A001。",
-            ja = "A000、A001 などのアップデートやイベントのデータ。",
-        )]
-        option: String = "",
-        #[name(en = "appdata", zh = "appdata", ja = "appdata")]
-        #[doc(
-            en = "Where the game keeps what it saves.",
-            zh = "游戏保存数据的地方。",
-            ja = "ゲームが保存するデータの置き場所。",
-        )]
-        appdata: String = "",
     }
 }
 
@@ -548,6 +511,7 @@ impl Srs {
         game[0].set(settings.platform.game_id.as_bytes());
         game[1].set(settings.platform.platform_id.as_bytes());
         let registry = svc.state("registry", MergeMode::Keyed)?;
+        let paths = svc.state("paths", MergeMode::Keyed)?;
         let mut states = Vec::new();
         for (name, val) in [
             ("config", core.config.to_string_lossy().as_bytes().to_vec()),
@@ -594,6 +558,7 @@ impl Srs {
                 settings_unused,
                 settings_renamed,
                 registry,
+                paths,
                 updatable,
                 handshake,
                 dipsw,

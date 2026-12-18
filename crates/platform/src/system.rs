@@ -1,11 +1,10 @@
-use std::path::Path;
-
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
 
 use winhook::dprintf;
+use winhook::path::path_transform;
 
-use crate::config::{SystemConfig, VfsConfig};
+use crate::config::SystemConfig;
 
 const SYSFILE_SIZE: usize = 0x6000;
 const BLOCK_SIZE: usize = 4 + 4 + 1 + 503; // 512 bytes
@@ -25,12 +24,12 @@ pub fn crc32(bytes: &[u8], init: u32) -> u32 {
     !crc
 }
 
-pub fn init(cfg: &SystemConfig, vfs_cfg: &VfsConfig) -> HRESULT {
-    if !cfg.enable || vfs_cfg.amfs.is_empty() {
+pub fn init(cfg: &SystemConfig) -> HRESULT {
+    // On the drive of the system files of a cabinet, wherever that is here.
+    let Some(sys_path) = path_transform("E:\\sysfile.dat").filter(|_| cfg.enable) else {
         return S_FALSE;
-    }
+    };
 
-    let sys_path = Path::new(&vfs_cfg.amfs).join("sysfile.dat");
     let Ok(mut data) = std::fs::read(&sys_path) else {
         dprintf!(
             "System: First run detected (sysfile.dat missing); settings apply after first run\n"

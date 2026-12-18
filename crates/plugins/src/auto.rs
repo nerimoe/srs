@@ -10,7 +10,7 @@
 //!   generates and writes a ready-to-run `srs.toml` using native game files (`amdaemon`'s
 //!   `config_*.json` and game profile defaults).
 //! - If `srs.toml` already exists (and `[auto] enable` is not `false`), it checks whether
-//!   core sections (`[srs.platform]`, `[srs.vfs]`) are missing and
+//!   core sections (`[srs.platform]`, `[vfs]`) are missing and
 //!   non-destructively appends only the missing sections without overwriting any user-edited keys.
 //!
 //! srs reads the file again once plugins have started. Then, whenever srs starts, `auto` writes the
@@ -306,14 +306,14 @@ fn ensure_plugins_dir(dir: &Path) -> bool {
     }
 }
 
-/// Where `[srs.vfs] amfs` points, if enabled or implied by a detected game directory.
+/// Where `[vfs] amfs` points, if enabled or implied by a detected game directory.
 fn resolve_amfs_dir(cwd: &Path, config_path: &Path, found_game: bool) -> Option<PathBuf> {
     if let Ok(text) = std::fs::read_to_string(config_path) {
         let doc = TomlDoc::parse(&text);
-        if !doc.get_bool("srs.vfs.enable", true) {
+        if !doc.get_bool("vfs.enable", true) {
             return None;
         }
-        let amfs = doc.get_str("srs.vfs.amfs", "");
+        let amfs = doc.get_str("vfs.amfs", "");
         let trimmed = amfs.trim();
         if !trimmed.is_empty() {
             let mut pb = PathBuf::from(trimmed);
@@ -340,15 +340,15 @@ fn icf_hint(amfs_dir: &Path, status: crate::icf::IcfStatus, lang: &str) -> Optio
         (crate::icf::IcfStatus::Ok, _) => None,
         (crate::icf::IcfStatus::Missing, "zh") => Some(format!(
             "⚠ 在 {dir} 中未找到 ICF1 / ICF2，游戏启动时可能会报 4105 错误。\
-             请将游戏原本的 ICF1 放入该目录，或在 [srs.vfs] 的 amfs 中指向包含 ICF1 的文件夹。"
+             请将游戏原本的 ICF1 放入该目录，或在 [vfs] 的 amfs 中指向包含 ICF1 的文件夹。"
         )),
         (crate::icf::IcfStatus::Missing, "ja") => Some(format!(
             "⚠ {dir} に ICF1 / ICF2 が見つかりません。ゲームの起動時にエラー 4105 が出ることがあります。\
-             ゲーム本来の ICF1 をこのフォルダーに入れるか、[srs.vfs] の amfs で ICF1 のあるフォルダーを指定してください。"
+             ゲーム本来の ICF1 をこのフォルダーに入れるか、[vfs] の amfs で ICF1 のあるフォルダーを指定してください。"
         )),
         (crate::icf::IcfStatus::Missing, _) => Some(format!(
             "⚠ No ICF1 / ICF2 found in {dir}; the game may fail to start with error 4105. \
-             Put the game's ICF1 into this folder, or point amfs in [srs.vfs] to the folder that has it."
+             Put the game's ICF1 into this folder, or point amfs in [vfs] to the folder that has it."
         )),
         (crate::icf::IcfStatus::Invalid, "zh") => Some(format!(
             "⚠ {dir} 中的 ICF1 / ICF2 无法读取或已损坏，游戏启动时可能会报 4105 错误。\
@@ -912,8 +912,8 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
     ));
 
     // Where SEGA's games keep their drives, next to them.
-    let vfs = ["amfs", "option", "appdata"].map(|dir| text(&format!("srs.vfs.{dir}"), dir));
-    all.push((&["srs.vfs.amfs"], vfs.into()));
+    let vfs = ["amfs", "option", "appdata"].map(|dir| text(&format!("vfs.{dir}"), dir));
+    all.push((&["vfs.amfs"], vfs.into()));
     all
 }
 
@@ -1474,18 +1474,15 @@ mod tests {
         assert_eq!(resolve_amfs_dir(&dir, &cfg, false), None);
         assert_eq!(resolve_amfs_dir(&dir, &cfg, true), Some(dir.join("amfs")));
 
-        std::fs::write(&cfg, "[srs.vfs]\nenable = false\namfs = \"amfs\"\n").unwrap();
+        std::fs::write(&cfg, "[vfs]\nenable = false\namfs = \"amfs\"\n").unwrap();
         assert_eq!(resolve_amfs_dir(&dir, &cfg, true), None);
 
-        std::fs::write(&cfg, "[srs.vfs]\namfs = \"custom_amfs\"\n").unwrap();
+        std::fs::write(&cfg, "[vfs]\namfs = \"custom_amfs\"\n").unwrap();
         assert_eq!(resolve_amfs_dir(&dir, &cfg, false), Some(dir.join("custom_amfs")));
 
         let abs_amfs = dir.join("abs_amfs");
-        std::fs::write(
-            &cfg,
-            format!("[srs.vfs]\namfs = {}\n", toml_str(&abs_amfs.to_string_lossy())),
-        )
-        .unwrap();
+        std::fs::write(&cfg, format!("[vfs]\namfs = {}\n", toml_str(&abs_amfs.to_string_lossy())))
+            .unwrap();
         assert_eq!(resolve_amfs_dir(&dir, &cfg, false), Some(abs_amfs.clone()));
 
         for lang in ["zh", "ja", "en"] {

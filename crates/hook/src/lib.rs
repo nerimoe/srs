@@ -73,6 +73,11 @@ extern "system" fn pre_startup() -> u32 {
             dprintf!("Registry: '{line}': {why}\n");
         }
     }
+    // And of where files are.
+    let paths = doc.get_string_list("paths");
+    for wrong in winhook::path::path_hook_push_lines(paths.iter().map(String::as_str)) {
+        dprintf!("Paths: {wrong}\n");
+    }
     // 1. Arcade OS environment
     let hr = platform_hook_init(&PlatformConfig::load(&doc), &game_id, self_mod);
     check("platform", hr);
