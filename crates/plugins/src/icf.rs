@@ -1,9 +1,17 @@
-//! Minimal SEGA ALLS/Nu `amfs/ICF1` (and `ICF2`) header reader.
+//! The `amfs/ICF1` (and `ICF2`) of SEGA ALLS/Nu, which tells amdaemon what is installed.
 //!
 //! Decrypts the AES-128-CBC ICF container, verifies length and IEEE CRC32, and extracts
-//! the 4-char `game_id`, 3-char `platform_prefix`, and 1-byte `platform_gen`.
+//! the 4-char `game_id`, 3-char `platform_prefix`, 1-byte `platform_gen` and the version of the
+//! game. Makes one, too, for dumps that have none.
+//!
+//! The header and each entry are 0x40 bytes: of the header, the CRC32 of all that follows, the
+//! length of the whole, at 0x10 the number of entries, at 0x18 the IDs, and at 0x20 the CRC32 of
+//! every entry, combined by XOR. An entry has its kind at 0x04, and at 0x20 a version, a time, and
+//! the version of the system that it needs.
 
 use std::path::Path;
+
+use crate::dump::{is_id, Version};
 
 const ICF_KEY: [u8; 16] = [
     0x09, 0xca, 0x5e, 0xfd, 0x30, 0xc9, 0xaa, 0xef, 0x38, 0x04, 0xd0, 0xa7, 0xe3, 0xfa, 0x71, 0x20,
@@ -17,6 +25,83 @@ pub struct IcfHeader {
     pub game_id: String,
     pub platform_prefix: String,
     pub platform_gen: u8,
+    /// The version of the game, if there is an entry for it.
+    pub version: Option<Version>,
+}
+
+const ENTRY: usize = 0x40;
+/// What an entry that counts starts with.
+const VALID: [u8; 4] = [2, 1, 0, 0];
+/// The kinds of entries: the system of the cabinet, and the game.
+const SYSTEM: u32 = 0;
+const GAME: u32 = 1;
+/// The system that current games come with.
+const SYSTEM_VERSION: Version = Version { major: 91, minor: 1, release: 1 };
+
+/// A moment, as the clock on the wall has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Time {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+impl Time {
+    pub fn now() -> Self {
+        let mut now = unsafe { std::mem::zeroed() };
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+        Self {
+            year: now.wYear,
+            month: now.wMonth as u8,
+            day: now.wDay as u8,
+            hour: now.wHour as u8,
+            minute: now.wMinute as u8,
+            second: now.wSecond as u8,
+        }
+    }
+}
+
+fn version_bytes(version: Version) -> [u8; 4] {
+    let [low, high] = version.major.to_le_bytes();
+    [version.release, version.minor, low, high]
+}
+
+/// An ICF for a game that is installed on its own, without updates. `None` if the IDs are none.
+pub fn make_icf(game_id: &str, platform_id: &str, version: Version, time: Time) -> Option<Vec<u8>> {
+    if !is_id(game_id) || !is_id(platform_id) {
+        return None;
+    }
+    let entries = [(SYSTEM, SYSTEM_VERSION), (GAME, version)];
+    let mut plain = vec![0u8; ENTRY * (1 + entries.len())];
+    plain[0x10] = entries.len() as u8;
+    plain[0x18..0x1c].copy_from_slice(game_id.as_bytes());
+    // Those that come with games leave out the number of the platform.
+    plain[0x1c..0x1f].copy_from_slice(&platform_id.as_bytes()[..3]);
+    let mut all = 0;
+    for (entry, (kind, version)) in plain[ENTRY..].chunks_exact_mut(ENTRY).zip(entries) {
+        entry[..4].copy_from_slice(&VALID);
+        entry[4..8].copy_from_slice(&kind.to_le_bytes());
+        entry[0x20..0x24].copy_from_slice(&version_bytes(version));
+        entry[0x24..0x26].copy_from_slice(&time.year.to_le_bytes());
+        let Time { month, day, hour, minute, second, .. } = time;
+        entry[0x26..0x2b].copy_from_slice(&[month, day, hour, minute, second]);
+        entry[0x2c..0x30].copy_from_slice(&version_bytes(SYSTEM_VERSION));
+        all ^= crc32(entry);
+    }
+    plain[0x20..0x24].copy_from_slice(&all.to_le_bytes());
+    Some(seal(plain))
+}
+
+/// `plain` with its length and its CRC32, encrypted.
+fn seal(mut plain: Vec<u8>) -> Vec<u8> {
+    let len = plain.len() as u32;
+    plain[4..8].copy_from_slice(&len.to_le_bytes());
+    let crc = crc32(&plain[4..]);
+    plain[..4].copy_from_slice(&crc.to_le_bytes());
+    aes128_cbc_encrypt(&ICF_KEY, &ICF_IV, &plain)
 }
 
 /// Probes `amfs/ICF1` and `amfs/ICF2` in `game_dir` (and `root_dir` if different).
@@ -90,7 +175,15 @@ pub fn parse_icf(ciphertext: &[u8]) -> Option<IcfHeader> {
     }
     let game_id = std::str::from_utf8(game_bytes).ok()?.to_ascii_uppercase();
     let platform_prefix = std::str::from_utf8(plat_bytes).ok()?.to_ascii_uppercase();
-    Some(IcfHeader { game_id, platform_prefix, platform_gen: plain[0x1f] })
+    let version = plain[ENTRY..]
+        .chunks_exact(ENTRY)
+        .find(|entry| entry[..4] == VALID && entry[4..8] == GAME.to_le_bytes())
+        .map(|entry| Version {
+            major: u16::from_le_bytes([entry[0x22], entry[0x23]]),
+            minor: entry[0x21],
+            release: entry[0x20],
+        });
+    Some(IcfHeader { game_id, platform_prefix, platform_gen: plain[0x1f], version })
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -251,78 +344,105 @@ fn aes128_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+fn shift_rows(s: &mut [u8; 16]) {
+    let t = *s;
+    s[1] = t[5];
+    s[5] = t[9];
+    s[9] = t[13];
+    s[13] = t[1];
+    s[2] = t[10];
+    s[6] = t[14];
+    s[10] = t[2];
+    s[14] = t[6];
+    s[3] = t[15];
+    s[7] = t[3];
+    s[11] = t[7];
+    s[15] = t[11];
+}
 
-    fn shift_rows(s: &mut [u8; 16]) {
-        let t = *s;
-        s[1] = t[5];
-        s[5] = t[9];
-        s[9] = t[13];
-        s[13] = t[1];
-        s[2] = t[10];
-        s[6] = t[14];
-        s[10] = t[2];
-        s[14] = t[6];
-        s[3] = t[15];
-        s[7] = t[3];
-        s[11] = t[7];
-        s[15] = t[11];
+fn mix_columns(s: &mut [u8; 16]) {
+    for c in 0..4 {
+        let i = c * 4;
+        let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+        s[i] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
+        s[i + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
+        s[i + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
+        s[i + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
     }
+}
 
-    fn mix_columns(s: &mut [u8; 16]) {
-        for c in 0..4 {
-            let i = c * 4;
-            let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-            s[i] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
-            s[i + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
-            s[i + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
-            s[i + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
-        }
-    }
-
-    fn aes128_encrypt_block(block: &[u8; 16], rk: &[[u8; 16]; 11]) -> [u8; 16] {
-        let mut s = *block;
-        add_round_key(&mut s, &rk[0]);
-        for r in 1..=9 {
-            for b in &mut s {
-                *b = SBOX[*b as usize];
-            }
-            shift_rows(&mut s);
-            mix_columns(&mut s);
-            add_round_key(&mut s, &rk[r]);
-        }
+fn aes128_encrypt_block(block: &[u8; 16], rk: &[[u8; 16]; 11]) -> [u8; 16] {
+    let mut s = *block;
+    add_round_key(&mut s, &rk[0]);
+    for r in 1..=9 {
         for b in &mut s {
             *b = SBOX[*b as usize];
         }
         shift_rows(&mut s);
-        add_round_key(&mut s, &rk[10]);
-        s
+        mix_columns(&mut s);
+        add_round_key(&mut s, &rk[r]);
     }
+    for b in &mut s {
+        *b = SBOX[*b as usize];
+    }
+    shift_rows(&mut s);
+    add_round_key(&mut s, &rk[10]);
+    s
+}
+
+fn aes128_cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let rk = expand_key(key);
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = *iv;
+    for chunk in data.chunks_exact(16) {
+        let mut block: [u8; 16] = chunk.try_into().unwrap();
+        for i in 0..16 {
+            block[i] ^= prev[i];
+        }
+        prev = aes128_encrypt_block(&block, &rk);
+        out.extend_from_slice(&prev);
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
 
     pub(crate) fn make_test_icf(game_id: &[u8; 4], plat: &[u8; 3], plat_gen: u8) -> Vec<u8> {
         let mut plain = vec![0u8; 0x40];
-        plain[4..8].copy_from_slice(&(0x40u32).to_le_bytes());
         plain[0x18..0x1c].copy_from_slice(game_id);
         plain[0x1c..0x1f].copy_from_slice(plat);
         plain[0x1f] = plat_gen;
-        let c = crc32(&plain[4..]);
-        plain[0..4].copy_from_slice(&c.to_le_bytes());
+        seal(plain)
+    }
 
-        let rk = expand_key(&ICF_KEY);
-        let mut out = Vec::with_capacity(plain.len());
-        let mut prev = ICF_IV;
-        for chunk in plain.chunks_exact(16) {
-            let mut blk: [u8; 16] = chunk.try_into().unwrap();
-            for i in 0..16 {
-                blk[i] ^= prev[i];
-            }
-            let ct = aes128_encrypt_block(&blk, &rk);
-            out.extend_from_slice(&ct);
-            prev = ct;
+    #[test]
+    fn makes_what_comes_with_a_game() {
+        // The one of CHUNITHM 2.55, decrypted.
+        let mut real = vec![0u8; 0xc0];
+        let parts: [(usize, &[u8]); 8] = [
+            (0x00, &[0x27, 0xff, 0xc6, 0xb0, 0xc0]),
+            (0x10, &[2]),
+            (0x18, b"SDHDACA"),
+            (0x20, &[0xf0, 0x5f, 0x90, 0x98]),
+            (0x40, &[2, 1]),
+            (0x60, &[1, 1, 0x5b, 0, 0xea, 7, 10, 15, 19, 59, 4, 0, 1, 1, 0x5b]),
+            (0x80, &[2, 1, 0, 0, 1]),
+            (0xa0, &[0, 0x37, 2, 0, 0xea, 7, 10, 15, 19, 59, 4, 0, 1, 1, 0x5b]),
+        ];
+        for (at, bytes) in parts {
+            real[at..at + bytes.len()].copy_from_slice(bytes);
         }
-        out
+        let version = "2.55.00".parse().unwrap();
+        let time = Time { year: 2026, month: 10, day: 15, hour: 19, minute: 59, second: 4 };
+        let made = make_icf("SDHD", "ACA2", version, time).unwrap();
+        assert_eq!(aes128_cbc_decrypt(&ICF_KEY, &ICF_IV, &made), real);
+        let read = parse_icf(&made).unwrap();
+        assert_eq!((read.game_id.as_str(), read.platform_prefix.as_str()), ("SDHD", "ACA"));
+        assert_eq!((read.platform_gen, read.version), (0, Some(version)));
+        assert!(make_icf("", "ACA2", version, time).is_none());
+        assert!(make_icf("SDHD", "A", version, time).is_none());
     }
 
     #[test]

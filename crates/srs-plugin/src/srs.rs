@@ -141,6 +141,11 @@ impl Srs {
         self.text("platform_id")
     }
 
+    /// The version of the game, such as `2.55.00`. Empty if nobody knows it.
+    pub fn game_version(&self) -> Result<String> {
+        self.text("game_version")
+    }
+
     /// Makes the game find `values` in the registry of Windows, in place of what is really there:
     /// each is a key such as `HKLM\SYSTEM\SEGA\SystemProperty\keychip`, the name of a value in
     /// it, and the value. They replace what this plugin has set before, and are gone when it

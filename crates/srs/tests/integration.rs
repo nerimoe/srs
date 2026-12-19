@@ -357,6 +357,13 @@ fn fake_game_drives() {
     assert_eq!(registry(&mount, "APPDATA"), Ok((REG_SZ, b"Y:\\\0".to_vec())));
 }
 
+/// A dump comes without this, and amdaemon does not go on without it.
+#[test]
+#[ignore]
+fn fake_game_icf() {
+    assert_eq!(std::fs::read(r"E:\ICF1").unwrap().len(), 0xc0);
+}
+
 /// Without `vfs`, paths are what they are.
 #[test]
 #[ignore]
@@ -1043,6 +1050,25 @@ fn the_drives_that_the_game_sees_are_what_plugins_say() {
     dir.write_config(&format!("{BASE_CONFIG}\n{}", folders.replace("[vfs]\n", "")));
     let log = dir.run("fake_game_actual_drives");
     assert!(log.contains("Plugins: vfs is not used: it is disabled"), "{log}");
+}
+
+#[test]
+fn a_dump_without_an_icf_gets_one_and_one_that_is_there_stays() {
+    let config = BASE_CONFIG.replace("[vfs]\nenable = false\n", "");
+    let dir = TestDir::new("icf");
+    let at = |path: &str| dir.0.join(path);
+    std::fs::create_dir_all(at("plugins")).unwrap();
+    std::fs::write(at("plugins/version.toml"), "[srs]\ngame_version = '1.70.00'\n").unwrap();
+    dir.write_config(&config);
+    let log = dir.run("fake_game_icf");
+    assert!(log.contains("ICF1 for SDEZ 1.70.00"), "{log}");
+    let made = std::fs::read(at("amfs/ICF1")).unwrap();
+    assert!(!at("amfs/ICF1.tmp").exists());
+
+    std::fs::write(at("plugins/version.toml"), "[srs]\ngame_version = '1.75.00'\n").unwrap();
+    let log = dir.run("fake_game_icf");
+    assert!(!log.contains("ICF1 for SDEZ"), "{log}");
+    assert_eq!(std::fs::read(at("amfs/ICF1")).unwrap(), made);
 }
 
 #[test]

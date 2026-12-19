@@ -4,11 +4,11 @@
 //! `amdaemon` (state `path`). What the cabinet is like, the plugin of the game knows. When it
 //! starts:
 //! - Creates the plugins folder if it does not exist yet.
-//! - Checks the configured `amfs` folder (if VFS is enabled) and logs a localized startup hint
-//!   when `ICF1` / `ICF2` is missing or unreadable.
+//! - Says which version the game is (state `game_version` of `srs`), by what its files say.
 //! - If `srs.toml` does not exist and the directory looks like a supported SEGA arcade title, it
-//!   generates and writes a ready-to-run `srs.toml` using native game files (`amdaemon`'s
-//!   `config_*.json` and game profile defaults).
+//!   generates and writes a ready-to-run `srs.toml` using native game files (those of the game
+//!   itself, `ICF1`, `amdaemon`'s `config_*.json`) and game profile defaults. The plugin of a game
+//!   cannot find out its ID: srs goes by the ID to know which of them to run.
 //! - If `srs.toml` already exists (and `[auto] enable` is not `false`), it checks whether
 //!   core sections (`[srs.platform]`, `[vfs]`) are missing and
 //!   non-destructively appends only the missing sections without overwriting any user-edited keys.
@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use srs_plugin::srs::Srs;
 
-use crate::segatools;
+use crate::{dump, icf, segatools};
 use srs_plugin::{config, Ctx, Plugin, Result, Update};
 use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue, OFF_MARK};
@@ -40,6 +40,8 @@ struct GameProfile {
     game_args: &'static str,
     /// The service that names this game's controls.
     service: &'static str,
+    /// What its files say about it.
+    dump: dump::Reader,
 }
 
 const PROFILES: &[GameProfile] = &[
@@ -49,6 +51,7 @@ const PROFILES: &[GameProfile] = &[
         platform_id: "ACA1",
         game_args: "-screen-fullscreen 0 -popupwindow -screen-width 2160 -screen-height 1920",
         service: "mai2",
+        dump: dump::MAIMAI,
     },
     GameProfile {
         exe: "ChusanApp.exe",
@@ -56,6 +59,7 @@ const PROFILES: &[GameProfile] = &[
         platform_id: "ACA2",
         game_args: "",
         service: "chusan",
+        dump: dump::CHUNITHM,
     },
     GameProfile {
         exe: "chuniApp.exe",
@@ -63,6 +67,7 @@ const PROFILES: &[GameProfile] = &[
         platform_id: "ACA1",
         game_args: "",
         service: "chuni",
+        dump: dump::CHUNITHM,
     },
     GameProfile {
         exe: "mu3.exe",
@@ -70,6 +75,7 @@ const PROFILES: &[GameProfile] = &[
         platform_id: "ACA1",
         game_args: "",
         service: "mu3",
+        dump: dump::ONGEKI,
     },
 ];
 
@@ -109,6 +115,10 @@ impl Plugin for Auto {
         let found = find_game_dir(&cwd);
         if let Some(found) = &found {
             say(ctx, found)?;
+            if let Some(version) = found.version(&cwd) {
+                ctx.log(format!("the game is version {version}"));
+                srs.state("game_version")?.set(version.to_string().as_bytes());
+            }
         }
         let describing = srs.describing()?;
         if settings.write_file && !describing {
@@ -121,10 +131,6 @@ impl Plugin for Auto {
         let import = (!config_path.exists()).then(|| import_segatools(&cwd)).flatten();
         let generated = ensure_config(&cwd, &config_path) == AutoAction::Generated;
         let import = import.filter(|_| generated);
-        if !describing {
-            let lang = crate::config::language(&srs.language().unwrap_or_default());
-            warn_if_icf_missing(&cwd, &config_path, found.is_some(), lang);
-        }
         let seen = std::sync::Mutex::new(
             None::<(BTreeMap<String, (TomlValue, String)>, BTreeMap<String, String>, String)>,
         );
@@ -303,75 +309,6 @@ fn ensure_plugins_dir(dir: &Path) -> bool {
             dprintf!("Auto: failed to create {}: {e}\n", dir.display());
             false
         }
-    }
-}
-
-/// Where `[vfs] amfs` points, if enabled or implied by a detected game directory.
-fn resolve_amfs_dir(cwd: &Path, config_path: &Path, found_game: bool) -> Option<PathBuf> {
-    if let Ok(text) = std::fs::read_to_string(config_path) {
-        let doc = TomlDoc::parse(&text);
-        if !doc.get_bool("vfs.enable", true) {
-            return None;
-        }
-        let amfs = doc.get_str("vfs.amfs", "");
-        let trimmed = amfs.trim();
-        if !trimmed.is_empty() {
-            let mut pb = PathBuf::from(trimmed);
-            if pb.is_relative() {
-                if let Ok(base) = std::env::var("SEGATOOLS_VFS_RELATIVE_PATH") {
-                    if !base.is_empty() {
-                        pb = PathBuf::from(base).join(pb);
-                    }
-                }
-                if pb.is_relative() {
-                    pb = cwd.join(pb);
-                }
-            }
-            return Some(pb);
-        }
-    }
-    found_game.then(|| cwd.join("amfs"))
-}
-
-/// Startup hint in `lang` when `amfs_dir` lacks a readable `ICF1` / `ICF2`.
-fn icf_hint(amfs_dir: &Path, status: crate::icf::IcfStatus, lang: &str) -> Option<String> {
-    let dir = amfs_dir.display();
-    match (status, lang) {
-        (crate::icf::IcfStatus::Ok, _) => None,
-        (crate::icf::IcfStatus::Missing, "zh") => Some(format!(
-            "⚠ 在 {dir} 中未找到 ICF1 / ICF2，游戏启动时可能会报 4105 错误。\
-             请将游戏原本的 ICF1 放入该目录，或在 [vfs] 的 amfs 中指向包含 ICF1 的文件夹。"
-        )),
-        (crate::icf::IcfStatus::Missing, "ja") => Some(format!(
-            "⚠ {dir} に ICF1 / ICF2 が見つかりません。ゲームの起動時にエラー 4105 が出ることがあります。\
-             ゲーム本来の ICF1 をこのフォルダーに入れるか、[vfs] の amfs で ICF1 のあるフォルダーを指定してください。"
-        )),
-        (crate::icf::IcfStatus::Missing, _) => Some(format!(
-            "⚠ No ICF1 / ICF2 found in {dir}; the game may fail to start with error 4105. \
-             Put the game's ICF1 into this folder, or point amfs in [vfs] to the folder that has it."
-        )),
-        (crate::icf::IcfStatus::Invalid, "zh") => Some(format!(
-            "⚠ {dir} 中的 ICF1 / ICF2 无法读取或已损坏，游戏启动时可能会报 4105 错误。\
-             请检查该文件是否完整（需为加密的原生 ICF 文件）。"
-        )),
-        (crate::icf::IcfStatus::Invalid, "ja") => Some(format!(
-            "⚠ {dir} の ICF1 / ICF2 を読み込めないか破損しています。ゲームの起動時にエラー 4105 が出ることがあります。\
-             ファイルが壊れていないか（暗号化された本来の ICF か）確認してください。"
-        )),
-        (crate::icf::IcfStatus::Invalid, _) => Some(format!(
-            "⚠ ICF1 / ICF2 in {dir} could not be read or is corrupted; the game may fail to start with error 4105. \
-             Check that the file is intact and in the original encrypted ICF format."
-        )),
-    }
-}
-
-fn warn_if_icf_missing(cwd: &Path, config_path: &Path, found_game: bool, lang: &str) {
-    let Some(amfs_dir) = resolve_amfs_dir(cwd, config_path, found_game) else {
-        return;
-    };
-    let status = crate::icf::check_dir(&amfs_dir);
-    if let Some(msg) = icf_hint(&amfs_dir, status, lang) {
-        dprintf!("Auto: {msg}\n");
     }
 }
 
@@ -878,11 +815,10 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
     let Some(found) = find_game_dir(dir) else {
         return AutoAction::NoOp;
     };
-    let missing: Vec<Default> = detected(dir, &found)
-        .into_iter()
-        .filter(|(keys, _)| keys.iter().all(|key| doc.get(key).is_none()))
-        .flat_map(|(_, entries)| entries)
-        .collect();
+    if doc.get("srs.platform.game_id").is_some() {
+        return AutoAction::NoOp;
+    }
+    let missing = detected(dir, &found);
     let Some(merged) =
         merge_missing_keys_into_toml(&existing, &missing, &BTreeMap::new(), &BTreeSet::new())
     else {
@@ -894,23 +830,13 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
     AutoAction::Completed
 }
 
-/// What only a look at the game tells, grouped with the keys that say whether `srs.toml` has it
-/// already. Everything else comes from what plugins declare.
-fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str], Vec<Default>)> {
+/// What only a look at the game tells. Everything else comes from what plugins declare.
+fn detected(root_dir: &Path, found: &FoundGame) -> Vec<Default> {
     let am = read_amdaemon_config(&found.game_dir);
     let (game_id, platform_id) = resolve_platform_ids(root_dir, found, &am);
-    let entry = |key: &str, value: TomlValue| (key.to_string(), value, String::new());
-    let text = |key: &str, value: &str| entry(key, TomlValue::Str(value.to_string()));
-    let mut all: Vec<(&'static [&'static str], Vec<Default>)> = Vec::new();
-
-    all.push((
-        &["srs.platform.game_id"],
-        vec![
-            text("srs.platform.game_id", &game_id),
-            text("srs.platform.platform_id", &platform_id),
-        ],
-    ));
-    all
+    [("srs.platform.game_id", game_id), ("srs.platform.platform_id", platform_id)]
+        .map(|(key, value)| (key.to_string(), TomlValue::Str(value), String::new()))
+        .into()
 }
 
 /// Inspects `dir` for known SEGA arcade game files and generates a `srs.toml` with what it finds.
@@ -918,8 +844,7 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<(&'static [&'static str],
 pub fn detect_and_generate(dir: &Path) -> Option<String> {
     let found = find_game_dir(dir)?;
     let header = header(crate::config::language(""));
-    let mut entries: Vec<Default> =
-        detected(dir, &found).into_iter().flat_map(|(_, e)| e).collect();
+    let mut entries = detected(dir, &found);
     // What the user has set up for segatools knows better.
     let import = import_segatools(dir).map(|import| import.settings).unwrap_or_default();
     for (key, value) in import {
@@ -967,6 +892,13 @@ impl FoundGame {
     fn amdaemon(&self) -> Option<String> {
         exists_ci(&self.game_dir, "amdaemon.exe").then(|| join_rel(self.rel_prefix, "amdaemon.exe"))
     }
+
+    /// The version of the game. Its own files know better than an ICF, which stays as it is when
+    /// the game is replaced.
+    fn version(&self, root: &Path) -> Option<dump::Version> {
+        let installed = || icf::read_icf_from_dirs(&self.game_dir, root)?.version;
+        (self.profile.dump.version)(&self.game_dir).or_else(installed)
+    }
 }
 
 fn find_game_dir(root: &Path) -> Option<FoundGame> {
@@ -989,21 +921,23 @@ fn join_rel(prefix: Option<&str>, name: &str) -> String {
     }
 }
 
-fn is_four_char_id(s: &str) -> bool {
-    s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
 fn resolve_platform_ids(
     root_dir: &Path,
     found: &FoundGame,
     am: &AmdaemonConfig,
 ) -> (String, String) {
     let profile = found.profile;
-    let icf = crate::icf::read_icf_from_dirs(&found.game_dir, root_dir);
+    let icf = icf::read_icf_from_dirs(&found.game_dir, root_dir);
 
-    let game_id = icf
-        .as_ref()
-        .map(|h| h.game_id.clone())
+    let own = (profile.dump.game_id)(&found.game_dir).map(|id| id.to_ascii_uppercase());
+    let installed = icf.as_ref().map(|h| h.game_id.clone());
+    if let (Some(own), Some(installed)) = (&own, &installed) {
+        if own != installed {
+            dprintf!("Auto: WARNING: the game is {own}, but its ICF1 is for {installed}\n");
+        }
+    }
+    let game_id = own
+        .or(installed)
         .or_else(|| am.game_id.clone())
         .unwrap_or_else(|| profile.game_id.to_string());
 
@@ -1036,7 +970,7 @@ fn find_id(json: &Value, keys: &[&str]) -> Option<String> {
     match json {
         Value::Object(map) => {
             let own = keys.iter().filter_map(|key| map.get(*key)?.as_str());
-            let own = own.map(str::trim).find(|id| is_four_char_id(id));
+            let own = own.map(str::trim).find(|id| dump::is_id(id));
             own.map(str::to_ascii_uppercase)
                 .or_else(|| map.values().find_map(|value| find_id(value, keys)))
         }
@@ -1109,7 +1043,7 @@ mod tests {
         std::fs::create_dir_all(pkg.join("amfs")).unwrap();
         std::fs::write(
             pkg.join("amfs").join("ICF1"),
-            crate::icf::tests::make_test_icf(b"SDGA", b"ACA", 0),
+            icf::tests::make_test_icf(b"SDGA", b"ACA", 0),
         )
         .unwrap();
 
@@ -1129,6 +1063,39 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_dump_that_nobody_has_set_up_says_which_game_it_is() {
+        let dir = temp_dir("bare");
+        let pkg = dir.join("Package");
+        let (code, data) = ("Sinmai_Data/Managed", "Sinmai_Data/StreamingAssets/A000");
+        std::fs::create_dir_all(pkg.join(code)).unwrap();
+        std::fs::create_dir_all(pkg.join(data)).unwrap();
+        std::fs::create_dir_all(pkg.join("amfs")).unwrap();
+        std::fs::write(pkg.join("Sinmai.exe"), b"").unwrap();
+        let id = || {
+            let toml = detect_and_generate(&dir).unwrap();
+            TomlDoc::parse(&toml).get_str("srs.platform.game_id", "")
+        };
+        let version = || find_game_dir(&dir).unwrap().version(&dir).map(|v| v.to_string());
+        // With nothing to go by, it is what most are.
+        assert_eq!((id().as_str(), version()), ("SDEZ", None));
+        let time = icf::Time { year: 2026, month: 1, day: 2, hour: 3, minute: 4, second: 5 };
+        let old = icf::make_icf("SDEZ", "ACA1", "1.60.00".parse().unwrap(), time).unwrap();
+        std::fs::write(pkg.join("amfs/ICF1"), old).unwrap();
+        assert_eq!(version().as_deref(), Some("1.60.00"));
+        // What the game itself says counts for more than an ICF from elsewhere.
+        let dll = dump::tests::code_with(&["Y:/SDGB/", "SDGB"]);
+        std::fs::write(pkg.join(code).join("Assembly-CSharp.dll"), dll).unwrap();
+        std::fs::write(
+            pkg.join(data).join("DataConfig.xml"),
+            "<version><major>1</major><minor>70</minor><release>1</release></version>",
+        )
+        .unwrap();
+        assert_eq!((id().as_str(), version().as_deref()), ("SDGB", Some("1.70.01")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn detects_subdir_extra_json_configs_and_json_platform_ids() {
         let dir = temp_dir("bin-chusan");
@@ -1460,72 +1427,6 @@ mod tests {
         assert!(!run("auto-plugins-no-write", "[auto]\nwrite_file = false\n", ""));
         assert!(!run("auto-plugins-describe", "", "1"));
         assert!(!run("auto-plugins-disabled", "[auto]\nenable = false\n", ""));
-    }
-
-    #[test]
-    fn icf_hint_follows_config_language_and_vfs_settings() {
-        let dir = temp_dir("icf-hint");
-        let cfg = dir.join("srs.toml");
-
-        assert_eq!(resolve_amfs_dir(&dir, &cfg, false), None);
-        assert_eq!(resolve_amfs_dir(&dir, &cfg, true), Some(dir.join("amfs")));
-
-        std::fs::write(&cfg, "[vfs]\nenable = false\namfs = \"amfs\"\n").unwrap();
-        assert_eq!(resolve_amfs_dir(&dir, &cfg, true), None);
-
-        std::fs::write(&cfg, "[vfs]\namfs = \"custom_amfs\"\n").unwrap();
-        assert_eq!(resolve_amfs_dir(&dir, &cfg, false), Some(dir.join("custom_amfs")));
-
-        let abs_amfs = dir.join("abs_amfs");
-        std::fs::write(&cfg, format!("[vfs]\namfs = {}\n", toml_str(&abs_amfs.to_string_lossy())))
-            .unwrap();
-        assert_eq!(resolve_amfs_dir(&dir, &cfg, false), Some(abs_amfs.clone()));
-
-        for lang in ["zh", "ja", "en"] {
-            assert_eq!(icf_hint(&abs_amfs, crate::icf::IcfStatus::Ok, lang), None);
-        }
-
-        let dir_str = abs_amfs.display().to_string();
-        let zh_missing = icf_hint(&abs_amfs, crate::icf::IcfStatus::Missing, "zh").unwrap();
-        assert!(
-            zh_missing.contains(&dir_str)
-                && zh_missing.contains("4105")
-                && zh_missing.contains("未找到")
-        );
-        let zh_invalid = icf_hint(&abs_amfs, crate::icf::IcfStatus::Invalid, "zh").unwrap();
-        assert!(
-            zh_invalid.contains(&dir_str)
-                && zh_invalid.contains("4105")
-                && zh_invalid.contains("无法读取")
-        );
-
-        let ja_missing = icf_hint(&abs_amfs, crate::icf::IcfStatus::Missing, "ja").unwrap();
-        assert!(
-            ja_missing.contains(&dir_str)
-                && ja_missing.contains("4105")
-                && ja_missing.contains("見つかりません")
-        );
-        let ja_invalid = icf_hint(&abs_amfs, crate::icf::IcfStatus::Invalid, "ja").unwrap();
-        assert!(
-            ja_invalid.contains(&dir_str)
-                && ja_invalid.contains("4105")
-                && ja_invalid.contains("破損")
-        );
-
-        let en_missing = icf_hint(&abs_amfs, crate::icf::IcfStatus::Missing, "en").unwrap();
-        assert!(
-            en_missing.contains(&dir_str)
-                && en_missing.contains("4105")
-                && en_missing.contains("No ICF1 / ICF2 found")
-        );
-        let en_invalid = icf_hint(&abs_amfs, crate::icf::IcfStatus::Invalid, "en").unwrap();
-        assert!(
-            en_invalid.contains(&dir_str)
-                && en_invalid.contains("4105")
-                && en_invalid.contains("corrupted")
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

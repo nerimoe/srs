@@ -24,7 +24,7 @@ pub fn find(dirs: &[&Path]) -> Option<PathBuf> {
 }
 
 /// What `text` says as `(section, key, value)`, both names in lower case.
-fn parse(text: &str) -> Vec<(String, String, String)> {
+pub fn parse(text: &str) -> Vec<(String, String, String)> {
     let mut section = String::new();
     let mut all = Vec::new();
     for line in text.lines() {
