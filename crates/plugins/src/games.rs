@@ -12,6 +12,7 @@
 
 use srs_plugin::control::Control;
 use srs_plugin::device::{Devices, Transport};
+use srs_plugin::game_files::{GameFiles, Place};
 use srs_plugin::plugin::register;
 use srs_plugin::srs::{DipSwitch, Srs};
 use srs_plugin::{config, BitMap, Ctx, Plugin, RefTransform, Registrar, Result, State};
@@ -75,7 +76,7 @@ impl Controls for (Io4, Slider) {
 macro_rules! game {
     (
         $game:ident, $name:literal, $service:literal, $ids:expr, $buttons:expr,
-        $cabinet_order:expr, $uses:ty, $config:ty, $cabinet:expr $(, $flag:ident)?
+        $cabinet_order:expr, $uses:ty, $config:ty, $files:expr, $cabinet:expr $(, $flag:ident)?
     ) => {
         struct $game {
             #[allow(dead_code)]
@@ -100,6 +101,7 @@ macro_rules! game {
             const NAME: &'static str = $name;
             const GAMES: &'static [&'static str] = &$ids;
             const PROVIDES: &'static [&'static str] = &[$service];
+            const GAME_FILES: &'static [GameFiles] = &[$files];
             type Config = $config;
             type Uses = $uses;
 
@@ -110,14 +112,44 @@ macro_rules! game {
     };
 }
 
-game!(Mai2Game, "game.mai2", "mai2", ["SDEZ", "SDGA", "SDGB"], MAI2_BUTTONS, 18, Io4, (), |()| {
-    Cabinet {
-        devices: vec![("led15070.0", serial(21)), ("led15070.1", serial(23))],
-        dipsw: &[],
-        changes: &[],
-        game_hook: false,
+/// The version in the data that comes with a game made with Unity.
+const UNITY_VERSION: &[&str] = &["version/major", "version/minor", "version/release"];
+const CHUNITHM_VERSION: &[&str] = &["version.vermajor", "version.verminor", "version.verrelease"];
+const CHUNITHM_ID: &[Place] = &[Place::Conf { file: "project.conf", keys: &["project.gameid"] }];
+const CHUNITHM_VERSIONS: &[Place] = &[
+    Place::Conf { file: "project.conf", keys: CHUNITHM_VERSION },
+    Place::Conf { file: "../data/A000/data.conf", keys: CHUNITHM_VERSION },
+];
+
+game!(
+    Mai2Game,
+    "game.mai2",
+    "mai2",
+    ["SDEZ", "SDGA", "SDGB"],
+    MAI2_BUTTONS,
+    18,
+    Io4,
+    (),
+    GameFiles {
+        exe: "Sinmai.exe",
+        args: "-screen-fullscreen 0 -popupwindow -screen-width 2160 -screen-height 1920",
+        platform: "ACA1",
+        // The regions share the name of the exe.
+        id: &[Place::Literal { file: "Sinmai_Data/Managed/Assembly-CSharp.dll" }],
+        version: &[Place::Xml {
+            file: "Sinmai_Data/StreamingAssets/A000/DataConfig.xml",
+            keys: UNITY_VERSION,
+        }],
+    },
+    |()| {
+        Cabinet {
+            devices: vec![("led15070.0", serial(21)), ("led15070.1", serial(23))],
+            dipsw: &[],
+            changes: &[],
+            game_hook: false,
+        }
     }
-});
+);
 game!(
     Mu3Game,
     "game.mu3",
@@ -127,6 +159,16 @@ game!(
     11,
     Io4,
     (),
+    GameFiles {
+        exe: "mu3.exe",
+        args: "",
+        platform: "ACA1",
+        id: &[],
+        version: &[Place::Xml {
+            file: "mu3_Data/StreamingAssets/GameData/A000/DataConfig.xml",
+            keys: UNITY_VERSION,
+        }],
+    },
     |()| {
         Cabinet {
             devices: vec![("led15070.0", serial(20)), ("led15070.1", serial(21))],
@@ -146,11 +188,33 @@ game!(
     22,
     (Io4, Slider),
     ChusanSettings,
+    GameFiles {
+        exe: "ChusanApp.exe",
+        args: "",
+        platform: "ACA2",
+        id: CHUNITHM_ID,
+        version: CHUNITHM_VERSIONS,
+    },
     ChusanSettings::cabinet
 );
-game!(ChuniGame, "game.chuni", "chuni", ["SDBT"], CHUNI_IR_BUTTONS, 6, Io4, (), |()| {
-    Cabinet { devices: vec![], dipsw: &[], changes: &[], game_hook: true }
-});
+game!(
+    ChuniGame,
+    "game.chuni",
+    "chuni",
+    ["SDBT"],
+    CHUNI_IR_BUTTONS,
+    6,
+    Io4,
+    (),
+    GameFiles {
+        exe: "chuniApp.exe",
+        args: "",
+        platform: "ACA1",
+        id: CHUNITHM_ID,
+        version: CHUNITHM_VERSIONS,
+    },
+    |()| { Cabinet { devices: vec![], dipsw: &[], changes: &[], game_hook: true } }
+);
 
 config! {
     #[name(en = "CHUNITHM", zh = "中二节奏", ja = "CHUNITHM")]

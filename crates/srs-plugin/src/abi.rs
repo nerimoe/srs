@@ -559,6 +559,9 @@ pub struct CRegistrar {
     /// A name that the section of the plugin had in an earlier version, such as `hinata_srs`. What
     /// users have set there and nothing uses any more is moved to the section of the plugin.
     pub add_former_name: unsafe extern "C" fn(opaque: *mut c_void, name: Str),
+    /// Text that says what the game of the plugin looks like on disk, for srs to recognize it, see
+    /// "Games" in `docs/plugins.md`.
+    pub add_game_files: unsafe extern "C" fn(opaque: *mut c_void, text: Str),
 }
 
 /// Entrypoint exported by native plugin DLLs (`srs_plugin_register`).
@@ -635,6 +638,6 @@ mod tests {
             size_of::<super::CSetting>(),
             size_of::<super::CSettingText>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 80, 112, 32, 56, 40]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 80, 120, 32, 56, 40]));
     }
 }

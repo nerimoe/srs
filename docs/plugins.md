@@ -72,6 +72,7 @@ impl Plugin for MyPlugin {
 - **`Uses`**: the services it needs, as a type or a tuple of up to four: `Nfc`, `(Mai2, Io4)`. `()` for none. `srs-sega` has types for the SEGA device and game ones (`srs_plugin::srs::Srs` / `srs_plugin::device::Devices` for core ones); `srs_plugin::service!` makes one for any other.
 - **`PROVIDES`**: the services it offers, opened with `ctx.provide("name")` in `start`. Only their provider can add states, references, and hooks to them.
 - **`GAMES`**, **`MIN_SRS`**, **`VERSION`**: where it runs.
+- **`GAME_FILES`**: for the plugin of a game, how to tell the game by its files, see [Games](#games).
 - **`RESIDENT`**: for plugins that cannot start over, e.g. because of global state. They run until srs ends, and cannot use services except in `ctx.when`.
 - **`ctx`** is how a plugin does everything else: `log`, `provide`, `when`, `spawn`, `on_stop`. It stands for what is running right now, and what you register through it, or through services you got from it, goes away with that.
 - The value returned by `start` is dropped once the plugin has stopped, so put whatever needs cleanup into it.
@@ -216,6 +217,44 @@ For users, in `[update]`: `enable = false` turns all of it off; `skip = ["exampl
 
 Another plugin that provides `update` replaces all of this. It learns of the plugins from `srs_plugin::srs::Srs::updatable` (the state `srs.plugins.updatable` of `srs`: one plugin per line, name, version, update URL and DLL, separated by tabs). Only what the plugin `srs` itself set there counts, as the DLLs named are the files that get replaced, and any plugin can set a state.
 
+## Games
+
+srs knows no game by itself. The plugin of a game says what the game looks like on disk, so a plugin in the plugins folder is all that a new game takes:
+
+```rust
+impl Plugin for MyGame {
+    const NAME: &'static str = "game.mine";
+    const PROVIDES: &'static [&'static str] = &["mine"];
+    // The IDs that the game may have. The first one is what it is if its files do not tell.
+    const GAMES: &'static [&'static str] = &["SDXX", "SDXY"];
+    const GAME_FILES: &'static [GameFiles] = &[GameFiles {
+        exe: "mine.exe",
+        args: "-screen-fullscreen 0",
+        platform: "ACA1",
+        id: &[Place::Literal { file: "mine_Data/Managed/Assembly-CSharp.dll" }],
+        version: &[Place::Xml {
+            file: "mine_Data/StreamingAssets/A000/DataConfig.xml",
+            keys: &["version/major", "version/minor", "version/release"],
+        }],
+    }];
+    // ...
+}
+```
+
+srs looks for the exe in the folder that it runs in, and in `bin` and `Package` there; other files are named from where the exe is. What it finds becomes `game_id`, `platform_id` and `game_version` of `srs` and `game` of `launch`, and decides which plugins run. This is data, not code, since the plugin of a game only runs once the game is known. Of several plugins that know an exe, external ones come first, the one loaded last before the others.
+
+In C, `srs_reg_game_files(reg, text)` takes the same as text, one thing per line, with the IDs from `srs_reg_game`:
+
+```text
+exe mine.exe
+args -screen-fullscreen 0
+platform ACA1
+id literal - mine_Data/Managed/Assembly-CSharp.dll
+version xml version/major,version/minor,version/release mine_Data/StreamingAssets/A000/DataConfig.xml
+```
+
+`id` and `version` are `<kind> <keys> <file>`, and the first that says something counts. The kinds: `conf`, a `.conf` or `.ini` file, with keys such as `project.gameid` for `gameid` in `[project]`; `xml`, with elements such as `version/major`; `literal`, for IDs only, the one of the IDs of the plugin that is a string in .NET code, without keys (`-`). A version is three numbers, from one key or from three.
+
 ## Stopping
 
 Plugins can be stopped at any time, and `start` may run again afterwards.
@@ -297,7 +336,7 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
-| `srs` | `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks`, `dlls`, `debug`, `language`, `game_id`, `platform_id` (those of `[srs.platform]`), `game_version` (such as `2.55.00`, which `auto` reads from the files of the game; not set if nobody knows it); `registry` (`MergeMode::Keyed`), values that the game finds in the registry of Windows in place of what is really there (`Srs::set_registry`), which it reads from when it starts; `paths` (`MergeMode::Keyed`), where the game finds files and folders instead of where it looks (`Srs::set_paths`), which it goes by from when it starts; `names` (`MergeMode::Keyed`), where the names that the game looks up lead instead (`Srs::set_names`), and `network` (`MergeMode::Keyed`), the network that the game believes the PC to be in (`Srs::set_network`), both of which it learns when it starts; `addresses` (`MergeMode::Keyed`), where connections of the game to an address go instead (`Srs::set_addresses`), likewise; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the hook reads when the game starts; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings; `tables`, run when it then learns `registry`, `paths`, `names`, `addresses` and `network`, as all plugins together have them, to change what others say (lines of `<table> <line>`, `Srs::on_tables`). Use `srs_plugin::Srs` (`dipsw(n)`, `on_handshake`, `on_tables`, `updatable`) | `exit`, `srs.hook.ready`, `srs.settings.declared`, `srs.plugins.updatable` (the plugins that say where their updates are, see [Updates](#updates)) |
+| `srs` | `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks`, `dlls`, `debug`, `language`, `game_id`, `platform_id` (those of `[srs.platform]`), `game_version` (such as `2.55.00`, which `auto` reads from the files of the game; not set if nobody knows it); `srs.games`, how to tell games by their files, as their plugins say, running or not (see [Games](#games); for each game a line `game <plugin>`, its `ids` and `service`, then what the plugin says); `registry` (`MergeMode::Keyed`), values that the game finds in the registry of Windows in place of what is really there (`Srs::set_registry`), which it reads from when it starts; `paths` (`MergeMode::Keyed`), where the game finds files and folders instead of where it looks (`Srs::set_paths`), which it goes by from when it starts; `names` (`MergeMode::Keyed`), where the names that the game looks up lead instead (`Srs::set_names`), and `network` (`MergeMode::Keyed`), the network that the game believes the PC to be in (`Srs::set_network`), both of which it learns when it starts; `addresses` (`MergeMode::Keyed`), where connections of the game to an address go instead (`Srs::set_addresses`), likewise; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the hook reads when the game starts; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings; `tables`, run when it then learns `registry`, `paths`, `names`, `addresses` and `network`, as all plugins together have them, to change what others say (lines of `<table> <line>`, `Srs::on_tables`). Use `srs_plugin::Srs` (`dipsw(n)`, `on_handshake`, `on_tables`, `updatable`) | `exit`, `srs.hook.ready`, `srs.settings.declared`, `srs.plugins.updatable` (the plugins that say where their updates are, see [Updates](#updates)) |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `update` | — *(replaceable via `provide("update")`; checks `[update] url` and the plugins that say where their updates are in the background, and replaces `srs.exe` and their DLLs for the next launch, see [Updates](#updates))* | — |
 | `http` | *(off by default; `[http] enable = true`, `listen = "127.0.0.1:48080"`, `allow_remote = false`, `names = []`)* `State`: `listen`; `Hook`: `request` (receives HTTP/1.1 request bytes, return `Flow::Stop` with full HTTP response bytes for custom routes outside `/api/*`). Read-only REST (`/api/graph`, `/api/states`) + single RFC 6455 WebSocket (`/api/ws`) with client-driven ref-counted subscriptions and socket-scoped control inputs. No CORS: browsers may only call or upgrade it from its own pages (`Origin` / `Sec-Fetch-Site` checked), and the `Host` must name this PC: `localhost`, an address (a loopback one unless `allow_remote`) or one of `names`, so that a page of another site cannot reach it by pointing a name of its own at this PC (DNS rebinding), with `allow_remote` neither | — |

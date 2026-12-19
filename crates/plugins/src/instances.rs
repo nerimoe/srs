@@ -45,6 +45,8 @@ pub struct Spec {
     pub update_url: String,
     /// Names that its section had in earlier versions.
     pub former: Vec<String>,
+    /// What its game looks like on disk, see "Games" in `docs/plugins.md`.
+    pub game_files: Vec<String>,
     /// The DLL, for a plugin from one, which may be replaced.
     pub source: Option<loader::Source>,
     pub init: InitFn,
