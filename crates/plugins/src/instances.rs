@@ -18,7 +18,7 @@ use bus::{Plugin, PluginOrder};
 use srs_plugin::abi::InitFn;
 use windows_sys::Win32::Foundation::S_FALSE;
 use winhook::dprintf;
-use winhook::toml::TomlValue;
+use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::config::{self, Setting};
 use crate::host::{make_ctx, Context, Live, UserData};
@@ -630,6 +630,11 @@ impl Instances {
     pub fn configure_quietly(&self, context: &'static Context) {
         let _busy = self.busy.lock().unwrap();
         let _changing = context.bus.changing();
+        // What users have set under the former name of a section counts at once, not only when
+        // `auto` has moved it in the file.
+        if let Some(doc) = context.doc().with_former_names(&self.renamed()) {
+            context.set_doc(Arc::new(doc));
+        }
         self.configure_copies(context);
         let ids: Vec<usize> = {
             let units = self.units.lock().unwrap();
@@ -749,6 +754,17 @@ impl Instances {
     /// Reports mistakes in the config, each one once.
     pub fn complain(&self, context: &'static Context) {
         let (doc, names) = (context.doc(), self.names());
+        for mistake in doc.unread() {
+            self.tell(mistake);
+        }
+        // What is under a former name counts under the name as well, and is looked at there.
+        let former: Vec<String> =
+            self.renamed().into_iter().map(|(old, _)| format!("{old}.")).collect();
+        let keys = doc.keys_with_prefix("").into_iter();
+        let keys = keys.filter(|key| !former.iter().any(|old| key.starts_with(old)));
+        let doc = TomlDoc::from_entries(
+            keys.filter_map(|key| Some((key.to_string(), doc.peek(key)?.clone()))),
+        );
         let specs: Vec<Arc<Spec>> = {
             let units = self.units.lock().unwrap();
             let top = units.iter().filter(|u| !matches!(u.parent, Some(Parent::Scope(_))));
@@ -760,9 +776,6 @@ impl Instances {
             }
         }
         for mistake in config::strays(&doc, &names) {
-            self.tell(mistake);
-        }
-        for mistake in doc.unread() {
             self.tell(mistake);
         }
     }
