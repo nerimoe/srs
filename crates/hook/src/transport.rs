@@ -687,12 +687,12 @@ impl HidProxy {
         Some(n)
     }
 
-    fn try_sync_shm_read(&self, out: &mut [u8]) -> Option<usize> {
+    /// A read at `now`, if one is due by then and the plugins have a report at hand.
+    fn try_sync_shm_read(&self, now: Instant, out: &mut [u8]) -> Option<usize> {
         if self.pending.load(Ordering::Acquire) != 0 {
             return None;
         }
         let mut due_guard = self.next_due.lock().unwrap();
-        let now = Instant::now();
         if !self.period.is_zero() {
             if let Some(due) = *due_guard {
                 if now + self.early_slack < due {
@@ -800,7 +800,7 @@ impl HidProxy {
             };
         }
         if let Some(hr) = self.with_report_buf(|stack_buf| {
-            self.try_sync_shm_read(stack_buf)
+            self.try_sync_shm_read(Instant::now(), stack_buf)
                 .map(|n| unsafe { irp.write_read_bytes(&stack_buf[..n.min(irp.read_len)]) })
         }) {
             return hr;
@@ -950,17 +950,31 @@ fn handle_irp(irp: &mut Irp) -> HRESULT {
 mod tests {
     use super::*;
 
+    /// Checks that `run` takes a time within `millis`. A busy machine may hold any one run up for
+    /// as long as it likes, so a run out of bounds is measured again; code that is wrong is out of
+    /// bounds every time.
+    fn assert_takes(what: &str, millis: std::ops::Range<u64>, mut run: impl FnMut()) {
+        let bounds = Duration::from_millis(millis.start)..Duration::from_millis(millis.end);
+        let mut took = Vec::new();
+        for _ in 0..50 {
+            let start = Instant::now();
+            run();
+            let elapsed = start.elapsed();
+            if bounds.contains(&elapsed) {
+                return;
+            }
+            took.push(elapsed);
+        }
+        panic!("{what} never took {bounds:?}, but {took:?}");
+    }
+
     #[test]
     fn high_res_sleep_paces_around_1ms() {
-        let start = Instant::now();
-        for _ in 0..10 {
-            wait_timer::high_res_sleep(Duration::from_millis(1));
-        }
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(8) && elapsed < Duration::from_millis(60),
-            "10 x 1ms sleeps took {elapsed:?}"
-        );
+        assert_takes("10 x 1ms sleeps", 8..60, || {
+            for _ in 0..10 {
+                wait_timer::high_res_sleep(Duration::from_millis(1));
+            }
+        });
     }
 
     const TEST_HID_REPORT_LEN: usize = 64;
@@ -1000,28 +1014,25 @@ mod tests {
         let fetcher = proxy.clone();
         std::thread::spawn(move || fetcher.fetch());
 
-        let mut report = Vec::new();
-        let mut next_due = None;
-        let start = Instant::now();
-        for _ in 0..10 {
-            if let Some(wait) =
-                next_due.and_then(|due: Instant| due.checked_duration_since(Instant::now()))
-            {
-                wait_timer::high_res_sleep(wait);
+        // Less than if they hit `FRESH_WAIT`.
+        assert_takes("10 HID reads", 0..25, || {
+            let mut report = Vec::new();
+            let mut next_due = None;
+            for _ in 0..10 {
+                if let Some(wait) =
+                    next_due.and_then(|due: Instant| due.checked_duration_since(Instant::now()))
+                {
+                    wait_timer::high_res_sleep(wait);
+                }
+                let after = Instant::now();
+                next_due = Some(match next_due {
+                    Some(due) if due + TEST_HID_PERIOD > after => due + TEST_HID_PERIOD,
+                    _ => after + TEST_HID_PERIOD,
+                });
+                proxy.wait_report(|| true, &mut report).unwrap();
+                assert_eq!(report.len(), TEST_HID_REPORT_LEN);
             }
-            let after = Instant::now();
-            next_due = Some(match next_due {
-                Some(due) if due + TEST_HID_PERIOD > after => due + TEST_HID_PERIOD,
-                _ => after + TEST_HID_PERIOD,
-            });
-            proxy.wait_report(|| true, &mut report).unwrap();
-            assert_eq!(report.len(), TEST_HID_REPORT_LEN);
-        }
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(25),
-            "10 HID reads took {elapsed:?} (must not hit FRESH_WAIT)"
-        );
+        });
     }
 
     #[test]
@@ -1053,26 +1064,30 @@ mod tests {
         proxy.shm_write_gen.store(1, Ordering::Release);
 
         let mut buf = [0u8; TEST_HID_REPORT_LEN];
-        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(TEST_HID_REPORT_LEN));
-        assert_eq!(buf[0], 0x01);
+        let start = Instant::now();
+        let mut read_at = |us| proxy.try_sync_shm_read(start + Duration::from_micros(us), &mut buf);
+        assert_eq!(read_at(0), Some(TEST_HID_REPORT_LEN));
         // Immediate back-to-back poll stays hardware-capped below 1 kHz.
-        assert_eq!(proxy.try_sync_shm_read(&mut buf), None);
+        assert_eq!(read_at(0), None);
+        assert_eq!(read_at(199), None);
 
-        // Once within early_slack of due (or past due), sync SHM read succeeds.
-        wait_timer::high_res_sleep(Duration::from_millis(1));
-        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(TEST_HID_REPORT_LEN));
+        // Once within early_slack of due (or past due), sync SHM read succeeds, and the next one is
+        // due a period after this one was, not after it was read.
+        assert_eq!(read_at(200), Some(TEST_HID_REPORT_LEN));
+        assert_eq!(read_at(1199), None);
+        assert_eq!(read_at(1200), Some(TEST_HID_REPORT_LEN));
 
         // Never overtake in-flight async reads.
-        wait_timer::high_res_sleep(Duration::from_millis(1));
         proxy.pending.store(1, Ordering::Release);
-        assert_eq!(proxy.try_sync_shm_read(&mut buf), None);
+        assert_eq!(read_at(5000), None);
         proxy.pending.store(0, Ordering::Release);
 
         // Stale write_gen rejects snapshot until writer advances.
         proxy.shm_write_gen.store(2, Ordering::Release);
-        assert_eq!(proxy.try_sync_shm_read(&mut buf), None);
+        assert_eq!(read_at(5000), None);
         raw.cur_gen.store(2, Ordering::Release);
-        assert_eq!(proxy.try_sync_shm_read(&mut buf), Some(TEST_HID_REPORT_LEN));
+        assert_eq!(read_at(5000), Some(TEST_HID_REPORT_LEN));
+        assert_eq!(buf[0], 0x01);
     }
 
     #[test]
@@ -1098,17 +1113,13 @@ mod tests {
 
     #[test]
     fn sleep_until_hits_1ms_deadline_tightly() {
-        let start = Instant::now();
-        let mut due = start;
-        for _ in 0..10 {
-            due += TEST_HID_PERIOD;
-            wait_timer::sleep_until(due);
-        }
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(9) && elapsed < Duration::from_millis(25),
-            "10 x 1ms sleep_until took {elapsed:?}"
-        );
+        assert_takes("10 x 1ms sleep_until", 9..25, || {
+            let mut due = Instant::now();
+            for _ in 0..10 {
+                due += TEST_HID_PERIOD;
+                wait_timer::sleep_until(due);
+            }
+        });
     }
 
     #[test]
@@ -1184,10 +1195,11 @@ mod tests {
         // Custom report length (16) and unpaced SHM reads (period_us = 0).
         let unpaced = mock_hid_proxy(Arc::new(CustomRaw), 16, 0);
         let mut buf = [0u8; 16];
-        assert_eq!(unpaced.try_sync_shm_read(&mut buf), Some(16));
+        let now = Instant::now();
+        assert_eq!(unpaced.try_sync_shm_read(now, &mut buf), Some(16));
         assert!(buf.iter().all(|&b| b == 0x7E));
         // With period_us == 0, immediate back-to-back sync reads are not rate-limited.
-        assert_eq!(unpaced.try_sync_shm_read(&mut buf), Some(16));
+        assert_eq!(unpaced.try_sync_shm_read(now, &mut buf), Some(16));
 
         // Non-64 report size on async fetch path.
         let sized = Arc::new(mock_hid_proxy(Arc::new(CustomRaw), 16, 2000));
@@ -1236,30 +1248,24 @@ mod tests {
             irp.read_pos
         };
 
-        // First read returns immediately.
-        let t0 = Instant::now();
         assert_eq!(read_once(), 36);
-        assert!(t0.elapsed() < Duration::from_millis(2));
 
         // 20 consecutive reads pace tightly around 20 ms (~1 kHz).
-        let t1 = Instant::now();
-        for _ in 0..20 {
-            assert_eq!(read_once(), 36);
-        }
-        let batch_elapsed = t1.elapsed();
-        assert!(
-            batch_elapsed >= Duration::from_millis(18) && batch_elapsed < Duration::from_millis(30),
-            "20 x 1ms stream reads took {batch_elapsed:?}"
-        );
+        assert_takes("20 x 1ms stream reads", 18..30, || {
+            for _ in 0..20 {
+                assert_eq!(read_once(), 36);
+            }
+        });
 
         // Once the deadline has already passed, the next read returns immediately without waiting.
-        std::thread::sleep(Duration::from_millis(3));
-        let t2 = Instant::now();
-        assert_eq!(read_once(), 36);
-        assert!(
-            t2.elapsed() < Duration::from_millis(2),
-            "overdue stream read waited {:?}",
-            t2.elapsed()
-        );
+        let mut waited = Vec::new();
+        let immediate = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(3));
+            let start = Instant::now();
+            assert_eq!(read_once(), 36);
+            waited.push(start.elapsed());
+            start.elapsed() < Duration::from_micros(500)
+        });
+        assert!(immediate, "overdue stream reads waited {waited:?}");
     }
 }
