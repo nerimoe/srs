@@ -331,6 +331,9 @@ typedef struct srs_registrar {
     /* A name that the section of the plugin had in an earlier version. What users have set there and
        nothing uses any more is moved to the section of the plugin. */
     void (*add_former_name)(void *opaque, const char *name);
+    /* Text that says what the game of the plugin looks like on disk, for srs to recognize it, see
+       "Games" in docs/plugins.md. */
+    void (*add_game_files)(void *opaque, const char *text);
 } srs_registrar;
 
 /* Return S_OK after registering a plugin in `reg`, or S_FALSE if you don't know this file. */
@@ -936,6 +939,13 @@ static inline void srs_reg_update_url(srs_registrar *reg, const char *url)
 static inline void srs_reg_former_name(srs_registrar *reg, const char *name)
 {
     reg->add_former_name(reg->opaque, name);
+}
+
+/* For the plugin of a game: what the game looks like on disk, for srs to recognize it, as text. See
+   "Games" in docs/plugins.md. Its IDs are those of `srs_reg_game`, the most common one first. */
+static inline void srs_reg_game_files(srs_registrar *reg, const char *text)
+{
+    reg->add_game_files(reg->opaque, text);
 }
 
 static inline srs_exported *srs_open_service(srs_ctx *ctx, const char *name)

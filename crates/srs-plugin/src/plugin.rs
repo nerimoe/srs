@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::game_files::GameFiles;
 use crate::settings::Config;
 use crate::{Ctx, Registrar, Result, Uses};
 
@@ -28,6 +29,9 @@ pub trait Plugin: Sized + Send + 'static {
     /// Names that its section had in earlier versions, such as `hinata_srs`. What users have set
     /// there, and nothing uses any more, moves to `[<NAME>]` by itself.
     const FORMERLY: &'static [&'static str] = &[];
+    /// For the plugin of a game: what the game looks like on disk. srs recognizes it by that, and
+    /// then runs the plugins that are for it. Usually one; several for a game with several exes.
+    const GAME_FILES: &'static [GameFiles] = &[];
 
     /// See [`config!`](crate::config). `()` for none.
     type Config: Config;
@@ -76,6 +80,9 @@ pub fn register<P: Plugin>(reg: &mut Registrar<'_>) {
     }
     for name in P::FORMERLY {
         reg.former_name(name);
+    }
+    for files in P::GAME_FILES {
+        reg.game_files(files.text());
     }
     for setting in P::Config::describe() {
         reg.setting(&setting);

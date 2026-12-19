@@ -1,5 +1,6 @@
-//! What the files of a game say about it: its ID and its version. They come with every dump, set up
-//! or not, unlike `ICF1`. Each kind of game says it in its own way, see `auto::PROFILES`.
+//! Telling a game by its files, as the plugin of the game describes them
+//! (`srs_plugin::game_files::GameFiles`). They come with every dump, set up or not, unlike `ICF1`.
+//! This knows how to read kinds of files, and no game.
 
 use std::fmt;
 use std::path::Path;
@@ -24,59 +25,86 @@ impl std::str::FromStr for Version {
     type Err = ();
 
     fn from_str(text: &str) -> Result<Self, ()> {
-        let parts: Vec<&str> = text.trim().split('.').collect();
+        let parts: Vec<&str> = text.split('.').map(str::trim).collect();
         let [major, minor, release] = parts[..] else { return Err(()) };
-        Self::of(major, minor, release).ok_or(())
-    }
-}
-
-impl Version {
-    fn of(major: &str, minor: &str, release: &str) -> Option<Self> {
-        Some(Self {
-            major: major.trim().parse().ok()?,
-            minor: minor.trim().parse().ok()?,
-            release: release.trim().parse().ok()?,
+        Ok(Self {
+            major: major.parse().map_err(drop)?,
+            minor: minor.parse().map_err(drop)?,
+            release: release.parse().map_err(drop)?,
         })
     }
 }
-
-/// How to tell one kind of game from its files. Both are given the folder of its exe.
-pub struct Reader {
-    /// The ID, where one exe goes by several.
-    pub game_id: fn(&Path) -> Option<String>,
-    pub version: fn(&Path) -> Option<Version>,
-}
-
-/// `project.conf` next to the exe has both, and the data has the version, too.
-pub const CHUNITHM: Reader = Reader {
-    game_id: |dir| conf(&dir.join("project.conf"), "project", "gameid").filter(|id| is_id(id)),
-    version: |dir| {
-        conf_version(&dir.join("project.conf"))
-            .or_else(|| conf_version(&dir.parent()?.join("data").join("A000").join("data.conf")))
-    },
-};
-
-/// The regions of maimai DX share the name of their exe. The ID is a string in their code.
-pub const MAIMAI: Reader = Reader {
-    game_id: |dir| {
-        let code = dir.join("Sinmai_Data").join("Managed").join("Assembly-CSharp.dll");
-        let code = std::fs::read(code).ok()?;
-        only(["SDEZ", "SDGA", "SDGB"].into_iter().filter(|id| has_literal(&code, id)))
-    },
-    version: |dir| unity_version(dir, "Sinmai_Data/StreamingAssets/A000"),
-};
-
-pub const ONGEKI: Reader = Reader {
-    game_id: |_| None,
-    version: |dir| unity_version(dir, "mu3_Data/StreamingAssets/GameData/A000"),
-};
 
 pub fn is_id(s: &str) -> bool {
     s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Something that a file of the game says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    /// The values of `section.key`s in a `.conf` or `.ini`.
+    Conf { file: String, keys: Vec<String> },
+    /// The text of elements, such as `version/major`.
+    Xml { file: String, keys: Vec<String> },
+    /// The one ID of the game that is a string in .NET code.
+    Literal { file: String },
+}
+
+impl Place {
+    /// `<kind> <keys> <file>`, with a comma between keys and `-` for none.
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.splitn(3, ' ');
+        let (kind, keys, file) = (parts.next()?, parts.next()?, parts.next()?.trim().to_string());
+        let keys = keys.split(',').filter(|k| *k != "-").map(str::to_string).collect();
+        Some(match kind {
+            "conf" => Self::Conf { file, keys },
+            "xml" => Self::Xml { file, keys },
+            "literal" => Self::Literal { file },
+            _ => return None,
+        })
+    }
+
+    /// What is there in the game whose exe is in `dir`, several values with a dot between them.
+    fn read(&self, dir: &Path, ids: &[String]) -> Option<String> {
+        match self {
+            Self::Conf { file, keys } => {
+                // These have comments in Japanese, in whatever encoding.
+                let text = std::fs::read(dir.join(file)).ok()?;
+                let text = String::from_utf8_lossy(&text);
+                let all = segatools::parse(text.trim_start_matches('\u{feff}'));
+                let get = |key: &String| {
+                    let (section, key) = key.rsplit_once('.')?;
+                    let same = |s: &str, k: &str| {
+                        s.eq_ignore_ascii_case(section) && k.eq_ignore_ascii_case(key)
+                    };
+                    all.iter().find(|(s, k, _)| same(s, k)).map(|(_, _, value)| value.clone())
+                };
+                Some(keys.iter().map(get).collect::<Option<Vec<_>>>()?.join("."))
+            }
+            Self::Xml { file, keys } => {
+                let text = std::fs::read_to_string(dir.join(file)).ok()?;
+                let get = |key: &String| {
+                    let within = |text: &str, tag| within(text, tag).map(str::to_string);
+                    key.split('/').try_fold(text.clone(), |text, tag| within(&text, tag))
+                };
+                Some(keys.iter().map(get).collect::<Option<Vec<_>>>()?.join("."))
+            }
+            Self::Literal { file } => {
+                let code = std::fs::read(dir.join(file)).ok()?;
+                only(ids.iter().filter(|id| has_literal(&code, id)))
+            }
+        }
+    }
+}
+
+/// What is in the first element `tag` of `text`.
+fn within<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let (_, rest) = text.split_once(&format!("<{tag}>"))?;
+    Some(rest.split_once(&format!("</{tag}>"))?.0)
+}
+
 /// The one there is. With several, there is no telling.
-fn only<'a>(mut found: impl Iterator<Item = &'a str>) -> Option<String> {
+fn only<'a>(mut found: impl Iterator<Item = &'a String>) -> Option<String> {
     let first = found.next()?;
     found.next().is_none().then(|| first.to_string())
 }
@@ -90,35 +118,72 @@ fn has_literal(code: &[u8], text: &str) -> bool {
     code.windows(literal.len()).any(|bytes| bytes == literal)
 }
 
-/// What `key` in `[section]` of a `.conf` is, both in lower case. These have comments in Japanese,
-/// in whatever encoding.
-fn conf(path: &Path, section: &str, key: &str) -> Option<String> {
-    let text = std::fs::read(path).ok()?;
-    let text = String::from_utf8_lossy(&text);
-    let values = segatools::parse(text.trim_start_matches('\u{feff}'));
-    values.into_iter().find(|(s, k, _)| s == section && k == key).map(|(_, _, value)| value)
+/// A game, as its plugin describes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Game {
+    /// Never empty. The first one is what it is if its files do not tell.
+    pub ids: Vec<String>,
+    /// The service that names its controls.
+    pub service: String,
+    pub exe: String,
+    pub args: String,
+    /// The kind of cabinet, such as `ACA1`.
+    pub platform: String,
+    id: Vec<Place>,
+    version: Vec<Place>,
 }
 
-fn conf_version(path: &Path) -> Option<Version> {
-    let get = |key| conf(path, "version", key);
-    Version::of(&get("vermajor")?, &get("verminor")?, &get("verrelease")?)
-}
+impl Game {
+    /// The games in the state `srs.games` of `srs`, the one that counts first first.
+    pub fn decode(text: &str) -> Vec<Self> {
+        let mut games: Vec<Self> = Vec::new();
+        for line in text.lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            let value = value.trim();
+            if key == "game" {
+                games.push(Self { platform: "ACA1".into(), ..Self::default() });
+            }
+            let Some(game) = games.last_mut() else { continue };
+            match key {
+                "ids" => game.ids = value.split(' ').map(str::to_string).collect(),
+                "service" => game.service = value.into(),
+                "exe" => game.exe = value.into(),
+                "args" => game.args = value.into(),
+                "platform" => game.platform = value.into(),
+                "id" => game.id.extend(Place::parse(value)),
+                "version" => game.version.extend(Place::parse(value)),
+                _ => {}
+            }
+        }
+        games.retain(|game| !game.exe.is_empty() && game.ids.iter().all(|id| is_id(id)));
+        games.retain(|game| !game.ids.is_empty());
+        games
+    }
 
-/// The version in `DataConfig.xml` of the data that comes with a game made with Unity.
-fn unity_version(dir: &Path, data: &str) -> Option<Version> {
-    let text = std::fs::read_to_string(dir.join(data).join("DataConfig.xml")).ok()?;
-    let within = |text: &str, tag: &str| {
-        let (_, rest) = text.split_once(&format!("<{tag}>"))?;
-        Some(rest.split_once(&format!("</{tag}>"))?.0.to_string())
-    };
-    let version = within(&text, "version")?;
-    let get = |tag| within(&version, tag);
-    Version::of(&get("major")?, &get("minor")?, &get("release")?)
+    /// The ID that the files in `dir`, where the exe is, say.
+    pub fn id(&self, dir: &Path) -> Option<String> {
+        let found = self.id.iter().filter_map(|place| place.read(dir, &self.ids));
+        found.map(|id| id.to_ascii_uppercase()).find(|id| is_id(id))
+    }
+
+    pub fn version(&self, dir: &Path) -> Option<Version> {
+        self.version.iter().find_map(|place| place.read(dir, &self.ids)?.parse().ok())
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The games that come with srs, as `srs` says them.
+    pub(crate) fn games() -> Vec<Game> {
+        let specs = crate::games::ALL.map(|register| crate::loader::builtin_spec(register));
+        Game::decode(&crate::core::games_text(&specs))
+    }
+
+    fn game(service: &str) -> Game {
+        games().into_iter().find(|game| game.service == service).unwrap()
+    }
 
     /// The part of .NET code that has `texts` as its strings.
     pub(crate) fn code_with(texts: &[&str]) -> Vec<u8> {
@@ -142,13 +207,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_description_that_is_no_game_is_left_out_and_what_is_not_known_ignored() {
+        let text = "game a\nids SDXX SDXY\nservice a\nexe A Game.exe\nargs -x  1\nnew thing\n\
+                    id conf main.id some folder/a.conf\nid what - x\n\
+                    game b\nids SDXX\n\
+                    game c\nids x1\nexe c.exe\n\
+                    game d\nexe d.exe\n";
+        let games = Game::decode(text);
+        let place = Place::Conf { file: "some folder/a.conf".into(), keys: vec!["main.id".into()] };
+        assert_eq!(
+            games,
+            [Game {
+                ids: vec!["SDXX".into(), "SDXY".into()],
+                service: "a".into(),
+                exe: "A Game.exe".into(),
+                args: "-x  1".into(),
+                platform: "ACA1".into(),
+                id: vec![place],
+                version: vec![],
+            }]
+        );
+    }
+
+    #[test]
     fn an_id_in_the_code_counts_only_as_a_whole_string_and_alone() {
         let code = code_with(&["Y:/SDEZ/bin/", "SDGA", "COM1"]);
         assert!(has_literal(&code, "SDGA"));
         assert!(!has_literal(&code, "SDEZ"), "it is only part of a path");
-        assert_eq!(only(["SDGA"].into_iter()), Some("SDGA".into()));
-        assert_eq!(only(["SDGA", "SDGB"].into_iter()), None);
-        assert_eq!(only([].into_iter()), None);
+        let ids = ["SDGA", "SDGB"].map(String::from);
+        assert_eq!(only(ids[..1].iter()), Some("SDGA".into()));
+        assert_eq!(only(ids.iter()), None);
+        assert_eq!(only([].iter()), None);
     }
 
     #[test]
@@ -158,14 +247,15 @@ pub(crate) mod tests {
         let (bin, data) = (root.join("bin"), root.join("data").join("A000"));
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&data).unwrap();
-        assert_eq!((CHUNITHM.version)(&bin), None);
+        let chunithm = game("chusan");
+        assert_eq!(chunithm.version(&bin), None);
         std::fs::write(
             data.join("data.conf"),
             "# \n[Version]\nName = CHUNITHM\nVerMajor   = 2\nVerMinor   = 30\nVerRelease = 0\n",
         )
         .unwrap();
-        assert_eq!((CHUNITHM.version)(&bin).unwrap().to_string(), "2.30.00");
-        assert_eq!((CHUNITHM.game_id)(&bin), None);
+        assert_eq!(chunithm.version(&bin).unwrap().to_string(), "2.30.00");
+        assert_eq!(chunithm.id(&bin), None);
         // Its comments may be in Shift JIS.
         let mut conf = b"# \x83o\x81[\x83W\x83\x87\x83\x93\r\n".to_vec();
         conf.extend_from_slice(
@@ -173,8 +263,8 @@ pub(crate) mod tests {
               [Project]\r\nGameID = SDGS\r\n[Cvt]\r\nVerMajor = 9\r\n",
         );
         std::fs::write(bin.join("project.conf"), conf).unwrap();
-        assert_eq!((CHUNITHM.version)(&bin).unwrap().to_string(), "2.55.01");
-        assert_eq!((CHUNITHM.game_id)(&bin).as_deref(), Some("SDGS"));
+        assert_eq!(chunithm.version(&bin).unwrap().to_string(), "2.55.01");
+        assert_eq!(chunithm.id(&bin).as_deref(), Some("SDGS"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -191,8 +281,8 @@ pub(crate) mod tests {
              <major>9</major>\n  </cardMakerVersion>\n</DataConfig>",
         )
         .unwrap();
-        assert_eq!((MAIMAI.version)(&dir).unwrap().to_string(), "1.70.00");
-        assert_eq!((ONGEKI.version)(&dir), None);
+        assert_eq!(game("mai2").version(&dir).unwrap().to_string(), "1.70.00");
+        assert_eq!(game("mu3").version(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

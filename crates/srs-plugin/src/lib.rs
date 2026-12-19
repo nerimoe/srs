@@ -58,6 +58,7 @@ pub mod abi;
 pub mod command;
 pub mod control;
 pub mod device;
+pub mod game_files;
 pub mod graph;
 mod mux;
 pub mod plugin;
@@ -1071,6 +1072,14 @@ impl Registrar<'_> {
     pub fn former_name(&mut self, name: impl AsRef<str>) -> &mut Self {
         let s = c_str(name.as_ref());
         unsafe { (self.0.add_former_name)(self.0.opaque, s.as_ptr()) };
+        self
+    }
+
+    /// What the game of the plugin looks like on disk, for srs to recognize it, as text: see
+    /// "Games" in `docs/plugins.md`, and [`GameFiles::text`](game_files::GameFiles::text).
+    pub fn game_files(&mut self, text: impl AsRef<str>) -> &mut Self {
+        let s = c_str(text.as_ref());
+        unsafe { (self.0.add_game_files)(self.0.opaque, s.as_ptr()) };
         self
     }
 

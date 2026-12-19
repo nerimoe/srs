@@ -1,5 +1,6 @@
 //! Built-in `auto` plugin (`provides = ["auto"]`, config section `[auto]`), which recognizes the
-//! game and keeps `srs.toml` complete. What it finds that is not for the player to say, it says on
+//! game, by what the plugins of games say of their files (state `srs.games` of `srs`), and keeps
+//! `srs.toml` complete. What it finds that is not for the player to say, it says on
 //! the bus: the game, with its arguments, to `launch` (state `game`), and where amdaemon is, to
 //! `amdaemon` (state `path`). What the cabinet is like, the plugin of the game knows. When it
 //! starts:
@@ -7,8 +8,8 @@
 //! - Says which version the game is (state `game_version` of `srs`), by what its files say.
 //! - If `srs.toml` does not exist and the directory looks like a supported SEGA arcade title, it
 //!   generates and writes a ready-to-run `srs.toml` using native game files (those of the game
-//!   itself, `ICF1`, `amdaemon`'s `config_*.json`) and game profile defaults. The plugin of a game
-//!   cannot find out its ID: srs goes by the ID to know which of them to run.
+//!   itself, `ICF1`, `amdaemon`'s `config_*.json`) and what the plugin of the game says. Here, not
+//!   in that plugin: srs goes by the ID to know which plugins to run.
 //! - If `srs.toml` already exists (and `[auto] enable` is not `false`), it checks whether
 //!   core sections (`[srs.platform]`, `[vfs]`) are missing and
 //!   non-destructively appends only the missing sections without overwriting any user-edited keys.
@@ -28,56 +29,11 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use srs_plugin::srs::Srs;
 
-use crate::{dump, icf, segatools};
+use crate::dump::{self, Game};
+use crate::{icf, segatools};
 use srs_plugin::{config, Ctx, Plugin, Result, Update};
 use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue, OFF_MARK};
-
-struct GameProfile {
-    exe: &'static str,
-    game_id: &'static str,
-    platform_id: &'static str,
-    game_args: &'static str,
-    /// The service that names this game's controls.
-    service: &'static str,
-    /// What its files say about it.
-    dump: dump::Reader,
-}
-
-const PROFILES: &[GameProfile] = &[
-    GameProfile {
-        exe: "Sinmai.exe",
-        game_id: "SDEZ",
-        platform_id: "ACA1",
-        game_args: "-screen-fullscreen 0 -popupwindow -screen-width 2160 -screen-height 1920",
-        service: "mai2",
-        dump: dump::MAIMAI,
-    },
-    GameProfile {
-        exe: "ChusanApp.exe",
-        game_id: "SDHD",
-        platform_id: "ACA2",
-        game_args: "",
-        service: "chusan",
-        dump: dump::CHUNITHM,
-    },
-    GameProfile {
-        exe: "chuniApp.exe",
-        game_id: "SDBT",
-        platform_id: "ACA1",
-        game_args: "",
-        service: "chuni",
-        dump: dump::CHUNITHM,
-    },
-    GameProfile {
-        exe: "mu3.exe",
-        game_id: "SDDT",
-        platform_id: "ACA1",
-        game_args: "",
-        service: "mu3",
-        dump: dump::ONGEKI,
-    },
-];
 
 /// Outcome of `ensure_config`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +68,11 @@ impl Plugin for Auto {
             return Ok(Self);
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let found = find_game_dir(&cwd);
+        let games = srs
+            .state("srs.games")
+            .map(|state| state.value(|v| Game::decode(&String::from_utf8_lossy(v.unwrap_or(&[])))));
+        let games = games.unwrap_or_default();
+        let found = find_game_dir(&cwd, &games);
         if let Some(found) = &found {
             say(ctx, found)?;
             if let Some(version) = found.version(&cwd) {
@@ -128,8 +88,8 @@ impl Plugin for Auto {
             }
         }
         let config_path = PathBuf::from(srs.config()?);
-        let import = (!config_path.exists()).then(|| import_segatools(&cwd)).flatten();
-        let generated = ensure_config(&cwd, &config_path) == AutoAction::Generated;
+        let import = (!config_path.exists()).then(|| import_segatools(&cwd, &games)).flatten();
+        let generated = ensure_config(&cwd, &config_path, &games) == AutoAction::Generated;
         let import = import.filter(|_| generated);
         let seen = std::sync::Mutex::new(
             None::<(BTreeMap<String, (TomlValue, String)>, BTreeMap<String, String>, String)>,
@@ -207,7 +167,7 @@ impl Plugin for Auto {
 
 /// Tells `launch` what the game is and `amdaemon` where it is, whenever they are there.
 fn say(ctx: Ctx, found: &FoundGame) -> Result<()> {
-    let game = found.game();
+    let game = found.command();
     ctx.when_service("launch", move |_, launch| {
         let state = launch.state("game")?;
         state.set(game.as_bytes());
@@ -789,9 +749,9 @@ fn toml_str(s: &str) -> String {
 /// - Missing file -> generates a full default `srs.toml` if `dir` is a recognized game directory.
 /// - Existing file -> respects `[auto] enable` / `write_file`; if core sections are missing,
 ///   appends only the missing sections non-destructively.
-pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
+pub fn ensure_config(dir: &Path, config_path: &Path, games: &[Game]) -> AutoAction {
     if !config_path.exists() {
-        let Some(toml) = detect_and_generate(dir) else {
+        let Some(toml) = detect_and_generate(dir, games) else {
             return AutoAction::NoOp;
         };
         if allowed("AUTO_WRITE") {
@@ -812,7 +772,7 @@ pub fn ensure_config(dir: &Path, config_path: &Path) -> AutoAction {
     if !may_change(&doc) {
         return AutoAction::NoOp;
     }
-    let Some(found) = find_game_dir(dir) else {
+    let Some(found) = find_game_dir(dir, games) else {
         return AutoAction::NoOp;
     };
     if doc.get("srs.platform.game_id").is_some() {
@@ -841,12 +801,12 @@ fn detected(root_dir: &Path, found: &FoundGame) -> Vec<Default> {
 
 /// Inspects `dir` for known SEGA arcade game files and generates a `srs.toml` with what it finds.
 /// The rest follows once plugins say what they need. `None` if `dir` is not a known game.
-pub fn detect_and_generate(dir: &Path) -> Option<String> {
-    let found = find_game_dir(dir)?;
+pub fn detect_and_generate(dir: &Path, games: &[Game]) -> Option<String> {
+    let found = find_game_dir(dir, games)?;
     let header = header(crate::config::language(""));
     let mut entries = detected(dir, &found);
     // What the user has set up for segatools knows better.
-    let import = import_segatools(dir).map(|import| import.settings).unwrap_or_default();
+    let import = import_segatools(dir, games).map(|import| import.settings).unwrap_or_default();
     for (key, value) in import {
         match entries.iter_mut().find(|(k, ..)| *k == key) {
             Some(entry) => entry.1 = value,
@@ -857,10 +817,10 @@ pub fn detect_and_generate(dir: &Path) -> Option<String> {
 }
 
 /// The `segatools.ini` of the game in `dir`, if there is one.
-fn import_segatools(dir: &Path) -> Option<segatools::Import> {
-    let found = find_game_dir(dir)?;
+fn import_segatools(dir: &Path, games: &[Game]) -> Option<segatools::Import> {
+    let found = find_game_dir(dir, games)?;
     let path = segatools::find(&[&found.game_dir, dir])?;
-    segatools::import(&path, found.profile.service)
+    segatools::import(&path, &found.game.service)
 }
 
 fn exists_ci(dir: &Path, filename: &str) -> bool {
@@ -873,17 +833,17 @@ fn exists_ci(dir: &Path, filename: &str) -> bool {
     entries.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(filename))
 }
 
-struct FoundGame {
+struct FoundGame<'a> {
     game_dir: PathBuf,
     rel_prefix: Option<&'static str>,
-    profile: &'static GameProfile,
+    game: &'a Game,
 }
 
-impl FoundGame {
+impl FoundGame<'_> {
     /// The game, with its arguments, as srs starts it from `root`.
-    fn game(&self) -> String {
-        let exe = join_rel(self.rel_prefix, self.profile.exe);
-        match self.profile.game_args {
+    fn command(&self) -> String {
+        let exe = join_rel(self.rel_prefix, &self.game.exe);
+        match self.game.args.as_str() {
             "" => exe,
             args => format!("{exe} {args}"),
         }
@@ -897,18 +857,18 @@ impl FoundGame {
     /// the game is replaced.
     fn version(&self, root: &Path) -> Option<dump::Version> {
         let installed = || icf::read_icf_from_dirs(&self.game_dir, root)?.version;
-        (self.profile.dump.version)(&self.game_dir).or_else(installed)
+        self.game.version(&self.game_dir).or_else(installed)
     }
 }
 
-fn find_game_dir(root: &Path) -> Option<FoundGame> {
+fn find_game_dir<'a>(root: &Path, games: &'a [Game]) -> Option<FoundGame<'a>> {
     for sub in [None, Some("bin"), Some("Package")] {
         let candidate = match sub {
             Some(s) => root.join(s),
             None => root.to_path_buf(),
         };
-        if let Some(profile) = PROFILES.iter().find(|p| exists_ci(&candidate, p.exe)) {
-            return Some(FoundGame { game_dir: candidate, rel_prefix: sub, profile });
+        if let Some(game) = games.iter().find(|game| exists_ci(&candidate, &game.exe)) {
+            return Some(FoundGame { game_dir: candidate, rel_prefix: sub, game });
         }
     }
     None
@@ -926,20 +886,18 @@ fn resolve_platform_ids(
     found: &FoundGame,
     am: &AmdaemonConfig,
 ) -> (String, String) {
-    let profile = found.profile;
+    let game = found.game;
     let icf = icf::read_icf_from_dirs(&found.game_dir, root_dir);
 
-    let own = (profile.dump.game_id)(&found.game_dir).map(|id| id.to_ascii_uppercase());
+    let own = game.id(&found.game_dir);
     let installed = icf.as_ref().map(|h| h.game_id.clone());
     if let (Some(own), Some(installed)) = (&own, &installed) {
         if own != installed {
             dprintf!("Auto: WARNING: the game is {own}, but its ICF1 is for {installed}\n");
         }
     }
-    let game_id = own
-        .or(installed)
-        .or_else(|| am.game_id.clone())
-        .unwrap_or_else(|| profile.game_id.to_string());
+    let game_id =
+        own.or(installed).or_else(|| am.game_id.clone()).unwrap_or_else(|| game.ids[0].clone());
 
     let platform_id = if let Some(hdr) = icf.as_ref().filter(|h| (1..=9).contains(&h.platform_gen))
     {
@@ -947,13 +905,13 @@ fn resolve_platform_ids(
     } else if let Some(pid) = am.platform_id.as_ref() {
         pid.clone()
     } else if let Some(hdr) = icf.as_ref() {
-        if profile.platform_id.starts_with(&hdr.platform_prefix) {
-            profile.platform_id.to_string()
+        if game.platform.starts_with(&hdr.platform_prefix) {
+            game.platform.clone()
         } else {
             format!("{}0", hdr.platform_prefix)
         }
     } else {
-        profile.platform_id.to_string()
+        game.platform.clone()
     };
 
     (game_id, platform_id)
@@ -1005,6 +963,7 @@ fn read_amdaemon_config(game_dir: &Path) -> AmdaemonConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dump::tests::games;
     use std::sync::atomic::{AtomicU32, Ordering};
     use winhook::toml::TomlDoc;
 
@@ -1021,6 +980,7 @@ mod tests {
 
     #[test]
     fn detects_mai2_and_reads_amdaemon_json() {
+        let games = games();
         let dir = temp_dir("sdez");
         let pkg = dir.join("Package");
         std::fs::create_dir_all(&pkg).unwrap();
@@ -1047,7 +1007,7 @@ mod tests {
         )
         .unwrap();
 
-        let toml = detect_and_generate(&dir).expect("should detect Package/Sinmai.exe");
+        let toml = detect_and_generate(&dir, &games).expect("should detect Package/Sinmai.exe");
         let doc = TomlDoc::parse(&toml);
         assert_eq!(doc.get_str("srs.platform.game_id", ""), "SDGA");
         assert_eq!(doc.get_str("srs.platform.platform_id", ""), "ACA1");
@@ -1055,8 +1015,8 @@ mod tests {
         for key in ["emulate.io4.enable", "devices.nfc.port", "amdaemon.path", "launch.game"] {
             assert!(doc.get(key).is_none(), "{key}");
         }
-        let found = find_game_dir(&dir).unwrap();
-        assert!(found.game().starts_with(r"Package\Sinmai.exe -screen-fullscreen 0"));
+        let found = find_game_dir(&dir, &games).unwrap();
+        assert!(found.command().starts_with(r"Package\Sinmai.exe -screen-fullscreen 0"));
         assert_eq!(found.amdaemon().as_deref(), Some(r"Package\amdaemon.exe"));
         // What plugins declare is theirs to write, see `srs.settings.declared`.
         assert!(doc.get("srs.keychip.id").is_none());
@@ -1066,6 +1026,7 @@ mod tests {
 
     #[test]
     fn a_dump_that_nobody_has_set_up_says_which_game_it_is() {
+        let games = games();
         let dir = temp_dir("bare");
         let pkg = dir.join("Package");
         let (code, data) = ("Sinmai_Data/Managed", "Sinmai_Data/StreamingAssets/A000");
@@ -1074,10 +1035,10 @@ mod tests {
         std::fs::create_dir_all(pkg.join("amfs")).unwrap();
         std::fs::write(pkg.join("Sinmai.exe"), b"").unwrap();
         let id = || {
-            let toml = detect_and_generate(&dir).unwrap();
+            let toml = detect_and_generate(&dir, &games).unwrap();
             TomlDoc::parse(&toml).get_str("srs.platform.game_id", "")
         };
-        let version = || find_game_dir(&dir).unwrap().version(&dir).map(|v| v.to_string());
+        let version = || find_game_dir(&dir, &games).unwrap().version(&dir).map(|v| v.to_string());
         // With nothing to go by, it is what most are.
         assert_eq!((id().as_str(), version()), ("SDEZ", None));
         let time = icf::Time { year: 2026, month: 1, day: 2, hour: 3, minute: 4, second: 5 };
@@ -1098,6 +1059,7 @@ mod tests {
 
     #[test]
     fn detects_subdir_extra_json_configs_and_json_platform_ids() {
+        let games = games();
         let dir = temp_dir("bin-chusan");
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -1111,11 +1073,11 @@ mod tests {
         std::fs::write(bin.join("config_cvt.json"), b"{}").unwrap();
         std::fs::write(bin.join("config_hook.json"), b"{}").unwrap();
 
-        let toml = detect_and_generate(&dir).expect("should detect bin/ChusanApp.exe");
+        let toml = detect_and_generate(&dir, &games).expect("should detect bin/ChusanApp.exe");
         let doc = TomlDoc::parse(&toml);
         assert_eq!(doc.get_str("srs.platform.game_id", ""), "SDGS");
         assert_eq!(doc.get_str("srs.platform.platform_id", ""), "ACA2");
-        assert_eq!(find_game_dir(&dir).unwrap().game(), r"bin\ChusanApp.exe");
+        assert_eq!(find_game_dir(&dir, &games).unwrap().command(), r"bin\ChusanApp.exe");
         assert!(doc.get("devices.slider.port").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1304,7 +1266,7 @@ mod tests {
     #[test]
     fn returns_none_for_unknown_directory() {
         let dir = temp_dir("empty");
-        assert!(detect_and_generate(&dir).is_none());
+        assert!(detect_and_generate(&dir, &games()).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1316,16 +1278,16 @@ mod tests {
         let cfg = dir.join("srs.toml");
 
         // 1. Missing file -> full generate.
-        assert_eq!(ensure_config(&dir, &cfg), AutoAction::Generated);
+        assert_eq!(ensure_config(&dir, &cfg, &games()), AutoAction::Generated);
         let doc = TomlDoc::load_file(&cfg).unwrap();
         assert_eq!(doc.get_str("srs.platform.game_id", ""), "SDHD");
 
         // 2. Complete file -> NoOp.
-        assert_eq!(ensure_config(&dir, &cfg), AutoAction::NoOp);
+        assert_eq!(ensure_config(&dir, &cfg, &games()), AutoAction::NoOp);
 
         // 3. Partial file (only [dns], missing [platform]) -> non-destructive completion.
         std::fs::write(&cfg, "[dns]\ndefault = \"my.custom.server\"\n").unwrap();
-        assert_eq!(ensure_config(&dir, &cfg), AutoAction::Completed);
+        assert_eq!(ensure_config(&dir, &cfg, &games()), AutoAction::Completed);
         let doc = TomlDoc::load_file(&cfg).unwrap();
         assert_eq!(doc.get_str("dns.default", ""), "my.custom.server");
         assert_eq!(doc.get_str("srs.platform.game_id", ""), "SDHD");
@@ -1333,7 +1295,7 @@ mod tests {
 
         // 4. Disabled via [auto] enable = false -> never modifies partial file.
         std::fs::write(&cfg, "[auto]\nenable = false\n[dns]\ndefault = \"only.dns\"\n").unwrap();
-        assert_eq!(ensure_config(&dir, &cfg), AutoAction::NoOp);
+        assert_eq!(ensure_config(&dir, &cfg, &games()), AutoAction::NoOp);
         let doc = TomlDoc::load_file(&cfg).unwrap();
         assert!(doc.get("srs.platform.game_id").is_none());
 

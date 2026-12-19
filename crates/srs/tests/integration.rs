@@ -1401,6 +1401,38 @@ fn describe_prints_refs_controls_and_connections() {
     assert!(stdout.contains("keyboard"), "stdout:\n{stdout}");
 }
 
+/// srs has no word of the game: its plugin says how to tell it.
+#[test]
+fn a_plugin_brings_a_game_that_srs_does_not_know() {
+    let dir = TestDir::new("new_game");
+    std::fs::copy(example_dll("test_game"), dir.0.join("plugins").join("test_game.dll")).unwrap();
+    std::fs::create_dir_all(dir.0.join("bin").join("data")).unwrap();
+    let at = |name: &str| dir.0.join("bin").join(name);
+    std::fs::write(at("New Game.exe"), "").unwrap();
+    std::fs::write(at("data/game.conf"), "[Main]\nID = SDXY\n").unwrap();
+    std::fs::write(at("data/version.xml"), "<game><version>3.1.0</version></game>").unwrap();
+    let out = Command::new(srs_exe())
+        .current_dir(&dir.0)
+        .env("SRS_PLUGINS", dir.0.join("plugins"))
+        .env("SRS_UPDATE", "0")
+        .arg("--describe")
+        .output()
+        .expect("run srs.exe --describe");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let all = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(out.status.success(), "{all}");
+    let toml = std::fs::read_to_string(dir.0.join("srs.toml")).expect(&all);
+    assert!(toml.contains("game_id = \"SDXY\""), "{toml}");
+    assert!(toml.contains("platform_id = \"ACA2\""), "{toml}");
+    for said in ["game_version = 3.01.00", "game = bin\\New Game.exe -new"] {
+        assert!(stdout.contains(said), "{said}\n{all}");
+    }
+    // It is for that game, so it runs, and the plugins of other games do not.
+    assert!(stdout.contains("  here = yes  <- test_game"), "{all}");
+    assert!(!stdout.contains("[mai2]"), "{all}");
+}
+
 #[test]
 fn io4_mirror_state_overrides_and_falls_back_over_ipc() {
     let dir = TestDir::new("io4_mirror");

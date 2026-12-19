@@ -8,6 +8,8 @@
 //! - `State`: `srs.hook.ready`, when a process with the hook has read its settings (`MergeMode::Latest`)
 //! - `State`: `language` of what srs writes to the config, e.g. `zh`
 //! - `State`: `game_id` and `platform_id`, as `[srs.platform]` has them
+//! - `State`: `srs.games`, what games look like on disk, as their plugins say
+//!   (`Plugin::GAME_FILES`), whether they run or not, see "Games" in `docs/plugins.md`
 //! - `State`: `game_version`, such as `2.55.00`, set by whoever knows the game, such as `auto`.
 //!   Not set if nobody does
 //! - `State`: `registry` (`MergeMode::Keyed`), values that games find in the registry of Windows in
@@ -123,12 +125,35 @@ struct SrsHandles {
 pub(crate) struct CoreBridge {
     core: Core,
     handles: Mutex<Option<SrsHandles>>,
+    /// What `srs.games` says, see [`games_text`].
+    games: Mutex<String>,
+}
+
+/// What the games of `plugins` look like on disk, those of plugins that count more first: for each
+/// a line `game <plugin>`, its `ids` and its `service`, and what the plugin says.
+pub(crate) fn games_text(plugins: &[Spec]) -> String {
+    let mut plugins: Vec<&Spec> = plugins.iter().filter(|p| !p.games.is_empty()).collect();
+    plugins.sort_by_key(|p| std::cmp::Reverse(p.order));
+    let mut text = String::new();
+    for plugin in plugins {
+        for files in &plugin.game_files {
+            let service = plugin.provides.first().map_or("", String::as_str);
+            text.push_str(&format!("game {}\nids {}\n", plugin.name, plugin.games.join(" ")));
+            text.push_str(&format!("service {service}\n{}\n", files.trim()));
+        }
+    }
+    text
 }
 
 impl CoreBridge {
     pub(crate) fn new(core: Core) -> Self {
         set_hooks(&core.hooks);
-        Self { core, handles: Mutex::default() }
+        Self { core, handles: Mutex::default(), games: Mutex::default() }
+    }
+
+    /// Keeps what `plugins` say of their games for when `srs` starts.
+    pub(crate) fn know_games(&self, plugins: &[Spec]) {
+        *self.games.lock().unwrap() = games_text(plugins);
     }
 
     pub(crate) fn plugins_dir(&self, setting: &str) -> PathBuf {
@@ -534,6 +559,7 @@ impl Drop for Srs {
 impl Srs {
     fn start_with(ctx: Ctx, settings: Settings, bridge: Option<Arc<CoreBridge>>) -> Result<Self> {
         let core = bridge.as_ref().map(|b| b.core.clone()).unwrap_or_default();
+        let games = bridge.as_ref().map(|b| b.games.lock().unwrap().clone()).unwrap_or_default();
         let svc = ctx.provide("srs")?;
         let language = svc.state("language", MergeMode::Highest)?;
         language.set(config::language(&settings.language).as_bytes());
@@ -559,6 +585,7 @@ impl Srs {
                     .to_vec(),
             ),
             ("commit", core.commit.as_bytes().to_vec()),
+            ("srs.games", games.into_bytes()),
             ("command", core.command.as_bytes().to_vec()),
             ("hooks", core.hooks.join("\n").as_bytes().to_vec()),
             ("dlls", core.dlls.join("\n").as_bytes().to_vec()),

@@ -187,6 +187,7 @@ struct RegistrarState {
     min_srs: String,
     update_url: String,
     former: Vec<String>,
+    game_files: Vec<String>,
     init: Option<(InitFn, UserData)>,
 }
 
@@ -217,6 +218,13 @@ unsafe extern "C" fn reg_add_former_name(user_data: *mut c_void, name: Str) {
     let name = text(name);
     if !name.is_empty() {
         (*(user_data as *mut RegistrarState)).former.push(name);
+    }
+}
+
+unsafe extern "C" fn reg_add_game_files(user_data: *mut c_void, files: Str) {
+    let files = text(files);
+    if !files.trim().is_empty() {
+        (*(user_data as *mut RegistrarState)).game_files.push(files);
     }
 }
 
@@ -321,6 +329,7 @@ fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
         set_init: reg_set_init,
         set_update_url: reg_set_update_url,
         add_former_name: reg_add_former_name,
+        add_game_files: reg_add_game_files,
     }
 }
 
@@ -345,6 +354,7 @@ fn spec_from_state(
         resident: state.resident,
         update_url: state.update_url,
         former: state.former,
+        game_files: state.game_files,
         source: None,
         init,
         init_data,
@@ -649,6 +659,8 @@ impl Host {
             };
             plugins.push(spec);
         }
+        // Before any plugin runs: which of them are for the game depends on which game it is.
+        self.bridge.know_games(&plugins);
 
         let stamp = || std::fs::metadata(self.config).and_then(|m| m.modified()).ok();
         let before = stamp();
