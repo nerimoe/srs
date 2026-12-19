@@ -44,7 +44,7 @@ fn widestr(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn module_basename_lower(hmod: HMODULE) -> Option<String> {
+pub(crate) fn module_basename_lower(hmod: HMODULE) -> Option<String> {
     if hmod.is_null() {
         return None;
     }
@@ -113,31 +113,31 @@ pub fn proc_addr_table_push(target: HMODULE, dll_name: &str, syms: &[HookSymbol]
     proc_addr_insert_hooks(target);
 
     let dll_lower = dll_name.to_ascii_lowercase();
-    if let Ok(mut guard) = entries().lock() {
-        for sym in syms {
-            // Also resolve original pointer if requested and module is already loaded.
-            if let Some(link) = sym.link {
-                unsafe {
-                    if (*link).is_null() {
-                        let w = widestr(dll_name);
-                        let hmod = GetModuleHandleW(w.as_ptr());
-                        if !hmod.is_null() {
-                            let real_gpa = ensure_next_gpa();
-                            let cname = format!("{}\0", sym.name);
-                            if let Some(orig) = real_gpa(hmod, cname.as_ptr()) {
-                                *link = orig as *const c_void;
-                            }
+    for sym in syms {
+        // Also resolve original pointer if requested and module is already loaded.
+        if let Some(link) = sym.link {
+            unsafe {
+                if (*link).is_null() {
+                    let w = widestr(dll_name);
+                    let hmod = GetModuleHandleW(w.as_ptr());
+                    if !hmod.is_null() {
+                        let real_gpa = ensure_next_gpa();
+                        let cname = format!("{}\0", sym.name);
+                        if let Some(orig) = real_gpa(hmod, cname.as_ptr()) {
+                            *link = orig as *const c_void;
                         }
                     }
                 }
             }
-
-            guard.push(ProcAddrEntry {
-                dll_lower: dll_lower.clone(),
-                sym_name: sym.name.to_string(),
-                ordinal: sym.ordinal,
-                patch: sym.patch as usize,
-            });
         }
+        proc_addr_push(dll_lower.clone(), sym.name.to_string(), sym.ordinal, sym.patch as usize);
+    }
+}
+
+/// Makes `GetProcAddress` find `patch` as `sym_name` of `dll_lower`, the name of a DLL in small
+/// letters, where the hook for it is.
+pub(crate) fn proc_addr_push(dll_lower: String, sym_name: String, ordinal: u16, patch: usize) {
+    if let Ok(mut guard) = entries().lock() {
+        guard.push(ProcAddrEntry { dll_lower, sym_name, ordinal, patch });
     }
 }

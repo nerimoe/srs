@@ -132,8 +132,8 @@ impl Srs {
         })
     }
 
-    /// Changes what a game is told as it starts: `registry`, `paths`, `names`, `addresses` and
-    /// `network`, as all plugins together have them. Runs whenever a process with the hook asks.
+    /// Changes what a game is told as it starts: `registry`, `paths`, `names`, `addresses`,
+    /// `network`, `pc` and `functions`, as all plugins together have them. Runs whenever a process with the hook asks.
     /// This is for what applies to whatever others say, such as to lead every server elsewhere;
     /// a plugin that has something to say of its own sets it ([`Self::set_names`] and the like),
     /// where others may know better.
@@ -228,6 +228,28 @@ impl Srs {
         Ok(())
     }
 
+    /// Makes the game see `pc` in place of this PC, where it says anything. It replaces what this
+    /// plugin has set before, and is gone when it stops. Games see it from when they start; of
+    /// several plugins, the one loaded last counts for each part.
+    pub fn set_pc(&self, pc: &Pc) -> Result<()> {
+        self.interface.state("pc")?.set(pc.lines().as_bytes());
+        Ok(())
+    }
+
+    /// Makes functions of DLLs answer something, for a game that asks for them with
+    /// `GetProcAddress`: each is the name of the DLL, that of the function, with `@` and its
+    /// ordinal if the game may ask for that, and the answer. They are called as functions of C. A
+    /// DLL whose name starts with `$` need not be there: the game can load it, and it has these
+    /// functions alone. They replace what this plugin has set before, and are gone when it stops.
+    /// Games go by them from when they start; of several plugins, the one loaded last counts for a
+    /// function.
+    pub fn set_functions(&self, functions: &[(&str, &str, Answer)]) -> Result<()> {
+        let lines: Vec<String> =
+            functions.iter().map(|(dll, name, answer)| answer.line(dll, name)).collect();
+        self.interface.state("functions")?.set(lines.join("\n").as_bytes());
+        Ok(())
+    }
+
     /// DIP switch `n` (1 to 8) of the cabinet. The game gets it when it starts.
     pub fn dipsw(&self, n: u8) -> Result<DipSwitch> {
         self.interface.state(&format!("dipsw.{n}")).map(DipSwitch)
@@ -272,6 +294,73 @@ impl Network {
             lines.push_str(&format!("\nbroadcast {broadcast}"));
         }
         lines
+    }
+}
+
+/// What a PC is like to a game, see [`Srs::set_pc`]. `None` is as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pc {
+    /// The name of the computer.
+    pub name: Option<String>,
+    /// The time zone, in minutes east of UTC.
+    pub timezone: Option<i32>,
+    /// Days that are over early.
+    pub day: Option<Day>,
+    /// Whether the game may set the clock and the time zone. If not, it believes to have done so.
+    pub set_clock: Option<bool>,
+    /// Whether the game may restart Windows or shut it down. If not, it believes to have done so.
+    pub restart: Option<bool>,
+    /// Hides drives whose device has one of these in its name, such as `CdRom`.
+    pub hidden: Vec<String>,
+}
+
+/// Days that seem to have fewer minutes, so that the game never sees the last ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Day {
+    /// The minute at which each day starts, in UTC.
+    pub starts: u16,
+    /// How many of its 1440 minutes the game sees: it passes slower, to make up for it.
+    pub lasts: u16,
+}
+
+impl Pc {
+    /// As the state `pc` of `srs` has it: `name`, `timezone`, `day`, `set_clock`, `restart` and
+    /// `hidden`, each on a line with its value.
+    pub fn lines(&self) -> String {
+        let may = |yes: bool| if yes { "yes" } else { "no" }.to_string();
+        let hidden = (!self.hidden.is_empty()).then(|| self.hidden.join(" "));
+        let parts = [
+            ("name", self.name.as_ref().map(|name| name.replace(['\r', '\n'], " "))),
+            ("timezone", self.timezone.map(|minutes| minutes.to_string())),
+            ("day", self.day.map(|day| format!("{} {}", day.starts, day.lasts))),
+            ("set_clock", self.set_clock.map(may)),
+            ("restart", self.restart.map(may)),
+            ("hidden", hidden),
+        ];
+        let lines = parts.into_iter().filter_map(|(what, v)| v.map(|v| format!("{what} {v}")));
+        lines.collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// What a function answers, see [`Srs::set_functions`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Number(u32),
+    /// Where the game finds this path ([`Srs::set_paths`]), as a wide string. If it leads nowhere
+    /// else, the function stays as it is. An empty one is an empty string.
+    Path(String),
+    /// 0, with this text where the second argument points, if the third says that there is room.
+    Fill(String),
+}
+
+impl Answer {
+    /// As the state `functions` of `srs` has it, one per line.
+    pub fn line(&self, dll: &str, function: &str) -> String {
+        match self {
+            Self::Number(n) => format!("{dll}!{function} number {n}"),
+            Self::Path(path) => format!("{dll}!{function} path {path}").trim_end().to_string(),
+            Self::Fill(text) => format!("{dll}!{function} fill {text}"),
+        }
     }
 }
 

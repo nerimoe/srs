@@ -40,7 +40,7 @@ crates/
 ├── srs/          # srs.exe: hosts the bus and plugins, starts the game, injects the hook DLL
 ├── hook/         # srs_hook.dll: platform hooks and pure raw Win32 I/O proxy
 ├── winhook/      # Generic Win32 hooking, virtual COM ports, TOML parser
-├── platform/     # The cabinet's system: registry, file system, network, clock, ...
+├── platform/     # What the game sees of the PC: its network, clock and name, as plugins say; windows and Direct3D
 ├── bus/          # Connects devices and plugins across processes (IPC)
 ├── dllhost/      # Calls C functions of a DLL by name, here or in a 32-bit process for x86 DLLs
 ├── plugins/      # Plugin loader and built-in plugins (`auto`, `devices`, `frame.*`, `mux.*`, `emulate.*`, `game.*`, `legacy`, ...)

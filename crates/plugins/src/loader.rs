@@ -28,9 +28,9 @@ use crate::exports::{inspect, Dll};
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::{
-    allnet, amdaemon, amvideo, auto, config, data, devices, dns, duolinguo, emulate, frame, games,
-    http, keyboard, keychip, launch, legacy, mux, netenv, relay, system, system_info, update, vfs,
-    webui,
+    allnet, amdaemon, amvideo, auto, clock, config, data, devices, dns, duolinguo, dvd, emulate,
+    frame, games, http, keyboard, keychip, launch, legacy, mux, netenv, pcbid, relay, system,
+    system_info, update, vfs, webui, windows,
 };
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
@@ -566,6 +566,10 @@ fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
             register::<system::System>,
             register::<amvideo::Amvideo>,
             register::<allnet::Allnet>,
+            register::<pcbid::Pcbid>,
+            register::<clock::Clock>,
+            register::<dvd::Dvd>,
+            register::<windows::Windows>,
             register::<vfs::Vfs>,
         ],
         frame::ALL,

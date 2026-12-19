@@ -91,8 +91,19 @@ extern "system" fn pre_startup() -> u32 {
     if let Err(why) = platform::netenv::install_lines(network.iter().map(String::as_str)) {
         dprintf!("Network: {why}\n");
     }
-    // 1. Arcade OS environment
-    let hr = platform_hook_init(&PlatformConfig::load(&doc), &game_id, self_mod);
+    // And of the PC itself.
+    let pc = doc.get_string_list("pc");
+    for wrong in platform::pc::install_lines(pc.iter().map(String::as_str)) {
+        dprintf!("PC: {wrong}\n");
+    }
+    // And of functions of DLLs, some of which say where files are.
+    let functions = doc.get_string_list("functions");
+    let functions = functions.iter().map(String::as_str);
+    for wrong in winhook::functions::functions_hook_push_lines(self_mod, functions) {
+        dprintf!("Functions: {wrong}\n");
+    }
+    // 1. What only the process itself can do
+    let hr = platform_hook_init(&PlatformConfig::load(&doc));
     check("platform", hr);
     // 2. Devices: pure raw Win32 I/O proxies backed by srs.exe over IPC
     if let Err(hr) = transport::init(&client) {
@@ -151,32 +162,4 @@ pub unsafe extern "system" fn DllHostW(
     let len = (0..).take_while(|&i| *args.add(i) != 0).count();
     let args = String::from_utf16_lossy(std::slice::from_raw_parts(args, len));
     dllhost::host::serve(&args)
-}
-
-// ============================================================================
-// Exported amVideo symbols (Ordinals @1..@4 via hook.def)
-// ============================================================================
-
-#[no_mangle]
-pub extern "C" fn amDllVideoOpen(ctx: *mut c_void) -> i32 {
-    platform::amvideo::am_dll_video_open(ctx)
-}
-
-#[no_mangle]
-pub extern "C" fn amDllVideoClose(ctx: *mut c_void) -> i32 {
-    platform::amvideo::am_dll_video_close(ctx)
-}
-
-#[no_mangle]
-pub extern "C" fn amDllVideoSetResolution(ctx: *mut c_void, param: *mut c_void) -> i32 {
-    platform::amvideo::am_dll_video_set_resolution(ctx, param)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn amDllVideoGetVBiosVersion(
-    ctx: *mut c_void,
-    dest: *mut u8,
-    nchars: usize,
-) -> i32 {
-    platform::amvideo::am_dll_video_get_vbios_version(ctx, dest, nchars)
 }
