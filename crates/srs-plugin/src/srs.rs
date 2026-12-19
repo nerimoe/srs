@@ -192,6 +192,18 @@ impl Srs {
         Ok(())
     }
 
+    /// Makes connections of the game to each address go to another one instead, at the same
+    /// port: `(from, to)`. The game still believes to be connected to `from`. They replace what
+    /// this plugin has set before, and are gone when it stops. Games go by them from when they
+    /// start; of several plugins, the one loaded last counts for a `from`.
+    pub fn set_addresses(&self, addresses: &[(Ipv4Addr, Ipv4Addr)]) -> Result<()> {
+        let state = self.interface.state("addresses")?;
+        let lines: Vec<String> =
+            addresses.iter().map(|(from, to)| format!("{from} {to}")).collect();
+        state.set(lines.join("\n").as_bytes());
+        Ok(())
+    }
+
     /// Makes the game believe that the PC is in `network`, in place of the one it is in, or in
     /// none of its own with `None`. It replaces what this plugin has set before, and is gone when
     /// it stops. Games see it from when they start; of several plugins, the one loaded last counts.

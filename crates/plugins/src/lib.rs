@@ -26,6 +26,7 @@ mod legacy;
 mod loader;
 mod mux;
 mod netenv;
+mod relay;
 mod segatools;
 mod system_info;
 mod update;

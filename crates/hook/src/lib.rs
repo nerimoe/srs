@@ -78,10 +78,14 @@ extern "system" fn pre_startup() -> u32 {
     for wrong in winhook::path::path_hook_push_lines(paths.iter().map(String::as_str)) {
         dprintf!("Paths: {wrong}\n");
     }
-    // And of where names lead, and of the network that the PC is in.
+    // And of where names and addresses lead, and of the network that the PC is in.
     let names = doc.get_string_list("names");
     for wrong in winhook::dns::dns_hook_push_lines(names.iter().map(String::as_str)) {
         dprintf!("Names: {wrong}\n");
+    }
+    let addresses = doc.get_string_list("addresses");
+    for wrong in winhook::connect::connect_hook_push_lines(addresses.iter().map(String::as_str)) {
+        dprintf!("Addresses: {wrong}\n");
     }
     let network = doc.get_string_list("network");
     if let Err(why) = platform::netenv::install_lines(network.iter().map(String::as_str)) {

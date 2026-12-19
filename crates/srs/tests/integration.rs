@@ -274,6 +274,37 @@ fn fake_game_shop_network() {
     assert_eq!(lookup("ib.naominet.jp"), ip("10.9.8.9"));
 }
 
+/// With `[relay]`, what the game sends to a server reaches it through srs: the server is one that
+/// this test is, at the port that the settings name.
+#[test]
+#[ignore]
+fn fake_game_relay() {
+    use std::io::{Read, Write};
+    let text = std::fs::read_to_string("srs.toml").unwrap();
+    let port = text.lines().find_map(|line| line.strip_prefix("ports = ")).unwrap();
+    let port: u16 = port.trim_matches(['\'', '"']).parse().unwrap();
+    let server = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let served = std::thread::spawn(move || {
+        let (mut stream, from) = server.accept().unwrap();
+        let mut got = [0; 4];
+        stream.read_exact(&mut got).unwrap();
+        stream.write_all(b"pong").unwrap();
+        (got, from)
+    });
+
+    // An address that nobody has, since amdaemon does not take one of this PC for a server.
+    assert_eq!(lookup("naominet.jp"), Some("192.0.2.1".parse().unwrap()));
+    let mut stream = std::net::TcpStream::connect(("naominet.jp", port)).unwrap();
+    stream.write_all(b"ping").unwrap();
+    let mut back = [0; 4];
+    stream.read_exact(&mut back).unwrap();
+    assert_eq!(&back, b"pong");
+    let (got, from) = served.join().unwrap();
+    assert_eq!(&got, b"ping");
+    // From srs, not from the game.
+    assert_ne!(from.port(), stream.local_addr().unwrap().port());
+}
+
 /// Without them, the game sees the network as it is.
 #[test]
 #[ignore]
@@ -995,6 +1026,18 @@ fn servers_and_the_shop_network_are_plugins_that_can_be_turned_off() {
     for plugin in ["dns", "netenv"] {
         assert!(log.contains(&format!("Plugins: {plugin} is not used: it is disabled")), "{log}");
     }
+}
+
+#[test]
+fn what_the_game_sends_to_its_servers_goes_through_the_relay() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let dir = TestDir::new("relay");
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[dns]\ndefault = '127.0.0.1'\n[relay]\nenable = true\nports = '{port}'\n"
+    ));
+    let log = dir.run("fake_game_relay");
+    assert!(!log.contains("Config: WARNING"), "{log}");
+    assert!(log.contains(&format!("relay: 127.0.0.1:{port}: 4 bytes there, 4 back")), "{log}");
 }
 
 #[test]
