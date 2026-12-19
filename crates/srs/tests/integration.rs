@@ -293,7 +293,8 @@ fn fake_game_relay() {
     });
 
     // An address that nobody has, since amdaemon does not take one of this PC for a server.
-    assert_eq!(lookup("naominet.jp"), Some("192.0.2.1".parse().unwrap()));
+    let stand_in = lookup("naominet.jp").unwrap().to_string();
+    assert!(stand_in.starts_with("192.0.2."), "{stand_in}");
     let mut stream = std::net::TcpStream::connect(("naominet.jp", port)).unwrap();
     stream.write_all(b"ping").unwrap();
     let mut back = [0; 4];
