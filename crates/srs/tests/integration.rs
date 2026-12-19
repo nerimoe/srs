@@ -1139,7 +1139,8 @@ fn the_drives_that_the_game_sees_are_what_plugins_say() {
     let config = BASE_CONFIG.replace("[vfs]\nenable = false\n", "");
     assert_ne!(config, BASE_CONFIG);
     let folders = "[vfs]\namfs = 'amfs'\nappdata = 'my appdata'\noption = 'option'\n\
-                   [system]\nfreeplay = true\n";
+                   [srs.system]\nfreeplay = true\n";
+    // The last one is under the name that the section had: it counts from the first start on.
     let dir = TestDir::new("drives");
     let at = |path: &str| dir.0.join(path);
     std::fs::create_dir_all(at("amfs/sub")).unwrap();
