@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use srs_plugin::command::{serve_mux, serve_mux_waiting, Frame, HasCommands};
 use srs_plugin::plugin::register;
 use srs_plugin::{config, Ctx, Plugin, Registrar, Result};
-use srs_sega::{Hwmon, Io4, Led15070, Led15093, Net, Nfc, Nusec, Slider, Vfd};
+use srs_sega::{Hwmon, Io4, Led15070, Led15093, Nfc, Nusec, Slider, Vfd};
 
 pub struct Multiplexer<D>(PhantomData<fn() -> D>);
 
@@ -62,7 +62,6 @@ pub const ALL: &[fn(&mut Registrar<'_>)] = &[
     register::<Multiplexer<Io4>>,
     register::<Multiplexer<Led15070>>,
     register::<Multiplexer<Led15093>>,
-    register::<Multiplexer<Net>>,
     register::<NfcMultiplexer>,
     register::<Multiplexer<Nusec>>,
     register::<Multiplexer<Slider>>,

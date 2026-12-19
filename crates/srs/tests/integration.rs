@@ -257,7 +257,7 @@ fn adapter_addresses() -> Vec<String> {
     out
 }
 
-/// `[dns]` and `[netenv]` reach the game, and new servers count while it runs.
+/// `[dns]` and `[netenv]` reach the game, and so does what another plugin says of names.
 #[test]
 #[ignore]
 fn fake_game_shop_network() {
@@ -269,15 +269,9 @@ fn fake_game_shop_network() {
     assert_eq!(lookup("x.amlog.sys-all.net"), ip("10.9.8.7"));
     assert_eq!(lookup("mobirouter.loc"), None);
 
-    let text = std::fs::read_to_string("srs.toml").unwrap();
-    assert!(text.contains("10.9.8.7"));
-    std::fs::write("srs.toml", text.replace("10.9.8.7", "10.9.8.6")).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while lookup("naominet.jp") != ip("10.9.8.6") {
-        assert!(Instant::now() < deadline, "still the old server");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(lookup("aime.naominet.jp"), ip("10.9.8.8"));
+    // What a plugin without code says: a name of its own, and another server for one of SEGA's.
+    assert_eq!(lookup("my.name.test"), ip("10.9.8.9"));
+    assert_eq!(lookup("ib.naominet.jp"), ip("10.9.8.9"));
 }
 
 /// Without them, the game sees the network as it is.
@@ -977,6 +971,12 @@ fn servers_and_the_shop_network_are_plugins_that_can_be_turned_off() {
     let network = "default = '10.9.8.7'\naimedb = '10.9.8.8'\n\
                    [netenv]\nsubnet = '192.168.77.0'\naddr_suffix = 12\n";
     let dir = TestDir::new("shop_network");
+    // A plugin without code says more, see `data` in docs/plugins.md.
+    std::fs::write(
+        dir.0.join("plugins").join("more.toml"),
+        "[srs]\nnames = ['my.name.test 10.9.8.9', 'ib.naominet.jp 10.9.8.9']\n",
+    )
+    .unwrap();
     dir.write_config(&format!("{BASE_CONFIG}\n[dns]\n{network}"));
     let log = dir.run("fake_game_shop_network");
     assert!(!log.contains("Config: WARNING"), "{log}");

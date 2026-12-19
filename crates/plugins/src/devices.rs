@@ -105,14 +105,6 @@ impl Config for Disabled {
                 ("ja", "温度", "基板の温度。
                     enable = false にすると SEGA のドライバーが必要になり、なければエラーになります。"),
             ]),
-            section("net", [
-                ("en", "Network", "Lets plugins decide which servers the game reaches.
-                    enable = false: the game sees the actual network, and the actual servers."),
-                ("zh", "网络", "让插件决定游戏连接哪些服务器。
-                    enable = false 时游戏看到的是真实的网络和真实的服务器。"),
-                ("ja", "ネットワーク", "ゲームがどのサーバーにつなぐかをプラグインが決められるようにします。
-                    enable = false にすると、ゲームは実際のネットワークと本物のサーバーを見ます。"),
-            ]),
             section("led15070.0", LIGHTS[0]),
             section("led15070.1", LIGHTS[1]),
             section("led15093.0", LIGHTS[0]),
@@ -153,7 +145,6 @@ fn common() -> Vec<(&'static str, Option<Transport>)> {
         ("vfd", Some(serial(2))),
         ("nusec", Some(Transport::Ioctl { path: r"\??\FddDriver".into() })),
         ("hwmon", Some(Transport::Ioctl { path: r"\\.\sghwmonitor".into() })),
-        ("net", Some(Transport::Net)),
     ]
 }
 

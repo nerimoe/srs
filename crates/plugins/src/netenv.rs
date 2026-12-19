@@ -1,13 +1,13 @@
-//! Built-in `netenv` plugin: the network of a shop, which the game believes to be in. It writes
-//! the addresses to the state `netenv` of `net`, like any other plugin could; the game reads them
+//! Built-in `netenv` plugin: the network of a shop, which the game believes to be in. It tells
+//! the addresses through `srs` (`Srs::set_network`), as any plugin could; the game learns them
 //! once, as it starts. Without them, the game sees the network of this PC.
 
 use std::net::Ipv4Addr;
 
 use std::sync::{Arc, Mutex};
 
-use srs_plugin::{config, Ctx, Plugin, Result, State, Update};
-use srs_sega::Net;
+use srs_plugin::srs::Network;
+use srs_plugin::{config, Ctx, Plugin, Result, Srs, Update};
 
 use crate::keychip::SUBNET;
 
@@ -81,20 +81,18 @@ fn parse_mac(text: &str) -> Option<[u8; 6]> {
 }
 
 impl Settings {
-    /// As the state `netenv` of `net` has it: local, router and subnet IP, whether there is a
-    /// broadcast IP, the broadcast IP, the MAC. `keychip` is the network that the keychip has.
-    fn netenv(&self, keychip: Option<Ipv4Addr>) -> [u8; 23] {
+    /// The network of the shop. `keychip` is the network that the keychip has.
+    fn network(&self, keychip: Option<Ipv4Addr>) -> Network {
         let subnet: Ipv4Addr = self.subnet.trim().parse().ok().or(keychip).unwrap_or(SUBNET);
         let [a, b, c, _] = subnet.octets();
         let broadcast: Ipv4Addr = self.broadcast.trim().parse().unwrap_or(Ipv4Addr::BROADCAST);
-        let mut out = [0u8; 23];
-        out[0..4].copy_from_slice(&[a, b, c, self.addr_suffix]);
-        out[4..8].copy_from_slice(&[a, b, c, self.router_suffix]);
-        out[8..12].copy_from_slice(&subnet.octets());
-        out[12] = self.redirect_broadcast.into();
-        out[13..17].copy_from_slice(&broadcast.octets());
-        out[17..23].copy_from_slice(&parse_mac(self.mac_addr.trim()).unwrap_or(MAC));
-        out
+        Network {
+            local: Ipv4Addr::new(a, b, c, self.addr_suffix),
+            router: Ipv4Addr::new(a, b, c, self.router_suffix),
+            subnet,
+            broadcast: self.redirect_broadcast.then_some(broadcast),
+            mac: parse_mac(self.mac_addr.trim()).unwrap_or(MAC),
+        }
     }
 }
 
@@ -108,7 +106,8 @@ struct Known {
 #[derive(Clone)]
 struct Shared {
     known: Arc<Mutex<Known>>,
-    netenv: State,
+    srs: Srs,
+    ctx: Ctx,
 }
 
 impl Shared {
@@ -116,7 +115,9 @@ impl Shared {
         let mut known = self.known.lock().unwrap();
         change(&mut known);
         if let Some(settings) = &known.settings {
-            self.netenv.set(&settings.netenv(known.keychip));
+            if let Err(why) = self.srs.set_network(Some(&settings.network(known.keychip))) {
+                self.ctx.log(format!("ERROR: {}", why.0));
+            }
         }
     }
 }
@@ -136,10 +137,10 @@ impl Plugin for Netenv {
     const NAME: &'static str = "netenv";
     const FORMERLY: &'static [&'static str] = &["srs.netenv"];
     type Config = Settings;
-    type Uses = Net;
+    type Uses = Srs;
 
-    fn start(ctx: Ctx, settings: Settings, net: Net) -> Result<Self> {
-        let shared = Shared { known: Arc::default(), netenv: net.state("netenv")? };
+    fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
+        let shared = Shared { known: Arc::default(), srs, ctx };
         shared.change(|known| known.settings = Some(settings));
         let with = shared.clone();
         ctx.when_service("keychip", move |_, keychip| {
@@ -153,7 +154,7 @@ impl Plugin for Netenv {
         Ok(Self(shared))
     }
 
-    /// The game has read them as it started; the next one reads these.
+    /// The game has learned them as it started; the next one learns these.
     fn update(&mut self, _ctx: Ctx, settings: Settings) -> Result<Update> {
         self.0.change(|known| known.settings = Some(settings));
         Ok(Update::Applied)
@@ -177,15 +178,15 @@ mod tests {
 
     #[test]
     fn the_addresses_are_those_of_the_shop_network() {
-        let env = settings().netenv(None);
-        assert_eq!(env[0..4], [192, 168, 100, 11]);
-        assert_eq!(env[4..8], [192, 168, 100, 254]);
-        assert_eq!(env[8..12], [192, 168, 100, 0]);
-        assert_eq!(env[12], 1);
-        assert_eq!(env[13..17], [255, 255, 255, 255]);
-        assert_eq!(env[17..23], MAC);
+        let env = settings().network(None);
+        assert_eq!(env.local, Ipv4Addr::new(192, 168, 100, 11));
+        assert_eq!(env.router, Ipv4Addr::new(192, 168, 100, 254));
+        assert_eq!(env.subnet, Ipv4Addr::new(192, 168, 100, 0));
+        assert_eq!(env.broadcast, Some(Ipv4Addr::BROADCAST));
+        assert_eq!(env.mac, MAC);
         // The network of the keychip, unless there is one of its own.
-        assert_eq!(settings().netenv(Some(Ipv4Addr::new(10, 9, 9, 0)))[0..4], [10, 9, 9, 11]);
+        let keychip = Some(Ipv4Addr::new(10, 9, 9, 0));
+        assert_eq!(settings().network(keychip).local, Ipv4Addr::new(10, 9, 9, 11));
 
         let own = Settings {
             subnet: "10.1.2.0".into(),
@@ -195,11 +196,14 @@ mod tests {
             broadcast: "10.0.0.255".into(),
             ..settings()
         };
-        let env = own.netenv(Some(Ipv4Addr::new(10, 9, 9, 0)));
-        assert_eq!(env[0..4], [10, 1, 2, 12]);
-        assert_eq!(env[8..12], [10, 1, 2, 0]);
-        assert_eq!(env[12], 0);
-        assert_eq!(env[13..17], [10, 0, 0, 255]);
-        assert_eq!(env[17..23], [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        let env = own.network(keychip);
+        assert_eq!(env.local, Ipv4Addr::new(10, 1, 2, 12));
+        assert_eq!(env.subnet, Ipv4Addr::new(10, 1, 2, 0));
+        assert_eq!(env.broadcast, None);
+        assert_eq!(env.mac, [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        assert_eq!(
+            env.lines(),
+            "local 10.1.2.12\nrouter 10.1.2.254\nsubnet 10.1.2.0\nmac aa:bb:cc:dd:ee:ff"
+        );
     }
 }

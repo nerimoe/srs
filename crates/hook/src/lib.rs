@@ -78,16 +78,21 @@ extern "system" fn pre_startup() -> u32 {
     for wrong in winhook::path::path_hook_push_lines(paths.iter().map(String::as_str)) {
         dprintf!("Paths: {wrong}\n");
     }
+    // And of where names lead, and of the network that the PC is in.
+    let names = doc.get_string_list("names");
+    for wrong in winhook::dns::dns_hook_push_lines(names.iter().map(String::as_str)) {
+        dprintf!("Names: {wrong}\n");
+    }
+    let network = doc.get_string_list("network");
+    if let Err(why) = platform::netenv::install_lines(network.iter().map(String::as_str)) {
+        dprintf!("Network: {why}\n");
+    }
     // 1. Arcade OS environment
     let hr = platform_hook_init(&PlatformConfig::load(&doc), &game_id, self_mod);
     check("platform", hr);
     // 2. Devices: pure raw Win32 I/O proxies backed by srs.exe over IPC
-    match transport::init(&client) {
-        Ok(Some(ov)) => {
-            platform::netenv::install(ov.local_ip, ov.router_ip, ov.subnet, ov.broadcast, ov.mac);
-        }
-        Ok(None) => {}
-        Err(hr) => check("transport", hr),
+    if let Err(hr) = transport::init(&client) {
+        check("transport", hr);
     }
 
     // Tell srs.exe which config keys we read so unused-setting warnings cover both processes.

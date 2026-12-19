@@ -1,9 +1,7 @@
 //! Built-in `dns` plugin: which server the names that SEGA's games look up lead to. It only knows
-//! the names; it writes them as rules to the state `dns_rules` of `net`, like any other plugin
-//! could, and `net` answers the game with them.
+//! the names; it tells them through `srs` (`Srs::set_names`), as any plugin could.
 
-use srs_plugin::{config, Ctx, Plugin, Result, State, Update};
-use srs_sega::Net;
+use srs_plugin::{config, Ctx, Plugin, Result, Srs, Update};
 
 /// The names of each kind of server.
 const ROUTER: &[&str] = &["tenporouter.loc", "bbrouter.loc"];
@@ -35,9 +33,12 @@ const NOWHERE: &[&str] = &["mobirouter.loc", "dslrouter.loc"];
 config! {
     #[name(en = "Servers", zh = "服务器", ja = "サーバー")]
     #[doc(
-        en = "Where the game goes online. With enable = false, the game goes to the real servers.",
-        zh = "游戏联网时连接的地方。enable = false 时游戏会连到真实的服务器。",
-        ja = "ゲームがオンラインで接続する先。enable = false にすると、ゲームは本物のサーバーにつなぎます。",
+        en = "Where the game goes online. With enable = false, the game goes to the real servers.
+              Takes effect when the game starts again.",
+        zh = "游戏联网时连接的地方。enable = false 时游戏会连到真实的服务器。
+              重新启动游戏后生效。",
+        ja = "ゲームがオンラインで接続する先。enable = false にすると、ゲームは本物のサーバーにつなぎます。
+              ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
         #[name(en = "Server", zh = "服务器", ja = "サーバー")]
@@ -83,8 +84,8 @@ config! {
 }
 
 impl Settings {
-    /// The rules for `dns_rules` of `net`: one `name=server` per line, `name=` for nowhere.
-    fn rules(&self) -> String {
+    /// Where each name leads: `(name, server)`, with an empty server for nowhere.
+    fn names(&self) -> Vec<(&'static str, String)> {
         // Like an unset one, an empty one means the server for everything.
         let server = |own: &str| match own.trim() {
             "" => self.default.trim().to_string(),
@@ -97,32 +98,40 @@ impl Settings {
             (server(&self.aimedb), AIMEDB),
             (String::new(), NOWHERE),
         ];
-        let lines = kinds
+        let names = kinds
             .iter()
-            .flat_map(|(server, names)| names.iter().map(move |name| format!("{name}={server}\n")));
-        lines.collect()
+            .flat_map(|(server, names)| names.iter().map(|name| (*name, server.clone())));
+        names.collect()
     }
 }
 
 pub struct Dns {
-    rules: State,
+    srs: Srs,
+}
+
+impl Dns {
+    fn tell(&self, settings: &Settings) -> Result<()> {
+        let names = settings.names();
+        let told: Vec<(&str, &str)> = names.iter().map(|(name, to)| (*name, to.as_str())).collect();
+        self.srs.set_names(&told)
+    }
 }
 
 impl Plugin for Dns {
     const NAME: &'static str = "dns";
     const FORMERLY: &'static [&'static str] = &["srs.dns"];
     type Config = Settings;
-    type Uses = Net;
+    type Uses = Srs;
 
-    fn start(_ctx: Ctx, settings: Settings, net: Net) -> Result<Self> {
-        let rules = net.state("dns_rules")?;
-        rules.set(settings.rules().as_bytes());
-        Ok(Self { rules })
+    fn start(_ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
+        let dns = Self { srs };
+        dns.tell(&settings)?;
+        Ok(dns)
     }
 
-    /// The game asks about every name as it looks it up, so new servers count at once.
+    /// The game has learned them as it started; the next one learns these.
     fn update(&mut self, _ctx: Ctx, settings: Settings) -> Result<Update> {
-        self.rules.set(settings.rules().as_bytes());
+        self.tell(&settings)?;
         Ok(Update::Applied)
     }
 }
@@ -140,10 +149,8 @@ mod tests {
             billing: "bill.server".into(),
             aimedb: String::new(),
         };
-        let rules = settings.rules();
-        let line = |name: &str| {
-            rules.lines().find_map(|l| l.strip_prefix(&format!("{name}="))).map(str::to_string)
-        };
+        let names = settings.names();
+        let line = |name: &str| names.iter().find(|(n, _)| *n == name).map(|(_, to)| to.clone());
         assert_eq!(line("tenporouter.loc").as_deref(), Some("my.server"));
         assert_eq!(line("naominet.jp").as_deref(), Some("my.server"));
         assert_eq!(line("ib.naominet.jp").as_deref(), Some("bill.server"));
@@ -151,6 +158,6 @@ mod tests {
         assert_eq!(line("*.amlog.sys-all.net").as_deref(), Some("my.server"));
         // Empty: the name does not resolve.
         assert_eq!(line("mobirouter.loc").as_deref(), Some(""));
-        assert_eq!(rules.lines().count(), 2 + 13 + 4 + 4 + 2);
+        assert_eq!(names.len(), 2 + 13 + 4 + 4 + 2);
     }
 }

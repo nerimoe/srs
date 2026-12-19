@@ -1,5 +1,6 @@
 //! Typed wrapper for the core `"srs"` service.
 
+use std::net::Ipv4Addr;
 use std::ops::Deref;
 
 use crate::{Flow, Import, Interface, Result, State, Subscription};
@@ -169,6 +170,32 @@ impl Srs {
         Ok(())
     }
 
+    /// Makes each name that the game looks up lead to its server instead, such as
+    /// `("naominet.jp", "my.server")`: a host name or an address. An empty server is nowhere, so
+    /// that the name does not exist; `*` is where Windows says. A name that starts with `*` is
+    /// every name that ends with the rest, such as `*.loc`; the name itself counts before an
+    /// ending, and a longer ending before a shorter one. They replace what this plugin has set
+    /// before, and are gone when it stops. Games go by them from when they start; of several
+    /// plugins, the one loaded last counts for a name.
+    pub fn set_names(&self, names: &[(&str, &str)]) -> Result<()> {
+        let state = self.interface.state("names")?;
+        let lines: Vec<String> = names
+            .iter()
+            .map(|(name, server)| format!("{name} {server}").trim().to_string())
+            .collect();
+        state.set(lines.join("\n").as_bytes());
+        Ok(())
+    }
+
+    /// Makes the game believe that the PC is in `network`, in place of the one it is in, or in
+    /// none of its own with `None`. It replaces what this plugin has set before, and is gone when
+    /// it stops. Games see it from when they start; of several plugins, the one loaded last counts.
+    pub fn set_network(&self, network: Option<&Network>) -> Result<()> {
+        let state = self.interface.state("network")?;
+        state.set(network.map(Network::lines).unwrap_or_default().as_bytes());
+        Ok(())
+    }
+
     /// DIP switch `n` (1 to 8) of the cabinet. The hook reads it when the game starts.
     pub fn dipsw(&self, n: u8) -> Result<DipSwitch> {
         self.interface.state(&format!("dipsw.{n}")).map(DipSwitch)
@@ -185,6 +212,35 @@ pub struct Updatable {
     pub url: String,
     /// Its DLL in the plugins folder, not the copy that runs.
     pub path: String,
+}
+
+/// The network that a game believes the PC to be in, see [`Srs::set_network`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Network {
+    /// The address of the PC.
+    pub local: Ipv4Addr,
+    pub router: Ipv4Addr,
+    /// The network itself, such as `192.168.100.0`.
+    pub subnet: Ipv4Addr,
+    /// Where what the game sends to everyone of the network goes, if anywhere else.
+    pub broadcast: Option<Ipv4Addr>,
+    pub mac: [u8; 6],
+}
+
+impl Network {
+    /// As the state `network` of `srs` has it: `local`, `router`, `subnet`, `broadcast` and
+    /// `mac`, each on a line with its value.
+    pub fn lines(&self) -> String {
+        let [a, b, c, d, e, f] = self.mac;
+        let mut lines = format!(
+            "local {}\nrouter {}\nsubnet {}\nmac {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}",
+            self.local, self.router, self.subnet
+        );
+        if let Some(broadcast) = self.broadcast {
+            lines.push_str(&format!("\nbroadcast {broadcast}"));
+        }
+        lines
+    }
 }
 
 /// A value of the registry, see [`Srs::set_registry`].

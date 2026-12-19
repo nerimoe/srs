@@ -2,10 +2,9 @@
 //!
 //! `srs.exe` announces each registered device's `(id, Transport)` during the IPC handshake.
 //! This module knows nothing about arcade hardware protocols (IO4, NFC, LED15070, VFD, etc.);
-//! it only hooks the requested Win32 transport (COM port, HID phantom device, IOCTL driver path,
-//! or DNS/netenv control plane) and forwards raw I/O to `srs.exe` over IPC.
+//! it only hooks the requested Win32 transport (COM port, HID phantom device or IOCTL driver path)
+//! and forwards raw I/O to `srs.exe` over IPC.
 
-use std::net::Ipv4Addr;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -204,7 +203,6 @@ use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use bus::ipc::Client;
 use bus::{MirrorQuery, RawDevice, Transport};
-use winhook::dns::{dns_hook_set_resolver, DnsDecision};
 use winhook::iobuf::failed;
 use winhook::iohook::{
     iohook_invoke_next, iohook_open_nul_fd, iohook_push_handler, Irp, IrpOp, STATUS_PENDING_USIZE,
@@ -222,50 +220,6 @@ const HID_GUID: GUID = GUID {
 };
 const IOCTL_HID_SET_OUTPUT_REPORT: u32 = (0x0B << 16) | (101 << 2) | 1;
 const IOCTL_HID_GET_INPUT_REPORT: u32 = (0x0B << 16) | (104 << 2) | 2;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NetenvOverride {
-    pub local_ip: Ipv4Addr,
-    pub router_ip: Ipv4Addr,
-    pub subnet: Ipv4Addr,
-    pub broadcast: Option<Ipv4Addr>,
-    pub mac: [u8; 6],
-}
-
-fn parse_mac(s: &str) -> Option<[u8; 6]> {
-    let mut mac = [0u8; 6];
-    let mut parts = s.split(':');
-    for slot in &mut mac {
-        *slot = u8::from_str_radix(parts.next()?, 16).ok()?;
-    }
-    parts.next().is_none().then_some(mac)
-}
-
-fn decode_netenv(text: &str) -> Option<NetenvOverride> {
-    let mut local_ip = None;
-    let mut router_ip = None;
-    let mut subnet = None;
-    let mut broadcast = None;
-    let mut mac = None;
-    for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else { continue };
-        match k {
-            "local" => local_ip = v.parse().ok(),
-            "router" => router_ip = v.parse().ok(),
-            "subnet" => subnet = v.parse().ok(),
-            "broadcast" => broadcast = v.parse().ok(),
-            "mac" => mac = parse_mac(v),
-            _ => {}
-        }
-    }
-    Some(NetenvOverride {
-        local_ip: local_ip?,
-        router_ip: router_ip?,
-        subnet: subnet?,
-        broadcast,
-        mac: mac?,
-    })
-}
 
 fn raw_ioctl(raw: &dyn RawDevice, irp: &mut Irp) -> Option<HRESULT> {
     let data = unsafe { irp.read_write_bytes() }.to_vec();
@@ -923,37 +877,6 @@ impl HidProxy {
     }
 }
 
-fn resolve_dns(raw: &dyn RawDevice, host: &str) -> DnsDecision {
-    let mut req = Vec::with_capacity(4 + host.len());
-    req.extend_from_slice(b"dns\0");
-    req.extend_from_slice(host.as_bytes());
-    let mut out = [0u8; 272];
-    match raw.on_ioctl(0, &req, &mut out) {
-        Ok(n) => {
-            let resp = &out[..n];
-            if let Some(target) = resp.strip_prefix(b"redirect\0") {
-                match std::str::from_utf8(target) {
-                    Ok(t) => DnsDecision::Redirect(t.to_string()),
-                    Err(_) => DnsDecision::Passthrough,
-                }
-            } else if resp == b"block" {
-                DnsDecision::Block
-            } else {
-                DnsDecision::Passthrough
-            }
-        }
-        Err(_) => DnsDecision::Passthrough,
-    }
-}
-
-fn query_netenv(raw: &dyn RawDevice) -> Option<NetenvOverride> {
-    let mut out = [0u8; 256];
-    match raw.on_ioctl(0, b"netenv", &mut out) {
-        Ok(n @ 1..) => std::str::from_utf8(&out[..n]).ok().and_then(decode_netenv),
-        _ => None,
-    }
-}
-
 struct Registry {
     serials: Vec<SerialProxy>,
     hids: Vec<Arc<HidProxy>>,
@@ -963,11 +886,10 @@ struct Registry {
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
 
 /// Installs raw Win32 transport proxies for every device announced by `srs.exe`.
-pub fn init(client: &Client) -> Result<Option<NetenvOverride>, HRESULT> {
+pub fn init(client: &Client) -> Result<(), HRESULT> {
     let mut serials = Vec::new();
     let mut hids = Vec::new();
     let mut ioctls = Vec::new();
-    let mut netenv = None;
 
     for dev in client.devices() {
         if dev.transport == Transport::Virtual {
@@ -994,11 +916,6 @@ pub fn init(client: &Client) -> Result<Option<NetenvOverride>, HRESULT> {
                 ioctls.push(IoctlProxy::new(path.clone(), endpoint)?);
                 dprintf!("Transport: hooked IOCTL '{path}' for '{}'\n", dev.id);
             }
-            Transport::Net => {
-                netenv = query_netenv(endpoint.as_ref());
-                dns_hook_set_resolver(move |host| resolve_dns(endpoint.as_ref(), host));
-                dprintf!("Transport: hooked network control plane for '{}'\n", dev.id);
-            }
         }
     }
 
@@ -1010,7 +927,7 @@ pub fn init(client: &Client) -> Result<Option<NetenvOverride>, HRESULT> {
             return Err(hr);
         }
     }
-    Ok(netenv)
+    Ok(())
 }
 
 fn handle_irp(irp: &mut Irp) -> HRESULT {
@@ -1281,46 +1198,6 @@ mod tests {
         sized.wait_report(|| true, &mut report).unwrap();
         assert_eq!(report.len(), 16);
         assert!(report.iter().all(|&b| b == 0x3C));
-    }
-
-    #[test]
-    fn net_transport_decodes_generic_dns_and_netenv_responses() {
-        struct MockNetRaw;
-        impl RawDevice for MockNetRaw {
-            fn on_ioctl(&self, code: u32, data: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-                assert_eq!(code, 0);
-                let resp: &[u8] = if let Some(host) = data.strip_prefix(b"dns\0") {
-                    match host {
-                        b"a.example" => b"redirect\x00127.0.0.10",
-                        b"b.example" => b"block",
-                        b"c.example" => b"passthrough",
-                        _ => b"fallback",
-                    }
-                } else if data == b"netenv" {
-                    b"local=192.168.1.50\nrouter=192.168.1.1\nsubnet=255.255.255.0\nbroadcast=192.168.1.255\nmac=00:11:22:33:44:55\n"
-                } else {
-                    return Err(E_FAIL);
-                };
-                out[..resp.len()].copy_from_slice(resp);
-                Ok(resp.len())
-            }
-        }
-
-        let raw = MockNetRaw;
-        assert_eq!(resolve_dns(&raw, "a.example"), DnsDecision::Redirect("127.0.0.10".into()));
-        assert_eq!(resolve_dns(&raw, "b.example"), DnsDecision::Block);
-        assert_eq!(resolve_dns(&raw, "c.example"), DnsDecision::Passthrough);
-        assert_eq!(resolve_dns(&raw, "d.example"), DnsDecision::Passthrough);
-        assert_eq!(
-            query_netenv(&raw),
-            Some(NetenvOverride {
-                local_ip: Ipv4Addr::new(192, 168, 1, 50),
-                router_ip: Ipv4Addr::new(192, 168, 1, 1),
-                subnet: Ipv4Addr::new(255, 255, 255, 0),
-                broadcast: Some(Ipv4Addr::new(192, 168, 1, 255)),
-                mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
-            })
-        );
     }
 
     #[test]

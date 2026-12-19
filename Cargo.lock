@@ -46,7 +46,6 @@ name = "net-router"
 version = "0.1.0"
 dependencies = [
  "srs-plugin",
- "srs-sega",
 ]
 
 [[package]]

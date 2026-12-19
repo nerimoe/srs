@@ -484,8 +484,6 @@ impl Io4Frame {
 }
 
 srs_plugin::service! {
-    /// DNS and the virtual LAN. See docs/plugins.md for what it has, and for the payloads.
-    pub struct Net("net");
     /// The display that shows texts. See [`VfdState`].
     pub struct Vfd("vfd");
     /// The LED boards
@@ -505,7 +503,6 @@ srs_plugin::commands! {
     Io4 = "io4",
     Led15070 = "led15070",
     Led15093 = "led15093",
-    Net = "net",
     Slider = "slider",
     Nfc = "nfc",
     Nusec = "nusec",

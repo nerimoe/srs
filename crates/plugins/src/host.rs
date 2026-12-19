@@ -23,8 +23,8 @@ use srs_plugin::abi::{
     HOOK_STOP, MIRROR_EVENT_FLAG_WRITE_BEHIND, MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE,
     MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM, MIRROR_WRITE_BEHIND, NOBODY,
     TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
-    TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_NET,
-    TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
+    TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_SERIAL,
+    TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -1030,7 +1030,6 @@ unsafe extern "C" fn register_transport(
             Transport::Hid { path: text(path).to_string(), report_len: param0, period_us: param1 }
         }
         TRANSPORT_IOCTL => Transport::Ioctl { path: text(path).to_string() },
-        TRANSPORT_NET => Transport::Net,
         _ => return std::ptr::null_mut(),
     };
     ctx.inner.context.bus.register_device_of(ctx.plugin, id, transport);

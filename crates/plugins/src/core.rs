@@ -13,6 +13,10 @@
 //!   them when a game starts, and knows none by itself
 //! - `State`: `paths` (`MergeMode::Keyed`), where games find files and folders instead of where
 //!   they look, one `<from> <to>` per line, see `Srs::set_paths`. The same goes for them
+//! - `State`: `names` (`MergeMode::Keyed`), where the names that games look up lead instead, one
+//!   `<name> <where>` per line, see `Srs::set_names`. The same goes for them
+//! - `State`: `network` (`MergeMode::Keyed`), the network that games believe the PC to be in, see
+//!   `Srs::set_network`. The same goes for it
 //! - `State`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
 //!   of `[key, default, comment]` for settings and `[table, comment]` for sections (`MergeMode::Latest`)
 //! - `Hook`: `handshake`, run when a process with the hook connects, before it learns its devices
@@ -99,6 +103,8 @@ struct SrsHandles {
     settings_renamed: State,
     registry: State,
     paths: State,
+    names: State,
+    network: State,
     updatable: State,
     handshake: Hook,
     dipsw: Vec<State>,
@@ -133,11 +139,17 @@ impl CoreBridge {
     pub(crate) fn hook_settings(&self, mut settings: config::Values) -> config::Values {
         let handles = self.handles.lock().unwrap();
         let dipsw = handles.as_ref().map(|h| h.dipsw.clone());
-        let tables = handles
-            .as_ref()
-            .map(|h| [("registry", h.registry.clone()), ("paths", h.paths.clone())]);
+        let tables = handles.as_ref().map(|h| {
+            [
+                ("registry", h.registry.clone()),
+                ("paths", h.paths.clone()),
+                ("names", h.names.clone()),
+                ("network", h.network.clone()),
+            ]
+        });
         drop(handles);
-        // What plugins make up of the registry and of where files are, one per line.
+        // What plugins make up of the registry, of where files are, of where names lead and of
+        // the network, one per line.
         for (name, state) in tables.into_iter().flatten() {
             let text = state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()));
             let lines = text.iter().flat_map(|text| text.lines()).filter(|l| !l.trim().is_empty());
@@ -512,6 +524,8 @@ impl Srs {
         game[1].set(settings.platform.platform_id.as_bytes());
         let registry = svc.state("registry", MergeMode::Keyed)?;
         let paths = svc.state("paths", MergeMode::Keyed)?;
+        let names = svc.state("names", MergeMode::Keyed)?;
+        let network = svc.state("network", MergeMode::Keyed)?;
         let mut states = Vec::new();
         for (name, val) in [
             ("config", core.config.to_string_lossy().as_bytes().to_vec()),
@@ -559,6 +573,8 @@ impl Srs {
                 settings_renamed,
                 registry,
                 paths,
+                names,
+                network,
                 updatable,
                 handshake,
                 dipsw,

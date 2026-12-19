@@ -1,6 +1,6 @@
 //! Connects plugins with raw OS devices and with each other.
 //!
-//! Raw `Device`s represent OS transports (`Serial`, `Hid`, `Ioctl`, `Net`) that plugins can
+//! Raw `Device`s represent OS transports (`Serial`, `Hid`, `Ioctl`) that plugins can
 //! `claim`. Two primitives live on global `Service` (`Interface`) objects: multi-source `State`
 //! (with core-executed merge modes and async subscriptions) and middleware `Hook`s. Nothing in here
 //! knows what any of it means.
@@ -1184,7 +1184,7 @@ mod tests {
         );
         let held = sentinel.clone();
         let _sub = state.subscribe(&a, false, Arc::new(move |_| _ = &held)).unwrap();
-        bus.register_device_of(&a, "dev", Transport::Net);
+        bus.register_device_of(&a, "dev", Transport::Ioctl { path: "dev".into() });
         bus.device(&a, "dev").unwrap().claim(&a, Arc::new(DummyRaw));
         bus.provide_service(&a, "own").unwrap();
         assert_eq!(bus.registrations().iter().filter(|(_, p)| p.name == "a").count(), 4);

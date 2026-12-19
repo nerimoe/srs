@@ -6,7 +6,6 @@ pub(crate) mod ioctl;
 pub mod led15070;
 pub mod led15093;
 mod mirror;
-pub(crate) mod net;
 pub(crate) mod nfc;
 pub(crate) mod sg;
 pub mod slider;
@@ -115,7 +114,6 @@ parsers! {
     Io4: "io4", io4::COMMANDS, Arc<io4::Board>, |c, d, _| io4::Board::attach(c, d);
     Led15070: "led15070", led15070::COMMANDS, Arc<led15070::Board>, |c, d, u| led15070::Board::attach(c, d, u), units: true;
     Led15093: "led15093", led15093::COMMANDS, Arc<led15093::Board>, |c, d, u| led15093::Board::attach(c, d, u), units: true;
-    Net: "net", net::COMMANDS, net::NetFrame, |c, _, _| Ok(net::NetFrame::new(c));
     Nfc: "nfc", nfc::COMMANDS, Arc<nfc::Reader>, |c, d, _| nfc::Reader::attach(c.waits(srs_sega::Nfc::WAIT_FOR_CARD), d);
     Nusec: "nusec", ioctl::NUSEC, Arc<ioctl::Ioctls>, |c, _, _| Ok(Arc::new(ioctl::Ioctls::new(c)));
     Slider: "slider", slider::COMMANDS, Arc<slider::Slider>, |c, d, _| slider::Slider::attach(c, d);

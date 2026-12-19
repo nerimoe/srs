@@ -686,7 +686,6 @@ impl Ctx {
                 (abi::TRANSPORT_HID, Some(c_str(path)), *report_len, *period_us, 0)
             }
             Transport::Ioctl { path } => (abi::TRANSPORT_IOCTL, Some(c_str(path)), 0, 0, 0),
-            Transport::Net => (abi::TRANSPORT_NET, None, 0, 0, 0),
         };
         let path_ptr = path.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
         let handle = unsafe {

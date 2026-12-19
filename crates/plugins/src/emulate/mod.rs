@@ -1,4 +1,4 @@
-//! Built-in `emulate.*` plugins (`hwmon`, `io4`, `led15070`, `led15093`, `net`, `nfc`, `nusec`,
+//! Built-in `emulate.*` plugins (`hwmon`, `io4`, `led15070`, `led15093`, `nfc`, `nusec`,
 //! `slider`, `vfd`).
 //!
 //! Each answers the commands of one device, and offers a service through which other plugins can
@@ -9,9 +9,6 @@ mod hwmon;
 mod io4;
 mod led15070;
 mod led15093;
-mod net;
-#[cfg(test)]
-mod net_wire;
 mod nfc;
 mod nusec;
 mod slider;
@@ -52,12 +49,11 @@ impl<E: Emulator> Plugin for Emulate<E> {
     }
 }
 
-pub const ALL: [fn(&mut Registrar<'_>); 9] = [
+pub const ALL: [fn(&mut Registrar<'_>); 8] = [
     register::<Emulate<hwmon::Hwmon>>,
     register::<Emulate<io4::Io4Board>>,
     register::<Emulate<led15070::Led15070>>,
     register::<Emulate<led15093::Led15093>>,
-    register::<Emulate<net::Net>>,
     register::<Emulate<nfc::NfcReader>>,
     register::<Emulate<nusec::Nusec>>,
     register::<Emulate<slider::Slider>>,
@@ -86,7 +82,7 @@ pub mod test {
     use crate::host::test::TestBus;
 
     const ALL_SERVICES: &[&str] = &[
-        "hwmon", "io4", "led15070", "led15093", "net", "nfc", "nusec", "slider", "vfd", "mux.io4",
+        "hwmon", "io4", "led15070", "led15093", "nfc", "nusec", "slider", "vfd", "mux.io4",
         "mux.nfc",
     ];
 
@@ -133,7 +129,6 @@ pub mod test {
                 "led15070" => init::<super::led15070::Led15070>,
                 "led15093" => init::<super::led15093::Led15093>,
                 "slider" => init::<super::slider::Slider>,
-                "net" => init::<super::net::Net>,
                 "nfc" => init::<super::nfc::NfcReader>,
                 "vfd" => init::<super::vfd::Vfd>,
                 other => panic!("unknown test module {other}"),

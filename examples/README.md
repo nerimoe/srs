@@ -8,7 +8,7 @@ These talk to built-in services asynchronously on their own threads and cannot b
 |---|---|
 | [xbox-controller](xbox-controller/src/lib.rs) | Plays maimai DX or O.N.G.E.K.I. with an Xbox controller: settings, buttons, levers, coins |
 | [network-card](network-card/src/lib.rs) | Scans a card sent over HTTP: cards, own threads, offering a state to other plugins |
-| [net-router](net-router/src/lib.rs) | Uses `Service("net")`: `State("dns_rules")`, `Hook("dns_resolve")`, and `State("net.dns.resolved")` |
+| [net-router](net-router/src/lib.rs) | Sends names that the game looks up to other servers: `Srs::set_names` |
 | [wled-lights](wled-lights/src/lib.rs) | Button lights on an LED strip: settings that apply at once (`update`), one instance per strip (`use`) |
 
 ## Advanced plugins (synchronous commands & raw devices)

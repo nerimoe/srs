@@ -83,7 +83,6 @@
 #define SRS_TRANSPORT_SERIAL  1
 #define SRS_TRANSPORT_HID     2
 #define SRS_TRANSPORT_IOCTL   3
-#define SRS_TRANSPORT_NET     4
 #define SRS_TRANSPORT_FLAG_THROTTLE_ASYNC_READ (1u << 0)
 
 /* Mirror request/response modes (srs_mirror_spec::kind) */

@@ -46,7 +46,6 @@ pub const TRANSPORT_VIRTUAL: u32 = 0;
 pub const TRANSPORT_SERIAL: u32 = 1;
 pub const TRANSPORT_HID: u32 = 2;
 pub const TRANSPORT_IOCTL: u32 = 3;
-pub const TRANSPORT_NET: u32 = 4;
 
 /// Mirror request/response modes (`CMirrorSpec::kind`).
 pub const MIRROR_NONE: u32 = 0;

@@ -15,21 +15,20 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use crate::dprintf;
 use crate::pe::{hook_table_apply, HookSymbol};
 
-/// What the resolver (the `net` device of srs.exe) says about a name. Nothing here knows any name:
-/// without a resolver, there are no hooks.
+/// Where a name that the game looks up leads, as a line of the state `names` of `srs` has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DnsDecision {
-    /// Redirect the query to a different host/IP.
+    /// To this host or address instead.
     Redirect(String),
-    /// Block resolution (`DNS_ERROR_RCODE_NAME_ERROR` / `WSAHOST_NOT_FOUND`).
+    /// Nowhere (`DNS_ERROR_RCODE_NAME_ERROR` / `WSAHOST_NOT_FOUND`).
     Block,
-    /// Leave the name to Windows.
+    /// Where Windows says.
     Passthrough,
 }
 
-type ResolverFn = Box<dyn Fn(&str) -> DnsDecision + Send + Sync>;
-
-static RESOLVER: OnceLock<Mutex<Option<ResolverFn>>> = OnceLock::new();
+/// What srs.exe told of names when the game started. Nothing here knows any name: without a
+/// line, there are no hooks.
+static NAMES: OnceLock<Mutex<Vec<(String, DnsDecision)>>> = OnceLock::new();
 static INIT: OnceLock<()> = OnceLock::new();
 
 static mut NEXT_DNS_QUERY_A: *const c_void = ptr::null();
@@ -41,18 +40,56 @@ static mut NEXT_GETADDRINFO: *const c_void = ptr::null();
 static mut NEXT_GETADDRINFO_W: *const c_void = ptr::null();
 static mut NEXT_WINHTTP_CONNECT: *const c_void = ptr::null();
 
-/// Installs the hooks, and the resolver that they ask about every name.
-pub fn dns_hook_set_resolver(f: impl Fn(&str) -> DnsDecision + Send + Sync + 'static) {
-    dns_hook_init();
-    if let Ok(mut slot) = RESOLVER.get_or_init(|| Mutex::new(None)).lock() {
-        *slot = Some(Box::new(f));
+/// A line `<name> <where>`: the name alone leads nowhere, and `*` in place of where is what
+/// Windows says. A name that starts with `*` is every name that ends with the rest.
+pub fn parse_line(line: &str) -> Result<(String, DnsDecision), String> {
+    let mut parts = line.split_whitespace();
+    let name = parts.next().ok_or("no name")?.to_ascii_lowercase();
+    let decision = match parts.next() {
+        None => DnsDecision::Block,
+        Some("*") => DnsDecision::Passthrough,
+        Some(to) => DnsDecision::Redirect(to.to_string()),
+    };
+    match parts.next() {
+        Some(more) => Err(format!("'{more}' after where it leads")),
+        None => Ok((name, decision)),
     }
+}
+
+/// Makes names lead where `lines` say, and installs the hooks if there are any. What is wrong
+/// with the lines that say nothing is returned.
+pub fn dns_hook_push_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let mut names = Vec::new();
+    for line in lines {
+        match parse_line(line) {
+            Ok(name) => names.push(name),
+            Err(why) => wrong.push(format!("'{line}': {why}")),
+        }
+    }
+    if !names.is_empty() {
+        NAMES.get_or_init(Mutex::default).lock().unwrap().extend(names);
+        dns_hook_init();
+    }
+    wrong
+}
+
+/// Where `host` leads by `names`: the line of the name itself, or else of the longest ending.
+pub fn decide(names: &[(String, DnsDecision)], host: &str) -> DnsDecision {
+    let host = host.to_ascii_lowercase();
+    if let Some((_, decision)) = names.iter().find(|(name, _)| *name == host) {
+        return decision.clone();
+    }
+    let ending =
+        |name: &str| name.strip_prefix('*').filter(|end| host.ends_with(end)).map(str::len);
+    let fits = names.iter().filter_map(|(name, decision)| Some((ending(name)?, decision)));
+    fits.max_by_key(|(len, _)| *len).map_or(DnsDecision::Passthrough, |(_, d)| d.clone())
 }
 
 /// Where `host` goes instead: `Some("")` for nowhere, `None` for where it would by itself.
 fn match_rule(host: &str) -> Option<String> {
-    let guard = RESOLVER.get()?.lock().ok()?;
-    match guard.as_ref()?(host) {
+    let names = NAMES.get()?.lock().ok()?;
+    match decide(&names, host) {
         DnsDecision::Redirect(to) => Some(to),
         DnsDecision::Block => Some(String::new()),
         DnsDecision::Passthrough => None,
@@ -380,5 +417,24 @@ pub fn dns_hook_apply_hooks(target: HMODULE) {
         hook_table_apply(target, "dnsapi.dll", &dns_syms);
         hook_table_apply(target, "ws2_32.dll", &ws2_syms);
         hook_table_apply(target, "winhttp.dll", &http_syms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_leads_where_its_line_says_and_the_longest_ending_counts() {
+        let lines = ["Naominet.jp 10.0.0.5", "*.loc", "*.shop.loc 10.0.0.6", "direct.loc *"];
+        let names: Vec<_> = lines.iter().map(|l| parse_line(l).unwrap()).collect();
+        let to = |host: &str| decide(&names, host);
+        assert_eq!(to("NAOMINET.jp"), DnsDecision::Redirect("10.0.0.5".into()));
+        assert_eq!(to("ib.naominet.jp"), DnsDecision::Passthrough);
+        assert_eq!(to("router.loc"), DnsDecision::Block);
+        assert_eq!(to("a.shop.loc"), DnsDecision::Redirect("10.0.0.6".into()));
+        assert_eq!(to("direct.loc"), DnsDecision::Passthrough);
+        assert!(parse_line("").is_err());
+        assert!(parse_line("a b c").is_err());
     }
 }

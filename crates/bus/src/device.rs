@@ -96,8 +96,6 @@ pub enum Transport {
     Hid { path: String, report_len: u32, period_us: u32 },
     /// Virtual Win32 IOCTL driver path (e.g. `\??\FddDriver`, `\\.\sghwmonitor`).
     Ioctl { path: String },
-    /// Network control plane (DNS resolver hook + optional netenv override).
-    Net,
 }
 
 /// Receives live keyed-mirror slot updates and claim state for a bus [`Device`].

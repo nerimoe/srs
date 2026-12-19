@@ -1,5 +1,5 @@
 //! Pretends the cabinet sits on an ideal /24 LAN with a reachable router: the one that srs.exe
-//! tells of (its `net` device). It knows no address by itself.
+//! tells of (the state `network` of `srs`). It knows no address by itself.
 
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
@@ -341,8 +341,58 @@ unsafe extern "system" fn hook_sendto(
     next(socket, buf, len, flags, ptr::addr_of!(dest).cast(), sockaddr_len)
 }
 
+fn parse_mac(text: &str) -> Option<[u8; 6]> {
+    let bytes: Option<Vec<u8>> =
+        text.split(':').map(|part| u8::from_str_radix(part, 16).ok()).collect();
+    bytes?.try_into().ok()
+}
+
+/// The network that `lines` tell of, as the state `network` of `srs` has it: `local`, `router`
+/// and `subnet` with an address each, `mac` with `01:02:03:04:05:06`, and `broadcast` with the
+/// address that gets what the game sends to everyone, if anything does. `None` without lines.
+#[allow(clippy::type_complexity)]
+pub fn parse_lines<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<(Ipv4Addr, Ipv4Addr, Ipv4Addr, Option<Ipv4Addr>, [u8; 6])>, String> {
+    let (mut local, mut router, mut subnet, mut broadcast, mut mac) =
+        (None, None, None, None, None);
+    let mut any = false;
+    for line in lines {
+        any = true;
+        let (what, value) = line.trim().split_once(' ').ok_or(format!("'{line}': no value"))?;
+        let ip = || value.trim().parse().map_err(|_| format!("'{line}': not an address"));
+        match what {
+            "local" => local = Some(ip()?),
+            "router" => router = Some(ip()?),
+            "subnet" => subnet = Some(ip()?),
+            "broadcast" => broadcast = Some(ip()?),
+            "mac" => mac = Some(parse_mac(value.trim()).ok_or(format!("'{line}': not a MAC"))?),
+            _ => return Err(format!("'{line}': not known")),
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let need = |what: &str| format!("no {what}");
+    Ok(Some((
+        local.ok_or_else(|| need("local"))?,
+        router.ok_or_else(|| need("router"))?,
+        subnet.ok_or_else(|| need("subnet"))?,
+        broadcast,
+        mac.ok_or_else(|| need("mac"))?,
+    )))
+}
+
+/// Makes the game see the network that `lines` tell of ([`parse_lines`]), if there are any.
+pub fn install_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    if let Some((local, router, subnet, broadcast, mac)) = parse_lines(lines)? {
+        install(local, router, subnet, broadcast, mac);
+    }
+    Ok(())
+}
+
 /// Makes the game see this network in place of that of the PC. Once: the first one stays.
-pub fn install(
+fn install(
     local_ip: Ipv4Addr,
     router_ip: Ipv4Addr,
     subnet: Ipv4Addr,

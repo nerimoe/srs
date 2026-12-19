@@ -145,7 +145,7 @@ impl Devices {
 }
 
 /// What plugins say about devices, see [`Devices::declare`]: one line for each,
-/// `<id> serial <port> <baud> [throttled]`, `<id> hid <path> <report_len> <period_us>`, `<id> ioctl <path>`, `<id> net`, or
+/// `<id> serial <port> <baud> [throttled]`, `<id> hid <path> <report_len> <period_us>`, `<id> ioctl <path>`, or
 /// `<id> off`.
 pub struct Declared;
 
@@ -161,7 +161,6 @@ impl Declared {
                 format!("{id} hid {path} {report_len} {period_us}")
             }
             Some(Transport::Ioctl { path }) => format!("{id} ioctl {path}"),
-            Some(Transport::Net) => format!("{id} net"),
         }
     }
 
@@ -187,7 +186,6 @@ impl Declared {
                 Some(Transport::Hid { path, report_len, period_us })
             }
             "ioctl" if !args.is_empty() => Some(Transport::Ioctl { path: args.to_string() }),
-            "net" => Some(Transport::Net),
             _ => return None,
         };
         Some((id, transport))
@@ -201,7 +199,6 @@ pub enum Transport {
     Serial { port: u32, baud_rate: u32, throttle_async_read: bool },
     Hid { path: String, report_len: u32, period_us: u32 },
     Ioctl { path: String },
-    Net,
 }
 
 /// Request/response transport mode for a mirrored state.
@@ -330,7 +327,7 @@ impl MirrorSpec {
     }
 }
 
-/// Handle to a raw OS transport device (`Serial`, `Hid`, `Ioctl`, `Net`).
+/// Handle to a raw OS transport device (`Serial`, `Hid`, `Ioctl`).
 #[derive(Clone, Copy)]
 pub struct Device(pub(crate) H);
 

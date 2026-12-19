@@ -1000,7 +1000,6 @@ fn encode_hello(bus: &Bus) -> Vec<u8> {
                 out.extend_from_slice(&(pb.len() as u16).to_le_bytes());
                 out.extend_from_slice(pb);
             }
-            Transport::Net => out.push(4),
         }
     }
     out
@@ -1583,7 +1582,6 @@ fn decode_hello(mut data: &[u8]) -> Option<Vec<DeviceSummary>> {
                 data = &data[2 + plen..];
                 Transport::Ioctl { path }
             }
-            4 => Transport::Net,
             _ => return None,
         };
         devices.push(DeviceSummary { id, claimed: flags & DEV_FLAG_CLAIMED != 0, transport });

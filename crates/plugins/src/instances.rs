@@ -1476,7 +1476,7 @@ mod tests {
         let (hook, event) =
             (svc.hook("hook").unwrap(), svc.state("event", srs_plugin::MergeMode::Latest).unwrap());
         let state = svc.state("state", srs_plugin::MergeMode::Highest).unwrap();
-        t.bus.register_device("dev", bus::Transport::Net);
+        t.bus.register_device("dev", bus::Transport::Ioctl { path: "x".into() });
 
         struct Echo(Arc<()>);
         impl RawDevice for Echo {
@@ -1522,7 +1522,8 @@ mod tests {
                     cmd.reply(&[4]);
                     Flow::Stop
                 })?;
-                ctx.register_transport("dev", &Transport::Net)?.claim(Echo(sentinel.clone()))?;
+                ctx.register_transport("dev", &Transport::Ioctl { path: "x".into() })?
+                    .claim(Echo(sentinel.clone()))?;
                 ctx.spawn("busy", move |stop| {
                     while !stop.is_set() {
                         ran();
@@ -1621,7 +1622,8 @@ mod tests {
 
         pub fn parse(ctx: Ctx) -> Result<()> {
             let commands = Dispatcher::provide(ctx, "frame.x", &[])?;
-            ctx.register_transport("x", &Transport::Net)?.claim(Ioctls(commands))
+            ctx.register_transport("x", &Transport::Ioctl { path: "x".into() })?
+                .claim(Ioctls(commands))
         }
 
         pub fn multiplex(ctx: Ctx) -> Result<()> {
@@ -1637,7 +1639,7 @@ mod tests {
 
         pub fn context() -> &'static Context {
             let c = super::context();
-            c.bus.register_device("x", bus::Transport::Net);
+            c.bus.register_device("x", bus::Transport::Ioctl { path: "x".into() });
             add(c, None, |reg| {
                 reg.name("frame.x").provides("frame.x").on_init(parse);
             });
@@ -1744,7 +1746,9 @@ mod tests {
             }
         }
         add(c, Some(4), |reg| {
-            reg.name("raw").on_init(|ctx| ctx.register_transport("x", &Transport::Net)?.claim(Raw));
+            reg.name("raw").on_init(|ctx| {
+                ctx.register_transport("x", &Transport::Ioctl { path: "x".into() })?.claim(Raw)
+            });
         });
         c.instances.settle(c);
         assert_eq!((running().as_str(), layers::ask(c, &[]).as_str()), ("raw", "raw"));
@@ -1947,7 +1951,7 @@ mod tests {
     fn hung_handler_that_returns_becomes_failed_and_can_restart() {
         use std::sync::mpsc;
         let c = context();
-        c.bus.register_device("x", bus::Transport::Net);
+        c.bus.register_device("x", bus::Transport::Ioctl { path: "x".into() });
         add(c, None, |reg| {
             reg.name("frame.x").provides("frame.x").on_init(layers::parse);
         });
@@ -2020,7 +2024,7 @@ mod tests {
     fn hung_handler_that_never_returns_becomes_stuck() {
         use std::sync::mpsc;
         let c = context();
-        c.bus.register_device("x", bus::Transport::Net);
+        c.bus.register_device("x", bus::Transport::Ioctl { path: "x".into() });
         add(c, None, |reg| {
             reg.name("frame.x").provides("frame.x").on_init(layers::parse);
         });
