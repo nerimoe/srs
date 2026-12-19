@@ -11,3 +11,4 @@ bus.workspace = true
 srs-plugin.workspace = true
 srs-sega.workspace = true
 serde_json.workspace = true
+miniz_oxide.workspace = true

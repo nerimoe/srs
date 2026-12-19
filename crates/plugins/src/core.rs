@@ -17,6 +17,8 @@
 //!   they look, one `<from> <to>` per line, see `Srs::set_paths`. The same goes for them
 //! - `State`: `names` (`MergeMode::Keyed`), where the names that games look up lead instead, one
 //!   `<name> <where>` per line, see `Srs::set_names`. The same goes for them
+//! - `State`: `addresses` (`MergeMode::Keyed`), where connections of games to an address go instead,
+//!   one `<from> <to>` per line, see `Srs::set_addresses`. The same goes for them
 //! - `State`: `network` (`MergeMode::Keyed`), the network that games believe the PC to be in, see
 //!   `Srs::set_network`. The same goes for it
 //! - `State`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
@@ -106,6 +108,7 @@ struct SrsHandles {
     registry: State,
     paths: State,
     names: State,
+    addresses: State,
     network: State,
     updatable: State,
     handshake: Hook,
@@ -146,6 +149,7 @@ impl CoreBridge {
                 ("registry", h.registry.clone()),
                 ("paths", h.paths.clone()),
                 ("names", h.names.clone()),
+                ("addresses", h.addresses.clone()),
                 ("network", h.network.clone()),
             ]
         });
@@ -527,6 +531,7 @@ impl Srs {
         let registry = svc.state("registry", MergeMode::Keyed)?;
         let paths = svc.state("paths", MergeMode::Keyed)?;
         let names = svc.state("names", MergeMode::Keyed)?;
+        let addresses = svc.state("addresses", MergeMode::Keyed)?;
         let network = svc.state("network", MergeMode::Keyed)?;
         let mut states = Vec::new();
         for (name, val) in [
@@ -577,6 +582,7 @@ impl Srs {
                 registry,
                 paths,
                 names,
+                addresses,
                 network,
                 updatable,
                 handshake,
