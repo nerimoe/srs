@@ -2,6 +2,7 @@
 //! as any other plugin.
 
 mod amdaemon;
+mod amvideo;
 mod auto;
 mod config;
 pub mod core;
@@ -28,6 +29,7 @@ mod mux;
 mod netenv;
 mod relay;
 mod segatools;
+mod system;
 mod system_info;
 mod update;
 mod vfs;

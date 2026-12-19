@@ -15,6 +15,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
 };
@@ -407,6 +408,12 @@ fn fake_game_registry() {
     assert_eq!(registry(&keychip, "extra"), Ok((REG_DWORD, vec![7, 0, 0, 0])));
     // The shop network is that of the keychip.
     assert_eq!(adapter_addresses(), ["192.168.55.11"]);
+    // The DLL for the screen is one that the hook stands in for.
+    let name = registry(&format!(r"{SYSTEM_PROPERTY}\amVideo"), "name").unwrap().1;
+    assert_eq!(name, b"$amvideo\0");
+    let dll = unsafe { LoadLibraryA(name.as_ptr()) };
+    assert!(!dll.is_null());
+    assert!(unsafe { GetProcAddress(dll, c"amDllVideoOpen".as_ptr().cast()) }.is_some());
 }
 
 /// The drives of a cabinet are the folders of `[vfs]`, and paths that a plugin says lead elsewhere do.
@@ -426,6 +433,9 @@ fn fake_game_drives() {
     std::fs::write(r"E:\tmpIcf.icf", "icf").unwrap();
     assert_eq!(std::fs::read_to_string(r"my appdata\tmpIcf.icf").unwrap(), "icf");
     assert!(!std::path::Path::new(r"amfs\tmpIcf.icf").exists());
+    // What the board keeps is there before the game reads it: free play, and switch 1 alone.
+    let board = std::fs::read(r"E:\sysfile.dat").unwrap();
+    assert_eq!((board[10], board[0x2808], board[0x5808]), (1, 1, 1));
     let mount = format!(r"{SYSTEM_PROPERTY}\mount");
     assert_eq!(registry(&mount, "AMFS"), Ok((REG_SZ, b"E:\\\0".to_vec())));
     assert_eq!(registry(&mount, "APPDATA"), Ok((REG_SZ, b"Y:\\\0".to_vec())));
@@ -1128,7 +1138,8 @@ fn the_registry_that_the_game_sees_is_what_plugins_say() {
 fn the_drives_that_the_game_sees_are_what_plugins_say() {
     let config = BASE_CONFIG.replace("[vfs]\nenable = false\n", "");
     assert_ne!(config, BASE_CONFIG);
-    let folders = "[vfs]\namfs = 'amfs'\nappdata = 'my appdata'\noption = 'option'\n";
+    let folders = "[vfs]\namfs = 'amfs'\nappdata = 'my appdata'\noption = 'option'\n\
+                   [system]\nfreeplay = true\n";
     let dir = TestDir::new("drives");
     let at = |path: &str| dir.0.join(path);
     std::fs::create_dir_all(at("amfs/sub")).unwrap();
@@ -1136,6 +1147,7 @@ fn the_drives_that_the_game_sees_are_what_plugins_say() {
     std::fs::create_dir_all(at("elsewhere")).unwrap();
     std::fs::write(at("amfs/ICF1"), "system files").unwrap();
     std::fs::write(at("amfs/sub/deep.txt"), "deep").unwrap();
+    std::fs::write(at("amfs/sysfile.dat"), vec![0; 0x6000]).unwrap();
     std::fs::write(at("option/A001/data"), "an option").unwrap();
     std::fs::write(at("elsewhere/note.txt"), "from a plugin").unwrap();
     std::fs::write(

@@ -30,9 +30,9 @@
 //! - `Hook`: `handshake`, run when a process with the hook connects, before it learns its devices
 //!   and settings, for those who tell it something then, such as `devices`
 //! - `State`: `dipsw.1` to `dipsw.8`, the DIP switches of the cabinet, `[1]` for on and `[0]` for
-//!   off. Plugins that know the cabinet set them; the hook reads them when it connects, so a change
-//!   applies the next time the game starts, as on a real cabinet. Unset ones are off, but for
-//!   switch 1, which is on.
+//!   off. Plugins that know the cabinet set them; the plugin `system` gives them to the game when it
+//!   connects, so a change applies the next time the game starts, as on a real cabinet. Unset ones
+//!   are off, but for switch 1, which is on.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -118,7 +118,6 @@ struct SrsHandles {
     updatable: State,
     handshake: Hook,
     tables: Hook,
-    dipsw: Vec<State>,
 }
 
 /// Bridge between the host and the running `srs` plugin's SDK handles.
@@ -172,7 +171,6 @@ impl CoreBridge {
     /// cabinet.
     pub(crate) fn hook_settings(&self, mut settings: config::Values) -> config::Values {
         let handles = self.handles.lock().unwrap();
-        let dipsw = handles.as_ref().map(|h| h.dipsw.clone());
         let said = handles.as_ref().map(|h| {
             let states = [
                 ("registry", h.registry.clone()),
@@ -200,16 +198,6 @@ impl CoreBridge {
             for (name, _) in states {
                 let lines = tables.lines(name).iter().cloned().map(TomlValue::Str).collect();
                 settings.insert(name.into(), TomlValue::Array(lines));
-            }
-        }
-        if let Some(dipsw) = dipsw {
-            for (idx, state) in dipsw.iter().enumerate() {
-                state.value(|value| {
-                    if let Some(value) = value {
-                        let on = value.first().is_some_and(|&b| b != 0);
-                        settings.insert(format!("system.dipsw{}", idx + 1), TomlValue::Bool(on));
-                    }
-                });
             }
         }
         settings
@@ -309,9 +297,7 @@ config! {
         plugins: String = "",
         platform: Section<PlatformSettings>,
         pcbid: Section<Pcbid>,
-        system: Section<System>,
         clock: Section<Clock>,
-        amvideo: Section<Amvideo>,
         gfx: Section<Gfx>,
         misc: Section<Misc>,
         openssl: Section<Openssl>,
@@ -369,27 +355,6 @@ config! {
 }
 
 config! {
-    #[name(en = "Cabinet", zh = "机台", ja = "筐体")]
-    #[doc(
-        en = "Settings of the board of the cabinet. Its DIP switches follow from the kind of cabinet and from [amdaemon] delivery.",
-        zh = "机台主板的设置。主板上的 DIP 开关由机台类型和 [amdaemon] 的 delivery 决定。",
-        ja = "筐体の基板の設定。基板の DIP スイッチは筐体の種類と [amdaemon] の delivery で決まります。",
-    )]
-    struct System {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[advanced]
-        enable: bool = true,
-        #[name(en = "Free play", zh = "免费游玩", ja = "フリープレイ")]
-        #[doc(
-            en = "Play without coins.",
-            zh = "不用投币即可游玩。",
-            ja = "コインなしで遊べます。",
-        )]
-        freeplay: bool = false,
-    }
-}
-
-config! {
     #[name(en = "Clock", zh = "时钟", ja = "時計")]
     struct Clock {
         #[name(en = "Japanese time", zh = "日本时区", ja = "日本時間")]
@@ -415,25 +380,6 @@ config! {
         )]
         #[advanced]
         writeable: bool = false,
-    }
-}
-
-config! {
-    #[name(en = "Screen", zh = "屏幕", ja = "画面")]
-    #[doc(
-        en = "Stands in for the part of the cabinet that sets the resolution and the orientation of the screen (amvideo.dll).",
-        zh = "代替机台上负责设置屏幕分辨率和方向的组件（amvideo.dll）。",
-        ja = "画面の解像度と向きを設定する筐体の部品（amvideo.dll）の代わりをします。",
-    )]
-    struct Amvideo {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[doc(
-            en = "Off: the game needs the real amvideo.dll for your graphics card, and the settings in the registry that go with it.",
-            zh = "关闭后游戏需要和你的显卡对应的真实 amvideo.dll，以及配套的注册表设置。",
-            ja = "オフにすると、グラフィックカードに合った本物の amvideo.dll と、対応するレジストリ設定が必要になります。",
-        )]
-        #[advanced]
-        enable: bool = true,
     }
 }
 
@@ -604,9 +550,8 @@ impl Srs {
         let updatable = svc.state("srs.plugins.updatable", MergeMode::Latest)?;
         let handshake = svc.hook("handshake")?;
         let tables = svc.hook("tables")?;
-        let mut dipsw = Vec::with_capacity(DIPSW as usize);
         for n in 1..=DIPSW {
-            dipsw.push(svc.state(&format!("dipsw.{n}"), MergeMode::Highest)?);
+            states.push(svc.state(&format!("dipsw.{n}"), MergeMode::Highest)?);
         }
         svc.state("exit", MergeMode::Latest)?.subscribe(false, move |u| {
             let Some(data) = u.data else { return };
@@ -630,7 +575,6 @@ impl Srs {
                 updatable,
                 handshake,
                 tables,
-                dipsw,
             });
         }
         Ok(Self { language, game, states, bridge })

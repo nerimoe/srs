@@ -7,22 +7,10 @@ pub struct PcbidConfig {
 }
 
 #[derive(Debug, Clone)]
-pub struct SystemConfig {
-    pub enable: bool,
-    pub freeplay: bool,
-    pub dipsw: [bool; 8],
-}
-
-#[derive(Debug, Clone)]
 pub struct ClockConfig {
     pub timezone: bool,
     pub timewarp: bool,
     pub writeable: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct AmvideoConfig {
-    pub enable: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -53,39 +41,25 @@ pub struct DvdConfig {
 #[derive(Debug, Clone)]
 pub struct PlatformConfig {
     pub pcbid: PcbidConfig,
-    pub system: SystemConfig,
     pub clock: ClockConfig,
-    pub amvideo: AmvideoConfig,
     pub gfx: GfxConfig,
     pub misc: MiscConfig,
     pub openssl: OpensslConfig,
     pub dvd: DvdConfig,
 }
 
-/// Parses `01:02:03:04:05:06`.
 impl PlatformConfig {
     pub fn load(doc: &TomlDoc) -> Self {
-        let mut dipsw = [false; 8];
-        for (i, slot) in dipsw.iter_mut().enumerate() {
-            *slot = doc.get_bool(&format!("system.dipsw{}", i + 1), i == 0);
-        }
-
         Self {
             pcbid: PcbidConfig {
                 enable: doc.get_bool("pcbid.enable", true),
                 serial_no: doc.get_str("pcbid.serial_no", "ACAE01A99999999"),
-            },
-            system: SystemConfig {
-                enable: doc.get_bool("system.enable", true),
-                freeplay: doc.get_bool("system.freeplay", false),
-                dipsw,
             },
             clock: ClockConfig {
                 timezone: doc.get_bool("clock.timezone", true),
                 timewarp: doc.get_bool("clock.timewarp", false),
                 writeable: doc.get_bool("clock.writeable", false),
             },
-            amvideo: AmvideoConfig { enable: doc.get_bool("amvideo.enable", true) },
             gfx: GfxConfig {
                 enable: doc.get_bool("gfx.enable", true),
                 windowed: doc.get_bool("gfx.windowed", false),
