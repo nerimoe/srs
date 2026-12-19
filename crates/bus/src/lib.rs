@@ -598,6 +598,49 @@ mod tests {
     struct DummyRaw;
     impl RawDevice for DummyRaw {}
 
+    /// A connection may close while another thread is setting: what that thread says must not stay.
+    #[test]
+    fn nothing_stays_of_a_connection_that_closes_while_it_is_set() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bus = Bus::default();
+        let plugin = bus.add_plugin("p", "p").unwrap();
+        let iface = bus.provide_service(&plugin, "svc").unwrap();
+        let state = Arc::new(State::default());
+        iface.add("x", Member::State(state.clone()));
+        let next: Mutex<Option<Arc<Connection>>> = Mutex::default();
+        let (round, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        const ROUNDS: usize = 100_000;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=ROUNDS {
+                    while round.load(Ordering::Acquire) < n {
+                        std::hint::spin_loop();
+                    }
+                    let conn = next.lock().unwrap().clone().unwrap();
+                    state.set_with(&conn, &[1]);
+                    done.store(n, Ordering::Release);
+                }
+            });
+            let mut left = 0;
+            for n in 1..=ROUNDS {
+                let (_, conn) = bus.connect_state(&plugin, &iface, "x", "").unwrap();
+                *next.lock().unwrap() = Some(conn.clone());
+                round.store(n, Ordering::Release);
+                for _ in 0..n % 64 {
+                    std::hint::spin_loop();
+                }
+                conn.close();
+                while done.load(Ordering::Acquire) < n {
+                    std::hint::spin_loop();
+                }
+                left += usize::from(state.value_bytes().is_some());
+                state.remove_connection(conn.id);
+            }
+            assert_eq!(left, 0, "of {ROUNDS}");
+        });
+    }
+
     #[test]
     fn only_those_who_lose_everything_are_displaced() {
         let bus = Bus::default();
