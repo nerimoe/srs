@@ -1051,7 +1051,9 @@ impl State {
     pub fn remove_connection(&self, conn_id: u64) {
         match &self.kind {
             StateKind::Owned { inner, entry_count, watch, mirrors, mirror_count, .. } => {
-                if entry_count.load(Ordering::Acquire) == 0 {
+                // Under the lock, not by `entry_count`: another thread may be in the middle of
+                // setting, and what it adds would stay for good once this has looked.
+                if !inner.lock().unwrap().entries.iter().any(|e| e.conn.id == conn_id) {
                     return;
                 }
                 let (marks, mut job_marks) = self.plan_marks();
