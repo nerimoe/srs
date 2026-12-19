@@ -1,7 +1,9 @@
 //! Built-in `relay` plugin, off unless asked for: everything the game sends to its servers goes
-//! through srs. For every server that names lead to (the state `names` of `srs`), it listens at
+//! through srs. For every name that leads to a server (the state `names` of `srs`), it listens at
 //! an address of this PC, one of 127.83.82.x, and passes on what arrives there to the server:
-//! which server a connection is for shows in the address that it arrives at.
+//! which name a connection is for shows in the address that it arrives at. The game learns the
+//! address as it starts, and keeps it. Where the name leads may change while the game runs: what
+//! arrives from then on goes to the new server.
 //!
 //! amdaemon does not take an address of this PC for a server. So names lead to an address that
 //! nobody has instead, one of 192.0.2.x (which is for examples), and connections to that one go
@@ -14,12 +16,14 @@ mod allnet;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use srs_plugin::plugin::register;
 use srs_plugin::{config, Ctx, Error, Plugin, Registrar, Result, Srs, Subscription, Update};
+use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
 use winhook::dns::{parse_line, DnsDecision};
 
 pub const ALL: [fn(&mut Registrar<'_>); 1] = [register::<Relay>];
@@ -30,13 +34,18 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// How long stopping waits for connections to end.
 const STOP: Duration = Duration::from_secs(2);
 const HEAD_MAX: usize = 64 * 1024;
+/// What a game asks the startup server as it starts.
+const POWER_ON: &str = "/sys/servlet/PowerOn";
 
 config! {
     #[name(en = "Relay", zh = "转发", ja = "中継")]
     #[doc(
-        en = "Passes everything the game sends to its servers through srs, which logs it. Takes effect when the game starts again.",
-        zh = "让游戏发往服务器的所有流量都经过 srs，并记录下来。重新启动游戏后生效。",
-        ja = "ゲームがサーバーへ送るものをすべて srs 経由にして記録します。ゲームの再起動後に反映されます。",
+        en = "Passes everything the game sends to its servers through srs, which logs it. With it, another server in [dns] counts at once, while the game runs: change it between two plays, not during one. What the game got from the server as it started, such as events, stays until it starts again.
+              Turning it on or off takes effect when the game starts again.",
+        zh = "让游戏发往服务器的所有流量都经过 srs，并记录下来。开启后，在 [dns] 里换服务器会在游戏运行中立即生效：请在两局之间换，不要在一局当中换。游戏启动时从服务器拿到的内容（例如活动）要到重新启动游戏才会更新。
+              开启或关闭它本身要重新启动游戏后生效。",
+        ja = "ゲームがサーバーへ送るものをすべて srs 経由にして記録します。有効にすると、[dns] のサーバーを変えたときにゲームの実行中でもすぐ反映されます。プレイの途中ではなく、プレイとプレイの間に変えてください。イベントなど、起動時にサーバーから受け取った内容はゲームを再起動するまでそのままです。
+              これ自体のオン・オフはゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
         #[name(en = "On", zh = "启用", ja = "有効")]
@@ -62,31 +71,94 @@ impl Settings {
     }
 }
 
-/// The servers that the relay stands in for, and where it listens for each.
+/// Where what arrives at a place goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Server {
+    host: String,
+    /// The port that it arrived at, if `None`.
+    port: Option<u16>,
+    /// What the paths of the server start with, in place of the `/` that the game asks with.
+    path: String,
+}
+
+impl Server {
+    fn named(host: &str) -> Self {
+        Self { host: host.to_string(), port: None, path: "/".into() }
+    }
+}
+
+/// A place where the relay listens: place `n` is the address 127.83.82.`n + 1`. It is for what
+/// the game reaches at one server, and stays that, whatever server it is at later.
+struct Place {
+    /// For the server of the game that the startup server at this place names, if any is.
+    game_of: Option<usize>,
+    server: Server,
+    /// The port that the relay chose here, if it did.
+    own: Option<u16>,
+}
+
+/// What a game asked a startup server as it started, to ask the next one the same.
+struct Asked {
+    /// The place that it asked at, and the port.
+    at: usize,
+    port: u16,
+    request: Vec<u8>,
+}
+
 #[derive(Default)]
 struct Table {
-    /// Server `n` is at 127.83.82.`n + 1`.
-    servers: Vec<String>,
+    places: Vec<Place>,
+    /// The place of each name that leads to a server. Names that led to one server as they were
+    /// first seen share a place: amdaemon takes some of them for one thing, such as the routers.
+    names: HashMap<String, usize>,
     listeners: Vec<(SocketAddr, TcpListener)>,
+    asked: Vec<Asked>,
+}
+
+fn address(place: usize) -> Ipv4Addr {
+    Ipv4Addr::new(127, 83, 82, place as u8 + 1)
 }
 
 impl Table {
-    fn address(&mut self, server: &str) -> std::io::Result<Ipv4Addr> {
-        let at = match self.servers.iter().position(|s| s.eq_ignore_ascii_case(server)) {
-            Some(at) => at,
-            None if self.servers.len() < 254 => {
-                self.servers.push(server.to_string());
-                self.servers.len() - 1
-            }
-            None => return Err(std::io::Error::other("too many servers")),
-        };
-        Ok(Ipv4Addr::new(127, 83, 82, at as u8 + 1))
+    fn add(&mut self, server: Server, game_of: Option<usize>) -> std::io::Result<usize> {
+        if self.places.len() >= 254 {
+            return Err(std::io::Error::other("too many servers"));
+        }
+        self.places.push(Place { game_of, server, own: None });
+        Ok(self.places.len() - 1)
     }
 
-    fn server(&self, address: IpAddr) -> Option<&str> {
+    /// The place of `name`, which leads to `host`.
+    fn of_name(&mut self, name: &str, host: &str) -> std::io::Result<usize> {
+        if let Some(place) = self.names.get(name) {
+            return Ok(*place);
+        }
+        let shared =
+            |place: &Place| place.game_of.is_none() && place.server.host.eq_ignore_ascii_case(host);
+        let place = match self.places.iter().position(shared) {
+            Some(place) => place,
+            None => self.add(Server::named(host), None)?,
+        };
+        self.names.insert(name.to_string(), place);
+        Ok(place)
+    }
+
+    fn at(&self, address: IpAddr) -> Option<usize> {
         let IpAddr::V4(address) = address else { return None };
         let [127, 83, 82, n] = address.octets() else { return None };
-        self.servers.get(usize::from(n).checked_sub(1)?).map(String::as_str)
+        usize::from(n).checked_sub(1).filter(|at| *at < self.places.len())
+    }
+
+    fn listen(&mut self, place: usize, port: u16) -> std::io::Result<SocketAddr> {
+        let at = SocketAddr::from((address(place), port));
+        if port != 0 && self.listeners.iter().any(|(bound, _)| *bound == at) {
+            return Ok(at);
+        }
+        let listener = TcpListener::bind(at)?;
+        listener.set_nonblocking(true)?;
+        let at = listener.local_addr()?;
+        self.listeners.push((at, listener));
+        Ok(at)
     }
 }
 
@@ -124,38 +196,101 @@ impl Engine {
         }
     }
 
-    /// Where the relay listens for `port` of `server`, from now on if it did not yet.
-    fn listen(&self, server: &str, port: u16) -> std::io::Result<SocketAddr> {
+    /// Where the relay listens for each of `names`, which lead to a server each, at `ports`.
+    /// A name that leads to another server than before takes its place there, with the names
+    /// that share it; what was asked there as the game started is asked again.
+    fn lead(
+        self: &Arc<Self>,
+        names: &[(String, String)],
+        ports: &[u16],
+    ) -> Vec<(String, Ipv4Addr)> {
+        let mut out = Vec::new();
+        let mut decided: HashMap<usize, &str> = HashMap::new();
+        let mut again = Vec::new();
         let mut table = self.table.lock().unwrap();
-        let at = SocketAddr::from((table.address(server)?, port));
-        if !table.listeners.iter().any(|(bound, _)| *bound == at) {
-            let listener = TcpListener::bind(at)?;
-            listener.set_nonblocking(true)?;
-            table.listeners.push((at, listener));
+        for (name, host) in names {
+            let listening = table.of_name(name, host).and_then(|place| {
+                ports.iter().try_for_each(|port| table.listen(place, *port).map(drop))?;
+                Ok(place)
+            });
+            let place = match listening {
+                Ok(place) => place,
+                Err(why) => {
+                    self.log(format!("ERROR: cannot listen for {name} ({host}): {why}"));
+                    continue;
+                }
+            };
+            out.push((name.clone(), address(place)));
+            match decided.get(&place) {
+                Some(first) if !first.eq_ignore_ascii_case(host) => self.log(format!(
+                    "ERROR: {name} leads to {host} now, but goes to {first} with the names that \
+                     it shared a server with, until the game starts again"
+                )),
+                Some(_) => {}
+                None => {
+                    decided.insert(place, host);
+                    if !table.places[place].server.host.eq_ignore_ascii_case(host) {
+                        let was =
+                            std::mem::replace(&mut table.places[place].server, Server::named(host));
+                        self.log(format!("what went to {} goes to {host} from now on", was.host));
+                        if table.asked.iter().any(|asked| asked.at == place) {
+                            again.push(place);
+                        }
+                    }
+                }
+            }
         }
-        Ok(at)
+        drop(table);
+        for place in again {
+            let engine = Arc::clone(self);
+            self.thread(move || engine.ask_again(place));
+        }
+        out
+    }
+
+    /// Runs `f` on a thread that stopping waits for.
+    fn thread(self: &Arc<Self>, f: impl FnOnce() + Send + 'static) {
+        let engine = Arc::clone(self);
+        self.open.lock().unwrap().threads += 1;
+        std::thread::spawn(move || {
+            f();
+            engine.open.lock().unwrap().threads -= 1;
+            engine.closed.notify_all();
+        });
     }
 
     /// Takes on connections until `stopped`.
     fn accept(self: &Arc<Self>, stopped: impl Fn() -> bool) {
         while !stopped() && !self.stopping.load(Ordering::Acquire) {
+            let mut waited: Vec<WSAPOLLFD> = {
+                let table = self.table.lock().unwrap();
+                let fd = |(_, listener): &(SocketAddr, TcpListener)| WSAPOLLFD {
+                    fd: listener.as_raw_socket() as usize,
+                    events: POLLRDNORM,
+                    revents: 0,
+                };
+                table.listeners.iter().map(fd).collect()
+            };
+            // Not for long: there may be more to listen at by then.
+            let ready = match waited.is_empty() {
+                true => 0,
+                false => unsafe { WSAPoll(waited.as_mut_ptr(), waited.len() as u32, 20) },
+            };
+            if ready <= 0 {
+                if ready < 0 || waited.is_empty() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                continue;
+            }
             let mut taken = Vec::new();
             for (at, listener) in &self.table.lock().unwrap().listeners {
                 while let Ok((stream, _)) = listener.accept() {
                     taken.push((stream, *at));
                 }
             }
-            if taken.is_empty() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
             for (stream, at) in taken {
                 let engine = Arc::clone(self);
-                engine.open.lock().unwrap().threads += 1;
-                std::thread::spawn(move || {
-                    engine.serve(stream, at);
-                    engine.open.lock().unwrap().threads -= 1;
-                    engine.closed.notify_all();
-                });
+                self.thread(move || engine.serve(stream, at));
             }
         }
     }
@@ -184,10 +319,13 @@ impl Engine {
     }
 
     fn serve(self: &Arc<Self>, mut client: TcpStream, at: SocketAddr) {
-        let Some(server) = self.table.lock().unwrap().server(at.ip()).map(String::from) else {
-            return;
+        let (place, server) = {
+            let table = self.table.lock().unwrap();
+            let Some(place) = table.at(at.ip()) else { return };
+            (place, table.places[place].server.clone())
         };
-        let to = format!("{server}:{}", at.port());
+        let port = server.port.unwrap_or(at.port());
+        let to = format!("{}:{port}", server.host);
         let started = Instant::now();
         let _ = client.set_nonblocking(false);
         let Some(_client) = self.keep(&client) else { return };
@@ -210,7 +348,7 @@ impl Engine {
         let _ = client.set_read_timeout(None);
         first.truncate(n);
         let outcome = match is_http(&first) {
-            true => self.http(&mut client, &mut upstream, first, &server, at.port()),
+            true => self.http(&mut client, &mut upstream, first, place, &server, port),
             false => upstream.write_all(&first).map(|()| {
                 let (up, down) = pump_both(&mut client, &mut upstream);
                 format!("{} bytes there, {down} back", up + n as u64)
@@ -231,55 +369,146 @@ impl Engine {
         client: &mut TcpStream,
         upstream: &mut TcpStream,
         mut request: Vec<u8>,
-        server: &str,
+        place: usize,
+        server: &Server,
         port: u16,
     ) -> std::io::Result<String> {
         let wrong = |what: &str| std::io::Error::new(ErrorKind::InvalidData, what.to_string());
-        while allnet::split(&request).is_none() {
-            let mut more = [0; 4096];
-            let n = client.read(&mut more)?;
+        let mut more = |request: &mut Vec<u8>| {
+            let mut buf = [0; 4096];
+            let n = client.read(&mut buf)?;
             if n == 0 || request.len() > HEAD_MAX {
                 return Err(wrong("not a whole HTTP request"));
             }
-            request.extend_from_slice(&more[..n]);
+            request.extend_from_slice(&buf[..n]);
+            Ok(())
+        };
+        while allnet::split(&request).is_none() {
+            more(&mut request)?;
         }
-        let (head, body) = allnet::split(&request).ok_or_else(|| wrong("not HTTP"))?;
-        let line = head.lines().next().unwrap_or_default().to_string();
-        let path = line.split(' ').nth(1).unwrap_or_default().to_string();
-        let mut sent = for_server(head, server, port).into_bytes();
-        sent.extend_from_slice(body);
+        let (head, _) = allnet::split(&request).ok_or_else(|| wrong("not HTTP"))?;
+        let starts = head.len() + 4;
+        let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+        // Only at a server that a name leads to: the server of the game is not asked this.
+        let power_on = path.starts_with(POWER_ON) && server.port.is_none();
+        if power_on {
+            // All of it, to ask another server the same later.
+            let length = allnet::header(head, "Content-Length").and_then(|l| l.parse().ok());
+            let length: usize = length.ok_or_else(|| wrong("PowerOn without a length"))?;
+            while request.len() < starts + length.min(HEAD_MAX) {
+                more(&mut request)?;
+            }
+        }
+        let head = String::from_utf8_lossy(&request[..starts - 4]);
+        let mut sent = for_server(&head, server, port).into_bytes();
+        let line = String::from_utf8_lossy(&sent).lines().next().unwrap_or_default().to_string();
+        sent.extend_from_slice(&request[starts..]);
         upstream.write_all(&sent)?;
 
         // The rest of what the game sends, while the server answers.
         let (mut from, mut to) = (client.try_clone()?, upstream.try_clone()?);
         let rest = std::thread::spawn(move || pump(&mut from, &mut to));
         upstream.set_read_timeout(Some(PATIENCE))?;
-        let (status, back) = if path.starts_with("/sys/servlet/PowerOn") {
+        let (status, back) = if power_on {
             let mut answer = Vec::new();
             upstream.read_to_end(&mut answer)?;
-            let mut relay = |host: &str, port: u16| match self.listen(host, port) {
-                Ok(at) => Some(at),
-                Err(why) => {
-                    self.log(format!("ERROR: cannot listen for {host}:{port}: {why}"));
-                    None
-                }
-            };
-            if let Some((new, had)) = allnet::rewrite(&answer, &mut relay) {
-                self.log(format!("the server of the game is {had}"));
+            if let Some(new) = allnet::rewrite(&answer, &mut |uri| self.game_server(place, uri)) {
+                let mut table = self.table.lock().unwrap();
+                table.asked.retain(|asked| asked.at != place);
+                table.asked.push(Asked { at: place, port, request: request.clone() });
                 answer = new;
             }
             client.write_all(&answer)?;
             (status_of(&answer), answer.len() as u64)
         } else {
-            let mut start = [0; 4096];
-            let n = upstream.read(&mut start)?;
-            client.write_all(&start[..n])?;
-            (status_of(&start[..n]), n as u64 + pump(upstream, client))
+            // Up to the status that counts: a server may say to go on first.
+            let mut start = Vec::new();
+            let mut buf = [0; 4096];
+            while status_of(&start).starts_with(['1', '?']) && start.len() < HEAD_MAX {
+                let n = upstream.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                client.write_all(&buf[..n])?;
+                start.extend_from_slice(&buf[..n]);
+            }
+            (status_of(&start), start.len() as u64 + pump(upstream, client))
         };
         let _ = client.shutdown(Shutdown::Both);
         let _ = upstream.shutdown(Shutdown::Both);
         let there = sent.len() as u64 + rest.join().unwrap_or(0);
         Ok(format!("{line}: {status}, {there} bytes there, {back} back"))
+    }
+
+    /// Makes `uri`, which the startup server at `place` names, the server of the game, and says
+    /// where the game finds it: at a place of the relay that stays, whatever server it is.
+    fn game_server(&self, place: usize, uri: &str) -> Option<String> {
+        let Some((host, port, path)) = allnet::server(uri) else {
+            self.log(format!(
+                "the server of the game is {uri}, which the relay cannot stand in for"
+            ));
+            return None;
+        };
+        let server = Server { host, port: Some(port), path };
+        let mut table = self.table.lock().unwrap();
+        let had = table.places.iter().position(|game| game.game_of == Some(place));
+        let game = match had {
+            Some(game) => Ok(game),
+            None => table.add(server.clone(), Some(place)),
+        };
+        let listening = game.and_then(|game| {
+            table.places[game].server = server;
+            match table.places[game].own {
+                Some(port) => Ok(SocketAddr::from((address(game), port))),
+                None => {
+                    table.listen(game, 0).inspect(|at| table.places[game].own = Some(at.port()))
+                }
+            }
+        });
+        drop(table);
+        match listening {
+            Ok(at) => {
+                self.log(format!("the server of the game is {uri}, for the game at {at}"));
+                Some(format!("http://{at}/"))
+            }
+            Err(why) => {
+                self.log(format!("ERROR: cannot listen for {uri}: {why}"));
+                None
+            }
+        }
+    }
+
+    /// Asks the server that `place` is at now what the game asked there as it started, since the
+    /// game does not ask again: the server of the game is the one that this server names.
+    fn ask_again(self: &Arc<Self>, place: usize) {
+        let (server, port, request) = {
+            let table = self.table.lock().unwrap();
+            let Some(asked) = table.asked.iter().find(|asked| asked.at == place) else { return };
+            (table.places[place].server.clone(), asked.port, asked.request.clone())
+        };
+        let to = format!("{}:{port}", server.host);
+        let answer = || -> std::io::Result<Vec<u8>> {
+            let (head, body) = allnet::split(&request).unwrap_or_default();
+            let mut upstream = connect(&to)?;
+            let _kept = self.keep(&upstream);
+            upstream.set_read_timeout(Some(PATIENCE))?;
+            let mut sent = for_server(head, &server, port).into_bytes();
+            sent.extend_from_slice(body);
+            upstream.write_all(&sent)?;
+            let mut answer = Vec::new();
+            upstream.read_to_end(&mut answer)?;
+            Ok(answer)
+        };
+        match answer().map(|answer| allnet::uri(&answer)) {
+            Ok(Some(uri)) if self.game_server(place, &uri).is_some() => {}
+            Ok(Some(_)) => {}
+            Ok(None) => self.log(format!(
+                "ERROR: {to} does not take this game, which stays at the server that it had"
+            )),
+            Err(why) => self.log(format!(
+                "ERROR: cannot ask {to}: {why}. The game stays at the server that it had"
+            )),
+        }
     }
 }
 
@@ -308,30 +537,41 @@ fn is_http(start: &[u8]) -> bool {
     METHODS.iter().any(|method| start.starts_with(method))
 }
 
-/// `head` of a request as the server gets it: for the name of the server, since the game asked an
-/// address of this PC, and for this one question, so that every question shows.
-fn for_server(head: &str, server: &str, port: u16) -> String {
+/// `head` of a request as `server` gets it at `port`: for its name, since the game asked an
+/// address of this PC, at its path, and for this one question, so that every question shows.
+fn for_server(head: &str, server: &Server, port: u16) -> String {
     const OURS: [&str; 4] = ["Host", "Connection", "Proxy-Connection", "Keep-Alive"];
     let mut out = String::new();
     for (n, line) in head.lines().enumerate() {
         let name = line.split(':').next().unwrap_or("").trim();
-        if n == 0 || !OURS.iter().any(|ours| name.eq_ignore_ascii_case(ours)) {
+        if n == 0 {
+            let mut parts = line.splitn(3, ' ');
+            let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let path = match path.strip_prefix('/') {
+                Some(rest) => format!("{}{rest}", server.path),
+                None => path.to_string(),
+            };
+            out.push_str(&format!("{method} {path} {}\r\n", parts.next().unwrap_or("")));
+        } else if !OURS.iter().any(|ours| name.eq_ignore_ascii_case(ours)) {
             out.push_str(line);
             out.push_str("\r\n");
         }
     }
-    let host = if port == 80 { server.to_string() } else { format!("{server}:{port}") };
+    let host = match port {
+        80 => server.host.clone(),
+        port => format!("{}:{port}", server.host),
+    };
     out.push_str(&format!("Host: {host}\r\nConnection: close\r\n\r\n"));
     out
 }
 
-/// The status of an answer, such as `200`: the one after those that only say to go on.
+/// The status of an answer, such as `200`: the one after those that only say to go on, `?`
+/// if there is none yet.
 fn status_of(answer: &[u8]) -> String {
     let text = String::from_utf8_lossy(answer);
-    let lines = text.lines().filter(|line| line.starts_with("HTTP/"));
-    let mut statuses = lines.filter_map(|line| line.split(' ').nth(1));
-    let last = statuses.find(|status| !status.starts_with('1')).or(text.split(' ').nth(1));
-    last.unwrap_or("?").to_string()
+    let lines = text.split("\r\n").filter(|line| line.starts_with("HTTP/"));
+    let statuses = lines.filter_map(|line| line.split(' ').nth(1));
+    statuses.last().unwrap_or("?").to_string()
 }
 
 /// Passes on what `from` sends to `to` until it ends, and says how much that was.
@@ -400,24 +640,7 @@ impl Shared {
             sources.push((source.plugin_name.to_string(), text));
         });
         let ports = self.ports.lock().unwrap().clone();
-        let mut ours = Vec::new();
-        let mut failed = Vec::new();
-        for (name, server) in servers(&sources) {
-            if failed.contains(&server) {
-                continue;
-            }
-            let listening: std::io::Result<Vec<SocketAddr>> =
-                ports.iter().map(|port| self.engine.listen(&server, *port)).collect();
-            match listening.as_deref() {
-                Ok([SocketAddr::V4(at), ..]) => ours.push((name, *at.ip())),
-                Ok([_, ..]) => {}
-                Ok([]) => {}
-                Err(why) => {
-                    self.ctx.log(format!("ERROR: cannot listen for {server}: {why}"));
-                    failed.push(server);
-                }
-            }
-        }
+        let ours = self.engine.lead(&servers(&sources), &ports);
         // What the game takes for each server, and where connections to that go. A game that
         // asks for it as a name, as it does through WinHTTP, is told the same.
         let mut places: Vec<(Ipv4Addr, Ipv4Addr)> =
@@ -502,17 +725,40 @@ mod tests {
         back
     }
 
-    #[test]
-    fn what_the_game_sends_reaches_the_server_and_the_answer_comes_back() {
+    /// An engine that takes on connections, and what it logs.
+    fn engine() -> (Arc<Engine>, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let logged = Arc::clone(&log);
         let engine = Engine::new(move |message| logged.lock().unwrap().push(message));
         let accepting = Arc::clone(&engine);
         let accept = std::thread::spawn(move || accepting.accept(|| false));
+        (engine, log, accept)
+    }
+
+    /// Where the relay listens for `name`, which leads to `host`, at `port`.
+    fn lead(engine: &Arc<Engine>, name: &str, host: &str, port: u16) -> Ipv4Addr {
+        let names = [(name.to_string(), host.to_string())];
+        match engine.lead(&names, &[port])[..] {
+            [(_, at)] => at,
+            _ => panic!("not listening for {name}"),
+        }
+    }
+
+    fn wait_for(log: &Mutex<Vec<String>>, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !log.lock().unwrap().iter().any(|line| line.contains(what)) {
+            assert!(Instant::now() < deadline, "no '{what}' in {:?}", log.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn what_the_game_sends_reaches_the_server_and_the_answer_comes_back() {
+        let (engine, log, accept) = engine();
 
         // Anything that is not HTTP, as it is.
         let (port, served) = server(|got| got.iter().rev().copied().collect());
-        let at = engine.listen("localhost", port).unwrap();
+        let at = SocketAddr::from((lead(&engine, "a.example", "127.0.0.1", port), port));
         assert_eq!(at, SocketAddr::from(([127, 83, 82, 1], port)));
         assert_eq!(ask(at, b"\x01\x02\x03"), b"\x03\x02\x01");
         assert_eq!(served.join().unwrap(), b"\x01\x02\x03");
@@ -520,35 +766,71 @@ mod tests {
         // HTTP, for the name of the server.
         let answer = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\n\r\nno";
         let (port, served) = server(|_| answer.to_vec());
-        let at = engine.listen("localhost", port).unwrap();
+        let at = SocketAddr::from((lead(&engine, "a.example", "127.0.0.1", port), port));
         let back = ask(at, b"POST /a HTTP/1.1\r\nhost: 127.83.82.1\r\nX: y\r\n\r\nbody");
         assert_eq!(back, answer);
         let got = String::from_utf8(served.join().unwrap()).unwrap();
-        let host = format!("Host: localhost:{port}\r\n");
+        let host = format!("Host: 127.0.0.1:{port}\r\n");
         assert_eq!(got, format!("POST /a HTTP/1.1\r\nX: y\r\n{host}Connection: close\r\n\r\nbody"));
 
-        // The server of the game, which the startup server names, is at the relay as well.
-        let (title, title_served) = server(|_| b"HTTP/1.1 200 OK\r\n\r\ntitle".to_vec());
-        let fields = format!("stat=1&uri=http://127.0.0.1:{title}/g/&host=x\n");
-        let (port, _served) = server(move |_| allnet::tests::packed(&fields));
-        let at = engine.listen("localhost", port).unwrap();
-        let back = ask(at, b"POST /sys/servlet/PowerOn HTTP/1.1\r\nPragma: DFI\r\n\r\nx");
-        let uri = format!("uri=http://127.83.82.2:{title}/g/");
-        assert_eq!(allnet::tests::unpacked(&back), format!("stat=1&{uri}&host=x\n"));
-        let back = ask(SocketAddr::from(([127, 83, 82, 2], title)), b"GET /g/x HTTP/1.1\r\n\r\n");
-        assert!(back.ends_with(b"title"));
-        let got = String::from_utf8(title_served.join().unwrap()).unwrap();
-        assert!(got.contains(&format!("Host: 127.0.0.1:{title}\r\n")), "{got}");
+        wait_for(&log, "3 bytes there, 3 back");
+        wait_for(&log, "POST /a HTTP/1.1: 404");
+        engine.shutdown();
+        accept.join().unwrap();
+    }
+
+    /// The address in `uri=http://<address>/` of what a startup server answered.
+    fn game_server(answer: &[u8]) -> SocketAddr {
+        let fields = allnet::tests::unpacked(answer);
+        let uri = fields.split('&').find_map(|field| field.strip_prefix("uri=http://")).unwrap();
+        uri.trim_end_matches('/').parse().unwrap()
+    }
+
+    #[test]
+    fn the_server_of_the_game_is_at_the_relay_and_is_another_one_with_another_startup_server() {
+        let (engine, log, accept) = engine();
+        let power_on =
+            b"POST /sys/servlet/PowerOn HTTP/1.0\r\nPragma: DFI\r\nContent-Length: 3\r\n\r\nabc";
+        // A startup server that names the server of the game, and that server.
+        let world = |name: &'static str| {
+            let (game, game_served) =
+                server(move |_| format!("HTTP/1.1 200 OK\r\n\r\n{name}").into_bytes());
+            let fields = format!("stat=1&uri=http://127.0.0.1:{game}/{name}/&host=x\n");
+            let (startup, startup_served) = server(move |_| allnet::tests::packed(&fields));
+            (startup, startup_served, game_served)
+        };
+
+        let (startup, startup_served, game_served) = world("one");
+        let at = lead(&engine, "startup.example", "127.0.0.1", startup);
+        let at = SocketAddr::from((at, startup));
+        // A name that leads to the same server is at the same place, as amdaemon needs it.
+        assert_eq!(lead(&engine, "other.example", "127.0.0.1", startup), at.ip());
+        let game = game_server(&ask(at, power_on));
+        assert_eq!(game.ip(), IpAddr::from([127, 83, 82, 2]));
+        assert!(String::from_utf8(startup_served.join().unwrap())
+            .unwrap()
+            .ends_with("\r\n\r\nabc"));
+        assert!(ask(game, b"GET /x HTTP/1.1\r\n\r\n").ends_with(b"one"));
+        let got = String::from_utf8(game_served.join().unwrap()).unwrap();
+        assert!(got.starts_with("GET /one/x HTTP/1.1\r\n"), "{got}");
+
+        // The name leads to another startup server: the game is not told, and asks nothing.
+        // The relay listens at the port of the first one; the second one is at another, which
+        // only a test has, so it is put where the first one was.
+        let (other, other_served, other_game_served) = world("two");
+        {
+            let mut table = engine.table.lock().unwrap();
+            table.asked[0].port = other;
+        }
+        assert_eq!(lead(&engine, "startup.example", "localhost", startup), at.ip());
+        assert!(String::from_utf8(other_served.join().unwrap()).unwrap().ends_with("\r\n\r\nabc"));
+        wait_for(&log, "/two/");
+        assert!(ask(game, b"GET /y HTTP/1.1\r\n\r\n").ends_with(b"two"));
+        let got = String::from_utf8(other_game_served.join().unwrap()).unwrap();
+        assert!(got.starts_with("GET /two/y HTTP/1.1\r\n"), "{got}");
 
         engine.shutdown();
         accept.join().unwrap();
-        let log = log.lock().unwrap().join("\n");
-        assert!(log.contains("3 bytes there, 3 back"), "{log}");
-        assert!(log.contains("POST /a HTTP/1.1: 404"), "{log}");
-        assert!(
-            log.contains(&format!("the server of the game is http://127.0.0.1:{title}/g/")),
-            "{log}"
-        );
     }
 
     #[test]

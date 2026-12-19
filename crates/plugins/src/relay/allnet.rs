@@ -2,8 +2,6 @@
 //! server of the game itself is. The game asks no name about it later, so the relay puts itself
 //! there, or the game would go to that server past it.
 
-use std::net::SocketAddr;
-
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64_encode(data: &[u8]) -> String {
@@ -63,9 +61,9 @@ fn unchunk(mut body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// `uri` with the server that `relay` gives for the one it names, if it gives one: `relay` is
-/// asked with the host and the port.
-fn through(uri: &str, relay: &mut dyn FnMut(&str, u16) -> Option<SocketAddr>) -> Option<String> {
+/// The server that `uri` names, if the relay can stand in for it: its host, its port, and the path
+/// that what the game asks for starts with.
+pub fn server(uri: &str) -> Option<(String, u16, String)> {
     // Only what the relay can read: it cannot stand in for a server that proves who it is.
     let rest = uri.strip_prefix("http://")?;
     let (server, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
@@ -73,53 +71,72 @@ fn through(uri: &str, relay: &mut dyn FnMut(&str, u16) -> Option<SocketAddr>) ->
         Some((host, port)) => (host, port.parse().ok()?),
         None => (server, 80),
     };
-    Some(format!("http://{}{path}", relay(host, port)?))
+    let path = if path.is_empty() { "/" } else { path };
+    Some((host.to_string(), port, path.to_string()))
 }
 
-/// The whole `response` to PowerOn with the server of the game at the relay, and the `uri` that it
-/// had. `None` if there is nothing to change, or nothing that is understood.
+/// What a startup server says, as the game reads it.
+struct Answer<'a> {
+    head: &'a str,
+    body: Vec<u8>,
+    /// Squeezed, and written in letters and digits.
+    packed: bool,
+    text: String,
+}
+
+impl<'a> Answer<'a> {
+    fn of(response: &'a [u8]) -> Option<Self> {
+        let (head, body) = split(response)?;
+        let chunked = header(head, "Transfer-Encoding").is_some_and(|v| v.contains("chunked"));
+        let body = if chunked { unchunk(body)? } else { body.to_vec() };
+        let packed = header(head, "Pragma").is_some_and(|v| v.eq_ignore_ascii_case("DFI"));
+        let text = match packed {
+            true => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+                &base64_decode(&body)?,
+                1 << 20,
+            )
+            .ok()?,
+            false => body.clone(),
+        };
+        Some(Self { head, body, packed, text: String::from_utf8(text).ok()? })
+    }
+
+    fn uri(&self) -> Option<&str> {
+        self.text.split('&').find_map(|field| field.strip_prefix("uri=")).map(str::trim_end)
+    }
+}
+
+/// Where the server of the game is by the `response` to PowerOn.
+pub fn uri(response: &[u8]) -> Option<String> {
+    Answer::of(response)?.uri().map(String::from)
+}
+
+/// The whole `response` to PowerOn with `instead` as the server of the game, which is asked with
+/// the one that it names. `None` if there is nothing to change, or nothing that is understood.
 pub fn rewrite(
     response: &[u8],
-    relay: &mut dyn FnMut(&str, u16) -> Option<SocketAddr>,
-) -> Option<(Vec<u8>, String)> {
-    let (head, body) = split(response)?;
-    let chunked = header(head, "Transfer-Encoding").is_some_and(|v| v.contains("chunked"));
-    let body = if chunked { unchunk(body)? } else { body.to_vec() };
-    // Squeezed, and written in letters and digits.
-    let packed = header(head, "Pragma").is_some_and(|v| v.eq_ignore_ascii_case("DFI"));
-    let text = match packed {
-        true => {
-            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&base64_decode(&body)?, 1 << 20)
-                .ok()?
-        }
-        false => body.clone(),
-    };
-    let text = String::from_utf8(text).ok()?;
-
-    let mut had = None;
-    let fields: Vec<String> = text
+    instead: &mut dyn FnMut(&str) -> Option<String>,
+) -> Option<Vec<u8>> {
+    let answer = Answer::of(response)?;
+    let new = instead(answer.uri()?)?;
+    let fields: Vec<String> = answer
+        .text
         .split('&')
-        .map(|field| {
-            let Some(uri) = field.strip_prefix("uri=") else { return field.to_string() };
-            let end = uri.trim_end().len();
-            match through(&uri[..end], relay) {
-                Some(to) => {
-                    had = Some(uri[..end].to_string());
-                    format!("uri={to}{}", &uri[end..])
-                }
-                None => field.to_string(),
-            }
+        .map(|field| match field.strip_prefix("uri=") {
+            // With the line break after it, if it is the last one.
+            Some(uri) => format!("uri={new}{}", &uri[uri.trim_end().len()..]),
+            None => field.to_string(),
         })
         .collect();
-    let had = had?;
     let text = fields.join("&");
 
-    let mut new_body = match packed {
+    let (head, body) = (answer.head, &answer.body);
+    let mut new_body = match answer.packed {
         true => base64_encode(&miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 6))
             .into_bytes(),
         false => text.into_bytes(),
     };
-    if packed {
+    if answer.packed {
         // The line break after it, if there was one.
         let end = body.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |at| at + 1);
         new_body.extend_from_slice(&body[end..]);
@@ -138,7 +155,7 @@ pub fn rewrite(
     out.push_str(&format!("Content-Length: {}\r\n\r\n", new_body.len()));
     let mut out = out.into_bytes();
     out.extend_from_slice(&new_body);
-    Some((out, had))
+    Some(out)
 }
 
 #[cfg(test)]
@@ -172,40 +189,41 @@ pub mod tests {
     }
 
     #[test]
-    fn the_server_of_the_game_is_at_the_relay_and_the_rest_is_as_it_was() {
+    fn the_server_of_the_game_is_another_one_and_the_rest_is_as_it_was() {
         let fields = "stat=1&uri=http://title.example:8080/g/mai2/&host=title.example&place_id=1\n";
-        let mut asked = Vec::new();
-        let mut relay = |host: &str, port: u16| {
-            asked.push((host.to_string(), port));
-            Some("127.83.82.2:8080".parse().unwrap())
+        assert_eq!(uri(&packed(fields)).as_deref(), Some("http://title.example:8080/g/mai2/"));
+        let mut instead = |uri: &str| {
+            assert_eq!(uri, "http://title.example:8080/g/mai2/");
+            Some("http://127.83.82.2:9/".to_string())
         };
-        let (new, had) = rewrite(&packed(fields), &mut relay).unwrap();
-        assert_eq!(had, "http://title.example:8080/g/mai2/");
-        assert_eq!(asked, [("title.example".to_string(), 8080)]);
+        let new = rewrite(&packed(fields), &mut instead).unwrap();
         assert_eq!(
             unpacked(&new),
-            "stat=1&uri=http://127.83.82.2:8080/g/mai2/&host=title.example&place_id=1\n"
+            "stat=1&uri=http://127.83.82.2:9/&host=title.example&place_id=1\n"
         );
         assert!(new.ends_with(b"\r\n"));
         assert_eq!(header(split(&new).unwrap().0, "Pragma"), Some("DFI"));
 
-        // Not squeezed, in chunks, the last field, and without a port.
+        // Not squeezed, in chunks, and the last field.
         let plain = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
                       7\r\nstat=1&\r\n14\r\nuri=http://t.example\r\n0\r\n\r\n";
-        let mut relay = |host: &str, port: u16| {
-            assert_eq!((host, port), ("t.example", 80));
-            Some("127.83.82.3:80".parse().unwrap())
-        };
-        let (new, _) = rewrite(plain, &mut relay).unwrap();
+        let new = rewrite(plain, &mut |_| Some("http://127.83.82.3:80/".into())).unwrap();
         let (head, body) = split(&new).unwrap();
-        assert_eq!(body, b"stat=1&uri=http://127.83.82.3:80");
+        assert_eq!(body, b"stat=1&uri=http://127.83.82.3:80/");
         assert_eq!(header(head, "Transfer-Encoding"), None);
-        assert_eq!(header(head, "Content-Length"), Some("32"));
+        assert_eq!(header(head, "Content-Length"), Some("33"));
 
-        // A server that proves who it is, no server at all, and a relay that has no place.
-        let mut any = |_: &str, _: u16| Some("127.83.82.2:80".parse().unwrap());
-        assert!(rewrite(&packed("stat=1&uri=https://t.example/\n"), &mut any).is_none());
-        assert!(rewrite(&packed("stat=-1\n"), &mut any).is_none());
-        assert!(rewrite(&packed(fields), &mut |_, _| None).is_none());
+        // No server at all, and nothing to put in its place.
+        assert!(rewrite(&packed("stat=-1\n"), &mut |_| Some("x".into())).is_none());
+        assert!(rewrite(&packed(fields), &mut |_| None).is_none());
+    }
+
+    #[test]
+    fn a_server_is_a_host_a_port_and_where_its_paths_start() {
+        let is = |host: &str, port, path: &str| Some((host.to_string(), port, path.to_string()));
+        assert_eq!(server("http://t.example:8080/g/mai2/"), is("t.example", 8080, "/g/mai2/"));
+        assert_eq!(server("http://t.example"), is("t.example", 80, "/"));
+        // One that proves who it is.
+        assert_eq!(server("https://t.example/"), None);
     }
 }
