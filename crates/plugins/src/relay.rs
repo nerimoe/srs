@@ -10,9 +10,9 @@
 //! nobody has instead, one of 192.0.2.x (which is for examples), and connections to that one go
 //! to where the relay listens (`addresses` of `srs`).
 //!
-//! It knows no name and no server by itself. What it does know of SEGA is in [`allnet`].
-
-mod allnet;
+//! It knows no name and no server by itself, and nothing of what they say. Plugins may look at
+//! questions over HTTP and change the answers, and give the game an address of the relay in place
+//! of one more server, see [`srs_sega::relay`].
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 
 use srs_plugin::plugin::register;
 use srs_plugin::srs::Tables;
-use srs_plugin::{config, Ctx, Error, Plugin, Registrar, Result, Srs, Subscription, Update};
+use srs_plugin::{
+    config, Ctx, Error, Hook, Plugin, Registrar, Result, Srs, State, Subscription, Update,
+};
+use srs_sega::relay::{header, split, Exchange};
 use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
 use winhook::dns::{parse_line, DnsDecision};
 
@@ -36,8 +39,6 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// How long stopping waits for connections to end.
 const STOP: Duration = Duration::from_secs(2);
 const HEAD_MAX: usize = 64 * 1024;
-/// What a game asks the startup server as it starts.
-const POWER_ON: &str = "/sys/servlet/PowerOn";
 
 config! {
     #[name(en = "Relay", zh = "转发", ja = "中継")]
@@ -92,14 +93,15 @@ impl Server {
 /// A place where the relay listens: place `n` is the address 127.83.82.`n + 1`. It is for what
 /// the game reaches at one server, and stays that, whatever server it is at later.
 struct Place {
-    /// For the server of the game that the startup server at this place names, if any is.
-    game_of: Option<usize>,
+    /// For one more server, which a plugin found in an answer of the server at that place. It has
+    /// no host until then.
+    from: Option<usize>,
     server: Server,
     /// The port that the relay chose here, if it did.
     own: Option<u16>,
 }
 
-/// What a game asked a startup server as it started, to ask the next one the same.
+/// A question whose answer led to one more server, to ask the next one at the place the same.
 struct Asked {
     /// The place that it asked at, and the port.
     at: usize,
@@ -122,11 +124,11 @@ fn address(place: usize) -> Ipv4Addr {
 }
 
 impl Table {
-    fn add(&mut self, server: Server, game_of: Option<usize>) -> std::io::Result<usize> {
+    fn add(&mut self, server: Server, from: Option<usize>) -> std::io::Result<usize> {
         if self.places.len() >= 254 {
             return Err(std::io::Error::other("too many servers"));
         }
-        self.places.push(Place { game_of, server, own: None });
+        self.places.push(Place { from, server, own: None });
         Ok(self.places.len() - 1)
     }
 
@@ -136,7 +138,7 @@ impl Table {
             return Ok(*place);
         }
         let shared =
-            |place: &Place| place.game_of.is_none() && place.server.host.eq_ignore_ascii_case(host);
+            |place: &Place| place.from.is_none() && place.server.host.eq_ignore_ascii_case(host);
         let place = match self.places.iter().position(shared) {
             Some(place) => place,
             None => self.add(Server::named(host), None)?,
@@ -171,8 +173,16 @@ struct Open {
     threads: usize,
 }
 
+/// What plugins have to say about questions over HTTP.
+trait Plugins: Send + Sync {
+    /// Whether any wants to see the question for `path` and its answer.
+    fn want(&self, path: &str) -> bool;
+    fn look(&self, exchange: Exchange) -> Exchange;
+}
+
 struct Engine {
     log: Box<dyn Fn(String) + Send + Sync>,
+    plugins: Box<dyn Plugins>,
     stopping: AtomicBool,
     table: Mutex<Table>,
     open: Mutex<Open>,
@@ -181,9 +191,13 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(log: impl Fn(String) + Send + Sync + 'static) -> Arc<Self> {
+    fn new(
+        log: impl Fn(String) + Send + Sync + 'static,
+        plugins: impl Plugins + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             log: Box::new(log),
+            plugins: Box::new(plugins),
             stopping: AtomicBool::new(false),
             table: Mutex::default(),
             open: Mutex::default(),
@@ -331,6 +345,9 @@ impl Engine {
             let Some(place) = table.at(at.ip()) else { return };
             (place, table.places[place].server.clone())
         };
+        if server.host.is_empty() {
+            return self.log(format!("ERROR: nothing has been said of where {at} leads"));
+        }
         let port = server.port.unwrap_or(at.port());
         let to = format!("{}:{port}", server.host);
         let started = Instant::now();
@@ -390,18 +407,18 @@ impl Engine {
             request.extend_from_slice(&buf[..n]);
             Ok(())
         };
-        while allnet::split(&request).is_none() {
+        while split(&request).is_none() {
             more(&mut request)?;
         }
-        let (head, _) = allnet::split(&request).ok_or_else(|| wrong("not HTTP"))?;
+        let (head, _) = split(&request).ok_or_else(|| wrong("not HTTP"))?;
         let starts = head.len() + 4;
         let path = head.split(' ').nth(1).unwrap_or_default().to_string();
-        // Only at a server that a name leads to: the server of the game is not asked this.
-        let power_on = path.starts_with(POWER_ON) && server.port.is_none();
-        if power_on {
+        // Only at a server that a name leads to, or one more server could lead to yet another.
+        let wanted = server.port.is_none() && self.plugins.want(&path);
+        if wanted {
             // All of it, to ask another server the same later.
-            let length = allnet::header(head, "Content-Length").and_then(|l| l.parse().ok());
-            let length: usize = length.ok_or_else(|| wrong("PowerOn without a length"))?;
+            let length = header(head, "Content-Length").and_then(|l| l.parse().ok());
+            let length: usize = length.unwrap_or(0);
             while request.len() < starts + length.min(HEAD_MAX) {
                 more(&mut request)?;
             }
@@ -416,14 +433,14 @@ impl Engine {
         let (mut from, mut to) = (client.try_clone()?, upstream.try_clone()?);
         let rest = std::thread::spawn(move || pump(&mut from, &mut to));
         upstream.set_read_timeout(Some(PATIENCE))?;
-        let (status, back) = if power_on {
+        let (status, back) = if wanted {
             let mut answer = Vec::new();
             upstream.read_to_end(&mut answer)?;
-            if let Some(new) = allnet::rewrite(&answer, &mut |uri| self.game_server(place, uri)) {
+            let (answer, led) = self.look(place, &request, answer);
+            if led {
                 let mut table = self.table.lock().unwrap();
                 table.asked.retain(|asked| asked.at != place);
                 table.asked.push(Asked { at: place, port, request: request.clone() });
-                answer = new;
             }
             client.write_all(&answer)?;
             (status_of(&answer), answer.len() as u64)
@@ -447,46 +464,52 @@ impl Engine {
         Ok(format!("{line}: {status}, {there} bytes there, {back} back"))
     }
 
-    /// Makes `uri`, which the startup server at `place` names, the server of the game, and says
-    /// where the game finds it: at a place of the relay that stays, whatever server it is.
-    fn game_server(&self, place: usize, uri: &str) -> Option<String> {
-        let Some((host, port, path)) = allnet::server(uri) else {
-            self.log(format!(
-                "the server of the game is {uri}, which the relay cannot stand in for"
-            ));
-            return None;
-        };
-        let server = Server { host, port: Some(port), path };
+    /// Where the relay listens for one more server, which an answer at `place` leads to. The same
+    /// for all of them, as the game does not learn of another one later.
+    fn spare(&self, place: usize) -> std::io::Result<(usize, SocketAddr)> {
         let mut table = self.table.lock().unwrap();
-        let had = table.places.iter().position(|game| game.game_of == Some(place));
-        let game = match had {
-            Some(game) => Ok(game),
-            None => table.add(server.clone(), Some(place)),
+        let spare = match table.places.iter().position(|spare| spare.from == Some(place)) {
+            Some(spare) => spare,
+            None => table.add(Server::named(""), Some(place))?,
         };
-        let listening = game.and_then(|game| {
-            table.places[game].server = server;
-            match table.places[game].own {
-                Some(port) => Ok(SocketAddr::from((address(game), port))),
-                None => {
-                    table.listen(game, 0).inspect(|at| table.places[game].own = Some(at.port()))
-                }
+        let at = match table.places[spare].own {
+            Some(port) => SocketAddr::from((address(spare), port)),
+            None => {
+                table.listen(spare, 0).inspect(|at| table.places[spare].own = Some(at.port()))?
             }
-        });
-        drop(table);
-        match listening {
-            Ok(at) => {
-                self.log(format!("the server of the game is {uri}, for the game at {at}"));
-                Some(format!("http://{at}/"))
-            }
+        };
+        Ok((spare, at))
+    }
+
+    /// What plugins make of the answer to `request` at `place`, and whether it leads to one more
+    /// server, which the relay stands in for from then on.
+    fn look(&self, place: usize, request: &[u8], response: Vec<u8>) -> (Vec<u8>, bool) {
+        let (spare, at) = match self.spare(place) {
+            Ok(spare) => spare,
             Err(why) => {
-                self.log(format!("ERROR: cannot listen for {uri}: {why}"));
-                None
+                self.log(format!("ERROR: cannot listen for one more server: {why}"));
+                return (response, false);
+            }
+        };
+        let exchange =
+            Exchange { at, lead: None, request: request.to_vec(), response: response.clone() };
+        let exchange = self.plugins.look(exchange);
+        let Some(lead) = exchange.lead else { return (exchange.response, false) };
+        match server_of(&lead) {
+            Some(server) => {
+                self.table.lock().unwrap().places[spare].server = server;
+                self.log(format!("{lead} is at {at} for the game"));
+                (exchange.response, true)
+            }
+            None => {
+                self.log(format!("ERROR: the relay cannot stand in for {lead}"));
+                (response, false)
             }
         }
     }
 
-    /// Asks the server that `place` is at now what the game asked there as it started, since the
-    /// game does not ask again: the server of the game is the one that this server names.
+    /// Asks the server that `place` is at now what the game asked there, since the game does not
+    /// ask again: its answer may lead to another server than that of the one before.
     fn ask_again(self: &Arc<Self>, place: usize) {
         let (server, port, request) = {
             let table = self.table.lock().unwrap();
@@ -495,7 +518,7 @@ impl Engine {
         };
         let to = format!("{}:{port}", server.host);
         let answer = || -> std::io::Result<Vec<u8>> {
-            let (head, body) = allnet::split(&request).unwrap_or_default();
+            let (head, body) = split(&request).unwrap_or_default();
             let mut upstream = connect(&to)?;
             let _kept = self.keep(&upstream);
             upstream.set_read_timeout(Some(PATIENCE))?;
@@ -506,10 +529,9 @@ impl Engine {
             upstream.read_to_end(&mut answer)?;
             Ok(answer)
         };
-        match answer().map(|answer| allnet::uri(&answer)) {
-            Ok(Some(uri)) if self.game_server(place, &uri).is_some() => {}
-            Ok(Some(_)) => {}
-            Ok(None) => self.log(format!(
+        match answer().map(|answer| self.look(place, &request, answer).1) {
+            Ok(true) => {}
+            Ok(false) => self.log(format!(
                 "ERROR: {to} does not take this game, which stays at the server that it had"
             )),
             Err(why) => self.log(format!(
@@ -536,6 +558,18 @@ fn connect(to: &str) -> std::io::Result<TcpStream> {
         }
     }
     Err(last)
+}
+
+/// The server of `url`, if the relay can stand in for it.
+fn server_of(url: &str) -> Option<Server> {
+    let rest = url.strip_prefix("http://")?;
+    let (server, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (host, port) = match server.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (server, 80),
+    };
+    let path = if path.is_empty() { "/" } else { path };
+    (!host.is_empty()).then(|| Server { host: host.into(), port: Some(port), path: path.into() })
 }
 
 fn is_http(start: &[u8]) -> bool {
@@ -644,6 +678,26 @@ fn stand_in_all(tables: &mut Tables, ours: &[(String, Ipv4Addr)]) {
     tables.set("names", names);
 }
 
+/// Through the service of the relay.
+struct Service {
+    paths: State,
+    exchange: Hook,
+}
+
+impl Plugins for Service {
+    fn want(&self, path: &str) -> bool {
+        self.paths.value(|paths| {
+            let paths = String::from_utf8_lossy(paths.unwrap_or(&[]));
+            paths.lines().any(|wanted| !wanted.is_empty() && path.starts_with(wanted))
+        })
+    }
+
+    fn look(&self, exchange: Exchange) -> Exchange {
+        let (_, data) = self.exchange.run(&exchange.encode());
+        Exchange::decode(&data).unwrap_or(exchange)
+    }
+}
+
 pub struct Relay {
     ports: Arc<Mutex<Vec<u16>>>,
     _names: Subscription,
@@ -651,11 +705,17 @@ pub struct Relay {
 
 impl Plugin for Relay {
     const NAME: &'static str = NAME;
+    const PROVIDES: &'static [&'static str] = &[NAME];
     type Config = Settings;
     type Uses = Srs;
 
     fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
-        let engine = Engine::new(move |message| ctx.log(message));
+        let svc = ctx.provide(NAME)?;
+        let service = Service {
+            paths: svc.state(srs_sega::Relay::PATHS, srs_sega::Relay::PATHS_MODE)?,
+            exchange: svc.hook(srs_sega::Relay::EXCHANGE)?,
+        };
+        let engine = Engine::new(move |message| ctx.log(message), service);
         let ports = Arc::new(Mutex::new(settings.ports()?));
         let (telling, at) = (Arc::clone(&engine), Arc::clone(&ports));
         srs.on_tables(move |tables| {
@@ -688,6 +748,19 @@ impl Plugin for Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::allnet;
+
+    #[test]
+    fn a_server_is_a_host_a_port_and_where_its_paths_start() {
+        let is = |host: &str, port, path: &str| {
+            Some(Server { host: host.into(), port: Some(port), path: path.into() })
+        };
+        assert_eq!(server_of("http://t.example:8080/g/mai2/"), is("t.example", 8080, "/g/mai2/"));
+        assert_eq!(server_of("http://t.example"), is("t.example", 80, "/"));
+        assert_eq!(server_of("http:///x"), None);
+        // One that proves who it is.
+        assert_eq!(server_of("https://t.example/"), None);
+    }
 
     /// A server that answers one connection with what `answer` makes of what it got.
     fn server(
@@ -715,11 +788,25 @@ mod tests {
         back
     }
 
+    /// The plugin `allnet`.
+    struct Startup;
+
+    impl Plugins for Startup {
+        fn want(&self, path: &str) -> bool {
+            path.starts_with(allnet::POWER_ON)
+        }
+
+        fn look(&self, mut exchange: Exchange) -> Exchange {
+            allnet::stand_in(&mut exchange).unwrap();
+            exchange
+        }
+    }
+
     /// An engine that takes on connections, and what it logs.
     fn engine() -> (Arc<Engine>, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let logged = Arc::clone(&log);
-        let engine = Engine::new(move |message| logged.lock().unwrap().push(message));
+        let engine = Engine::new(move |message| logged.lock().unwrap().push(message), Startup);
         let accepting = Arc::clone(&engine);
         let accept = std::thread::spawn(move || accepting.accept(|| false));
         (engine, log, accept)

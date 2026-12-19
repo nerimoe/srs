@@ -1,6 +1,13 @@
-//! What SEGA's startup server (ALL.Net) answers a game that starts: among others `uri`, where the
-//! server of the game itself is. The game asks no name about it later, so the relay puts itself
-//! there, or the game would go to that server past it.
+//! Built-in `allnet` plugin: what SEGA's startup server (ALL.Net) answers a game that starts, as it
+//! goes through the relay: among others `uri`, where the server of the game itself is. The game
+//! asks no name about it later, so it is told the relay instead, or it would go to that server
+//! past it. Without `[relay]`, this does nothing.
+
+use srs_plugin::{Ctx, Plugin};
+use srs_sega::relay::{header, split, Exchange, Relay};
+
+/// What a game asks the startup server as it starts.
+pub const POWER_ON: &str = "/sys/servlet/PowerOn";
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -30,21 +37,6 @@ fn base64_decode(text: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The headers and the body of an HTTP message.
-pub fn split(message: &[u8]) -> Option<(&str, &[u8])> {
-    let end = message.windows(4).position(|w| w == b"\r\n\r\n")?;
-    Some((std::str::from_utf8(&message[..end]).ok()?, &message[end + 4..]))
-}
-
-/// The value of the header `name` in `head`.
-pub fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    let named = |line: &'a str| {
-        let (key, value) = line.split_once(':')?;
-        key.trim().eq_ignore_ascii_case(name).then_some(value.trim())
-    };
-    head.lines().skip(1).find_map(named)
-}
-
 /// What a body in chunks is as a whole.
 fn unchunk(mut body: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
@@ -59,20 +51,6 @@ fn unchunk(mut body: &[u8]) -> Option<Vec<u8>> {
         out.extend_from_slice(body.get(..size)?);
         body = body.get(size + 2..)?;
     }
-}
-
-/// The server that `uri` names, if the relay can stand in for it: its host, its port, and the path
-/// that what the game asks for starts with.
-pub fn server(uri: &str) -> Option<(String, u16, String)> {
-    // Only what the relay can read: it cannot stand in for a server that proves who it is.
-    let rest = uri.strip_prefix("http://")?;
-    let (server, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let (host, port) = match server.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse().ok()?),
-        None => (server, 80),
-    };
-    let path = if path.is_empty() { "/" } else { path };
-    Some((host.to_string(), port, path.to_string()))
 }
 
 /// What a startup server says, as the game reads it.
@@ -106,17 +84,9 @@ impl<'a> Answer<'a> {
     }
 }
 
-/// Where the server of the game is by the `response` to PowerOn.
-pub fn uri(response: &[u8]) -> Option<String> {
-    Answer::of(response)?.uri().map(String::from)
-}
-
 /// The whole `response` to PowerOn with `instead` as the server of the game, which is asked with
 /// the one that it names. `None` if there is nothing to change, or nothing that is understood.
-pub fn rewrite(
-    response: &[u8],
-    instead: &mut dyn FnMut(&str) -> Option<String>,
-) -> Option<Vec<u8>> {
+fn rewrite(response: &[u8], instead: &mut dyn FnMut(&str) -> Option<String>) -> Option<Vec<u8>> {
     let answer = Answer::of(response)?;
     let new = instead(answer.uri()?)?;
     let fields: Vec<String> = answer
@@ -158,6 +128,50 @@ pub fn rewrite(
     Some(out)
 }
 
+/// Puts the relay in place of the server of the game that `exchange` names. An error is for the
+/// log.
+pub fn stand_in(exchange: &mut Exchange) -> Result<(), String> {
+    let mut lead = None;
+    let at = exchange.at;
+    let new = rewrite(&exchange.response, &mut |uri| {
+        lead = Some(uri.to_string());
+        // Only what the relay can read: it cannot stand in for a server that proves who it is.
+        uri.starts_with("http://").then(|| format!("http://{at}/"))
+    });
+    match (lead, new) {
+        (Some(uri), Some(new)) => {
+            exchange.response = new;
+            exchange.lead = Some(uri);
+            Ok(())
+        }
+        (Some(uri), None) => {
+            Err(format!("the server of the game is {uri}, which the relay cannot stand in for"))
+        }
+        // It does not take the game, which says so itself.
+        (None, _) => Ok(()),
+    }
+}
+
+pub struct Allnet;
+
+impl Plugin for Allnet {
+    const NAME: &'static str = "allnet";
+    type Config = ();
+    type Uses = ();
+
+    fn start(ctx: Ctx, (): (), (): ()) -> srs_plugin::Result<Self> {
+        // Usually there is no relay, and nothing to do.
+        ctx.when(|ctx, relay: Relay| {
+            relay.on_exchange(&[POWER_ON], move |exchange| {
+                if let Err(why) = stand_in(exchange) {
+                    ctx.log(why);
+                }
+            })
+        })?;
+        Ok(Self)
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -191,7 +205,6 @@ pub mod tests {
     #[test]
     fn the_server_of_the_game_is_another_one_and_the_rest_is_as_it_was() {
         let fields = "stat=1&uri=http://title.example:8080/g/mai2/&host=title.example&place_id=1\n";
-        assert_eq!(uri(&packed(fields)).as_deref(), Some("http://title.example:8080/g/mai2/"));
         let mut instead = |uri: &str| {
             assert_eq!(uri, "http://title.example:8080/g/mai2/");
             Some("http://127.83.82.2:9/".to_string())
@@ -213,17 +226,27 @@ pub mod tests {
         assert_eq!(header(head, "Transfer-Encoding"), None);
         assert_eq!(header(head, "Content-Length"), Some("33"));
 
+        // As the relay has it.
+        let mut exchange = Exchange {
+            at: ([127, 83, 82, 2], 9).into(),
+            lead: None,
+            request: vec![],
+            response: packed(fields),
+        };
+        stand_in(&mut exchange).unwrap();
+        assert_eq!(exchange.lead.as_deref(), Some("http://title.example:8080/g/mai2/"));
+        assert!(unpacked(&exchange.response).contains("&uri=http://127.83.82.2:9/&"));
+        // A server that proves who it is stays where it is, and so does one that takes no game.
+        for (fields, fine) in [("stat=1&uri=https://t.example/\n", false), ("stat=-1\n", true)] {
+            let response = packed(fields);
+            let mut exchange =
+                Exchange { lead: None, response: response.clone(), ..exchange.clone() };
+            assert_eq!(stand_in(&mut exchange).is_ok(), fine);
+            assert_eq!((exchange.lead, exchange.response), (None, response));
+        }
+
         // No server at all, and nothing to put in its place.
         assert!(rewrite(&packed("stat=-1\n"), &mut |_| Some("x".into())).is_none());
         assert!(rewrite(&packed(fields), &mut |_| None).is_none());
-    }
-
-    #[test]
-    fn a_server_is_a_host_a_port_and_where_its_paths_start() {
-        let is = |host: &str, port, path: &str| Some((host.to_string(), port, path.to_string()));
-        assert_eq!(server("http://t.example:8080/g/mai2/"), is("t.example", 8080, "/g/mai2/"));
-        assert_eq!(server("http://t.example"), is("t.example", 80, "/"));
-        // One that proves who it is.
-        assert_eq!(server("https://t.example/"), None);
     }
 }

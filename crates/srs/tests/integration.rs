@@ -307,6 +307,49 @@ fn fake_game_relay() {
     assert_ne!(from.port(), stream.local_addr().unwrap().port());
 }
 
+/// With `[relay]`, the server of the game that the startup server names is at the relay as well.
+#[test]
+#[ignore]
+fn fake_game_relay_startup() {
+    use std::io::{Read, Write};
+    let text = std::fs::read_to_string("srs.toml").unwrap();
+    let port = text.lines().find_map(|line| line.strip_prefix("ports = ")).unwrap();
+    let port: u16 = port.trim_matches(['\'', '"']).parse().unwrap();
+    let server = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let served = std::thread::spawn(move || {
+        let fields = format!("stat=1&uri=http://127.0.0.1:{port}/g/&host=x");
+        [fields, "the game".to_string()].map(|answer| {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut got = [0; 4096];
+            let n = stream.read(&mut got).unwrap();
+            let length = answer.len();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+            stream.write_all((head + &answer).as_bytes()).unwrap();
+            String::from_utf8_lossy(&got[..n]).into_owned()
+        })
+    });
+    let ask = |at: std::net::SocketAddr, question: &str| {
+        let mut stream = std::net::TcpStream::connect(at).unwrap();
+        stream.write_all(question.as_bytes()).unwrap();
+        let mut back = String::new();
+        stream.read_to_string(&mut back).unwrap();
+        back.split_once("\r\n\r\n").unwrap().1.to_string()
+    };
+
+    let at = std::net::SocketAddr::from((lookup("naominet.jp").unwrap(), port));
+    let fields = ask(at, "POST /sys/servlet/PowerOn HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc");
+    let uri = fields.split('&').find_map(|field| field.strip_prefix("uri=http://")).unwrap();
+    assert!(uri.starts_with("127.83.82."), "{fields}");
+    assert!(fields.ends_with("&host=x"), "{fields}");
+    assert_eq!(
+        ask(uri.trim_end_matches('/').parse().unwrap(), "GET /x HTTP/1.1\r\n\r\n"),
+        "the game"
+    );
+    let [startup, game] = served.join().unwrap();
+    assert!(startup.ends_with("\r\n\r\nabc"), "{startup}");
+    assert!(game.starts_with("GET /g/x HTTP/1.1\r\n"), "{game}");
+}
+
 /// With `[relay]`, another server in the settings counts while the game runs, which still goes to
 /// the address that it has learned.
 #[test]
@@ -1105,6 +1148,8 @@ fn what_the_game_sends_to_its_servers_goes_through_the_relay() {
     // Wherever a plugin leads names, also one that counts before any that srs comes with.
     let route = "[srs]\nnames = ['naominet.jp 127.0.0.1']\n";
     pong(run("relay_routed", "192.0.2.200", route, "fake_game_relay"));
+    let (log, port) = run("relay_startup", "127.0.0.1", "", "fake_game_relay_startup");
+    assert!(log.contains(&format!("http://127.0.0.1:{port}/g/ is at 127.83.82.")), "{log}");
     let (log, _) = run("relay_moves", "127.0.0.1", "", "fake_game_relay_moves");
     assert!(log.contains("what went to 127.0.0.1 goes to 127.0.0.2 from now on"), "{log}");
 }
