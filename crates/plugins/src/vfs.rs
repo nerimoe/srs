@@ -1,13 +1,14 @@
 //! Built-in `vfs` plugin: the folders that the game takes for the drives of a cabinet. It says where
 //! the paths of a cabinet lead here, and the registry values that name its drives, through `srs`
-//! (`Srs::set_paths`, `Srs::set_registry`), as any plugin could. It makes the folders that are
+//! (`Srs::set_paths`, `Srs::set_registry`), as any plugin could, and has the functions of amdaemon
+//! that name them say the same (`Srs::set_functions`). It makes the folders that are
 //! missing, and the `ICF1` that dumps come without.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use srs_plugin::srs::{RegValue, Srs};
+use srs_plugin::srs::{Answer, RegValue, Srs};
 use srs_plugin::{config, Ctx, Error, Plugin, Result, Update};
 
 use crate::icf::{self, IcfStatus, Time};
@@ -47,6 +48,9 @@ config! {
     }
 }
 
+/// Where a cabinet has its options.
+const OPTION: &str = r"C:\Mount\Option";
+
 /// `raw` as a whole path that ends in `\`, from where srs runs, which is where the game does.
 fn folder(raw: &str) -> String {
     let mut path = PathBuf::from(raw.trim());
@@ -85,7 +89,7 @@ impl Settings {
             (r"C:\Users\AppUser", home.to_string()),
         ];
         if !self.option.trim().is_empty() {
-            paths.push((r"C:\Mount\Option", folder(&self.option)));
+            paths.push((OPTION, folder(&self.option)));
         }
         Ok(paths)
     }
@@ -135,6 +139,23 @@ struct Shared {
 }
 
 impl Shared {
+    /// Has amdaemon say where the game keeps its own files, as on a cabinet (`Y:\<game ID>\`), and
+    /// where the options are. Nothing without folders.
+    fn tell_functions(&self) -> Result<()> {
+        let folders = self.folders.lock().unwrap();
+        let has = |path: &str| folders.iter().any(|(from, _)| *from == path);
+        if !has("Y:") {
+            return self.srs.set_functions(&[]);
+        }
+        let options = if has(OPTION) { format!("{OPTION}\\") } else { String::new() };
+        let app = format!("Y:\\{}\\", self.srs.game_id()?);
+        let dll = "amdaemon_api.dll";
+        self.srs.set_functions(&[
+            (dll, "System_getAppRootPath", Answer::Path(app)),
+            (dll, "AppImage_getOptionMountRootPath", Answer::Path(options)),
+        ])
+    }
+
     /// Tells the game where its drives are. With folders that are not set, it is told nothing,
     /// and looks for the drives of a cabinet.
     fn tell(&self, settings: &Settings) -> Result<()> {
@@ -154,7 +175,7 @@ impl Shared {
         let mut folders: Vec<_> = paths.into_iter().filter(|(_, to)| to.ends_with('\\')).collect();
         folders.push(("AppUser\\temp", format!("{home}temp\\")));
         *self.folders.lock().unwrap() = folders;
-        Ok(())
+        self.tell_functions()
     }
 
     /// Makes the folders that are missing, once a game is there to use them: the game fills in
@@ -227,6 +248,8 @@ impl Plugin for Vfs {
         shared.tell(&settings)?;
         let at_start = shared.clone();
         srs.on_handshake(move || at_start.make_folders())?;
+        let again = shared.clone();
+        srs.interface.state("game_id")?.subscribe(false, move |_| _ = again.tell_functions())?;
         Ok(Self(shared))
     }
 

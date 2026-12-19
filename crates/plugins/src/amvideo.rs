@@ -1,11 +1,11 @@
 //! Built-in `amvideo` plugin: tells the game which DLL sets up its screen, and what the screen is
-//! like, in the registry (`Srs::set_registry`). The DLL is the one that the hook stands in for,
-//! which leaves the screen alone.
+//! like, in the registry (`Srs::set_registry`). The DLL is one that is not there: what it answers is
+//! made up as well (`Srs::set_functions`), and leaves the screen alone.
 
-use srs_plugin::srs::{RegValue, Srs};
+use srs_plugin::srs::{Answer, RegValue, Srs};
 use srs_plugin::{config, Ctx, Plugin, Result};
 
-/// What the hook answers to, see `platform::amvideo`.
+/// Not there, as the `$` says.
 const DLL: &str = "$amvideo";
 const DLL_KEY: &str = r"HKLM\SYSTEM\SEGA\SystemProperty\amVideo";
 const SCREEN_KEY: &str = r"HKLM\SYSTEM\SEGA\SystemProperty\sgsetdisplaysetting\CurrentSetting";
@@ -40,6 +40,15 @@ fn values() -> Vec<(&'static str, &'static str, RegValue)> {
     values
 }
 
+fn functions() -> [(&'static str, &'static str, Answer); 4] {
+    [
+        (DLL, "amDllVideoOpen@1", Answer::Number(0)),
+        (DLL, "amDllVideoClose@2", Answer::Number(0)),
+        (DLL, "amDllVideoSetResolution@3", Answer::Number(0)),
+        (DLL, "amDllVideoGetVBiosVersion@4", Answer::Fill("01.02.03.04.05".into())),
+    ]
+}
+
 pub struct Amvideo;
 
 impl Plugin for Amvideo {
@@ -50,6 +59,7 @@ impl Plugin for Amvideo {
 
     fn start(_ctx: Ctx, _: Settings, srs: Srs) -> Result<Self> {
         srs.set_registry(&values())?;
+        srs.set_functions(&functions())?;
         Ok(Self)
     }
 }
@@ -64,6 +74,10 @@ mod tests {
         for (key, name, value) in values() {
             let (_, _, entry) = winhook::reg::parse_line(&value.line(key, name)).unwrap();
             assert_eq!(entry.name, name);
+        }
+        for (dll, name, answer) in functions() {
+            let function = winhook::functions::parse_line(&answer.line(dll, name)).unwrap();
+            assert_eq!(format!("{}@{}", function.name, function.ordinal), name);
         }
     }
 }

@@ -451,12 +451,75 @@ fn fake_game_registry() {
     assert_eq!(registry(&keychip, "extra"), Ok((REG_DWORD, vec![7, 0, 0, 0])));
     // The shop network is that of the keychip.
     assert_eq!(adapter_addresses(), ["192.168.55.11"]);
-    // The DLL for the screen is one that the hook stands in for.
+    // The DLL for the screen is one that is not there.
     let name = registry(&format!(r"{SYSTEM_PROPERTY}\amVideo"), "name").unwrap().1;
     assert_eq!(name, b"$amvideo\0");
     let dll = unsafe { LoadLibraryA(name.as_ptr()) };
     assert!(!dll.is_null());
-    assert!(unsafe { GetProcAddress(dll, c"amDllVideoOpen".as_ptr().cast()) }.is_some());
+    let open = function(dll, c"amDllVideoOpen".as_ptr()).unwrap();
+    // By its ordinal as well.
+    assert_eq!(function(dll, 1 as *const i8).map(|f| f as usize), Some(open as usize));
+    let version = function(dll, c"amDllVideoGetVBiosVersion".as_ptr()).unwrap();
+    let mut text = [0xffu8; 32];
+    unsafe {
+        assert_eq!(open(0, ptr::null_mut(), 0), 0);
+        assert_eq!(version(0, text.as_mut_ptr(), text.len()), 0);
+    }
+    assert_eq!(&text[..16], b"01.02.03.04.05\0\xff");
+    assert!(function(dll, c"amDllVideoNothing".as_ptr()).is_none());
+}
+
+type Function = unsafe extern "C" fn(usize, *mut u8, usize) -> usize;
+
+/// A function of `dll`, as the game finds it.
+fn function(dll: windows_sys::Win32::Foundation::HMODULE, name: *const i8) -> Option<Function> {
+    let found = unsafe { GetProcAddress(dll, name.cast()) };
+    found.map(|f| unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, Function>(f)
+    })
+}
+
+/// The name of this PC and how many minutes it is west of UTC, as the game sees it.
+fn this_pc() -> (String, i32) {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    use windows_sys::Win32::System::WindowsProgramming::GetComputerNameA;
+    let mut name = [0u8; 64];
+    let mut len = name.len() as u32;
+    assert_ne!(unsafe { GetComputerNameA(name.as_mut_ptr(), &mut len) }, 0);
+    let mut zone: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    unsafe { GetTimeZoneInformation(&mut zone) };
+    (String::from_utf8_lossy(&name[..len as usize]).into_owned(), zone.Bias)
+}
+
+/// The name of the PC is the serial number of its board, and it is in Japan.
+#[test]
+#[ignore]
+fn fake_game_pc() {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    assert_eq!(this_pc(), ("ACAE01A12345678".to_string(), -9 * 60));
+    let (mut utc, mut local): (SYSTEMTIME, SYSTEMTIME) = unsafe { std::mem::zeroed() };
+    unsafe {
+        GetSystemTime(&mut utc);
+        GetLocalTime(&mut local);
+    }
+    let minutes = |t: &SYSTEMTIME| i32::from(t.wHour) * 60 + i32::from(t.wMinute);
+    let ahead = (minutes(&local) - minutes(&utc)).rem_euclid(24 * 60);
+    assert!((540..=541).contains(&ahead), "{ahead}");
+    // What a plugin without code says of a function that is nowhere, and of one that leads to a
+    // path that does not lead anywhere else.
+    let kernel32 = unsafe { LoadLibraryA(c"kernel32.dll".as_ptr().cast()) };
+    let seven = function(kernel32, c"srs_test".as_ptr()).unwrap();
+    assert_eq!(unsafe { seven(0, ptr::null_mut(), 0) }, 7);
+    assert!(function(kernel32, c"srs_nowhere".as_ptr()).is_none());
+}
+
+/// Without the plugins, the PC is as it is.
+#[test]
+#[ignore]
+fn fake_game_actual_pc() {
+    let (name, _) = this_pc();
+    assert_eq!(name.to_lowercase(), std::env::var("COMPUTERNAME").unwrap().to_lowercase());
 }
 
 /// The drives of a cabinet are the folders of `[vfs]`, and paths that a plugin says lead elsewhere do.
@@ -482,6 +545,18 @@ fn fake_game_drives() {
     let mount = format!(r"{SYSTEM_PROPERTY}\mount");
     assert_eq!(registry(&mount, "AMFS"), Ok((REG_SZ, b"E:\\\0".to_vec())));
     assert_eq!(registry(&mount, "APPDATA"), Ok((REG_SZ, b"Y:\\\0".to_vec())));
+    // The functions of amdaemon say the same.
+    let api = unsafe { LoadLibraryA(c".\\amdaemon_api.dll".as_ptr().cast()) };
+    assert!(!api.is_null());
+    let says = |name: &std::ffi::CStr| unsafe {
+        let text = function(api, name.as_ptr()).unwrap()(0, ptr::null_mut(), 0) as *const u16;
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    };
+    let app = says(c"System_getAppRootPath");
+    assert!(app.ends_with(r"\my appdata\SDEZ\"), "{app}");
+    let options = says(c"AppImage_getOptionMountRootPath");
+    assert!(options.ends_with(r"\option\"), "{options}");
 }
 
 /// A dump comes without this, and amdaemon does not go on without it.
@@ -1180,6 +1255,29 @@ fn the_registry_that_the_game_sees_is_what_plugins_say() {
 }
 
 #[test]
+fn the_pc_that_the_game_sees_is_what_plugins_say() {
+    let dir = TestDir::new("pc");
+    std::fs::write(
+        dir.0.join("plugins").join("more.toml"),
+        "[srs]\nfunctions = ['kernel32.dll!srs_test number 7', \
+         'kernel32.dll!srs_nowhere path Q:\\nowhere\\']\n",
+    )
+    .unwrap();
+    // Under the former name of the section.
+    dir.write_config(&format!("{BASE_CONFIG}\n[srs.pcbid]\nserial_no = 'ACAE01A12345678'\n"));
+    let log = dir.run("fake_game_pc");
+    assert!(!log.contains("Config: WARNING") && !log.contains("ERROR"), "{log}");
+    assert!(!log.contains("PC: '") && !log.contains("Functions: '"), "{log}");
+
+    let dir = TestDir::new("actual_pc");
+    dir.write_config(&format!("{BASE_CONFIG}\n[pcbid]\nenable = false\n[clock]\nenable = false\n"));
+    let log = dir.run("fake_game_actual_pc");
+    for plugin in ["pcbid", "clock"] {
+        assert!(log.contains(&format!("Plugins: {plugin} is not used: it is disabled")), "{log}");
+    }
+}
+
+#[test]
 fn the_drives_that_the_game_sees_are_what_plugins_say() {
     let config = BASE_CONFIG.replace("[vfs]\nenable = false\n", "");
     assert_ne!(config, BASE_CONFIG);
@@ -1196,6 +1294,9 @@ fn the_drives_that_the_game_sees_are_what_plugins_say() {
     std::fs::write(at("amfs/sysfile.dat"), vec![0; 0x6000]).unwrap();
     std::fs::write(at("option/A001/data"), "an option").unwrap();
     std::fs::write(at("elsewhere/note.txt"), "from a plugin").unwrap();
+    // Any DLL will do for that of amdaemon.
+    let system = std::env::var("SystemRoot").unwrap();
+    std::fs::copy(format!(r"{system}\System32\version.dll"), at("amdaemon_api.dll")).unwrap();
     std::fs::write(
         at("plugins/more.toml"),
         format!("[srs]\npaths = ['Q:\\srs%20test {}']\n", at("elsewhere").display()),
@@ -1320,8 +1421,8 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
          game = '{exe} --ignored --exact fake_game_second_proc --nocapture'\n\
          typo_launch = 1\n\
          \n\
-         [srs.misc]\n\
-         typo_misc = 'oops'\n"
+         [srs.openssl]\n\
+         typo_openssl = 'oops'\n"
     ));
 
     let out = Command::new(srs_exe())
@@ -1363,7 +1464,7 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
         "stderr:\n{stderr}"
     );
     assert_eq!(
-        stderr.matches("Config: WARNING: nothing uses 'srs.misc.typo_misc'").count(),
+        stderr.matches("Config: WARNING: nothing uses 'srs.openssl.typo_openssl'").count(),
         1,
         "stderr:\n{stderr}"
     );

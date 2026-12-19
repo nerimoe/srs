@@ -23,9 +23,13 @@
 //!   one `<from> <to>` per line, see `Srs::set_addresses`. The same goes for them
 //! - `State`: `network` (`MergeMode::Keyed`), the network that games believe the PC to be in, see
 //!   `Srs::set_network`. The same goes for it
+//! - `State`: `pc` (`MergeMode::Keyed`), what else the PC is like to games: its name, its time and
+//!   what they may do to it, see `Srs::set_pc`. The same goes for it
+//! - `State`: `functions` (`MergeMode::Keyed`), what functions of DLLs answer games, see
+//!   `Srs::set_functions`. The same goes for them
 //! - `State`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
 //!   of `[key, default, comment]` for settings and `[table, comment]` for sections (`MergeMode::Latest`)
-//! - `Hook`: `tables`, which changes the five above as all plugins together have them, before a game
+//! - `Hook`: `tables`, which changes the seven above as all plugins together have them, before a game
 //!   gets them: lines of `<table> <line>`, see `Srs::on_tables`
 //! - `Hook`: `handshake`, run when a process with the hook connects, before it learns its devices
 //!   and settings, for those who tell it something then, such as `devices`
@@ -105,16 +109,16 @@ pub(crate) fn set_hooks(hooks: &[String]) {
     }
 }
 
+/// What plugins tell games of the cabinet: a state of `srs` each, which a game gets as it starts.
+const TABLES: [&str; 7] = ["registry", "paths", "names", "addresses", "network", "pc", "functions"];
+
 struct SrsHandles {
     hook_ready: State,
     settings_declared: State,
     settings_unused: State,
     settings_renamed: State,
-    registry: State,
-    paths: State,
-    names: State,
-    addresses: State,
-    network: State,
+    /// One for each of [`TABLES`].
+    said: [State; TABLES.len()],
     updatable: State,
     handshake: Hook,
     tables: Hook,
@@ -171,22 +175,12 @@ impl CoreBridge {
     /// cabinet.
     pub(crate) fn hook_settings(&self, mut settings: config::Values) -> config::Values {
         let handles = self.handles.lock().unwrap();
-        let said = handles.as_ref().map(|h| {
-            let states = [
-                ("registry", h.registry.clone()),
-                ("paths", h.paths.clone()),
-                ("names", h.names.clone()),
-                ("addresses", h.addresses.clone()),
-                ("network", h.network.clone()),
-            ];
-            (states, h.tables)
-        });
+        let said = handles.as_ref().map(|h| (h.said.clone(), h.tables));
         drop(handles);
-        // What plugins make up of the registry, of where files are, of where names lead and of
-        // the network, one per line. Some change what others say.
+        // One thing per line. Some plugins change what others say.
         if let Some((states, hook)) = said {
             let mut tables = Tables::default();
-            for (name, state) in &states {
+            for (name, state) in TABLES.iter().zip(&states) {
                 let text = state.value(|v| String::from_utf8_lossy(v.unwrap_or(&[])).into_owned());
                 for line in text.lines().filter(|l| !l.trim().is_empty()) {
                     tables.push(name, line);
@@ -195,7 +189,7 @@ impl CoreBridge {
             if !hook.is_empty() {
                 tables = Tables::decode(&hook.run(&tables.encode()).1);
             }
-            for (name, _) in states {
+            for name in TABLES {
                 let lines = tables.lines(name).iter().cloned().map(TomlValue::Str).collect();
                 settings.insert(name.into(), TomlValue::Array(lines));
             }
@@ -296,12 +290,8 @@ config! {
         )]
         plugins: String = "",
         platform: Section<PlatformSettings>,
-        pcbid: Section<Pcbid>,
-        clock: Section<Clock>,
         gfx: Section<Gfx>,
-        misc: Section<Misc>,
         openssl: Section<Openssl>,
-        dvd: Section<Dvd>,
     }
 }
 
@@ -329,57 +319,6 @@ config! {
         )]
         #[advanced]
         platform_id: String = "ACA1",
-    }
-}
-
-config! {
-    #[name(en = "Board", zh = "主板", ja = "基板")]
-    #[doc(
-        en = "The serial number of the board of the cabinet.",
-        zh = "机台主板的序列号。",
-        ja = "筐体の基板のシリアル番号。",
-    )]
-    struct Pcbid {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[advanced]
-        enable: bool = true,
-        #[name(en = "Serial number", zh = "序列号", ja = "シリアル番号")]
-        #[doc(
-            en = "Such as ACAE01A99999999.",
-            zh = "例如 ACAE01A99999999。",
-            ja = "ACAE01A99999999 のような形式。",
-        )]
-        #[advanced]
-        serial_no: String = "ACAE01A99999999",
-    }
-}
-
-config! {
-    #[name(en = "Clock", zh = "时钟", ja = "時計")]
-    struct Clock {
-        #[name(en = "Japanese time", zh = "日本时区", ja = "日本時間")]
-        #[doc(
-            en = "Makes the game believe that it is in Japan. Games of SEGA misbehave in other time zones.",
-            zh = "让游戏以为自己在日本。SEGA 的游戏在其他时区会出现各种问题。",
-            ja = "ゲームに日本にいると思わせます。SEGA のゲームは他のタイムゾーンでは不具合が出ます。",
-        )]
-        #[advanced]
-        timezone: bool = true,
-        #[name(en = "Skip maintenance", zh = "跳过维护时间", ja = "メンテナンスを飛ばす")]
-        #[doc(
-            en = "Squeezes each day into 19 hours, so that the game never gets to its daily maintenance. The time in the game is wrong then.",
-            zh = "把每天压缩成 19 小时，让游戏永远不进入每日维护时段。代价是游戏里的时间不准。",
-            ja = "1 日を 19 時間に縮め、ゲームが毎日のメンテナンス時間に入らないようにします。その分ゲーム内の時刻はずれます。",
-        )]
-        timewarp: bool = false,
-        #[name(en = "Let the game set the clock", zh = "允许游戏改时间", ja = "時計の変更を許可")]
-        #[doc(
-            en = "Lets the game change the clock and the time zone of Windows.",
-            zh = "允许游戏修改 Windows 的时间和时区。",
-            ja = "ゲームが Windows の時刻とタイムゾーンを変更できるようにします。",
-        )]
-        #[advanced]
-        writeable: bool = false,
     }
 }
 
@@ -432,24 +371,6 @@ config! {
 }
 
 config! {
-    #[name(en = "System of the cabinet", zh = "机台系统", ja = "筐体のシステム")]
-    #[doc(
-        en = "What the game may do to Windows.",
-        zh = "游戏可以对 Windows 做的事。",
-        ja = "ゲームが Windows に対してできること。",
-    )]
-    struct Misc {
-        #[name(en = "Let the game restart Windows", zh = "允许游戏重启电脑", ja = "Windows の再起動を許可")]
-        #[doc(
-            en = "Games sometimes restart the cabinet, e.g. after maintenance. Off: that is stopped.",
-            zh = "游戏有时会重启机台，例如维护之后。关闭时会拦下来。",
-            ja = "ゲームはメンテナンス後などに筐体を再起動することがあります。オフならそれを止めます。",
-        )]
-        allow_reboot: bool = false,
-    }
-}
-
-config! {
     #[name(en = "OpenSSL fix", zh = "OpenSSL 修复", ja = "OpenSSL の修正")]
     #[doc(
         en = "On newer Intel CPUs, the OpenSSL of some games fails and they cannot go online. This works around it.",
@@ -468,20 +389,6 @@ config! {
         #[name(en = "On any CPU", zh = "所有 CPU 都启用", ja = "どの CPU でも")]
         #[advanced]
         force_override: bool = false,
-    }
-}
-
-config! {
-    #[name(en = "DVD drive", zh = "光驱", ja = "DVD ドライブ")]
-    #[doc(
-        en = "Hides DVD drives from the game, which may otherwise try to use them.",
-        zh = "对游戏隐藏光驱，否则游戏可能会去使用它。",
-        ja = "ゲームから DVD ドライブを隠します。隠さないとゲームが使おうとすることがあります。",
-    )]
-    struct Dvd {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[advanced]
-        enable: bool = true,
     }
 }
 
@@ -515,11 +422,9 @@ impl Srs {
         ];
         game[0].set(settings.platform.game_id.as_bytes());
         game[1].set(settings.platform.platform_id.as_bytes());
-        let registry = svc.state("registry", MergeMode::Keyed)?;
-        let paths = svc.state("paths", MergeMode::Keyed)?;
-        let names = svc.state("names", MergeMode::Keyed)?;
-        let addresses = svc.state("addresses", MergeMode::Keyed)?;
-        let network = svc.state("network", MergeMode::Keyed)?;
+        let said = TABLES.map(|name| svc.state(name, MergeMode::Keyed));
+        let said: Vec<State> = said.into_iter().collect::<Result<_>>()?;
+        let said = said.try_into().unwrap_or_else(|_| unreachable!("one for each table"));
         let mut states = Vec::new();
         for (name, val) in [
             ("config", core.config.to_string_lossy().as_bytes().to_vec()),
@@ -567,11 +472,7 @@ impl Srs {
                 settings_declared,
                 settings_unused,
                 settings_renamed,
-                registry,
-                paths,
-                names,
-                addresses,
-                network,
+                said,
                 updatable,
                 handshake,
                 tables,
