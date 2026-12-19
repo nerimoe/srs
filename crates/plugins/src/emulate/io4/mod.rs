@@ -295,8 +295,9 @@ impl Emulator for Io4Board {
         }
         let watch_hook = frame_hook;
         let watch_cmds = commands.clone();
+        // Before the thread is there: a handler that comes until it runs would go unseen.
+        let mut seen_hook = watch_hook.rev();
         ctx.spawn("frame-watch", move |stop| {
-            let mut seen_hook = watch_hook.rev();
             while !stop.is_set() && !iface.is_stopping() {
                 let seq = iface.change_seq();
                 let hook_rev = watch_hook.rev();
@@ -622,6 +623,7 @@ mod tests {
             }
         }
 
+        #[track_caller]
         fn wait_snapshot(sink: &TestSink, pred: impl Fn(Option<&[u8]>) -> bool) -> Option<Vec<u8>> {
             let deadline = Instant::now() + Duration::from_millis(500);
             loop {
