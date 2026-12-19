@@ -184,6 +184,8 @@ struct Engine {
     log: Box<dyn Fn(String) + Send + Sync>,
     plugins: Box<dyn Plugins>,
     stopping: AtomicBool,
+    /// Once it has stopped, and may not log any more.
+    stopped: AtomicBool,
     table: Mutex<Table>,
     open: Mutex<Open>,
     closed: Condvar,
@@ -199,6 +201,7 @@ impl Engine {
             log: Box::new(log),
             plugins: Box::new(plugins),
             stopping: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             table: Mutex::default(),
             open: Mutex::default(),
             closed: Condvar::new(),
@@ -207,8 +210,15 @@ impl Engine {
     }
 
     fn log(&self, message: String) {
-        if !self.stopping.load(Ordering::Acquire) {
+        if !self.stopped.load(Ordering::Acquire) {
             (self.log)(message);
+        }
+    }
+
+    /// Not while stopping, which ends connections in the middle of things.
+    fn error(&self, message: String) {
+        if !self.stopping.load(Ordering::Acquire) {
+            self.log(format!("ERROR: {message}"));
         }
     }
 
@@ -237,14 +247,14 @@ impl Engine {
             let place = match listening {
                 Ok(place) => place,
                 Err(why) => {
-                    self.log(format!("ERROR: cannot listen for {name} ({host}): {why}"));
+                    self.error(format!("cannot listen for {name} ({host}): {why}"));
                     continue;
                 }
             };
             out.push((name.clone(), address(place)));
             match decided.get(&place) {
-                Some(first) if !first.eq_ignore_ascii_case(host) => self.log(format!(
-                    "ERROR: {name} leads to {host} now, but goes to {first} with the names that \
+                Some(first) if !first.eq_ignore_ascii_case(host) => self.error(format!(
+                    "{name} leads to {host} now, but goes to {first} with the names that \
                      it shared a server with, until the game starts again"
                 )),
                 Some(_) => {}
@@ -316,7 +326,8 @@ impl Engine {
         }
     }
 
-    /// Ends every connection, and waits until none says anything any more.
+    /// Ends every connection, and waits until each has said what it was: the last ones are often
+    /// still open when the game ends, and srs with it.
     fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
         let mut open = self.open.lock().unwrap();
@@ -325,6 +336,7 @@ impl Engine {
         }
         open = self.closed.wait_timeout_while(open, STOP, |open| open.threads > 0).unwrap().0;
         drop(open);
+        self.stopped.store(true, Ordering::Release);
         self.table.lock().unwrap().listeners.clear();
     }
 
@@ -346,7 +358,7 @@ impl Engine {
             (place, table.places[place].server.clone())
         };
         if server.host.is_empty() {
-            return self.log(format!("ERROR: nothing has been said of where {at} leads"));
+            return self.error(format!("nothing has been said of where {at} leads"));
         }
         let port = server.port.unwrap_or(at.port());
         let to = format!("{}:{port}", server.host);
@@ -355,7 +367,7 @@ impl Engine {
         let Some(_client) = self.keep(&client) else { return };
         let mut upstream = match connect(&to) {
             Ok(upstream) => upstream,
-            Err(why) => return self.log(format!("ERROR: cannot reach {to}: {why}")),
+            Err(why) => return self.error(format!("cannot reach {to}: {why}")),
         };
         let Some(_upstream) = self.keep(&upstream) else { return };
 
@@ -383,7 +395,7 @@ impl Engine {
         let took = started.elapsed().as_millis();
         match outcome {
             Ok(what) => self.log(format!("{to}: {what}, {took} ms")),
-            Err(why) => self.log(format!("ERROR: {to}: {why}, {took} ms")),
+            Err(why) => self.error(format!("{to}: {why}, {took} ms")),
         }
     }
 
@@ -487,7 +499,7 @@ impl Engine {
         let (spare, at) = match self.spare(place) {
             Ok(spare) => spare,
             Err(why) => {
-                self.log(format!("ERROR: cannot listen for one more server: {why}"));
+                self.error(format!("cannot listen for one more server: {why}"));
                 return (response, false);
             }
         };
@@ -502,7 +514,7 @@ impl Engine {
                 (exchange.response, true)
             }
             None => {
-                self.log(format!("ERROR: the relay cannot stand in for {lead}"));
+                self.error(format!("the relay cannot stand in for {lead}"));
                 (response, false)
             }
         }
@@ -531,12 +543,11 @@ impl Engine {
         };
         match answer().map(|answer| self.look(place, &request, answer).1) {
             Ok(true) => {}
-            Ok(false) => self.log(format!(
-                "ERROR: {to} does not take this game, which stays at the server that it had"
+            Ok(false) => self.error(format!(
+                "{to} does not take this game, which stays at the server that it had"
             )),
-            Err(why) => self.log(format!(
-                "ERROR: cannot ask {to}: {why}. The game stays at the server that it had"
-            )),
+            Err(why) => self
+                .error(format!("cannot ask {to}: {why}. The game stays at the server that it had")),
         }
     }
 }
@@ -854,6 +865,33 @@ mod tests {
         wait_for(&log, "POST /a HTTP/1.1: 404");
         engine.shutdown();
         accept.join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_that_stopping_ends_is_logged_as_well() {
+        let (engine, log, accept) = engine();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut got = [0; 4];
+            stream.read_exact(&mut got).unwrap();
+            stream.write_all(b"pong").unwrap();
+            // Stays until the relay ends it.
+            let _ = stream.read(&mut got);
+        });
+        let at = SocketAddr::from((lead(&engine, "a.example", "127.0.0.1", port), port));
+        let mut stream = TcpStream::connect(at).unwrap();
+        stream.write_all(b"ping").unwrap();
+        stream.read_exact(&mut [0; 4]).unwrap();
+        engine.shutdown();
+        let logged = log.lock().unwrap().clone();
+        assert!(logged.iter().any(|l| l.contains("4 bytes there, 4 back")), "{logged:?}");
+        assert!(!logged.iter().any(|l| l.contains("ERROR")), "{logged:?}");
+        accept.join().unwrap();
+        served.join().unwrap();
+        engine.log("more".into());
+        assert_eq!(log.lock().unwrap().len(), logged.len());
     }
 
     /// The address in `uri=http://<address>/` of what a startup server answered.
