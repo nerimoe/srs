@@ -228,7 +228,7 @@ impl Srs {
         Ok(())
     }
 
-    /// DIP switch `n` (1 to 8) of the cabinet. The hook reads it when the game starts.
+    /// DIP switch `n` (1 to 8) of the cabinet. The game gets it when it starts.
     pub fn dipsw(&self, n: u8) -> Result<DipSwitch> {
         self.interface.state(&format!("dipsw.{n}")).map(DipSwitch)
     }

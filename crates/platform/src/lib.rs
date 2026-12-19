@@ -11,7 +11,6 @@ pub mod misc;
 pub mod netenv;
 pub mod openssl;
 pub mod pcbid;
-pub mod system;
 pub mod vfs;
 
 use windows_sys::core::HRESULT;
@@ -31,14 +30,13 @@ pub fn platform_hook_init(cfg: &PlatformConfig, game_id: &str, redir_mod: HMODUL
         }};
     }
 
-    check!(amvideo::init(&cfg.amvideo, redir_mod));
+    amvideo::init(redir_mod);
     check!(gfx::init(&cfg.gfx));
     check!(clock::init(&cfg.clock));
     check!(dvd::init(&cfg.dvd));
     check!(misc::init(&cfg.misc));
     check!(pcbid::init(&cfg.pcbid));
     vfs::init(game_id);
-    check!(system::init(&cfg.system));
     check!(openssl::init(&cfg.openssl));
 
     S_OK

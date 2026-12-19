@@ -186,7 +186,7 @@ pub fn parse_icf(ciphertext: &[u8]) -> Option<IcfHeader> {
     Some(IcfHeader { game_id, platform_prefix, platform_gen: plain[0x1f], version })
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in data {
         crc ^= b as u32;
