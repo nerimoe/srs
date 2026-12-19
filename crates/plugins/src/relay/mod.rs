@@ -1,5 +1,6 @@
 //! Built-in `relay` plugin, off unless asked for: everything the game sends to its servers goes
-//! through srs. For every name that leads to a server (the state `names` of `srs`), it listens at
+//! through srs. For every name that leads to a server, whichever plugin says so (the state `names`
+//! of `srs`; it changes what comes of it, see `Srs::on_tables`), it listens at
 //! an address of this PC, one of 127.83.82.x, and passes on what arrives there to the server:
 //! which name a connection is for shows in the address that it arrives at. The game learns the
 //! address as it starts, and keeps it. Where the name leads may change while the game runs: what
@@ -7,7 +8,7 @@
 //!
 //! amdaemon does not take an address of this PC for a server. So names lead to an address that
 //! nobody has instead, one of 192.0.2.x (which is for examples), and connections to that one go
-//! to where the relay listens (the state `addresses` of `srs`).
+//! to where the relay listens (`addresses` of `srs`).
 //!
 //! It knows no name and no server by itself. What it does know of SEGA is in [`allnet`].
 
@@ -22,6 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use srs_plugin::plugin::register;
+use srs_plugin::srs::Tables;
 use srs_plugin::{config, Ctx, Error, Plugin, Registrar, Result, Srs, Subscription, Update};
 use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
 use winhook::dns::{parse_line, DnsDecision};
@@ -194,6 +196,11 @@ impl Engine {
         if !self.stopping.load(Ordering::Acquire) {
             (self.log)(message);
         }
+    }
+
+    /// Whether a game has been told of the relay.
+    fn in_use(&self) -> bool {
+        !self.table.lock().unwrap().names.is_empty()
     }
 
     /// Where the relay listens for each of `names`, which lead to a server each, at `ports`.
@@ -603,62 +610,42 @@ fn stand_in(at: Ipv4Addr) -> Ipv4Addr {
     Ipv4Addr::new(192, 0, 2, at.octets()[3])
 }
 
-/// Where each name leads by what other plugins say, the one loaded last first: those that lead to
-/// a server.
-fn servers(sources: &[(String, String)]) -> Vec<(String, String)> {
-    let mut seen = Vec::new();
-    let mut out = Vec::new();
-    let others = sources.iter().filter(|(plugin, _)| plugin != NAME);
-    for line in others.flat_map(|(_, text)| text.lines()) {
-        let Ok((name, decision)) = parse_line(line) else { continue };
-        if seen.contains(&name) {
-            continue;
-        }
-        seen.push(name.clone());
-        if let DnsDecision::Redirect(server) = decision {
-            out.push((name, server));
-        }
-    }
-    out
+/// The names in `lines`, which are those of `names` of `srs`, that lead to a server.
+fn servers<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<(String, String)> {
+    let server = |line| match parse_line(line) {
+        Ok((name, DnsDecision::Redirect(server))) => Some((name, server)),
+        _ => None,
+    };
+    lines.into_iter().filter_map(server).collect()
 }
 
-#[derive(Clone)]
-struct Shared {
-    ctx: Ctx,
-    srs: Srs,
-    engine: Arc<Engine>,
-    ports: Arc<Mutex<Vec<u16>>>,
-}
-
-impl Shared {
-    /// Puts the relay in place of every server that names lead to. A server that it cannot
-    /// listen for stays where it is.
-    fn stand_in(&self) -> Result<()> {
-        let mut sources = Vec::new();
-        self.srs.state("names")?.sources(|source| {
-            let text = String::from_utf8_lossy(source.data).into_owned();
-            sources.push((source.plugin_name.to_string(), text));
-        });
-        let ports = self.ports.lock().unwrap().clone();
-        let ours = self.engine.lead(&servers(&sources), &ports);
-        // What the game takes for each server, and where connections to that go. A game that
-        // asks for it as a name, as it does through WinHTTP, is told the same.
-        let mut places: Vec<(Ipv4Addr, Ipv4Addr)> =
-            ours.iter().map(|(_, at)| (stand_in(*at), *at)).collect();
-        places.sort();
-        places.dedup();
-        let mut names: Vec<(String, String)> =
-            ours.iter().map(|(name, at)| (name.clone(), stand_in(*at).to_string())).collect();
-        names.extend(places.iter().map(|(from, to)| (from.to_string(), to.to_string())));
-        let told: Vec<(&str, &str)> =
-            names.iter().map(|(n, at)| (n.as_str(), at.as_str())).collect();
-        self.srs.set_addresses(&places)?;
-        self.srs.set_names(&told)
+/// Puts the relay in place of the servers that names lead to: `ours` is where it listens for each
+/// name. The rest stays as it is.
+fn stand_in_all(tables: &mut Tables, ours: &[(String, Ipv4Addr)]) {
+    let place = |line: &str| {
+        let (name, _) = parse_line(line).ok()?;
+        ours.iter().find(|(ours, _)| *ours == name)
+    };
+    let mut names: Vec<String> = tables.lines("names").to_vec();
+    for line in &mut names {
+        if let Some((name, at)) = place(line) {
+            *line = format!("{name} {}", stand_in(*at));
+        }
     }
+    // What the game takes for each server, and where connections to that go. A game that asks
+    // for it as a name, as it does through WinHTTP, is told the same.
+    let mut places: Vec<Ipv4Addr> = ours.iter().map(|(_, at)| *at).collect();
+    places.sort();
+    places.dedup();
+    for at in places {
+        names.push(format!("{} {at}", stand_in(at)));
+        tables.push("addresses", format!("{} {at}", stand_in(at)));
+    }
+    tables.set("names", names);
 }
 
 pub struct Relay {
-    shared: Shared,
+    ports: Arc<Mutex<Vec<u16>>>,
     _names: Subscription,
 }
 
@@ -670,27 +657,30 @@ impl Plugin for Relay {
     fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
         let engine = Engine::new(move |message| ctx.log(message));
         let ports = Arc::new(Mutex::new(settings.ports()?));
-        let shared = Shared { ctx, srs, engine: Arc::clone(&engine), ports };
-        shared.stand_in()?;
-        // What others say of names later counts as well.
-        let again = shared.clone();
+        let (telling, at) = (Arc::clone(&engine), Arc::clone(&ports));
+        srs.on_tables(move |tables| {
+            let servers = servers(tables.lines("names").iter().map(String::as_str));
+            let ours = telling.lead(&servers, &at.lock().unwrap().clone());
+            stand_in_all(tables, &ours);
+        })?;
+        // A game that has been told goes to the new servers from then on. Before that there is
+        // nothing to lead elsewhere: what shares a place shows only once all plugins have spoken.
+        let (leading, at) = (Arc::clone(&engine), Arc::clone(&ports));
         let names = srs.state("names")?.subscribe(false, move |update| {
-            if update.plugin_name != NAME {
-                if let Err(Error(why)) = again.stand_in() {
-                    again.ctx.log(format!("ERROR: {why}"));
-                }
+            if update.changed && leading.in_use() {
+                let names = String::from_utf8_lossy(update.value.unwrap_or(&[]));
+                leading.lead(&servers(names.lines()), &at.lock().unwrap().clone());
             }
         })?;
         let accepting = Arc::clone(&engine);
         ctx.spawn("relay-accept", move |stop| accepting.accept(|| stop.is_set()))?;
         ctx.on_stop(move || engine.shutdown());
-        Ok(Self { shared, _names: names })
+        Ok(Self { ports, _names: names })
     }
 
     /// The game has learned where the relay is as it started; the next one learns of new ports.
     fn update(&mut self, _ctx: Ctx, settings: Settings) -> Result<Update> {
-        *self.shared.ports.lock().unwrap() = settings.ports()?;
-        self.shared.stand_in()?;
+        *self.ports.lock().unwrap() = settings.ports()?;
         Ok(Update::Applied)
     }
 }
@@ -834,21 +824,31 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_stands_in_for_what_others_say_and_the_last_one_counts() {
-        let source = |plugin: &str, text: &str| (plugin.to_string(), text.to_string());
-        let sources = [
-            source("more", "a.example other.server\nnowhere.example\nleft.example *"),
-            source(NAME, "a.example 127.83.82.1"),
-            source("dns", "a.example my.server\nb.example my.server\n*.c.example my.server"),
-        ];
+    fn the_relay_stands_in_for_servers_and_leaves_the_rest() {
+        let mut tables = Tables::default();
+        for line in ["A.example my.server", "nowhere.example", "left.example *", "*.b.example x"] {
+            tables.push("names", line);
+        }
+        tables.push("addresses", "10.0.0.1 10.0.0.2");
+        tables.push("paths", "E: D:\\amfs\\");
+        let found = servers(tables.lines("names").iter().map(String::as_str));
         let name = |name: &str, server: &str| (name.to_string(), server.to_string());
+        assert_eq!(found, [name("a.example", "my.server"), name("*.b.example", "x")]);
+
+        // It could not listen for the other one, so that goes past it.
+        stand_in_all(&mut tables, &[("a.example".into(), address(0))]);
         assert_eq!(
-            servers(&sources),
+            tables.lines("names"),
             [
-                name("a.example", "other.server"),
-                name("b.example", "my.server"),
-                name("*.c.example", "my.server"),
+                "a.example 192.0.2.1",
+                "nowhere.example",
+                "left.example *",
+                "*.b.example x",
+                "192.0.2.1 127.83.82.1",
             ]
         );
+        assert_eq!(tables.lines("addresses"), ["10.0.0.1 10.0.0.2", "192.0.2.1 127.83.82.1"]);
+        assert_eq!(tables.lines("paths"), ["E: D:\\amfs\\"]);
+        assert_eq!(Tables::decode(&tables.encode()), tables);
     }
 }

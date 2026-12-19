@@ -23,6 +23,8 @@
 //!   `Srs::set_network`. The same goes for it
 //! - `State`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
 //!   of `[key, default, comment]` for settings and `[table, comment]` for sections (`MergeMode::Latest`)
+//! - `Hook`: `tables`, which changes the five above as all plugins together have them, before a game
+//!   gets them: lines of `<table> <line>`, see `Srs::on_tables`
 //! - `Hook`: `handshake`, run when a process with the hook connects, before it learns its devices
 //!   and settings, for those who tell it something then, such as `devices`
 //! - `State`: `dipsw.1` to `dipsw.8`, the DIP switches of the cabinet, `[1]` for on and `[0]` for
@@ -34,6 +36,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use srs_plugin::settings::{Config as _, Section};
+use srs_plugin::srs::Tables;
 use srs_plugin::{config, Ctx, Hook, MergeMode, Plugin, Result, State, Update};
 use winhook::dprintf;
 use winhook::toml::TomlValue;
@@ -112,6 +115,7 @@ struct SrsHandles {
     network: State,
     updatable: State,
     handshake: Hook,
+    tables: Hook,
     dipsw: Vec<State>,
 }
 
@@ -144,23 +148,34 @@ impl CoreBridge {
     pub(crate) fn hook_settings(&self, mut settings: config::Values) -> config::Values {
         let handles = self.handles.lock().unwrap();
         let dipsw = handles.as_ref().map(|h| h.dipsw.clone());
-        let tables = handles.as_ref().map(|h| {
-            [
+        let said = handles.as_ref().map(|h| {
+            let states = [
                 ("registry", h.registry.clone()),
                 ("paths", h.paths.clone()),
                 ("names", h.names.clone()),
                 ("addresses", h.addresses.clone()),
                 ("network", h.network.clone()),
-            ]
+            ];
+            (states, h.tables)
         });
         drop(handles);
         // What plugins make up of the registry, of where files are, of where names lead and of
-        // the network, one per line.
-        for (name, state) in tables.into_iter().flatten() {
-            let text = state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()));
-            let lines = text.iter().flat_map(|text| text.lines()).filter(|l| !l.trim().is_empty());
-            let lines = lines.map(|l| TomlValue::Str(l.to_string())).collect();
-            settings.insert(name.into(), TomlValue::Array(lines));
+        // the network, one per line. Some change what others say.
+        if let Some((states, hook)) = said {
+            let mut tables = Tables::default();
+            for (name, state) in &states {
+                let text = state.value(|v| String::from_utf8_lossy(v.unwrap_or(&[])).into_owned());
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    tables.push(name, line);
+                }
+            }
+            if !hook.is_empty() {
+                tables = Tables::decode(&hook.run(&tables.encode()).1);
+            }
+            for (name, _) in states {
+                let lines = tables.lines(name).iter().cloned().map(TomlValue::Str).collect();
+                settings.insert(name.into(), TomlValue::Array(lines));
+            }
         }
         if let Some(dipsw) = dipsw {
             for (idx, state) in dipsw.iter().enumerate() {
@@ -561,6 +576,7 @@ impl Srs {
         let settings_renamed = svc.state("srs.settings.renamed", MergeMode::Latest)?;
         let updatable = svc.state("srs.plugins.updatable", MergeMode::Latest)?;
         let handshake = svc.hook("handshake")?;
+        let tables = svc.hook("tables")?;
         let mut dipsw = Vec::with_capacity(DIPSW as usize);
         for n in 1..=DIPSW {
             dipsw.push(svc.state(&format!("dipsw.{n}"), MergeMode::Highest)?);
@@ -586,6 +602,7 @@ impl Srs {
                 network,
                 updatable,
                 handshake,
+                tables,
                 dipsw,
             });
         }
