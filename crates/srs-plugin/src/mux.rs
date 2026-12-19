@@ -274,10 +274,12 @@ impl Multiplexer {
             return;
         }
         let mux = self.clone();
+        // Before the thread is there: a handler that comes until it runs would go unseen.
+        let seen = self.handlers_rev();
         let label = format!("{}-snapshot", self.ctx.name());
         match std::thread::Builder::new().name(label).spawn(move || {
             let ctx = mux.ctx;
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| mux.watch_snapshots())) {
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| mux.watch_snapshots(seen))) {
                 ctx.log(format!("a thread panicked: {}", panic_message(&*panic)));
             }
         }) {
@@ -290,21 +292,17 @@ impl Multiplexer {
         self.active.lock().unwrap().closed
     }
 
-    fn watch_snapshots(&self) {
-        let mut last_cmd_rev = self.command.rev();
-        let mut last_reply_rev = self.reply.rev();
-        let mut last_holders = self.holders_rev.load(Ordering::Acquire);
+    /// Changes with whoever has a say in the answers.
+    fn handlers_rev(&self) -> (u64, u64, u64) {
+        (self.command.rev(), self.reply.rev(), self.holders_rev.load(Ordering::Acquire))
+    }
+
+    /// Rebuilds the answers when [`Self::handlers_rev`] is not what was `seen` any more.
+    fn watch_snapshots(&self, mut seen: (u64, u64, u64)) {
         while !self.is_closed() && !self.svc.is_stopping() {
             let seq = self.svc.change_seq();
-            let cmd_rev = self.command.rev();
-            let reply_rev = self.reply.rev();
-            let holders = self.holders_rev.load(Ordering::Acquire);
-            let changed =
-                cmd_rev != last_cmd_rev || reply_rev != last_reply_rev || holders != last_holders;
-            last_cmd_rev = cmd_rev;
-            last_reply_rev = reply_rev;
-            last_holders = holders;
-            if changed {
+            let now = self.handlers_rev();
+            if std::mem::replace(&mut seen, now) != now {
                 self.sync_snapshot(true);
             }
             if self.is_closed() || self.svc.is_stopping() {
