@@ -8,6 +8,8 @@
 //! - `State`: `srs.hook.ready`, when a process with the hook has read its settings (`MergeMode::Latest`)
 //! - `State`: `language` of what srs writes to the config, e.g. `zh`
 //! - `State`: `game_id` and `platform_id`, as `[srs.platform]` has them
+//! - `State`: `game_version`, such as `2.55.00`, set by whoever knows the game, such as `auto`.
+//!   Not set if nobody does
 //! - `State`: `registry` (`MergeMode::Keyed`), values that games find in the registry of Windows in
 //!   place of what is really there, one per line, see `srs_plugin::srs::RegValue`. The hook gets
 //!   them when a game starts, and knows none by itself
@@ -547,6 +549,7 @@ impl Srs {
             st.set(&val);
             states.push(st);
         }
+        states.push(svc.state("game_version", MergeMode::Highest)?);
         let hook_ready = svc.state("srs.hook.ready", MergeMode::Latest)?;
         let settings_declared = svc.state("srs.settings.declared", MergeMode::Latest)?;
         let settings_unused = svc.state("srs.settings.unused", MergeMode::Latest)?;

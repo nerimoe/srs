@@ -8,6 +8,7 @@ pub mod core;
 mod data;
 mod devices;
 mod dns;
+mod dump;
 mod duolinguo;
 mod emulate;
 mod exports;

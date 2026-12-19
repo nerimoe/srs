@@ -1,12 +1,16 @@
 //! Built-in `vfs` plugin: the folders that the game takes for the drives of a cabinet. It says where
 //! the paths of a cabinet lead here, and the registry values that name its drives, through `srs`
-//! (`Srs::set_paths`, `Srs::set_registry`), as any plugin could.
+//! (`Srs::set_paths`, `Srs::set_registry`), as any plugin could. It makes the folders that are
+//! missing, and the `ICF1` that dumps come without.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use srs_plugin::srs::{RegValue, Srs};
 use srs_plugin::{config, Ctx, Error, Plugin, Result, Update};
+
+use crate::icf::{self, IcfStatus, Time};
 
 config! {
     #[name(en = "Game data folders", zh = "游戏数据文件夹", ja = "ゲームデータのフォルダー")]
@@ -21,9 +25,9 @@ config! {
     pub struct Settings {
         #[name(en = "amfs", zh = "amfs", ja = "amfs")]
         #[doc(
-            en = "System files of the cabinet, such as ICF1.",
-            zh = "机台的系统文件，例如 ICF1。",
-            ja = "ICF1 などの筐体のシステムファイル。",
+            en = "System files of the cabinet, such as ICF1, which srs makes if it is missing.",
+            zh = "机台的系统文件，例如 ICF1；缺少时由 srs 生成。",
+            ja = "ICF1 などの筐体のシステムファイル。ICF1 がなければ srs が作ります。",
         )]
         amfs: String = "amfs",
         #[name(en = "option", zh = "option", ja = "option")]
@@ -87,6 +91,38 @@ impl Settings {
     }
 }
 
+/// What to say in `lang` when `amfs_dir` has no readable `ICF1` / `ICF2`, and srs has made none.
+fn icf_hint(amfs_dir: &Path, status: IcfStatus, lang: &str) -> Option<String> {
+    let dir = amfs_dir.display();
+    match (status, lang) {
+        (IcfStatus::Ok, _) => None,
+        (IcfStatus::Missing, "zh") => Some(format!(
+            "⚠ 在 {dir} 中未找到 ICF1 / ICF2，游戏启动时可能会报 4105 错误。\
+             请将游戏原本的 ICF1 放入该目录，或在 [vfs] 的 amfs 中指向包含 ICF1 的文件夹。"
+        )),
+        (IcfStatus::Missing, "ja") => Some(format!(
+            "⚠ {dir} に ICF1 / ICF2 が見つかりません。ゲームの起動時にエラー 4105 が出ることがあります。\
+             ゲーム本来の ICF1 をこのフォルダーに入れるか、[vfs] の amfs で ICF1 のあるフォルダーを指定してください。"
+        )),
+        (IcfStatus::Missing, _) => Some(format!(
+            "⚠ No ICF1 / ICF2 found in {dir}; the game may fail to start with error 4105. \
+             Put the game's ICF1 into this folder, or point amfs in [vfs] to the folder that has it."
+        )),
+        (IcfStatus::Invalid, "zh") => Some(format!(
+            "⚠ {dir} 中的 ICF1 / ICF2 无法读取或已损坏，游戏启动时可能会报 4105 错误。\
+             请检查该文件是否完整（需为加密的原生 ICF 文件）。"
+        )),
+        (IcfStatus::Invalid, "ja") => Some(format!(
+            "⚠ {dir} の ICF1 / ICF2 を読み込めないか破損しています。ゲームの起動時にエラー 4105 が出ることがあります。\
+             ファイルが壊れていないか（暗号化された本来の ICF か）確認してください。"
+        )),
+        (IcfStatus::Invalid, _) => Some(format!(
+            "⚠ ICF1 / ICF2 in {dir} could not be read or is corrupted; the game may fail to start with error 4105. \
+             Check that the file is intact and in the original encrypted ICF format."
+        )),
+    }
+}
+
 /// What the plugin goes by.
 #[derive(Clone)]
 struct Shared {
@@ -94,6 +130,8 @@ struct Shared {
     srs: Srs,
     /// The folders that the paths of a cabinet lead to, and the path of each.
     folders: Arc<Mutex<Vec<(&'static str, String)>>>,
+    /// Whether it has said that there is no ICF: every process of the game connects.
+    warned: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -120,10 +158,12 @@ impl Shared {
     }
 
     /// Makes the folders that are missing, once a game is there to use them: the game fills in
-    /// appdata, and an empty option is fine. Without an ICF in amfs, amdaemon says so itself
-    /// (error 4105).
+    /// appdata, and an empty option is fine. Without an ICF in amfs, amdaemon does not go on,
+    /// so that is made as well.
     fn make_folders(&self) {
-        for (from, to) in self.folders.lock().unwrap().iter() {
+        // Held to the end: several processes may connect at once.
+        let folders = self.folders.lock().unwrap();
+        for (from, to) in folders.iter() {
             if Path::new(to).is_dir() {
                 continue;
             }
@@ -132,6 +172,43 @@ impl Shared {
                 Err(e) => {
                     self.ctx.log(format!("ERROR: cannot make the folder {to} for {from}: {e}"))
                 }
+            }
+        }
+        if let Some((_, amfs)) = folders.iter().find(|(from, _)| *from == "E:") {
+            self.make_icf(Path::new(amfs));
+        }
+    }
+
+    /// Makes the ICF in `amfs` if there is none. One that is there stays, whatever it is.
+    fn make_icf(&self, amfs: &Path) {
+        let status = icf::check_dir(amfs);
+        if status == IcfStatus::Missing && self.write_icf(&amfs.join("ICF1")) {
+            return;
+        }
+        let lang = crate::config::language(&self.srs.language().unwrap_or_default());
+        if let Some(hint) = icf_hint(amfs, status, lang) {
+            if !self.warned.swap(true, Ordering::Relaxed) {
+                self.ctx.log(hint);
+            }
+        }
+    }
+
+    /// Writes an ICF for the game that runs, if it is known which one that is.
+    fn write_icf(&self, path: &Path) -> bool {
+        let game = self.srs.game_id().unwrap_or_default();
+        let platform = self.srs.platform_id().unwrap_or_default();
+        let version = self.srs.game_version().unwrap_or_default();
+        let Ok(parsed) = version.parse() else { return false };
+        let Some(icf) = icf::make_icf(&game, &platform, parsed, Time::now()) else { return false };
+        let part = path.with_extension("tmp");
+        match std::fs::write(&part, icf).and_then(|()| std::fs::rename(&part, path)) {
+            Ok(()) => {
+                self.ctx.log(format!("made {} for {game} {version}", path.display()));
+                true
+            }
+            Err(e) => {
+                self.ctx.log(format!("ERROR: cannot make {}: {e}", path.display()));
+                false
             }
         }
     }
@@ -146,7 +223,7 @@ impl Plugin for Vfs {
     type Uses = Srs;
 
     fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
-        let shared = Shared { ctx, srs, folders: Arc::default() };
+        let shared = Shared { ctx, srs, folders: Arc::default(), warned: Arc::default() };
         shared.tell(&settings)?;
         let at_start = shared.clone();
         srs.on_handshake(move || at_start.make_folders())?;
