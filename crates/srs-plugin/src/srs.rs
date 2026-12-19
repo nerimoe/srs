@@ -1,5 +1,6 @@
 //! Typed wrapper for the core `"srs"` service.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::ops::Deref;
 
@@ -127,6 +128,20 @@ impl Srs {
     pub fn on_handshake(&self, f: impl Fn() + Send + Sync + 'static) -> Result<()> {
         self.interface.hook("handshake")?.attach(move |_| {
             f();
+            Flow::Continue
+        })
+    }
+
+    /// Changes what a game is told as it starts: `registry`, `paths`, `names`, `addresses` and
+    /// `network`, as all plugins together have them. Runs whenever a process with the hook asks.
+    /// This is for what applies to whatever others say, such as to lead every server elsewhere;
+    /// a plugin that has something to say of its own sets it ([`Self::set_names`] and the like),
+    /// where others may know better.
+    pub fn on_tables(&self, f: impl Fn(&mut Tables) + Send + Sync + 'static) -> Result<()> {
+        self.interface.hook("tables")?.attach(move |h| {
+            let mut tables = Tables::decode(h.data());
+            f(&mut tables);
+            h.set(&tables.encode());
             Flow::Continue
         })
     }
@@ -287,6 +302,41 @@ impl RegValue {
             }
             Self::Void => format!("{path} void"),
         }
+    }
+}
+
+/// What a game is told as it starts, see [`Srs::on_tables`]: tables of lines, which are those of the
+/// state with the same name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tables(BTreeMap<String, Vec<String>>);
+
+impl Tables {
+    /// From lines of `<table> <line>`.
+    pub fn decode(data: &[u8]) -> Self {
+        let mut tables = Self::default();
+        for (table, line) in String::from_utf8_lossy(data).lines().filter_map(|l| l.split_once(' '))
+        {
+            tables.push(table, line);
+        }
+        tables
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let lines = self.0.iter().flat_map(|(t, lines)| lines.iter().map(move |l| (t, l)));
+        lines.map(|(table, line)| format!("{table} {line}\n")).collect::<String>().into_bytes()
+    }
+
+    pub fn lines(&self, table: &str) -> &[String] {
+        self.0.get(table).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn push(&mut self, table: &str, line: impl Into<String>) {
+        self.0.entry(table.to_string()).or_default().push(line.into());
+    }
+
+    /// Replaces all lines of `table`.
+    pub fn set(&mut self, table: &str, lines: Vec<String>) {
+        self.0.insert(table.to_string(), lines);
     }
 }
 

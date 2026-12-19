@@ -306,6 +306,48 @@ fn fake_game_relay() {
     assert_ne!(from.port(), stream.local_addr().unwrap().port());
 }
 
+/// With `[relay]`, another server in the settings counts while the game runs, which still goes to
+/// the address that it has learned.
+#[test]
+#[ignore]
+fn fake_game_relay_moves() {
+    use std::io::{Read, Write};
+    let text = std::fs::read_to_string("srs.toml").unwrap();
+    let port = text.lines().find_map(|line| line.strip_prefix("ports = ")).unwrap();
+    let port: u16 = port.trim_matches(['\'', '"']).parse().unwrap();
+    for n in [1, 2] {
+        let server =
+            std::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, n], port)))
+                .unwrap();
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut stream = stream.unwrap();
+                let mut got = [0; 4];
+                if stream.read_exact(&mut got).is_ok() {
+                    let _ = stream.write_all(&[n]);
+                }
+            }
+        });
+    }
+    let at = std::net::SocketAddr::from((lookup("naominet.jp").unwrap(), port));
+    let ask = || {
+        let mut stream = std::net::TcpStream::connect(at).unwrap();
+        stream.write_all(b"ping").unwrap();
+        let mut back = Vec::new();
+        let _ = stream.read_to_end(&mut back);
+        back
+    };
+    assert_eq!(ask(), [1]);
+    let moved = text.replace("default = \"127.0.0.1\"", "default = \"127.0.0.2\"");
+    assert_ne!(moved, text);
+    std::fs::write("srs.toml", moved).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ask() != [2] {
+        assert!(Instant::now() < deadline, "still at the first server");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Without them, the game sees the network as it is.
 #[test]
 #[ignore]
@@ -1031,14 +1073,30 @@ fn servers_and_the_shop_network_are_plugins_that_can_be_turned_off() {
 
 #[test]
 fn what_the_game_sends_to_its_servers_goes_through_the_relay() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let dir = TestDir::new("relay");
-    dir.write_config(&format!(
-        "{BASE_CONFIG}\n[dns]\ndefault = '127.0.0.1'\n[relay]\nenable = true\nports = '{port}'\n"
-    ));
-    let log = dir.run("fake_game_relay");
-    assert!(!log.contains("Config: WARNING"), "{log}");
-    assert!(log.contains(&format!("relay: 127.0.0.1:{port}: 4 bytes there, 4 back")), "{log}");
+    let run = |name: &str, server: &str, plugin: &str, game: &str| {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let dir = TestDir::new(name);
+        if !plugin.is_empty() {
+            std::fs::write(dir.0.join("plugins").join("route.toml"), plugin).unwrap();
+        }
+        dir.write_config(&format!(
+            "{BASE_CONFIG}\n[dns]\ndefault = '{server}'\n[relay]\nenable = true\nports = '{port}'\n"
+        ));
+        let log = dir.run(game);
+        assert!(!log.contains("Config: WARNING") && !log.contains("ERROR"), "{log}");
+        (log, port)
+    };
+    let pong = |(log, port): (String, u16)| {
+        assert!(log.contains(&format!("relay: 127.0.0.1:{port}: 4 bytes there, 4 back")), "{log}")
+    };
+    pong(run("relay", "127.0.0.1", "", "fake_game_relay"));
+    // Wherever a plugin leads names, also one that counts before any that srs comes with.
+    let route = "[srs]\nnames = ['naominet.jp 127.0.0.1']\n";
+    pong(run("relay_routed", "192.0.2.200", route, "fake_game_relay"));
+    let (log, _) = run("relay_moves", "127.0.0.1", "", "fake_game_relay_moves");
+    assert!(log.contains("what went to 127.0.0.1 goes to 127.0.0.2 from now on"), "{log}");
 }
 
 #[test]
