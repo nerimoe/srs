@@ -21,6 +21,9 @@
 //!   `<name> <where>` per line, see `Srs::set_names`. The same goes for them
 //! - `State`: `addresses` (`MergeMode::Keyed`), where connections of games to an address go instead,
 //!   one `<from> <to>` per line, see `Srs::set_addresses`. The same goes for them
+//! - `State`: `ignored` (`MergeMode::Latest`), the sources that states do not hear, one
+//!   `<state> <plugin> [<label>]` per line, see [`bus::Ignore`]. Those of every plugin count, and
+//!   at once
 //! - `State`: `network` (`MergeMode::Keyed`), the network that games believe the PC to be in, see
 //!   `Srs::set_network`. The same goes for it
 //! - `State`: `pc` (`MergeMode::Keyed`), what else the PC is like to games: its name, its time and
@@ -130,6 +133,8 @@ pub(crate) struct CoreBridge {
     handles: Mutex<Option<SrsHandles>>,
     /// What `srs.games` says, see [`games_text`].
     games: Mutex<String>,
+    /// Where plugins meet. Without it nothing is ignored, see [`Self::ignore`].
+    bus: Option<&'static bus::Bus>,
 }
 
 /// What the games of `plugins` look like on disk, those of plugins that count more first: for each
@@ -151,7 +156,41 @@ pub(crate) fn games_text(plugins: &[Spec]) -> String {
 impl CoreBridge {
     pub(crate) fn new(core: Core) -> Self {
         set_hooks(&core.hooks);
-        Self { core, handles: Mutex::default(), games: Mutex::default() }
+        Self { core, handles: Mutex::default(), games: Mutex::default(), bus: None }
+    }
+
+    pub(crate) fn on(mut self, bus: &'static bus::Bus) -> Self {
+        self.bus = Some(bus);
+        self
+    }
+
+    /// Tells the bus which sources states do not hear, from the lines of `ignored`.
+    fn ignore(&self, lines: &[String]) {
+        let Some(bus) = self.bus else { return };
+        let mut rules = Vec::new();
+        for line in lines {
+            let mut words = line.split_whitespace();
+            let (Some(state), Some(plugin)) = (words.next(), words.next()) else {
+                if !line.trim().is_empty() {
+                    dprintf!(
+                        "srs: '{line}' names no source to ignore: <state> <plugin> [<label>]\n"
+                    );
+                }
+                continue;
+            };
+            let label: Vec<&str> = words.collect();
+            let rule = bus::Ignore {
+                state: state.into(),
+                plugin: plugin.into(),
+                label: (!label.is_empty()).then(|| label.join(" ")),
+            };
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        if bus.ignored() != rules {
+            bus.set_ignored(rules);
+        }
     }
 
     /// Keeps what `plugins` say of their games for when `srs` starts.
@@ -289,6 +328,13 @@ config! {
             ja = "srs がプラグインを探すフォルダー。相対パスはゲームのある場所から。空欄なら srs.exe の隣の srs_plugins。srs の再起動後に反映されます。",
         )]
         plugins: String = "",
+        #[name(en = "Ignored sources", zh = "不采用的来源", ja = "無視する入力元")]
+        #[doc(
+            en = "What a plugin sets is not used, one \"<name> <plugin>\" each: \"chusan.test legacy\" keeps the IO DLLs of segatools from pressing Test, and the keyboard still can. A third word is for only what the plugin sets under that label. `srs.exe --describe` shows who sets what. Takes effect at once.",
+            zh = "不采用某个插件给出的值，每条写成 \"<名字> <插件>\"：\"chusan.test legacy\" 让 segatools 的 IO DLL 按不了 Test，键盘照常能按。再加第三个词，则只针对该插件以这个标签给出的值。谁给了什么可以用 `srs.exe --describe` 查看。立即生效。",
+            ja = "プラグインが出す値を使わないようにします。1 件ずつ \"<名前> <プラグイン>\" と書きます：\"chusan.test legacy\" なら segatools の IO DLL は Test を押せず、キーボードからは押せます。3 語目を書くと、そのラベルで出された値だけが対象です。誰が何を出しているかは `srs.exe --describe` で確認できます。すぐに反映されます。",
+        )]
+        ignore: Vec<String> = [] as [&str; 0],
         platform: Section<PlatformSettings>,
         gfx: Section<Gfx>,
         openssl: Section<Openssl>,
@@ -393,6 +439,8 @@ config! {
 }
 
 pub struct Srs {
+    /// What `[srs] ignore` has, among what other plugins add.
+    ignored: State,
     language: State,
     /// The IDs of the game and of the kind of cabinet.
     game: [State; 2],
@@ -405,6 +453,7 @@ impl Drop for Srs {
     fn drop(&mut self) {
         if let Some(bridge) = &self.bridge {
             *bridge.handles.lock().unwrap() = None;
+            bridge.ignore(&[]);
         }
     }
 }
@@ -425,6 +474,23 @@ impl Srs {
         let said = TABLES.map(|name| svc.state(name, MergeMode::Keyed));
         let said: Vec<State> = said.into_iter().collect::<Result<_>>()?;
         let said = said.try_into().unwrap_or_else(|_| unreachable!("one for each table"));
+        let ignored = svc.state("ignored", MergeMode::Latest)?;
+        if let Some(bridge) = bridge.clone() {
+            // What every plugin names, together.
+            let all = ignored.clone();
+            ignored.subscribe(false, move |_| {
+                let mut lines = Vec::new();
+                all.sources(|source| {
+                    lines.extend(String::from_utf8_lossy(source.data).lines().map(String::from));
+                });
+                bridge.ignore(&lines);
+            })?;
+        }
+        ignored.set(settings.ignore.join("\n").as_bytes());
+        // Before any other plugin starts, so that nothing of what they set is heard meanwhile.
+        if let Some(bridge) = &bridge {
+            bridge.ignore(&settings.ignore);
+        }
         let mut states = Vec::new();
         for (name, val) in [
             ("config", core.config.to_string_lossy().as_bytes().to_vec()),
@@ -478,7 +544,7 @@ impl Srs {
                 tables,
             });
         }
-        Ok(Self { language, game, states, bridge })
+        Ok(Self { ignored, language, game, states, bridge })
     }
 }
 
@@ -508,6 +574,7 @@ impl Plugin for Srs {
 
     /// The hook gets its settings when a game process starts, and the others don't change.
     fn update(&mut self, _: Ctx, settings: Settings) -> Result<Update> {
+        self.ignored.set(settings.ignore.join("\n").as_bytes());
         self.language.set(config::language(&settings.language).as_bytes());
         self.game[0].set(settings.platform.game_id.as_bytes());
         self.game[1].set(settings.platform.platform_id.as_bytes());
@@ -556,6 +623,74 @@ mod tests {
 
     /// The plugins from DLLs that say where their updates are reach `update` through `srs`, each
     /// DLL once.
+    #[test]
+    fn sources_named_in_the_settings_or_by_plugins_are_not_heard() {
+        use crate::loader::builtin_spec;
+
+        let dir = std::env::temp_dir().join(format!("srs_core_ignore_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("srs.toml");
+        std::fs::write(&cfg, "[srs]\nignore = [\"board.test dll\"]\n").unwrap();
+        let bus: &'static Bus = Box::leak(Box::default());
+        let host = crate::Host::new(bus, Core { config: cfg, ..Default::default() });
+        let ctx = host.context();
+        let bridge = Arc::new(CoreBridge::new(Core::default()).on(bus));
+
+        let board = builtin_spec(|reg| {
+            reg.name("board").provides("board").on_init(|ctx| {
+                let svc = ctx.provide("board")?;
+                std::mem::forget(svc.state("test", MergeMode::Or)?);
+                std::mem::forget(svc.state("coin", MergeMode::Or)?);
+                Ok(())
+            });
+        });
+        // Sets both, and stays as it is.
+        let presses = |name: &'static str, also: &'static str| {
+            builtin_spec(move |reg| {
+                reg.name(name).uses("board").uses("srs").on_init(move |ctx| {
+                    let board = ctx.service("board")?;
+                    for state in ["test", "coin"] {
+                        let state = Box::leak(Box::new(board.state_as(state, "io")?));
+                        state.set(&[1]);
+                    }
+                    if !also.is_empty() {
+                        let ignored = Box::leak(Box::new(ctx.service("srs")?.state("ignored")?));
+                        ignored.set(also.as_bytes());
+                    }
+                    Ok(())
+                });
+            })
+        };
+        ctx.instances.add([
+            spec(bus::PluginOrder::builtin(0, 0), Arc::clone(&bridge)),
+            board,
+            presses("dll", ""),
+            presses("pad", "board.coin pad io\nboard.coin dll other"),
+        ]);
+        ctx.instances.configure_quietly(ctx);
+
+        let value = |name: &str| {
+            let Some(Member::State(state)) = bus.service("board").unwrap().member(name) else {
+                panic!("no {name}")
+            };
+            let mut heard = Vec::new();
+            state.for_each_source(|s| heard.push(s.plugin_name.to_str().unwrap().to_string()));
+            heard.sort();
+            heard
+        };
+        assert_eq!(value("test"), ["pad"]);
+        // What a plugin names counts once srs has learnt of it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while value("coin") != ["dll"] {
+            assert!(std::time::Instant::now() < deadline, "{:?}", value("coin"));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(value("test"), ["pad"]);
+        ctx.instances.stop_all(ctx);
+        assert_eq!(bus.ignored(), []);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn plugins_learn_which_plugins_say_where_their_updates_are() {
         use crate::loader::{builtin_spec, Source};

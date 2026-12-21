@@ -597,7 +597,8 @@ impl Host {
     /// Reads the settings. Plugins wait for [`Self::start`].
     pub fn new(bus: &'static Bus, core: Core) -> Self {
         let config: &'static Path = Box::leak(core.config.clone().into_boxed_path());
-        let bridge: &'static Arc<CoreBridge> = Box::leak(Box::new(Arc::new(CoreBridge::new(core))));
+        let bridge: &'static Arc<CoreBridge> =
+            Box::leak(Box::new(Arc::new(CoreBridge::new(core).on(bus))));
         let context: &'static Context =
             Box::leak(Box::new(Context::new(bus, Arc::new(TomlDoc::default()), "")));
         let settled_bridge = Arc::clone(bridge);

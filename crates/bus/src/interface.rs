@@ -201,6 +201,8 @@ pub struct ConnectionInfo {
     pub via_service: String,
     pub via_member: String,
     pub label: String,
+    /// The state does not hear it, see [`crate::Ignore`].
+    pub ignored: bool,
 }
 
 /// Snapshot of a single source row passed to [`State::for_each_source`].
@@ -242,6 +244,8 @@ pub struct Connection {
     pub c_label: CString,
     state_root: Arc<State>,
     alive: AtomicBool,
+    /// The state does not hear it, see [`crate::Ignore`]. Changed under the lock of the state.
+    ignored: AtomicBool,
     bus_connections: Weak<RwLock<Vec<Arc<Connection>>>>,
     topology: Weak<ChangeWatch>,
 }
@@ -268,6 +272,7 @@ impl Connection {
             c_label,
             state_root,
             alive: AtomicBool::new(true),
+            ignored: AtomicBool::new(false),
             bus_connections,
             topology,
         }
@@ -275,6 +280,16 @@ impl Connection {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire) && self.plugin.alive()
+    }
+
+    /// Whether the state does not hear what this connection sets, see [`crate::Ignore`].
+    pub fn is_ignored(&self) -> bool {
+        self.ignored.load(Ordering::Acquire)
+    }
+
+    /// The state that it sets, whichever reference it was opened by.
+    pub(crate) fn root(&self) -> &Arc<State> {
+        &self.state_root
     }
 
     /// Removes this connection and any state row it owns from the bus.
@@ -293,6 +308,7 @@ impl Connection {
 
     pub fn info(&self) -> ConnectionInfo {
         ConnectionInfo {
+            ignored: self.is_ignored(),
             id: self.id,
             plugin_id: self.plugin.id as u32,
             plugin_name: self.plugin.name.clone(),
@@ -368,7 +384,13 @@ impl StateInner {
     }
 
     fn recompute(&mut self) -> bool {
-        let next = merge_entries(self.mode, &self.entries);
+        let next = if self.entries.iter().any(|e| e.conn.is_ignored()) {
+            let heard: Vec<Entry> =
+                self.entries.iter().filter(|e| !e.conn.is_ignored()).cloned().collect();
+            merge_entries(self.mode, &heard)
+        } else {
+            merge_entries(self.mode, &self.entries)
+        };
         let changed = self.value.as_deref() != next.as_deref();
         self.value = next;
         changed
@@ -1017,6 +1039,10 @@ impl State {
                         (inserted, true)
                     };
                     entry_count.store(guard.entries.len(), Ordering::Release);
+                    if conn.is_ignored() {
+                        // Kept for when it is heard again, and nobody is told.
+                        return rev;
+                    }
                     let changed = if needs_recompute { guard.recompute() } else { false };
                     let value = guard.value.clone();
                     guard.post_update(conn, Some(arc_data), value.clone(), changed, &mut job_marks);
@@ -1067,6 +1093,9 @@ impl State {
                     let removed_entry = guard.entries.remove(pos);
                     guard.entries_cache = None;
                     entry_count.store(guard.entries.len(), Ordering::Release);
+                    if removed_entry.conn.is_ignored() {
+                        return;
+                    }
                     let changed = guard.recompute();
                     let value = guard.value.clone();
                     let conn = &removed_entry.conn;
@@ -1086,6 +1115,42 @@ impl State {
             }
             StateKind::Ref { target, .. } => target.remove_connection(conn_id),
         }
+    }
+
+    /// Makes this state hear `conn` or not, see [`crate::Ignore`]: to subscribers and the merged
+    /// value it is as if `conn` had released what it set, or set it just now. Returns whether that
+    /// is new for `conn`.
+    pub(crate) fn set_ignored(&self, conn: &Arc<Connection>, ignored: bool) -> bool {
+        let StateKind::Owned { inner, watch, mirrors, mirror_count, .. } = &self.kind else {
+            return false;
+        };
+        let (marks, mut job_marks) = self.plan_marks();
+        let mirror_snap = {
+            let mut guard = inner.lock().unwrap();
+            if conn.ignored.swap(ignored, Ordering::AcqRel) == ignored {
+                return false;
+            }
+            let set = guard.entries.iter().find(|e| e.conn.id == conn.id).map(|e| e.data.clone());
+            let Some(data) = set else {
+                return true;
+            };
+            guard.next_rev = guard.next_rev.wrapping_add(1).max(1);
+            let rev = guard.next_rev;
+            let changed = guard.recompute();
+            let value = guard.value.clone();
+            let data = (!ignored).then_some(data);
+            guard.post_update(conn, data, value.clone(), changed, &mut job_marks);
+            (mirror_count.load(Ordering::Acquire) > 0).then_some((rev, value, changed))
+        };
+        if let Some((rev, value, changed)) = mirror_snap {
+            for_each_mirror(mirrors, mirror_count, |m| m.on_value(rev, value.as_deref(), changed));
+        }
+        if let Some(w) = watch.get() {
+            w.notify();
+        }
+        self.run_forwards();
+        drop(marks);
+        true
     }
 
     /// Reads the synchronously merged value without allocating.
@@ -1129,7 +1194,7 @@ impl State {
                 }
                 let entries = inner.lock().unwrap().entries_snapshot();
                 for entry in entries.iter() {
-                    if entry.conn.is_alive() {
+                    if entry.conn.is_alive() && !entry.conn.is_ignored() {
                         f(StateSource {
                             plugin_id: entry.conn.plugin.id as u32,
                             plugin_name: &entry.conn.plugin.c_name,
@@ -1269,7 +1334,7 @@ impl State {
             if replay {
                 let snapshot_value = guard.value.clone();
                 for (idx, entry) in guard.entries.iter().enumerate() {
-                    if !entry.conn.is_alive() {
+                    if !entry.conn.is_alive() || entry.conn.is_ignored() {
                         continue;
                     }
                     let plugin_id = entry.conn.plugin.id as u32;
@@ -1339,8 +1404,8 @@ impl State {
         }
     }
 
-    /// Current owned-state rows for diagnostics: `(conn_id, plugin_name, label, data)`.
-    pub(crate) fn describe_rows(&self) -> Vec<(u64, String, String, Arc<[u8]>)> {
+    /// Current owned-state rows for diagnostics: what each connection has set.
+    pub(crate) fn describe_rows(&self) -> Vec<(ConnectionInfo, Arc<[u8]>)> {
         let StateKind::Owned { inner, entry_count, .. } = &self.kind else {
             return Vec::new();
         };
@@ -1351,7 +1416,7 @@ impl State {
         entries
             .iter()
             .filter(|e| e.conn.is_alive())
-            .map(|e| (e.conn.id, e.conn.plugin.name.clone(), e.conn.label.clone(), e.data.clone()))
+            .map(|e| (e.conn.info(), e.data.clone()))
             .collect()
     }
 
@@ -1847,6 +1912,8 @@ pub struct Interface {
     members: Mutex<BTreeMap<String, MemberEntry>>,
     changes: Arc<ChangeWatch>,
     topology: Option<Arc<ChangeWatch>>,
+    /// Run after a state is added, see [`Self::on_state_added`].
+    state_added: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Interface {
@@ -1857,7 +1924,13 @@ impl Interface {
             members: Mutex::default(),
             changes: Arc::default(),
             topology,
+            state_added: OnceLock::new(),
         }
+    }
+
+    /// What the bus does once a state has been added, with no lock of the interface held.
+    pub(crate) fn on_state_added(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.state_added.set(Box::new(f));
     }
 
     pub fn watch(&self) -> Arc<ChangeWatch> {
@@ -1891,9 +1964,13 @@ impl Interface {
                 hook.attach_watch(self.changes.clone());
             }
         }
+        let is_state = matches!(member, Member::State(_));
         let descriptor: Arc<[u8]> = descriptor.unwrap_or(&[]).into();
         members.insert(name.to_string(), MemberEntry { member, descriptor });
         drop(members);
+        if let (true, Some(added)) = (is_state, self.state_added.get()) {
+            added();
+        }
         self.changes.notify();
         self.notify_topology();
         true

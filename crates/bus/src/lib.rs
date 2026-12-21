@@ -6,6 +6,7 @@
 //! knows what any of it means.
 
 mod device;
+mod ignore;
 mod interface;
 pub mod ipc;
 mod mirror;
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 use winhook::dprintf;
 
 pub use device::{Claimed, Device, MirrorSink, RawDevice, Transport};
+pub use ignore::Ignore;
 pub use interface::{
     ChangeWatch, Connection, ConnectionInfo, Forward, Hook, HookBuf, HookFlow, HookFn, HookOutcome,
     Interface, Member, MemberInfo, MemberKind, MergeMode, RefTransform, ServiceInfo, State,
@@ -43,6 +45,8 @@ pub struct Bus {
     announced: RwLock<Option<BTreeMap<String, Transport>>>,
     /// How many are starting and stopping plugins right now
     changing: (Mutex<usize>, Condvar),
+    /// The sources that states do not hear.
+    ignores: Arc<ignore::Ignores>,
 }
 
 /// A plugin that has got nothing of what it has claimed for itself, as others take precedence.
@@ -306,6 +310,11 @@ impl Bus {
             }
         }
         let iface = Arc::new(Interface::new(plugin, name, Some(self.topology.clone())));
+        // A rule may name a state that only comes now, and sources may be setting it already by
+        // another name.
+        let (ignores, all, conns) =
+            (self.ignores.clone(), self.services.clone(), self.connections.clone());
+        iface.on_state_added(move || ignores.apply(&all, &conns));
         services.insert(name.to_string(), iface.clone());
         drop(services);
         self.topology.notify();
@@ -375,15 +384,21 @@ impl Bus {
             Arc::downgrade(&self.connections),
             Arc::downgrade(&self.topology),
         ));
-        {
-            let mut conns = self.connections.write().unwrap();
-            if !plugin.alive() {
-                return None;
-            }
-            conns.push(conn.clone());
+        if !self.ignores.add(&conn, &self.services, &self.connections, || plugin.alive()) {
+            return None;
         }
         self.topology.notify();
         Some((state, conn))
+    }
+
+    /// The sources that states do not hear from now on, in place of those before: see [`Ignore`].
+    pub fn set_ignored(&self, rules: Vec<Ignore>) {
+        self.ignores.set(rules, &self.services, &self.connections);
+        self.topology.notify();
+    }
+
+    pub fn ignored(&self) -> Vec<Ignore> {
+        self.ignores.rules()
     }
 
     pub fn topology_seq(&self) -> u64 {
@@ -468,9 +483,11 @@ impl Bus {
                     ));
                     continue;
                 }
-                for (conn_id, plugin, label, data) in state.describe_rows() {
-                    printed_conns.insert(conn_id);
+                for (conn, data) in state.describe_rows() {
+                    printed_conns.insert(conn.id);
+                    let (plugin, label) = (conn.plugin_name, conn.label);
                     let who = if label.is_empty() { plugin } else { format!("{plugin} [{label}]") };
+                    let who = if conn.ignored { format!("{who}  (ignored)") } else { who };
                     let shown = shown(&data);
                     if let [line] = shown.as_slice() {
                         lines.push_str(&format!("  {state_name} = {line}  <- {who}\n"));
@@ -491,7 +508,8 @@ impl Bus {
                 } else {
                     format!("{} [{}]", conn.plugin_name, conn.label)
                 };
-                lines.push_str(&format!("  conn {} <- {who}\n", conn.via_member));
+                let ignored = if conn.ignored { "  (ignored)" } else { "" };
+                lines.push_str(&format!("  conn {} <- {who}{ignored}\n", conn.via_member));
             }
             for (hook, handlers) in svc.hooks() {
                 let handlers: Vec<String> = handlers
@@ -750,6 +768,94 @@ mod tests {
         sa.set_with(&ca, b"x\ny");
         sb.set_with(&cb, &[1]);
         assert_eq!(bus.describe(), "[svc]  (a)\n  lines = 01  <- b\n  lines  <- a\n    x\n    y\n");
+    }
+
+    #[test]
+    fn states_do_not_hear_the_sources_they_are_told_to_ignore() {
+        let bus = Bus::default();
+        let [owner, keys, dll, sub] =
+            ["owner", "keys", "dll", "sub"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&owner, "io.board").unwrap();
+        let state = Arc::new(State::new(MergeMode::Or));
+        svc.add("test", Member::State(state.clone()));
+        let (_, by_keys) = bus.connect_state(&keys, &svc, "test", "F1").unwrap();
+        let (_, by_dll) = bus.connect_state(&dll, &svc, "test", "io").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let _sub = state
+            .subscribe(
+                &sub,
+                false,
+                Arc::new(move |u| {
+                    let who = u.plugin_name.to_str().unwrap().to_string();
+                    log.lock().unwrap().push((who, u.data.map(<[u8]>::to_vec), u.changed));
+                }),
+            )
+            .unwrap();
+        let sources = || {
+            let mut names = Vec::new();
+            state.for_each_source(|s| names.push(s.plugin_name.to_str().unwrap().to_string()));
+            names
+        };
+        let rule = |state: &str, plugin: &str, label: Option<&str>| Ignore {
+            state: state.into(),
+            plugin: plugin.into(),
+            label: label.map(String::from),
+        };
+
+        // What is set already is as if released, and what it sets from then on does not count.
+        state.set_with(&by_dll, &[1]);
+        assert_eq!(state.value_bytes(), Some(vec![1]));
+        bus.set_ignored(vec![rule("io.board.test", "dll", None)]);
+        assert_eq!(state.value_bytes(), None);
+        state.set_with(&by_dll, &[0]);
+        state.set_with(&by_dll, &[1]);
+        assert_eq!(state.value_bytes(), None);
+        assert_eq!(sources(), Vec::<String>::new());
+        assert!(bus.describe().contains("test = 01  <- dll [io]  (ignored)"), "{}", bus.describe());
+        // Others are heard as ever.
+        state.set_with(&by_keys, &[0]);
+        assert_eq!(state.value_bytes(), Some(vec![0]));
+        assert_eq!(sources(), ["keys"]);
+
+        // A rule for another label is not for this connection, and without the rule it is heard
+        // again with what it has set.
+        bus.set_ignored(vec![rule("io.board.test", "dll", Some("other"))]);
+        assert_eq!(state.value_bytes(), Some(vec![1]));
+        bus.set_ignored(vec![rule("io.board.test", "dll", Some("io"))]);
+        assert_eq!(state.value_bytes(), Some(vec![0]));
+
+        // A connection made later, and one by a reference that only comes later.
+        by_dll.close();
+        let (_, again) = bus.connect_state(&dll, &svc, "test", "io").unwrap();
+        state.set_with(&again, &[1]);
+        assert_eq!(state.value_bytes(), Some(vec![0]));
+        bus.set_ignored(vec![rule("game.test", "dll", None)]);
+        assert_eq!(state.value_bytes(), Some(vec![1]));
+        let game = bus.provide_service(&owner, "game").unwrap();
+        let named = Arc::new(State::reference(state.clone(), RefTransform::Identity));
+        game.add("test", Member::State(named));
+        assert_eq!(state.value_bytes(), Some(vec![0]));
+        again.close();
+        bus.set_ignored(Vec::new());
+
+        sub.flush();
+        let dll_said: Vec<_> =
+            seen.lock().unwrap().iter().filter(|u| u.0 == "dll").cloned().collect();
+        assert_eq!(
+            dll_said,
+            [
+                ("dll".to_string(), Some(vec![1]), true),
+                // Ignored.
+                ("dll".to_string(), None, true),
+                // The rule is for another label, then for this one.
+                ("dll".to_string(), Some(vec![1]), true),
+                ("dll".to_string(), None, true),
+                // The new connection, heard until the reference comes.
+                ("dll".to_string(), Some(vec![1]), true),
+                ("dll".to_string(), None, true),
+            ]
+        );
     }
 
     #[test]
