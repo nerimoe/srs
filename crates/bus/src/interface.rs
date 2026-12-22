@@ -1692,6 +1692,8 @@ impl Drop for InFlightGuard<'_> {
 pub struct Hook {
     label: OnceLock<String>,
     watch: OnceLock<Arc<ChangeWatch>>,
+    /// Told when a hook that only one plugin can have changes hands, see [`crate::Bus::claims`].
+    claims: OnceLock<Arc<ChangeWatch>>,
     entries: Mutex<Arc<[HookEntry]>>,
     count: AtomicUsize,
     rev: AtomicU64,
@@ -1705,6 +1707,7 @@ impl Default for Hook {
         Self {
             label: OnceLock::new(),
             watch: OnceLock::new(),
+            claims: OnceLock::new(),
             entries: Mutex::new(Arc::from(Vec::new())),
             count: AtomicUsize::new(0),
             rev: AtomicU64::new(0),
@@ -1734,6 +1737,20 @@ impl Hook {
         let _ = self.watch.set(w);
     }
 
+    pub(crate) fn attach_claims(&self, w: Arc<ChangeWatch>) {
+        let _ = self.claims.set(w);
+    }
+
+    /// Whoever handles it may be another one now.
+    fn changed(&self) {
+        if let Some(w) = self.watch.get() {
+            w.notify();
+        }
+        if let Some(w) = self.claims.get().filter(|_| self.exclusive) {
+            w.notify();
+        }
+    }
+
     pub fn label(&self) -> &str {
         self.label.get().map(String::as_str).unwrap_or("hook")
     }
@@ -1747,9 +1764,7 @@ impl Hook {
         self.rev.fetch_add(1, Ordering::Release);
         *guard = entries.into();
         drop(guard);
-        if let Some(w) = self.watch.get() {
-            w.notify();
-        }
+        self.changed();
         let (hook, owner) = (self.clone(), plugin.clone());
         plugin.own(move || hook.detach(&owner));
     }
@@ -1763,9 +1778,7 @@ impl Hook {
             self.rev.fetch_add(1, Ordering::Release);
         }
         drop(entries);
-        if let Some(w) = self.watch.get() {
-            w.notify();
-        }
+        self.changed();
     }
 
     /// If a handler on this hook has been running for at least `min_age`, detaches its plugin
@@ -1912,6 +1925,8 @@ pub struct Interface {
     members: Mutex<BTreeMap<String, MemberEntry>>,
     changes: Arc<ChangeWatch>,
     topology: Option<Arc<ChangeWatch>>,
+    /// For the hooks that only one plugin can have, see [`crate::Bus::claims`].
+    claims: OnceLock<Arc<ChangeWatch>>,
     /// Run after a state is added, see [`Self::on_state_added`].
     state_added: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
@@ -1924,8 +1939,14 @@ impl Interface {
             members: Mutex::default(),
             changes: Arc::default(),
             topology,
+            claims: OnceLock::new(),
             state_added: OnceLock::new(),
         }
+    }
+
+    /// Before anything is added.
+    pub(crate) fn tell_claims(&self, w: Arc<ChangeWatch>) {
+        let _ = self.claims.set(w);
     }
 
     /// What the bus does once a state has been added, with no lock of the interface held.
@@ -1962,6 +1983,9 @@ impl Interface {
             Member::Hook(hook) => {
                 hook.set_label(format!("{}.{name}", self.name));
                 hook.attach_watch(self.changes.clone());
+                if let Some(claims) = self.claims.get() {
+                    hook.attach_claims(claims.clone());
+                }
             }
         }
         let is_state = matches!(member, Member::State(_));

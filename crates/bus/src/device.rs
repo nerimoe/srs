@@ -5,7 +5,7 @@ use std::time::Duration;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
 
-use crate::interface::{State, StateMirror};
+use crate::interface::{ChangeWatch, State, StateMirror};
 use crate::mirror::{
     MirrorEvent, MirrorKind, MirrorQuery, MirrorSpec, ShmMirrorSpec, MAX_MIRROR_SLOTS,
 };
@@ -257,12 +257,15 @@ pub struct Device {
     // Lock order invariant: always lock `mirrors` BEFORE `claims` and BEFORE any `MirrorSink`.
     mirrors: RwLock<MirrorState>,
     overflow_total: AtomicU64,
+    /// Told when who has claimed it changes, see [`crate::Bus::claims`].
+    claimed: Arc<ChangeWatch>,
 }
 
 impl Device {
-    pub(crate) fn new(id: String, transport: Transport) -> Self {
+    pub(crate) fn new(id: String, transport: Transport, claimed: Arc<ChangeWatch>) -> Self {
         Self {
             id,
+            claimed,
             transport: RwLock::new(transport),
             claims: RwLock::default(),
             mirrors: RwLock::default(),
@@ -285,6 +288,7 @@ impl Device {
         drop(claims);
         // Clear any prior claimant's mirrors immediately on claim/handover (`0 ms`).
         self.sync_mirrors();
+        self.claimed.notify();
         let (device, owner) = (self.clone(), plugin.clone());
         plugin.own(move || device.unclaim(&owner));
     }
@@ -292,6 +296,7 @@ impl Device {
     pub(crate) fn unclaim(&self, plugin: &Arc<Plugin>) {
         self.claims.write().unwrap().retain(|(p, _)| !Arc::ptr_eq(p, plugin));
         self.remove_mirrors_of(plugin);
+        self.claimed.notify();
     }
 
     fn winner_plugin(&self) -> Option<Arc<Plugin>> {

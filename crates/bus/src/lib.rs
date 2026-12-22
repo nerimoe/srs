@@ -41,6 +41,9 @@ pub struct Bus {
     connections: Arc<RwLock<Vec<Arc<Connection>>>>,
     next_connection: AtomicU64,
     topology: Arc<ChangeWatch>,
+    /// Changes whenever [`Self::displaced`] may say something else: a device is claimed or given
+    /// back, or a hook that only one plugin can have gets or loses one.
+    claims: Arc<ChangeWatch>,
     /// What running games were told they have. They cannot get more devices later.
     announced: RwLock<Option<BTreeMap<String, Transport>>>,
     /// How many are starting and stopping plugins right now
@@ -87,7 +90,7 @@ impl Bus {
         if let Some(existing) = devices.get(id) {
             return existing.clone();
         }
-        let device = Arc::new(Device::new(id.to_string(), transport));
+        let device = Arc::new(Device::new(id.to_string(), transport, self.claims.clone()));
         devices.insert(id.to_string(), device.clone());
         device
     }
@@ -223,10 +226,16 @@ impl Bus {
         all
     }
 
+    /// Changes whenever [`Self::displaced`] and [`Self::still_has`] may say something else, so
+    /// nobody has to keep asking them.
+    pub fn claims(&self) -> Arc<ChangeWatch> {
+        self.claims.clone()
+    }
+
     /// Plugins that have claimed devices or exclusive hooks and got none of them. They may as well
     /// stop.
     pub fn displaced(&self) -> Vec<Displaced> {
-        let claims = self.claims();
+        let claims = self.all_claims();
         let same = |a: &Arc<Plugin>, b: &Arc<Plugin>| Arc::ptr_eq(a, b);
         let winners: Vec<_> =
             claims.iter().filter_map(|(_, owners)| owners.first().cloned()).collect();
@@ -248,14 +257,14 @@ impl Bus {
 
     /// Whether `plugin` still has what it has kept from another, see [`Displaced::lost`].
     pub fn still_has(&self, plugin: &Arc<Plugin>, what: &str) -> bool {
-        let claims = self.claims();
+        let claims = self.all_claims();
         let owner =
             claims.iter().find(|(name, _)| name == what).and_then(|(_, owners)| owners.first());
         owner.is_some_and(|owner| Arc::ptr_eq(owner, plugin))
     }
 
     /// Everything that belongs to one plugin alone, and who wants it, the one that has it first
-    fn claims(&self) -> Vec<(String, Vec<Arc<Plugin>>)> {
+    fn all_claims(&self) -> Vec<(String, Vec<Arc<Plugin>>)> {
         let mut claims = Vec::new();
         for (id, device) in self.devices.read().unwrap().iter() {
             claims.push((format!("device '{id}'"), device.claimants()));
@@ -310,6 +319,7 @@ impl Bus {
             }
         }
         let iface = Arc::new(Interface::new(plugin, name, Some(self.topology.clone())));
+        iface.tell_claims(self.claims.clone());
         // A rule may name a state that only comes now, and sources may be setting it already by
         // another name.
         let (ignores, all, conns) =
@@ -657,6 +667,45 @@ mod tests {
             }
             assert_eq!(left, 0, "of {ROUNDS}");
         });
+    }
+
+    /// Whoever starts and stops plugins for it waits for this, and asks nothing meanwhile.
+    #[test]
+    fn it_is_told_when_who_has_what_alone_may_have_changed() {
+        let bus = Bus::default();
+        bus.add_device("x");
+        let [a, other] = ["a", "other"].map(|n| bus.add_plugin(n, n).unwrap());
+        let svc = bus.provide_service(&other, "svc").unwrap();
+        let (port, open) = (Arc::new(Hook::exclusive()), Arc::new(Hook::default()));
+        svc.add("port", Member::Hook(port.clone()));
+        svc.add("open", Member::Hook(open.clone()));
+        let claims = bus.claims();
+        let mut seen = claims.seq();
+        let mut told = || {
+            let now = claims.seq();
+            let changed = now != seen;
+            seen = now;
+            changed
+        };
+
+        let dev = bus.device(&a, "x").unwrap();
+        dev.claim(&a, Arc::new(DummyRaw));
+        assert!(told(), "a device is claimed");
+        dev.release(&a);
+        assert!(told(), "a device is given back");
+        port.attach(&a, Arc::new(|_| HookFlow::Continue));
+        assert!(told(), "a hook for one plugin alone gets one");
+        // Any number of plugins can have this one, so nobody loses it.
+        open.attach(&a, Arc::new(|_| HookFlow::Continue));
+        assert!(!told());
+        bus.remove_plugin(&a);
+        assert!(told(), "what a plugin had is free when it stops");
+        // Nobody waits for longer than it takes.
+        let waiting =
+            std::thread::spawn(move || claims.wait_changed(seen, Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(20));
+        bus.device(&other, "x").unwrap().claim(&other, Arc::new(DummyRaw));
+        assert_ne!(waiting.join().unwrap(), seen);
     }
 
     #[test]

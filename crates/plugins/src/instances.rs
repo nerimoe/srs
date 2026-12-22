@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bus::{Plugin, PluginOrder};
@@ -260,7 +260,8 @@ pub struct Instances {
     unknown: Mutex<Vec<Unknown>>,
     /// Held while something starts or stops, as that happens one at a time.
     busy: Mutex<()>,
-    wake: (Mutex<bool>, Condvar),
+    /// Told when there is something to settle, once [`watch`] runs.
+    wake: OnceLock<Arc<bus::ChangeWatch>>,
 }
 
 impl Instances {
@@ -301,8 +302,9 @@ impl Instances {
     /// from within plugins.
     pub fn when(&self, owner: &Arc<Plugin>, spec: Spec) {
         self.scopes.lock().unwrap().push((owner.clone(), spec));
-        *self.wake.0.lock().unwrap() = true;
-        self.wake.1.notify_all();
+        if let Some(wake) = self.wake.get() {
+            wake.notify();
+        }
     }
 
     /// Plugins may call `when` or claim something at any time.
@@ -996,9 +998,6 @@ impl Instances {
     }
 }
 
-/// How often to look whether plugins have to start or stop because of what others have done.
-const WATCH_INTERVAL: Duration = Duration::from_millis(300);
-
 /// How long a file has to stay as it is before it is taken: whoever writes it may do so in several
 /// steps.
 const QUIET: Duration = Duration::from_millis(300);
@@ -1053,19 +1052,17 @@ pub fn watch(context: &'static Context, path: PathBuf, folder: PathBuf, files: V
             false
         });
     }
-    std::thread::spawn(move || loop {
-        {
-            let guard = context.instances.wake.0.lock().unwrap();
-            let (mut guard, _) = context
-                .instances
-                .wake
-                .1
-                .wait_timeout_while(guard, WATCH_INTERVAL, |w| !*w)
-                .unwrap();
-            *guard = false;
-        }
-        if context.instances.needs_to_settle(context) {
-            context.instances.settle(context);
+    // Plugins that have to start or stop because of what others have done: the bus tells when who
+    // has what changes, and `when` when a plugin wants something to run later.
+    let claims = context.bus.claims();
+    let _ = context.instances.wake.set(claims.clone());
+    std::thread::spawn(move || {
+        let mut seen = claims.seq();
+        loop {
+            if context.instances.needs_to_settle(context) {
+                context.instances.settle(context);
+            }
+            seen = claims.wait_changed(seen, Duration::from_secs(3600));
         }
     });
     // Plugin DLLs, which may be replaced, and files that come into the folder.
