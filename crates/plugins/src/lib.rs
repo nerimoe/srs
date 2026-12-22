@@ -16,6 +16,7 @@ mod duolinguo;
 mod dvd;
 mod emulate;
 mod exports;
+mod folder;
 mod frame;
 mod games;
 mod host;

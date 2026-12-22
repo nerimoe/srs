@@ -21,6 +21,7 @@ use winhook::dprintf;
 use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::config::{self, Setting};
+use crate::folder::Changes;
 use crate::host::{make_ctx, Context, Live, UserData};
 use crate::loader::{self, HostedLoad, Unknown};
 
@@ -995,18 +996,63 @@ impl Instances {
     }
 }
 
-/// How often to look whether the config file has changed.
+/// How often to look whether plugins have to start or stop because of what others have done.
 const WATCH_INTERVAL: Duration = Duration::from_millis(300);
 
+/// How long a file has to stay as it is before it is taken: whoever writes it may do so in several
+/// steps.
+const QUIET: Duration = Duration::from_millis(300);
+
+/// How long until a folder that cannot be watched, such as one that is not there, is tried again.
+const NO_FOLDER: Duration = Duration::from_secs(1);
+
+/// Runs `changed` whenever Windows says that a file in `dir` has changed, and once at first. As
+/// long as it returns true, something is not settled yet: it runs again after [`QUIET`].
+fn follow(dir: PathBuf, mut changed: impl FnMut() -> bool + Send + 'static) {
+    std::thread::spawn(move || loop {
+        let Some(changes) = Changes::of(&dir) else {
+            std::thread::sleep(NO_FOLDER);
+            continue;
+        };
+        let mut again = true;
+        loop {
+            if !again && changes.wait(None).is_none() {
+                break;
+            }
+            again = changed();
+            if again {
+                std::thread::sleep(QUIET);
+            }
+        }
+    });
+}
+
 /// Follows changes of the config and of the plugins folder, which had `files` when srs looked at
-/// it, on threads of their own, as long as srs runs.
+/// it, on threads of their own, as long as srs runs. Windows tells when files change.
 pub fn watch(context: &'static Context, path: PathBuf, folder: PathBuf, files: Vec<PathBuf>) {
-    let file = path.clone();
-    let stamp = move || {
-        let meta = std::fs::metadata(&file).ok()?;
-        Some((meta.modified().ok()?, meta.len()))
-    };
-    let mut last = stamp();
+    let path = std::path::absolute(&path).unwrap_or(path);
+    let mut last = loader::stamp(&path);
+    if let Some(dir) = path.parent().map(Path::to_path_buf) {
+        // The stamp of the config as it was a moment ago, while it may still be written.
+        let mut written = None;
+        follow(dir, move || {
+            let now = loader::stamp(&path);
+            if now == last {
+                written = None;
+                return false;
+            }
+            // Editors may write in several steps.
+            if written != Some(now) {
+                written = Some(now);
+                return true;
+            }
+            (last, written) = (now, None);
+            if config::reload(context, &path) {
+                context.instances.configure(context);
+            }
+            false
+        });
+    }
     std::thread::spawn(move || loop {
         {
             let guard = context.instances.wake.0.lock().unwrap();
@@ -1021,40 +1067,38 @@ pub fn watch(context: &'static Context, path: PathBuf, folder: PathBuf, files: V
         if context.instances.needs_to_settle(context) {
             context.instances.settle(context);
         }
-        let now = stamp();
-        if now == last {
-            continue;
-        }
-        // Editors may write in several steps.
-        std::thread::sleep(Duration::from_millis(100));
-        if stamp() != now {
-            continue;
-        }
-        last = now;
-        if config::reload(context, &path) {
-            context.instances.configure(context);
-        }
     });
     // Plugin DLLs, which may be replaced, and files that come into the folder.
     let mut known: BTreeMap<PathBuf, loader::Stamp> = BTreeMap::new();
     // Those that were no use as they were: they may have been half written.
     let mut useless: BTreeSet<PathBuf> = BTreeSet::new();
+    // Files that have changed, as they were a moment ago, while they may still be written.
+    let mut written: BTreeMap<PathBuf, loader::Stamp> = BTreeMap::new();
     let mut count = files.len();
     for file in files {
         let stamp = loader::stamp(&file);
         known.insert(file, stamp);
     }
-    std::thread::spawn(move || loop {
-        std::thread::sleep(WATCH_INTERVAL);
+    let dir = folder.clone();
+    follow(dir, move || {
+        // Whether `file`, which is `now`, has been so for a while.
+        let mut quiet = |file: &Path, now: loader::Stamp| {
+            let is = written.get(file) == Some(&now);
+            match is {
+                true => written.remove(file),
+                false => written.insert(file.to_path_buf(), now),
+            };
+            is
+        };
+        let mut again = false;
         for file in loader::files(&folder) {
             let now = loader::stamp(&file);
             let new = !known.contains_key(&file);
             if !(new || (useless.contains(&file) && known.get(&file) != Some(&now))) {
                 continue;
             }
-            // Whoever puts it there may write in several steps.
-            std::thread::sleep(Duration::from_millis(300));
-            if loader::stamp(&file) != now {
+            if !quiet(&file, now) {
+                again = true;
                 continue;
             }
             known.insert(file.clone(), now);
@@ -1080,8 +1124,8 @@ pub fn watch(context: &'static Context, path: PathBuf, folder: PathBuf, files: V
                 continue;
             }
             // Linkers may write in several steps, too.
-            std::thread::sleep(Duration::from_millis(300));
-            if loader::stamp(&source.path) != now {
+            if !quiet(&source.path, now) {
+                again = true;
                 continue;
             }
             if loader::deferred(&source.path, now) {
@@ -1099,6 +1143,7 @@ pub fn watch(context: &'static Context, path: PathBuf, folder: PathBuf, files: V
                 }
             }
         }
+        again
     });
 }
 
