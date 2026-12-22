@@ -33,11 +33,11 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 内核 `bus` 保持完全的语义无关，只围绕 **Member / Ref / Connection / Value** 四要素组织服务成员，并只提供 **`State`** 与 **`Hook`** 两种原语（原 `Event` 已并入 `State` 并移除）：
 
 1. **`Member`**（`State` / `Hook`）：挂载在服务的 `Interface` 上，可附带由服务提供方写入的不透明描述字节（`descriptor`）；总线原样存储与返回，不解析其内容。SDK 使用紧凑二进制 `Control`（`SRSC\x01`）在描述字节中编码控件类型（`Button` / `Pressure` / `Axis` / `Analog` / `Pulse`）、可见层级（`Normal` / `Advanced` / `Hidden`）、分组、排序与多语言文本。
-2. **`Ref`**：把本服务的 `State` 成员指向另一个服务的 `State`（替代旧的回调转发与代码编解码），由创建者附带内核执行的**声明式 `RefTransform`**：`Identity`（透传）、`BitRemap`（按位重映射表，用于游戏 `buttons` ↔ `io4.switches`）、`IntConvert`（带偏移与反转的 `i16` ↔ `u16` 整数转换，用于 `mu3.lever` ↔ `io4.adc.0`）。写入时 `encode`，读取、`sources`、`value` 与订阅更新时 `decode`，始终保留原始调用方身份、优先级与连接标签。
+2. **`Ref`**：把本服务的 `State` 成员指向另一个服务的 `State`（替代旧的回调转发与代码编解码），由创建者附带内核执行的**声明式 `RefTransform`**：`Identity`（透传）、`BitRemap`（按位重映射表；内置插件目前不用，按键一律逐键写）、`IntConvert`（带偏移与反转的 `i16` ↔ `u16` 整数转换，用于 `mu3.lever` ↔ `io4.adc.0`）。写入时 `encode`，读取、`sources`、`value` 与订阅更新时 `decode`，始终保留原始调用方身份、优先级与连接标签。
 3. **`Connection`**：插件通过 `Interface::state_as(member, label)` 获取带标签句柄时立即登记在总线上，记录 `(plugin, via service.member, label)`，丢弃最后一份克隆即自动关闭连接并撤回其源。`Interface::state(member)` 则是插件自己在该成员上的共享句柄：多次获取都是同一个句柄，仅在首次 `set()` 时惰性连接（只读或订阅不建立连接），也不因句柄 `drop` 关闭，直到插件或 `when` 作用域停止；`release()` 撤回当前源并通知订阅者但保持句柄可用。
 4. **`Sources` 与同步 `Value`**：`State` 在内核中按连接保存各源 `(plugin_id, plugin_name, label, data, rev, changed_rev)`（`changed_rev` 记录该源数据最后真正变化的版本），并按服务提供方在创建 `State` 时选定（随后固定）的 **`MergeMode`** 在内核内同步计算并缓存合并结果 `value`：
    - **`Highest`**（默认）：按 `PluginOrder` 取最高优先级、同插件取最新连接；用于配置与fallback。
-   - **`Or`**：逐字节按位或（OR）；用于按钮与开关位图。
+   - **`Or`**：逐字节按位或（OR）；用于按钮。
    - **`Max`**：逐字节取最大值；用于压感 / 滑条压力。
    - **`Latest`**：取 `changed_rev` 最新变化的一条源（写入相同字节不夺取 `Latest`）；用于脉冲、卡片事件通知、最后变化状态。
    - **`Keyed`**：按每行首个空白分隔键合并文本行，每个键取最高优先级源的行；用于 `devices.declare`、`amdaemon.change`。
@@ -56,7 +56,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 - **按最终状态生效**：规则里的名字是引用时，命中的是它指向的那个状态，所以来源不论用哪个名字写入都算（`chusan.test` 与 `io4.test` 是同一个）。规则写的名字还不存在时，等它出现的那一刻起生效。
 - **规则是一张表**：`srs` 服务的 `ignored` 状态，每行 `<状态> <插件> [<标签>]`，所有插件写的行合在一起、立即生效；`[srs] ignore` 是玩家写的那一份。
 - **看得见**：`srs.exe --describe` 在被命中的来源后标 `(ignored)`，日志在命中和恢复时各记一行。
-- **粒度是状态**：按位图写入的来源（`legacy` 的 `buttons`）只能整个不采用，不能只去掉其中一位；`test`、`service`、`coin` 各是单独的状态。
+- **粒度是状态**：每个按键、`test`、`service`、`coin` 各是单独的状态，`legacy` 也逐键写（`srs_sega::Buttons`），所以任何来源的任何一个键都可以单独不采用。
 
 ### 排序规则（`PluginOrder`）
 - 运行时钩子与状态优先级由 `PluginOrder` 决定，与拓扑启动顺序解耦，不暴露手写数字优先级。
@@ -240,7 +240,7 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 | 输入设备本身 | 键盘、鼠标、手柄、网页面板、手台 | 各自独立的插件，通过 `Graph` 发现控件并打开带标签的 `Interface::state_as` 连接 |
 
 - `emulate.io4`、`emulate.slider` 将硬件引脚/滑条列描述为 `Advanced` 控件；`emulate.nfc` 提供 `Normal` 级别的 `scan` 状态供 `card_file` 触发，彻底不再直接读键盘。
-- 游戏插件用 `control` 在单一真值表上声明玩家按键（`Normal` 级别，含多语言、分组、顺序）、`test`/`service`/`coin`（作为到 `io4` 的透明 `Ref`）、`mu3.lever`（双向 `IntConvert` `Axis`）以及 `chusan.slider.1..16`；旧式字节位图 `buttons`（双向 `BitRemap`）和 `touch` 保留为无描述的内部引用供 `legacy/*` 使用。
+- 游戏插件用 `control` 在单一真值表上声明玩家按键（`Normal` 级别，含多语言、分组、顺序）、`test`/`service`/`coin`（作为到 `io4` 的透明 `Ref`）、`mu3.lever`（双向 `IntConvert` `Axis`）以及 `chusan.slider.1..16`；`touch` 保留为无描述的内部引用供 `legacy/*` 使用。按键没有整块位图入口：一次读出多个键的来源（`legacy/*`）用 `srs_sega::Buttons` 逐键写，只写变了的键。
 - 单一 `keyboard` 插件通过 `Ctx::graph()` 发现活跃控件，为需要的服务动态挂载 `ctx.when_service`，并在专用线程上使用事件驱动的 Win32 底层钩子（`WH_KEYBOARD_LL`，绑定 `Mouse` 时按需加挂 `WH_MOUSE_LL`；挂载失败、前台为高完整性进程受 UIPI 拦截或周期性 `GetAsyncKeyState` 交叉检查发现漏键时记录原因并退回 1 ms 轮询）按不可变快照即时写入 `State`；服务或拓扑变更时重建并释放消失的连接，保证不卡键。
 - 只能依赖轮询的旧式 segatools IO DLL（`legacy`）支持通过 `[legacy].poll_rate_hz`（默认 `1000` Hz，范围 `60..=4000`）配置并热更新轮询频率：更高频率缩短采样延迟但提高 CPU 与 `dllhost` IPC 开销，更低频率省 CPU 但增加最多一个周期延迟。
 

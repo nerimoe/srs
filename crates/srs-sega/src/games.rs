@@ -7,20 +7,40 @@ use srs_plugin::{Import, Interface, Result, State};
 
 use crate::devices::Button;
 
-/// Atomic bitmask of all buttons/IR sensors of a cabinet, ordered by its button table.
+/// Several buttons of a cabinet that a source reads at once, such as those a legacy DLL reports
+/// as bits. Each is written as the button it is, so that each has its own sources on the bus.
 #[must_use]
-#[derive(Clone)]
-pub struct ButtonMask(pub State);
+pub struct Buttons {
+    buttons: Vec<Button>,
+    last: Option<u32>,
+}
 
-impl ButtonMask {
-    /// Updates all bits of this plugin atomically in a single state write.
-    pub fn set(&self, mask: u32) {
-        self.0.set(&mask.to_le_bytes());
+impl Buttons {
+    fn open(interface: &Interface, names: &[&str], label: &str) -> Result<Self> {
+        let buttons = names
+            .iter()
+            .map(|name| interface.state_as(name, label).map(Button))
+            .collect::<Result<_>>()?;
+        Ok(Self { buttons, last: None })
     }
 
-    /// Withdraws this plugin's button mask cleanly.
-    pub fn release(&self) {
-        self.0.release();
+    /// Bit `i` of `mask` is button `i`. Only those that changed since the last call are written.
+    pub fn set(&mut self, mask: u32) {
+        let changed = self.last.map_or(u32::MAX, |last| last ^ mask);
+        for (i, button) in self.buttons.iter().enumerate() {
+            if changed & (1 << i) != 0 {
+                button.set(mask & (1 << i) != 0);
+            }
+        }
+        self.last = Some(mask);
+    }
+
+    /// Withdraws all of them.
+    pub fn release(&mut self) {
+        for button in &self.buttons {
+            button.release();
+        }
+        self.last = None;
     }
 }
 
@@ -38,14 +58,36 @@ impl Import for Mai2 {
 }
 
 impl Mai2 {
+    /// Player 1, then player 2: the eight buttons around the screen, then select.
+    pub const BUTTONS: [&'static str; 18] = [
+        "p1_button1",
+        "p1_button2",
+        "p1_button3",
+        "p1_button4",
+        "p1_button5",
+        "p1_button6",
+        "p1_button7",
+        "p1_button8",
+        "p1_select",
+        "p2_button1",
+        "p2_button2",
+        "p2_button3",
+        "p2_button4",
+        "p2_button5",
+        "p2_button6",
+        "p2_button7",
+        "p2_button8",
+        "p2_select",
+    ];
+
     /// Reads or writes a button control by member name.
     pub fn button(&self, name: &str) -> Result<Button> {
         self.interface.state(name).map(Button)
     }
 
-    /// Atomic bitmask of all buttons, ordered by its button table.
-    pub fn buttons(&self) -> Result<ButtonMask> {
-        self.interface.state("buttons").map(ButtonMask)
+    /// The buttons in the order of [`Self::BUTTONS`], under `label` (see `Interface::state_as`).
+    pub fn buttons(&self, label: &str) -> Result<Buttons> {
+        Buttons::open(&self.interface, &Self::BUTTONS, label)
     }
 
     pub fn p1_button(&self, index: u8) -> Result<Button> {
@@ -96,20 +138,36 @@ impl Import for Mu3 {
 }
 
 impl Mu3 {
+    pub const BUTTONS: [&'static str; 10] = [
+        "left1",
+        "left2",
+        "left3",
+        "right1",
+        "right2",
+        "right3",
+        "left_side",
+        "right_side",
+        "left_menu",
+        "right_menu",
+    ];
+
     /// Reads or writes a button control by member name.
     pub fn button(&self, name: &str) -> Result<Button> {
         self.interface.state(name).map(Button)
     }
 
-    /// Atomic bitmask of all buttons, ordered by its button table.
-    pub fn buttons(&self) -> Result<ButtonMask> {
-        self.interface.state("buttons").map(ButtonMask)
+    /// The buttons in the order of [`Self::BUTTONS`], under `label` (see `Interface::state_as`).
+    pub fn buttons(&self, label: &str) -> Result<Buttons> {
+        Buttons::open(&self.interface, &Self::BUTTONS, label)
     }
 
     pub fn lever(&self) -> Result<Lever> {
         self.interface.state("lever").map(Lever)
     }
 }
+
+/// The AIR sensors of both CHUNITHMs.
+const IRS: [&str; 6] = ["ir1", "ir2", "ir3", "ir4", "ir5", "ir6"];
 
 /// CHUNITHM NEW+ (`SDHD`, `SDGS`) cabinet controls (`Service("chusan")`).
 #[derive(Clone, Copy)]
@@ -130,9 +188,9 @@ impl Chusan {
         self.interface.state(&format!("ir{index}")).map(Button)
     }
 
-    /// Atomic 6-bit mask of all IR sensors (`bit 0` = `ir1` .. `bit 5` = `ir6`).
-    pub fn irs(&self) -> Result<ButtonMask> {
-        self.interface.state("buttons").map(ButtonMask)
+    /// All six IR sensors, `ir1` first, under `label` (see `Interface::state_as`).
+    pub fn irs(&self, label: &str) -> Result<Buttons> {
+        Buttons::open(&self.interface, &IRS, label)
     }
 
     /// The slider, as [`crate::Slider::touch`].
@@ -176,8 +234,8 @@ impl Chuni {
         self.interface.state(&format!("ir{index}")).map(Button)
     }
 
-    /// Atomic 6-bit mask of all IR sensors (`bit 0` = `ir1` .. `bit 5` = `ir6`).
-    pub fn irs(&self) -> Result<ButtonMask> {
-        self.interface.state("buttons").map(ButtonMask)
+    /// All six IR sensors, `ir1` first, under `label` (see `Interface::state_as`).
+    pub fn irs(&self, label: &str) -> Result<Buttons> {
+        Buttons::open(&self.interface, &IRS, label)
     }
 }

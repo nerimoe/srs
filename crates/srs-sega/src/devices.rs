@@ -387,21 +387,6 @@ impl Io4 {
         }
     }
 
-    /// Two groups of switch bits as one bitmask state (`[u16; 2]` LE, merged by bitwise OR).
-    pub fn switches(&self) -> Result<State> {
-        self.interface.state("switches")
-    }
-
-    /// The board's two groups of switches as bits, 1 = pressed (merged by bitwise OR).
-    /// Keep the returned [`State`] alive as long as the switches should remain asserted.
-    pub fn set_switches(&self, groups: [u16; 2]) -> Result<State> {
-        let [a, b] = groups[0].to_le_bytes();
-        let [c, d] = groups[1].to_le_bytes();
-        let state = self.interface.state("switches")?;
-        state.set(&[a, b, c, d]);
-        Ok(state)
-    }
-
     /// Declares which switch bits are active-low on this cabinet (merged by bitwise OR).
     /// Keep the returned [`State`] alive for the cabinet's lifetime.
     pub fn set_active_low(&self, masks: [u16; 2]) -> Result<State> {

@@ -2,7 +2,7 @@
 
 use dllhost::Arg;
 use srs_plugin::{Ctx, Result};
-use srs_sega::games::{ButtonMask, Lever, Mu3};
+use srs_sega::games::{Lever, Mu3};
 use srs_sega::{Button, Io4};
 
 use super::Io;
@@ -20,7 +20,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
         let op =
             [Button(io4.state_as("test", "mu3io")?), Button(io4.state_as("service", "mu3io")?)];
         let coin_pub = mu3.interface.state_as("coin", "mu3io")?;
-        let buttons = ButtonMask(mu3.interface.state_as("buttons", "mu3io")?);
+        let mut buttons = mu3.buttons("mu3io")?;
         let lever = Lever(mu3.interface.state_as("lever", "mu3io")?);
         let io = io.clone();
         ctx.spawn("poll", move |stop| {

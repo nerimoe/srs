@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use dllhost::Arg;
 use srs_plugin::{Ctx, Result};
-use srs_sega::games::{ButtonMask, Chuni, Chusan};
+use srs_sega::games::{Buttons, Chuni, Chusan};
 use srs_sega::{Button, Io4, Led15093, Slider, SLIDER_CELLS};
 
 use super::Io;
@@ -42,13 +42,13 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     // Both CHUNITHMs have the same cabinet, but each game its own service.
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chusan): (Io4, Chusan)| {
-        let irs = ButtonMask(chusan.interface.state_as("buttons", "chuniio")?);
+        let irs = chusan.irs("chuniio")?;
         let coin = chusan.interface.state_as("coin", "chuniio")?;
         watch(ctx, poll.clone(), io4, irs, coin, api_version)
     })?;
     let poll = io.clone();
     ctx.when(move |ctx, (io4, chuni): (Io4, Chuni)| {
-        let irs = ButtonMask(chuni.interface.state_as("buttons", "chuniio")?);
+        let irs = chuni.irs("chuniio")?;
         let coin = chuni.interface.state_as("coin", "chuniio")?;
         watch(ctx, poll.clone(), io4, irs, coin, api_version)
     })?;
@@ -97,7 +97,7 @@ fn watch(
     ctx: Ctx,
     io: Io,
     io4: Io4,
-    irs: ButtonMask,
+    mut irs: Buttons,
     coin: srs_plugin::State,
     api_version: u16,
 ) -> Result<()> {

@@ -41,7 +41,7 @@ impl Plugin for BenchPlugin {
         // Mai2 buttons (SDEZ)
         let st = state.clone();
         ctx.when(move |ctx, mai2: Mai2| {
-            let buttons = mai2.buttons()?;
+            let mut buttons = mai2.buttons("")?;
             let st = st.clone();
             ctx.spawn("io4_mai2", move |stop| {
                 let shm = st.shm.get();
@@ -123,7 +123,7 @@ impl Plugin for BenchPlugin {
         // CHUNITHM IR1 / IR5 (SDHD)
         let st = state.clone();
         ctx.when(move |ctx, chusan: Chusan| {
-            let irs = chusan.irs()?;
+            let mut irs = chusan.irs("")?;
             let st = st.clone();
             ctx.spawn("io4_chusan", move |stop| {
                 let shm = st.shm.get();

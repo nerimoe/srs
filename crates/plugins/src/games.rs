@@ -15,7 +15,7 @@ use srs_plugin::device::{Devices, Transport};
 use srs_plugin::game_files::{GameFiles, Place};
 use srs_plugin::plugin::register;
 use srs_plugin::srs::{DipSwitch, Srs};
-use srs_plugin::{config, BitMap, Ctx, Plugin, RefTransform, Registrar, Result, State};
+use srs_plugin::{config, Ctx, Plugin, RefTransform, Registrar, Result, State};
 use srs_sega::{Adc, Io4, Slider, SLIDER_COLUMNS};
 
 pub const ALL: [fn(&mut Registrar<'_>); 4] =
@@ -416,17 +416,6 @@ fn start<G: Game + FromGameHandles>(
         )?;
     }
 
-    let pairs = G::BUTTONS
-        .iter()
-        .enumerate()
-        .map(|(i, spec)| BitMap { src_bit: i as u8, dst_bit: (spec.group as u8 * 16) + spec.bit })
-        .collect();
-    svc.reference(
-        "buttons",
-        io4.target("switches"),
-        RefTransform::BitRemap { src_len: 4, dst_len: 4, pairs },
-    )?;
-
     let base = G::CABINET_ORDER;
     svc.control(
         "test",
@@ -614,7 +603,7 @@ mod tests {
         );
         assert_eq!(graph.find("chusan.coin").unwrap().kind, srs_plugin::graph::MemberKind::State);
         assert_eq!(graph.find("chusan.coin").unwrap().control().unwrap().kind, ControlKind::Pulse);
-        assert!(graph.find("chusan.buttons").unwrap().control().is_none());
+        assert!(graph.find("chusan.buttons").is_none());
         assert!(graph.find("chusan.touch").unwrap().control().is_none());
     }
 
@@ -712,22 +701,30 @@ mod tests {
     }
 
     #[test]
-    fn atomic_button_masks_match_individual_buttons_and_roundtrip() {
+    fn buttons_read_at_once_are_written_one_by_one_in_the_order_of_the_game() {
+        let names = |specs: &[ButtonSpec]| specs.iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names(MAI2_BUTTONS), Mai2::BUTTONS);
+        assert_eq!(names(MU3_BUTTONS), srs_sega::Mu3::BUTTONS);
+
         let (t, board, _g) = setup::<Mai2Game>("SDEZ");
         let (_, user) = t.plugin_with("pad", &[], &["mai2"]);
         let mai2 = user.service_as::<Mai2>().unwrap();
-        let mask = mai2.buttons().unwrap();
-        let bits = (1 << 0) | (1 << 7) | (1 << 17);
-        mask.set(bits);
+        let mut buttons = mai2.buttons("dll").unwrap();
+        buttons.set((1 << 0) | (1 << 7) | (1 << 17));
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D ^ 0x0804, 0xF80D ^ 0x0010]);
-        assert_eq!(mask.0.value(|d| u32::from_le_bytes(d.unwrap().try_into().unwrap())), bits);
-        mask.release();
+        // Each is a source of the button it is, and so can be told apart from the others.
+        let pressed = |name: &str| mai2.button(name).unwrap().0.value(|d| d == Some(&[1][..]));
+        assert!(pressed("p1_button1") && pressed("p1_button8") && pressed("p2_select"));
+        assert!(!pressed("p1_button2"));
+        buttons.set(1 << 1);
+        assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D ^ 0x0008, 0xF80D]);
+        buttons.release();
         assert_eq!(words(&board.poll().unwrap(), 29), [0xF80D, 0xF80D]);
 
         let (t2, board2, _g2) = setup::<ChusanGame>("SDHD");
         let (_, user2) = t2.plugin_with("slider", &[], &["chusan"]);
         let chusan = user2.service_as::<Chusan>().unwrap();
-        let irs = chusan.irs().unwrap();
+        let mut irs = chusan.irs("").unwrap();
         irs.set(0x0011); // ir1 + ir5
         assert_eq!(words(&board2.poll().unwrap(), 29), [0x3800 ^ 0x2800, 0x3800]);
     }

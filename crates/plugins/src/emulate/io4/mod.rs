@@ -36,8 +36,6 @@ const PRODUCT: &str = concat!(
 struct Panel {
     /// Individual switch bits: `[group][bit]`, `u8 != 0` = pressed, merged by OR.
     bits: [[State; 16]; 2],
-    /// Bitmask switches (`[u16; 2]` LE), merged by bitwise OR.
-    switches: State,
     /// Which switches of the cabinet are low while pressed (`[u16; 2]` LE), `Highest` priority.
     active_low: State,
     adcs: [State; 8],
@@ -67,7 +65,7 @@ fn read_words_pair(state: &State) -> [u16; 2] {
 impl Panel {
     /// As bits, and whether any are pressed
     fn switches(&self) -> ([u16; 2], bool) {
-        let mut groups = read_words_pair(&self.switches);
+        let mut groups = [0u16; 2];
         for (group, bits) in self.bits.iter().enumerate() {
             for (bit, state) in bits.iter().enumerate() {
                 if state.value(|data| data.is_some_and(|d| d.first().is_some_and(|&p| p != 0))) {
@@ -287,10 +285,9 @@ impl Emulator for Io4Board {
             spinners.push(state);
         }
 
-        let switches = iface.state("switches", MergeMode::Or)?;
         let active_low = iface.state("active_low", MergeMode::Highest)?;
         let unique = iface.state("unique", MergeMode::Latest)?;
-        for s in [&switches, &active_low, &unique] {
+        for s in [&active_low, &unique] {
             commands.refresh_on(s)?;
         }
         let watch_hook = frame_hook;
@@ -314,7 +311,6 @@ impl Emulator for Io4Board {
 
         let panel = Panel {
             bits,
-            switches,
             active_low,
             adcs: adcs.try_into().ok().unwrap(),
             spinners: spinners.try_into().ok().unwrap(),
@@ -507,7 +503,8 @@ mod tests {
         sw.set(true);
         let _test = io4.test().unwrap();
         _test.set(true);
-        let _sws = io4.set_switches([0, 1 << 4]).unwrap();
+        let _other = io4.switch(1, 4).unwrap();
+        _other.set(true);
         let report = rig.device.poll().unwrap();
         assert_eq!((report.len(), report[0]), (64, 1));
         assert_eq!(words(&report, 29), [0xF809 | 1 << 9, 0xF80D | 1 << 4]);

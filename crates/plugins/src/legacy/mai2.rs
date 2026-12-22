@@ -1,6 +1,6 @@
 use dllhost::Arg;
 use srs_plugin::{Ctx, Result};
-use srs_sega::games::{ButtonMask, Mai2};
+use srs_sega::games::Mai2;
 use srs_sega::{Button, Io4};
 
 use super::Io;
@@ -16,7 +16,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
         let op =
             [Button(io4.state_as("test", "mai2io")?), Button(io4.state_as("service", "mai2io")?)];
         let coin = mai2.interface.state_as("coin", "mai2io")?;
-        let buttons = ButtonMask(mai2.interface.state_as("buttons", "mai2io")?);
+        let mut buttons = mai2.buttons("mai2io")?;
         let io = poll_io.clone();
         ctx.spawn("poll", move |stop| {
             let mut last = None;
