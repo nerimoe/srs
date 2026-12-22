@@ -1240,8 +1240,15 @@ mod tests {
     }
 
     /// What is registered once every plugin has handled what was posted to it, and what that
-    /// posted in turn: no round of that changes it any more.
+    /// posted in turn: no round of that changes it any more. Without who has asked for answers to
+    /// be made again: whoever did is a source of that state from then on, and whether anybody had
+    /// to while plugins start is up to which thread comes first.
     fn settled(context: &Context) -> Vec<(String, String)> {
+        let registrations = |context| {
+            let mut all = registrations(context);
+            all.retain(|(what, _)| !what.ends_with(".refresh"));
+            all
+        };
         let mut before = registrations(context);
         for _ in 0..20 {
             for name in context.instances.running() {

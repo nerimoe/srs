@@ -342,6 +342,7 @@ mod tests {
         // Button 1 of player 1 (0.2) and TEST (0.9, high while pressed), and two coins.
         let raw = [(low[0] & !(1 << 2)) | 1 << 9, low[1]];
         inputs.report(report(raw, [7, 0], 0x1234));
+        rig.builtin.flush(); // counts the coins
         let seen = rig.device.poll().unwrap();
         assert_eq!(words(&seen, 29), raw, "as the board has them");
         assert_eq!(words(&seen, 25), [2 << 8, 0]);
