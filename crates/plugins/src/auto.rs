@@ -10,6 +10,10 @@
 //!   generates and writes a ready-to-run `srs.toml` using native game files (those of the game
 //!   itself, `ICF1`, `amdaemon`'s `config_*.json`) and what the plugin of the game says. Here, not
 //!   in that plugin: srs goes by the ID to know which plugins to run.
+//!   What `segatools.ini` has set counts for it. The folder then becomes one of srs
+//!   (`segatools::Import::tidy`): the IO DLLs that `segatools.ini` names go into the plugins
+//!   folder, and what was there for segatools only (the scripts that start the game with its
+//!   `inject`, `inject` itself, its hook DLLs) goes into `segatools_backup`. Nothing is deleted.
 //! - If `srs.toml` already exists (and `[auto] enable` is not `false`), it checks whether
 //!   core sections (`[srs.platform]`, `[vfs]`) are missing and
 //!   non-destructively appends only the missing sections without overwriting any user-edited keys.
@@ -90,7 +94,17 @@ impl Plugin for Auto {
         let config_path = PathBuf::from(srs.config()?);
         let import = (!config_path.exists()).then(|| import_segatools(&cwd, &games)).flatten();
         let generated = ensure_config(&cwd, &config_path, &games) == AutoAction::Generated;
-        let import = import.filter(|_| generated);
+        let mut import = import.filter(|_| generated);
+        // The folder was one of segatools until now.
+        let plugins = srs.plugins()?;
+        let tidy = settings.write_file && !describing && allowed("AUTO_WRITE");
+        if let Some(import) = import.as_mut().filter(|_| tidy && config_path.exists()) {
+            if !plugins.is_empty() {
+                for line in import.tidy(&cwd.join(&plugins)) {
+                    ctx.log(line);
+                }
+            }
+        }
         let seen = std::sync::Mutex::new(
             None::<(BTreeMap<String, (TomlValue, String)>, BTreeMap<String, String>, String)>,
         );

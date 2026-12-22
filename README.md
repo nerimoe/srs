@@ -12,7 +12,7 @@ Runs arcade games on a normal Windows PC (x64): emulates the cabinet's system an
 
 ## Use
 
-Run `srs.exe` where the game is. The first time, it writes `srs.toml` with what it finds out about the game, what `segatools.ini` says if there is one, and every setting of srs and its plugins, each with what it means, in English, Chinese or Japanese. Then the `launch` plugin starts what `[launch]` says. You can also pass a target directly:
+Run `srs.exe` where the game is. The first time, it writes `srs.toml` with what it finds out about the game, what `segatools.ini` says if there is one, and every setting of srs and its plugins, each with what it means, in English, Chinese or Japanese. A folder set up for segatools is tidied that once: the IO DLLs that `segatools.ini` names go into `srs_plugins`, and what only segatools needed (its start scripts, `inject`, hook DLLs) goes into `segatools_backup`; nothing is deleted. Then the `launch` plugin starts what `[launch]` says. You can also pass a target directly:
 
 ```powershell
 srs.exe
