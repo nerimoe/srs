@@ -31,6 +31,18 @@ impl TomlValue {
         }
     }
 
+    /// As it is written in a config.
+    pub fn to_toml(&self) -> String {
+        match self {
+            Self::Bool(b) => b.to_string(),
+            Self::Int(n) => n.to_string(),
+            Self::Str(s) => quote(s),
+            Self::Array(items) => {
+                format!("[{}]", items.iter().map(Self::to_toml).collect::<Vec<_>>().join(", "))
+            }
+        }
+    }
+
     /// Tagged bytes, as plugins get their settings:
     /// - `0x01` + 1 byte (`0`/`1`): boolean
     /// - `0x02` + 8 bytes LE: `i64`
@@ -352,6 +364,145 @@ impl TomlDoc {
     }
 }
 
+/// A string of TOML. Paths and commands are easier to read in single quotes, which leave `\` alone.
+fn quote(s: &str) -> String {
+    if !s.contains(['\'', '\n', '\r', '\t']) && (s.contains('\\') || s.contains('"')) {
+        return format!("'{s}'");
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The text of a config with `key` (the whole one, such as `http.listen`) set to `value`, or no
+/// longer set with `None`. Everything else stays as it is, comments and all. A setting that is not
+/// there yet takes the place of its default (`# listen = ...`) if that is there as a comment, else
+/// it goes to the end of the table that it fits best, at least `table`, which is made if need be.
+pub fn edit(src: &str, key: &str, table: &str, value: Option<&TomlValue>) -> String {
+    let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = src.lines().map(String::from).collect();
+    // Where the setting is, each time with how many lines, and where its default is.
+    let (mut found, mut default) = (Vec::<(usize, usize)>::new(), None);
+    // The tables with the last line that is theirs.
+    let mut tables: Vec<(String, usize)> = Vec::new();
+    let mut section = String::new();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at].trim();
+        let full = |name: &str| match section.is_empty() {
+            true => name.trim().to_string(),
+            false => format!("{section}.{}", name.trim()),
+        };
+        let mut count = 1;
+        let mut counts = false;
+        if let Some((name, _)) = line.strip_prefix(OFF_MARK).and_then(|l| l.split_once('=')) {
+            if name.trim() == key {
+                found.push((at, 1));
+            }
+        } else if let Some(comment) = line.strip_prefix('#') {
+            if let Some((name, _)) = comment.trim_start_matches('#').split_once('=') {
+                counts = !name.trim().is_empty() && !name.trim().contains(char::is_whitespace);
+                if full(name) == key {
+                    default = Some(at);
+                }
+            }
+        } else {
+            let line = strip_comment(line).trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_string();
+                tables.push((section.clone(), at));
+            } else if let Some((name, text)) = line.split_once('=') {
+                counts = true;
+                let mut depth = count_brackets(text);
+                while depth > 0 && at + count < lines.len() {
+                    depth += count_brackets(strip_comment(&lines[at + count]));
+                    count += 1;
+                }
+                if full(name) == key {
+                    found.push((at, count));
+                }
+            }
+        }
+        if counts {
+            if let Some(last) = tables.last_mut() {
+                last.1 = at + count - 1;
+            }
+        }
+        at += count;
+    }
+
+    // The one that counts is the last one. The others go, and so do those that are turned off.
+    let place = found.iter().rposition(|&(at, _)| !lines[at].trim().starts_with(OFF_MARK));
+    let place = place.map(|n| found[n]);
+    let fits = |t: &&(String, usize)| {
+        t.0.len() >= table.len()
+            && key.strip_prefix(t.0.as_str()).is_some_and(|k| k.starts_with('.'))
+    };
+    let end = tables.iter().filter(fits).max_by_key(|t| t.0.len()).cloned();
+    if let Some(value) = value.map(TomlValue::to_toml) {
+        // What the line calls it: without the table that it is in.
+        let named = |line: &str| {
+            let name = line.trim().trim_start_matches('#').split_once('=').map_or("", |l| l.0);
+            format!("{} = {value}", name.trim())
+        };
+        match (place, default, end) {
+            (Some((at, count)), ..) => {
+                let old = &lines[at];
+                let indent = &old[..old.len() - old.trim_start().len()];
+                let comment = if count == 1 { &old[strip_comment(old).len()..] } else { "" };
+                let gap = if comment.is_empty() { "" } else { " " };
+                let new = format!("{indent}{}{gap}{comment}", named(old));
+                lines[at] = new;
+                // The rest of a list that had several lines.
+                for line in &mut lines[at + 1..at + count] {
+                    line.clear();
+                    line.push('\0');
+                }
+            }
+            (None, Some(at), _) => lines[at] = named(&lines[at]),
+            (None, None, Some((name, at))) => {
+                let line = format!("{} = {value}", &key[name.len() + 1..]);
+                // With what comes after it on the same line for now, so that the places stay.
+                lines[at] = format!("{}{newline}{line}", lines[at]);
+            }
+            (None, None, None) => {
+                let name = key.strip_prefix(table).map_or(key, |k| k.trim_start_matches('.'));
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                if !table.is_empty() {
+                    lines.push(format!("[{table}]"));
+                }
+                lines.push(format!("{name} = {value}"));
+            }
+        }
+    }
+    let gone = |n: usize| {
+        found.iter().any(|&(at, count)| {
+            (at..at + count).contains(&n) && (value.is_none() || Some((at, count)) != place)
+        })
+    };
+    let mut out = String::with_capacity(src.len() + 64);
+    for (n, line) in lines.iter().enumerate() {
+        if line != "\0" && !gone(n) {
+            out.push_str(line);
+            out.push_str(newline);
+        }
+    }
+    out
+}
+
 fn strip_comment(line: &str) -> &str {
     let mut in_double = false;
     let mut in_single = false;
@@ -524,6 +675,37 @@ fn split_array_items(s: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_setting_is_changed_in_place_and_all_else_stays() {
+        let src = "# mine\n[a]\n# About x\n# x = 1\n\n# About y\ny = 2 # why\nlist = [\n  1, # one\n  2,\n]\n\n# About b\n[a.b]\nz = 'q'\n#~ a.gone = 5\n";
+        let set = |key: &str, table: &str, value: Option<TomlValue>| {
+            let text = edit(src, key, table, value.as_ref());
+            let doc = TomlDoc::parse(&text);
+            assert_eq!(doc.peek(key), value.as_ref(), "{text}");
+            assert_eq!(doc.unread(), Vec::<String>::new(), "{text}");
+            text
+        };
+        let int = |n| Some(TomlValue::Int(n));
+        assert_eq!(set("a.x", "a", int(7)), src.replace("# x = 1", "x = 7"));
+        assert_eq!(set("a.y", "a", int(7)), src.replace("y = 2 #", "y = 7 #"));
+        assert_eq!(set("a.y", "a", None), src.replace("y = 2 # why\n", ""));
+        assert_eq!(
+            set("a.list", "a", Some(TomlValue::Array(vec![TomlValue::Int(3)]))),
+            src.replace("[\n  1, # one\n  2,\n]", "[3]")
+        );
+        assert_eq!(set("a.list", "a", None), src.replace("list = [\n  1, # one\n  2,\n]\n", ""));
+        // New ones go to their table, not between the next one and its comment.
+        assert_eq!(set("a.new", "a", int(1)), src.replace("  2,\n]\n", "  2,\n]\nnew = 1\n"));
+        assert_eq!(set("a.b.c.d", "a.b", int(1)), src.replace("'q'\n", "'q'\nc.d = 1\n"));
+        assert_eq!(set("a.c.d", "a.c", int(1)), format!("{src}\n[a.c]\nd = 1\n"));
+        // One that was turned off is set again.
+        let text = set("a.gone", "a", int(6));
+        assert!(!text.contains(OFF_MARK));
+        let text = edit("[a]\r\nx = 1\r\n", "a.x", "a", Some(&TomlValue::Str(r"C:\a".into())));
+        assert_eq!(text, "[a]\r\nx = 'C:\\a'\r\n");
+        assert_eq!(edit("", "a.x", "a", int(1).as_ref()), "[a]\nx = 1\n");
+    }
 
     #[test]
     fn lines_that_cannot_be_read_are_told_without_their_values() {

@@ -1,0 +1,40 @@
+/* The looks of the pages of srs, for pages of plugins as well: /ui/srs.css */
+:root {
+  color-scheme: light dark;
+  --bg: #f4f5f7; --panel: #ffffff; --raised: #eceef2; --line: #d3d8e0;
+  --text: #1a1f29; --muted: #5a6475; --accent: #0b62d6; --on-accent: #ffffff;
+  --ok: #12803c; --warn: #9a5b00; --bad: #b3261e;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101318; --panel: #181c23; --raised: #232933; --line: #343c49;
+    --text: #e7ebf1; --muted: #9aa5b5; --accent: #6aa9ff; --on-accent: #08121f;
+    --ok: #4ccb7a; --warn: #f0b357; --bad: #ff8a80;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.5 system-ui, "Segoe UI", "Microsoft YaHei UI", "Yu Gothic UI", sans-serif;
+}
+main { padding: 20px; max-width: 1280px; margin-inline: auto; }
+h1 { font-size: 20px; line-height: 1.3; margin: 0 0 4px; text-wrap: balance; }
+h2 { font-size: 15px; margin: 0 0 8px; }
+p { margin: 0 0 8px; max-width: 72ch; }
+a { color: var(--accent); }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+button, input, select, textarea {
+  font: inherit; color: var(--text); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px;
+}
+input[type="checkbox"] { inline-size: 18px; block-size: 18px; accent-color: var(--accent); margin: 0; }
+button { cursor: pointer; }
+button:hover { background: var(--raised); }
+button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+button.primary:hover { filter: brightness(1.08); }
+button.plain { border-color: transparent; background: none; color: var(--accent); padding: 2px 6px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[hidden] { display: none !important; }

@@ -36,6 +36,7 @@
 //!   gets them: lines of `<table> <line>`, see `Srs::on_tables`
 //! - `Hook`: `handshake`, run when a process with the hook connects, before it learns its devices
 //!   and settings, for those who tell it something then, such as `devices`
+//! - `State`: `setup`, `1` if srs was started to set it up and not to play (`srs.exe --setup`)
 //! - `State`: `dipsw.1` to `dipsw.8`, the DIP switches of the cabinet, `[1]` for on and `[0]` for
 //!   off. Plugins that know the cabinet set them; the plugin `system` gives them to the game when it
 //!   connects, so a change applies the next time the game starts, as on a real cabinet. Unset ones
@@ -71,6 +72,8 @@ pub struct Core {
     pub debug: bool,
     /// Only to say what plugins say, see `srs.exe --describe`. Nothing is started.
     pub describe: bool,
+    /// Not to play but to set srs up, see `srs.exe --setup`: no game is started.
+    pub setup: bool,
     /// Ends srs with an exit code.
     pub exit: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
@@ -507,6 +510,7 @@ impl Srs {
             ("hooks", core.hooks.join("\n").as_bytes().to_vec()),
             ("dlls", core.dlls.join("\n").as_bytes().to_vec()),
             ("debug", if core.debug { b"1".to_vec() } else { Vec::new() }),
+            ("setup", if core.setup { b"1".to_vec() } else { Vec::new() }),
             ("describe", if core.describe { b"1".to_vec() } else { Vec::new() }),
         ] {
             let st = svc.state(name, MergeMode::Highest)?;

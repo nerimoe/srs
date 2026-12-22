@@ -96,6 +96,8 @@ config! {
         names: Vec<String> = ["a", "b"],
         // Without a default, to tell whether it is set
         token: Option<String>,
+        #[secret] // A token or a password: the web pages do not show it
+        key: Option<String>,
         #[advanced] // Comes with a warning not to change it without knowing why
         timeout_ms: u32 = 500,
         #[hidden] // Not added to srs.toml
@@ -336,12 +338,13 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
-| `srs` | `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks`, `dlls`, `debug`, `language`, `game_id`, `platform_id` (those of `[srs.platform]`), `game_version` (such as `2.55.00`, which `auto` reads from the files of the game; not set if nobody knows it); `srs.games`, how to tell games by their files, as their plugins say, running or not (see [Games](#games); for each game a line `game <plugin>`, its `ids` and `service`, then what the plugin says); `registry` (`MergeMode::Keyed`), values that the game finds in the registry of Windows in place of what is really there (`Srs::set_registry`), which it reads from when it starts; `paths` (`MergeMode::Keyed`), where the game finds files and folders instead of where it looks (`Srs::set_paths`), which it goes by from when it starts; `names` (`MergeMode::Keyed`), where the names that the game looks up lead instead (`Srs::set_names`), and `network` (`MergeMode::Keyed`), the network that the game believes the PC to be in (`Srs::set_network`), both of which it learns when it starts; `addresses` (`MergeMode::Keyed`), where connections of the game to an address go instead (`Srs::set_addresses`), `pc` (`MergeMode::Keyed`), what else the PC is like to the game, and what the game may do to it (`Srs::set_pc`), and `functions` (`MergeMode::Keyed`), what functions of DLLs answer the game (`Srs::set_functions`), likewise; `ignored` (`MergeMode::Latest`), the sources that states do not hear, one `<state> <plugin> [<label>]` per line: what that plugin sets on that state (under that label only, if there is one) counts as little as if it had not set it, for the merged value, for subscribers and for `sources()`. The lines of all plugins count together, and at once; `[srs] ignore` has those of the player. A reference stands for the state it leads to, and `srs.exe --describe` marks such sources as `(ignored)`; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the plugin `system` gives to the game when it starts; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings; `tables`, run when it then learns `registry`, `paths`, `names`, `addresses`, `network`, `pc` and `functions`, as all plugins together have them, to change what others say (lines of `<table> <line>`, `Srs::on_tables`). Use `srs_plugin::Srs` (`dipsw(n)`, `on_handshake`, `on_tables`, `updatable`) | `exit`, `srs.hook.ready`, `srs.settings.declared`, `srs.plugins.updatable` (the plugins that say where their updates are, see [Updates](#updates)) |
+| `srs` | `State`: `config`, `plugins`, `version`, `commit`, `command`, `hooks`, `dlls`, `debug`, `language`, `game_id`, `platform_id` (those of `[srs.platform]`), `game_version` (such as `2.55.00`, which `auto` reads from the files of the game; not set if nobody knows it); `srs.games`, how to tell games by their files, as their plugins say, running or not (see [Games](#games); for each game a line `game <plugin>`, its `ids` and `service`, then what the plugin says); `registry` (`MergeMode::Keyed`), values that the game finds in the registry of Windows in place of what is really there (`Srs::set_registry`), which it reads from when it starts; `paths` (`MergeMode::Keyed`), where the game finds files and folders instead of where it looks (`Srs::set_paths`), which it goes by from when it starts; `names` (`MergeMode::Keyed`), where the names that the game looks up lead instead (`Srs::set_names`), and `network` (`MergeMode::Keyed`), the network that the game believes the PC to be in (`Srs::set_network`), both of which it learns when it starts; `addresses` (`MergeMode::Keyed`), where connections of the game to an address go instead (`Srs::set_addresses`), `pc` (`MergeMode::Keyed`), what else the PC is like to the game, and what the game may do to it (`Srs::set_pc`), and `functions` (`MergeMode::Keyed`), what functions of DLLs answer the game (`Srs::set_functions`), likewise; `ignored` (`MergeMode::Latest`), the sources that states do not hear, one `<state> <plugin> [<label>]` per line: what that plugin sets on that state (under that label only, if there is one) counts as little as if it had not set it, for the merged value, for subscribers and for `sources()`. The lines of all plugins count together, and at once; `[srs] ignore` has those of the player. A reference stands for the state it leads to, and `srs.exe --describe` marks such sources as `(ignored)`; `setup`, `1` if srs was started to set it up and not to play (`srs.exe --setup`), so that no game is to start; `dipsw.1`..`dipsw.8`, the DIP switches of the cabinet (`[1]` on, `[0]` off), which plugins that know the cabinet set and the plugin `system` gives to the game when it starts; `Hook`: `handshake`, run when a game connects, before it learns its devices and settings; `tables`, run when it then learns `registry`, `paths`, `names`, `addresses`, `network`, `pc` and `functions`, as all plugins together have them, to change what others say (lines of `<table> <line>`, `Srs::on_tables`). Use `srs_plugin::Srs` (`dipsw(n)`, `on_handshake`, `on_tables`, `updatable`) | `exit`, `srs.hook.ready`, `srs.settings.declared`, `srs.plugins.updatable` (the plugins that say where their updates are, see [Updates](#updates)) |
 | `auto` | — *(replaceable via `provide("auto")`)* | — |
 | `update` | — *(replaceable via `provide("update")`; checks `[update] url` and the plugins that say where their updates are in the background, and replaces `srs.exe` and their DLLs for the next launch, see [Updates](#updates))* | — |
-| `http` | *(off by default; `[http] enable = true`, `listen = "127.0.0.1:48080"`, `allow_remote = false`, `names = []`)* `State`: `listen`; `Hook`: `request` (receives HTTP/1.1 request bytes, return `Flow::Stop` with full HTTP response bytes for custom routes outside `/api/*`). Read-only REST (`/api/graph`, `/api/states`) + single RFC 6455 WebSocket (`/api/ws`) with client-driven ref-counted subscriptions and socket-scoped control inputs. No CORS: browsers may only call or upgrade it from its own pages (`Origin` / `Sec-Fetch-Site` checked), and the `Host` must name this PC: `localhost`, an address (a loopback one unless `allow_remote`) or one of `names`, so that a page of another site cannot reach it by pointing a name of its own at this PC (DNS rebinding), with `allow_remote` neither | — |
+| `http` | *(`[http] enable = false` turns it off, `listen = "127.0.0.1:48080"`, `allow_remote = false`, `names = []`)* `State`: `listen`; `Hook`: `request` (receives HTTP/1.1 request bytes, return `Flow::Stop` with full HTTP response bytes for what `http` does not answer itself). Read-only REST (`/api/graph`, `/api/states`) + single RFC 6455 WebSocket (`/api/ws`) with client-driven ref-counted subscriptions and socket-scoped control inputs. No CORS: browsers may only call or upgrade it from its own pages (`Origin` / `Sec-Fetch-Site` checked), and the `Host` must name this PC: `localhost`, an address (a loopback one unless `allow_remote`) or one of `names`, so that a page of another site cannot reach it by pointing a name of its own at this PC (DNS rebinding), with `allow_remote` neither | — |
 | `relay` | *(off by default; `[relay] enable = true`, `Uses = Srs`)* Passes what the game sends to its servers through srs, and logs every connection and every HTTP request. It says nothing in `names`, but changes what comes of it (`Srs::on_tables`), so that it counts whichever plugin leads a name where. For each name that leads to a server, it listens at an address of this PC (127.83.82.x, at the ports of `[relay] ports`; names that lead to one server as they are first seen share an address, as amdaemon needs it) and passes on what arrives to the server that the name leads to at that time; names lead to 192.0.2.x, which `addresses` leads to where it listens, since amdaemon does not take an address of this PC for a server. HTTP requests get the name of the server as `Host`, and one connection each. `State`: `paths` (`MergeMode::Keyed`), the paths of questions over HTTP that plugins want to see, one per line; `Hook`: `exchange`, such a question and its answer before the game gets it, which handlers may change. It also has an address of the relay that a handler can give to the game in place of one more server. Use `srs_sega::Relay::on_exchange`; the bytes are described at `srs_sega::relay::Exchange`. The built-in plugin `allnet` puts the server of the game itself there, which the startup server names. So a name may lead to another server while the game runs, such as with another `default` in `[dns]`: what arrives from then on goes there, and the relay asks the new server again what led to one more server, for the one that goes with it. Change servers between two plays only; what the game got from the old server as it started stays until it starts again | — |
-| `webui` | *(off by default; `[webui] enable = true`, `Uses = Http`)* Attaches to `http.hook("request")` to serve a cabinet-agnostic Web UI built dynamically from `/api/graph` and `/api/ws` (subscribing only to displayed controls/ref roots, and internal states only when Advanced is on) | — |
+| `webui` | `State`: `pages` (`MergeMode::Keyed`), the pages of plugins, one `<id> <JSON>` per line, see [Pages](#pages). Serves the page around them at `/`, and `/ui/srs.css` and `/ui/srs.js` for them; with `srs.exe --setup` it opens the browser | — |
+| `dashboard` | *(from `page.dashboard`)* `State`: `panels` (`MergeMode::Keyed`), the cabinets of games as they are drawn, see [Pages](#pages) | — |
 | `devices` | `State`: `declare` (`MergeMode::Keyed`), which devices the cabinet has and how the game reaches them, one per line (`device::Devices::declare`); of several plugins, the one loaded last counts for a key. io4, nfc, vfd, nusec and hwmon are declared by `devices` itself. The game learns them when it starts. Settings: `[devices.<id>] enable = false` only, for a real device. `Hook`: `resolve` (`device::Devices::get(name)` resolves aliases & on-demand `com<N>` ports; a device may be claimed before it is declared; replaceable via `provide("devices")`) | — |
 | `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; declarative `Control` refs onto `io4` and `slider`)* `State`: player buttons, `test`, `service`, `mu3` `lever` (`IntConvert` `Axis`), `chusan` `slider.1`..`slider.16` (a column, both of its cells) and `slider.<n>.up`/`.down` (one cell alone), `coin` (ref onto `io4.coin`), plus the undescribed internal ref `chusan.touch` | `coin` |
 | `launch` | `State`: `game`, the game with its arguments when `[launch]` names none; `game_hook`, `[0]` when the game leaves its devices to amdaemon; `Hook`: `daemon`, run before the processes start, for a plugin that sets what to start first. `State`: `game_dlls`, `daemon_dlls`, more DLLs to load into the game or amdaemon, one path per line, merged with those of `[launch]`; only those of the kind of the process are loaded *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
@@ -350,9 +353,62 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | *(commands)* | Some commands are asked by the frame parser, not by the game: `io4` `0x100` for each report (`Io4::POLL`), `slider` `0x01` for each report while the scan runs (`Slider::REPORT`) | — |
 | `frame.<device>` | `Hook`: `commands`, for one plugin alone; `State`: `snapshot` (`MergeMode::Latest`; `[1]` while the game side may use answers made ahead, `[0]` while it may not, which the mux says before it hands back an answer that is not to be used again), `snapshot.refresh` (`MergeMode::Latest`; set to have the answers made again, which says nothing about whether they may be used), `answer.<name>` (`MergeMode::Highest`). Use `command::Frame` or `srs_claim_commands` | — |
 
+## Pages
+
+The built-in `webui` shows pages in a browser, each in a tab, and any plugin can have one. The dashboard (`page.dashboard`), the settings (`page.settings`), the bus (`page.bus`) and "About" (`page.about`) are plugins that do so like any other: turn one off with `enable = false` in its section, or put your own next to them.
+
+A page is an HTML document of its own that the plugin serves, so it may be made with anything. `webui` shows it in a frame, and it goes when its tab is left: whatever it had pressed is let go of then.
+
+```rust
+use srs_plugin::web::{Http, Page, Place, WebUi};
+
+type Uses = (Http, WebUi);
+
+fn start(_: Ctx, _: Settings, (http, webui): (Http, WebUi)) -> Result<Self> {
+    let page = Page::new("lamps").text("en", "Lamps").text("zh", "灯光").order(200);
+    // Keep what it returns: the page goes with it.
+    Ok(Self { _page: webui.page(&http, &page, include_str!("lamps.html"))? })
+}
+```
+
+- `.place(Place::Settings)` shows it with the settings of the plugin instead of in a tab.
+- `http.on_request(|request| ...)` answers anything else, also below `/api/`, such as what the page asks for. `request.is_local()` says whether it comes from this PC. What `http` answers itself (`/api/graph`, `/api/states`, `/api/ws`) does not get there.
+- Without the SDK: attach to the hook `request` of `http`, and set the state `pages` of `webui` to `<id> <JSON>` on one line: `lamps {"path":"/pages/lamps/","order":200,"place":"tab","texts":{"en":"Lamps"}}`.
+
+`/ui/srs.css` has the looks of the other pages, light and dark. `/ui/srs.js` has what most pages need; it only uses the API below:
+
+```html
+<link rel="stylesheet" href="/ui/srs.css">
+<script type="module">
+import { bus, onLang, say, words } from "/ui/srs.js";
+bus.watch("slider.slider.lights", ({ value, sources }) => { /* now, and whenever it changes */ });
+bus.press("chusan.ir1", 1);
+bus.release("chusan.ir1");
+</script>
+```
+
+**Drawings.** The dashboard knows no cabinet: the plugin of a game says what it looks like, in the state `panels` of the service `dashboard`, as `<id> <JSON>` on one line. Set it in `ctx.when_service("dashboard", ...)`.
+
+| Key | Meaning |
+|---|---|
+| `texts` | What the game is called, by language |
+| `size` | `[width, height]` of the drawing, in units of its own |
+| `shapes` | Its parts, those behind first |
+
+Each shape is a `rect` (`[x, y, width, height]`, with `round` corners), a `circle` (`[x, y, radius]`) or a `path` (as in SVG), and may have:
+
+| Key | Meaning |
+|---|---|
+| `control` | The control that it presses, such as `chusan.slider.1.up`. An axis moves along the width of a `rect` |
+| `shows` | What else presses it: `[{ "id": "slider.touch", "at": 30 }]`, `at` being the byte of a state that has several inputs |
+| `light` | Its color: `{ "state": "led15093.led15093.updated", "at": 1, "order": "rgb", "when": [0, 1] }`, the bytes from `at` on in the order of `order`; with `when`, only of values whose byte `0` is `1`, for boards that share a state |
+| `label`, `middle` | A short text, and where, if not in the middle |
+
+Other buttons of the game are listed below the drawing by themselves.
+
 ## HTTP & WebSocket API (`http`)
 
-When `[http] enable = true`, the built-in `http` plugin exposes a read-only local JSON REST API and an RFC 6455 WebSocket channel on top of `Ctx::graph()` and `State`:
+The built-in `http` plugin exposes a read-only local JSON REST API and an RFC 6455 WebSocket channel on top of `Ctx::graph()` and `State`:
 
 | Endpoint | Response / Behavior |
 |---|---|
@@ -361,7 +417,12 @@ When `[http] enable = true`, the built-in `http` plugin exposes a read-only loca
 | `GET /api/states/<service>/<member>` | Single `State` object with `value` and `sources`. |
 | `GET /api/ws` | RFC 6455 WebSocket upgrade — the sole live event stream and control input channel. Subscriptions are driven on demand by connected clients and reference-counted per member (`0` clients = `0` bus subscriptions). |
 
-**Security & Lifecycle:** Browser cross-origin access is disabled (no CORS headers). Both REST requests and WebSocket handshakes must pass `Origin`, `Sec-Fetch-Site` (`same-origin` or `none`), and `Host` (`localhost`, an address, which must be a loopback one unless `[http] allow_remote = true`, or one of `[http] names`, such as `cabinet.lan`); non-browser clients without `Origin` are accepted. Connections are served on threads of their own; once `http` stops, none calls into it any more (it waits for the calls under way, and shuts the sockets down). A WebSocket frame that stalls half-way for a ping interval closes the socket (1002): what was read of it is gone, so the next bytes could not be told from a frame of their own. Every control input opened by a WebSocket is released immediately when the socket closes (close frame, TCP reset, read error, or ping timeout). Other plugins can serve custom routes outside `/api/*` by attaching to `http.hook("request")`.
+**Security & Lifecycle:** Browser cross-origin access is disabled (no CORS headers). Both REST requests and WebSocket handshakes must pass `Origin`, `Sec-Fetch-Site` (`same-origin` or `none`), and `Host` (`localhost`, an address, which must be a loopback one unless `[http] allow_remote = true`, or one of `[http] names`, such as `cabinet.lan`); non-browser clients without `Origin` are accepted. Connections are served on threads of their own; once `http` stops, none calls into it any more (it waits for the calls under way, and shuts the sockets down). A WebSocket frame that stalls half-way for a ping interval closes the socket (1002): what was read of it is gone, so the next bytes could not be told from a frame of their own. Every control input opened by a WebSocket is released immediately when the socket closes (close frame, TCP reset, read error, or ping timeout). Other plugins can answer everything else by attaching to `http.hook("request")`, see [Pages](#pages); `http` adds a header `x-srs-peer`, `local` or `remote`, whatever the client has sent.
+
+**Settings (`/api/settings`, from `page.settings`):** only for the PC that srs runs on, also with `allow_remote` (`403` for others): whoever can change the settings can have srs start any program.
+
+- `GET`: `{ config, plugins: [{ name, file, version, external, state, why, enabled, settings: [{ key, kind, default, value, is_set, min, max, level, secret, custom, texts }] }] }`. `state` is `running`, `waiting`, `failed`, `stuck`, `displaced` or `off`. A `key` that ends with `*` stands for any that the user names. Of a `secret` setting only `is_set` is told.
+- `POST {"set": {"dns.default": "my.server", "http.listen": null}}` writes these to `srs.toml`, `null` for the default; all of them, or none if one is wrong: `{"ok": true}` or `{"error": "...", "key": "dns.default"}`. Comments and everything else in the file stay. srs then takes them as if the user had edited the file.
 
 **WebSocket Messages (Client → Server JSON text frames):**
 

@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>srs</title>
+<link rel="stylesheet" href="/ui/srs.css">
+<style>
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; align-items: start; }
+  .game { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-block-end: 12px; }
+  /* As dark in both themes: it is there to show lights. */
+  .cabinet { background: #12151b; border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-block-end: 16px; }
+  svg { display: block; inline-size: 100%; block-size: auto; max-block-size: 68dvh; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .shape { fill: #262c37; stroke: #4a5465; stroke-width: 1; }
+  .input { cursor: pointer; }
+  .input:hover { stroke: #aebbd0; }
+  .input:focus { outline: none; }
+  .mine { stroke: #6aa9ff; stroke-width: 3; }
+  .input.on { stroke: #fff; stroke-width: 5; }
+  .input:focus-visible { stroke: #ffd166; stroke-width: 4; }
+  .knob { fill: #c5cedb; pointer-events: none; }
+  text {
+    fill: #e7ebf1; font: 600 13px system-ui, sans-serif; text-anchor: middle; dominant-baseline: central;
+    pointer-events: none; paint-order: stroke; stroke: #12151b; stroke-width: 3px;
+  }
+  .rest { display: flex; flex-wrap: wrap; gap: 8px; }
+  .rest button { touch-action: none; user-select: none; -webkit-user-select: none; min-block-size: 36px; }
+  .rest button.down { background: var(--accent); color: var(--on-accent); }
+  .rest button.mine { border-color: var(--accent); }
+  aside { display: grid; gap: 16px; }
+  aside ul { list-style: none; margin: 0; padding: 0; }
+  .plugin {
+    display: flex; justify-content: space-between; gap: 8px; text-align: start;
+    inline-size: calc(100% + 16px); margin-inline: -8px; padding: 6px 8px; border-color: transparent; background: none;
+  }
+  .plugin[aria-pressed="true"] { background: var(--raised); border-color: var(--accent); }
+  .now { color: var(--ok); font-weight: 600; }
+  dl { margin: 0 0 8px; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; }
+  @media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); padding: 12px; } }
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <div class="game"><h1 id="game"></h1><span id="version" class="muted"></span></div>
+    <div id="panels"></div>
+    <div id="rest" class="rest"></div>
+  </section>
+  <aside>
+    <section class="panel"><h2 id="h-from"></h2><p id="from-hint" class="muted"></p><ul id="from"></ul></section>
+    <section class="panel"><h2 id="h-one"></h2><div id="one"></div></section>
+  </aside>
+</main>
+<script type="module">
+import { bus, declared, el, onLang, say, words } from "/ui/srs.js";
+
+const t = words({
+  from: ["Plugins that press", "影响输入的插件", "入力に関わるプラグイン"],
+  hint: ["Pick one to mark what it can press.", "点一个插件，标出它能按到的位置。", "選ぶと、押せる場所を示します。"],
+  none: ["No plugin presses anything here yet.", "还没有插件连到这里。", "ここにつながるプラグインはまだありません。"],
+  one: ["Details", "详情", "詳細"],
+  point: ["Point at a part of the cabinet, or press it.", "把鼠标移到机台的某个位置，或直接按下去。", "筐体の部分を指すか、押してください。"],
+  name: ["Name", "名字", "名前"],
+  leads: ["Leads to", "通向", "つながる先"],
+  light: ["Light", "灯光", "ライト"],
+  dark: ["off", "没亮", "消灯"],
+  pressing: ["pressing", "正在按", "押しています"],
+  idle: ["not pressing", "没有按", "押していません"],
+  page: ["this page", "本页面", "このページ"],
+  web: ["Web pages", "网页", "Web ページ"],
+  inputs: ["inputs", "个输入", "個の入力"],
+  noPanel: ["No game plugin has drawn its cabinet.", "没有游戏插件提供机台图。", "筐体の図を出すゲームのプラグインがありません。"],
+  noGame: ["No game recognised", "没有识别到游戏", "ゲームが見つかりません"],
+});
+const $ = (id) => document.getElementById(id);
+const LABEL = "page";
+
+function svg(tag, props) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(props)) node.setAttribute(k, v);
+  return node;
+}
+
+// Parts of the drawing, and buttons for what is not in it: { control, light, node, reads }.
+// `reads` is what presses it: states, with the byte `at` of those that have several inputs.
+let parts = [];
+let rest = [];
+let drawn = null;    // what the drawing was made from
+let started = false;
+let picked = null;   // the plugin whose inputs are marked
+let detail = null;   // the part that the details are of
+
+const everything = () => [...parts.filter((p) => p.control), ...rest];
+const kindOf = (id) => bus.member(id)?.control?.kind;
+const isAxis = (id) => ["axis", "analog"].includes(kindOf(id));
+const nameOf = (part) => say(bus.member(part.control)?.control?.texts) || part.control;
+
+/** Whether `data` presses the input that is read `at` a byte of it, or anywhere in it. */
+function presses(data, at) {
+  if (!data) return false;
+  return at === undefined ? data.bytes.some((b) => b !== 0) : (data.bytes[at] ?? 0) > 0;
+}
+
+/** Who can press a part, those that do first: `[{ plugin, label, on, position }]`. */
+function sources(part, connected) {
+  const all = new Map();
+  for (const { id } of part.reads) {
+    for (const { plugin_name: plugin, label } of connected.get(bus.root(id)) ?? []) {
+      all.set(`${plugin} ${label}`, { plugin, label, on: false });
+    }
+  }
+  for (const { id, at } of part.reads) {
+    for (const { plugin, label, data } of bus.state(id).sources.values()) {
+      const key = `${plugin} ${label}`;
+      const on = !isAxis(id) && presses(data, at);
+      const position = isAxis(id) ? data.control_value : undefined;
+      all.set(key, { plugin, label, position, on: on || (all.get(key)?.on ?? false) });
+    }
+  }
+  return [...all.values()].sort((a, b) => b.on - a.on || a.plugin.localeCompare(b.plugin));
+}
+
+/** The connections by the state that they lead to. */
+function connections() {
+  const all = new Map();
+  for (const c of bus.graph.connections) {
+    const root = bus.root(`${c.via_service}.${c.via_member}`);
+    if (!all.has(root)) all.set(root, []);
+    all.get(root).push(c);
+  }
+  return all;
+}
+
+// The lights -------------------------------------------------------------------------------------
+
+function shine(part, bytes) {
+  const { at, order = "rgb", when } = part.light;
+  if (when && bytes[when[0]] !== when[1]) return;
+  const c = { r: 0, g: 0, b: 0 };
+  [...order].forEach((channel, i) => { c[channel] = bytes[at + i] ?? 0; });
+  const color = `${c.r} ${c.g} ${c.b}`;
+  if (part.color === color) return;
+  part.color = color;
+  // A lamp that is off still can be seen.
+  part.node.style.fill = c.r + c.g + c.b < 12 ? "" : `rgb(${color})`;
+  if (part === detail) soon();
+}
+
+/** Boards of a kind share a state, and each says which it is: `event` is what one has just said. */
+function lit(id, state) {
+  for (const part of parts) {
+    if (part.light?.state !== id) continue;
+    if (state.event) shine(part, state.event.bytes);
+    else if (state.value) shine(part, state.value.bytes);
+    else {
+      part.color = null;
+      part.node.style.fill = "";
+    }
+  }
+}
+const lights = new Map();
+function watchLight(id) {
+  if (lights.has(id)) return;
+  lights.set(id, true);
+  bus.watch(id, (state) => lit(id, state));
+}
+
+// The drawing ------------------------------------------------------------------------------------
+
+function make(shape) {
+  const { rect, circle, path, control, light } = shape;
+  const node = path ? svg("path", { d: path })
+    : circle ? svg("circle", { cx: circle[0], cy: circle[1], r: circle[2] })
+    : svg("rect", { x: rect[0], y: rect[1], width: rect[2], height: rect[3], rx: shape.round ?? 2 });
+  node.classList.add("shape");
+  const part = { control, light, node, rect, reads: control ? [{ id: control }, ...(shape.shows ?? [])] : [] };
+  if (control) {
+    node.classList.add("input");
+    node.setAttribute("tabindex", "0");
+    node.setAttribute("role", isAxis(control) ? "slider" : "button");
+    for (const { id } of part.reads) bus.watch(id, soon);
+  }
+  return part;
+}
+
+function draw(state) {
+  const panels = declared(state);
+  const now = JSON.stringify(panels);
+  if (now === drawn) return;
+  drawn = now;
+  letGo();
+  parts = [];
+  detail = null;
+  $("panels").replaceChildren(...panels.map((panel) => {
+    const root = svg("svg", { viewBox: `0 0 ${panel.size[0]} ${panel.size[1]}`, role: "group" });
+    const above = [];
+    for (const shape of panel.shapes) {
+      const part = make(shape);
+      parts.push(part);
+      root.append(part.node);
+      const { rect, circle } = shape;
+      if (rect && isAxis(shape.control)) {
+        part.knob = svg("rect", { class: "knob", y: rect[1], width: 14, height: rect[3], rx: 3 });
+        above.push(part.knob);
+      }
+      if (shape.label) {
+        const [x, y] = shape.middle ?? circle ?? [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2];
+        const label = svg("text", { x, y });
+        label.textContent = shape.label;
+        above.push(label);
+      }
+    }
+    root.append(...above);
+    const box = el("div", { class: "cabinet" }, root);
+    box.texts = panel.texts;
+    return box;
+  }));
+  for (const id of new Set(parts.map((p) => p.light?.state).filter(Boolean))) {
+    watchLight(id);
+    lit(id, bus.state(id));
+  }
+  buttons();
+}
+
+/** Whatever else the games have that is drawn: their other buttons. */
+function buttons() {
+  const inDrawing = new Set(parts.flatMap((p) => p.reads.map((r) => r.id)));
+  const games = new Set(parts.filter((p) => p.control).map((p) => p.control.split(".")[0]));
+  const more = bus.graph.members
+    .filter((m) => games.has(m.service) && !inDrawing.has(m.id))
+    .filter((m) => m.control?.level === "normal" && ["button", "pulse"].includes(m.control.kind))
+    .sort((a, b) => a.control.order - b.control.order)
+    .map((m) => m.id);
+  if (more.join() === rest.map((p) => p.control).join()) return;
+  rest = more.map((id) => {
+    bus.watch(id, soon);
+    return { control: id, node: el("button", { type: "button" }), reads: [{ id }] };
+  });
+  $("rest").replaceChildren(...rest.map((p) => p.node));
+}
+
+// Pressing ---------------------------------------------------------------------------------------
+
+const held = new Map(); // a pointer or a key -> the part that it holds
+const partOf = (node) => everything().find((p) => p.node === node);
+
+function hold(who, part, event) {
+  const before = held.get(who);
+  if (before !== part) {
+    held.delete(who);
+    const still = [...held.values()].includes(before);
+    if (before && !still && kindOf(before.control) !== "pulse") bus.release(before.control, LABEL);
+    if (!part) return;
+    held.set(who, part);
+    detail = part;
+    soon();
+    const kind = kindOf(part.control);
+    if (kind === "pulse") bus.press(part.control, undefined, LABEL);
+    else if (!isAxis(part.control)) bus.press(part.control, kind === "pressure" ? 255 : 1, LABEL);
+  }
+  if (part && isAxis(part.control) && event) {
+    const box = part.node.getBoundingClientRect();
+    const x = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
+    const low = kindOf(part.control) === "axis" ? -32768 : 0;
+    bus.press(part.control, Math.round(x * 65535) + low, LABEL);
+  }
+}
+
+function letGo() {
+  for (const who of [...held.keys()]) hold(who, undefined);
+}
+
+document.addEventListener("pointerdown", (e) => {
+  const part = partOf(e.target);
+  if (!part || e.button !== 0) return;
+  // A finger may go on to the next part.
+  if (e.target.hasPointerCapture(e.pointerId)) e.target.releasePointerCapture(e.pointerId);
+  hold(e.pointerId, part, e);
+});
+document.addEventListener("pointermove", (e) => {
+  const before = held.get(e.pointerId);
+  if (!before) {
+    const part = partOf(e.target);
+    if (part && part !== detail) {
+      detail = part;
+      soon();
+    }
+  } else if (rest.includes(before) || isAxis(before.control)) {
+    hold(e.pointerId, before, e);
+  } else {
+    // Between two parts it stays what it was, so that a press does not end for a pixel.
+    const over = partOf(document.elementFromPoint(e.clientX, e.clientY));
+    if (over && !rest.includes(over) && !isAxis(over.control)) hold(e.pointerId, over, e);
+  }
+});
+for (const end of ["pointerup", "pointercancel"]) {
+  document.addEventListener(end, (e) => hold(e.pointerId, undefined));
+}
+document.addEventListener("keydown", (e) => {
+  const part = partOf(document.activeElement);
+  if (!part || (e.key !== " " && e.key !== "Enter")) return;
+  e.preventDefault();
+  if (!e.repeat) hold(e.key, part);
+});
+document.addEventListener("keyup", (e) => {
+  if (!held.has(e.key)) return;
+  e.preventDefault();
+  hold(e.key, undefined);
+});
+document.addEventListener("focusin", (e) => {
+  const part = partOf(e.target);
+  if (!part) return;
+  detail = part;
+  soon();
+});
+addEventListener("blur", letGo);
+document.addEventListener("contextmenu", (e) => { if (partOf(e.target)) e.preventDefault(); });
+
+// What there is to see ---------------------------------------------------------------------------
+
+let waiting = false;
+function soon() {
+  if (waiting) return;
+  waiting = true;
+  requestAnimationFrame(() => {
+    waiting = false;
+    show();
+  });
+}
+
+function show() {
+  const connected = connections();
+  const plugins = new Map();
+  for (const part of everything()) {
+    const from = sources(part, connected);
+    const on = part.reads.some(({ id, at }) => !isAxis(id) && presses(bus.state(id).value, at));
+    const name = nameOf(part);
+    part.node.classList.toggle(rest.includes(part) ? "down" : "on", on);
+    part.node.classList.toggle("mine", from.some((s) => s.plugin === picked));
+    if (part.name !== name) {
+      part.name = name;
+      if (rest.includes(part)) part.node.textContent = name;
+      else part.node.setAttribute("aria-label", name);
+    }
+    if (part.knob) {
+      const low = kindOf(part.control) === "axis" ? -32768 : 0;
+      const at = bus.state(part.control).value?.control_value ?? low + 32768;
+      part.knob.setAttribute("x", part.rect[0] + ((at - low) / 65535) * (part.rect[2] - 14));
+      part.node.setAttribute("aria-valuemin", low);
+      part.node.setAttribute("aria-valuemax", low + 65535);
+      part.node.setAttribute("aria-valuenow", at);
+    }
+    for (const plugin of new Set(from.map((s) => s.plugin))) {
+      if (!plugins.has(plugin)) plugins.set(plugin, { count: 0, on: [] });
+      const one = plugins.get(plugin);
+      one.count += 1;
+      if (from.some((s) => s.plugin === plugin && s.on)) one.on.push(name);
+    }
+    if (part === detail) describe(part, from);
+  }
+  if (!detail) $("one").replaceChildren(el("p", { class: "muted" }, t("point")));
+  list(plugins);
+}
+
+function list(plugins) {
+  const names = [...plugins.keys()].sort();
+  const items = $("from").children;
+  if ([...items].map((li) => li.dataset.name).join() !== names.join()) {
+    $("from").replaceChildren(...names.map((name) => el("li", { "data-name": name }, el("button", {
+      type: "button",
+      class: "plugin",
+      onclick: () => {
+        picked = picked === name ? null : name;
+        soon();
+      },
+    }, el("span", {}, name === "http" ? `${t("web")} (http)` : name), el("span")))));
+  }
+  for (const li of items) {
+    const { count, on } = plugins.get(li.dataset.name);
+    const [button] = li.children;
+    button.setAttribute("aria-pressed", picked === li.dataset.name);
+    button.lastChild.className = on.length ? "now" : "muted";
+    const more = on.length > 2 ? ` +${on.length - 2}` : "";
+    button.lastChild.textContent = on.length ? on.slice(0, 2).join(", ") + more : `${count} ${t("inputs")}`;
+  }
+  $("from-hint").textContent = t(names.length ? "hint" : "none");
+}
+
+function describe(part, from) {
+  const root = bus.root(part.control);
+  const called = ({ plugin, label }) => (label === LABEL ? t("page") : plugin + (label ? ` [${label}]` : ""));
+  const row = (what, value) => [el("dt", {}, t(what)), el("dd", { class: "mono" }, value)];
+  $("one").replaceChildren(
+    el("p", {}, el("strong", {}, nameOf(part))),
+    el("dl", {},
+      ...row("name", part.control),
+      ...(root !== part.control ? row("leads", root) : []),
+      ...(part.light ? row("light", part.color ? `RGB ${part.color}` : t("dark")) : [])),
+    el("ul", {}, ...from.map((s) => el("li", {}, `${called(s)}: `,
+      el("span", { class: s.on ? "now" : "muted" }, s.position ?? t(s.on ? "pressing" : "idle"))))));
+}
+
+function title() {
+  const text = (id) => bus.state(id).value?.text ?? "";
+  const boxes = [...$("panels").querySelectorAll(".cabinet")];
+  for (const box of boxes) box.firstChild.setAttribute("aria-label", say(box.texts));
+  $("game").textContent = boxes.map((box) => say(box.texts)).join(", ") || text("srs.game_id") || t("noGame");
+  $("version").textContent = `${text("srs.game_id")} ${text("srs.game_version")}`.trim();
+  if (!boxes.length && started) $("panels").replaceChildren(el("p", { class: "muted" }, t("noPanel")));
+}
+
+for (const id of ["srs.game_id", "srs.game_version"]) bus.watch(id, title);
+bus.onGraph((graph) => {
+  // The graph says what kind each part is, so nothing is drawn before it is there.
+  if (!graph.members.length) return;
+  if (!started) {
+    started = true;
+    bus.watch("dashboard.panels", (state) => {
+      draw(state);
+      title();
+      soon();
+    });
+  }
+  buttons();
+  soon();
+});
+onLang(() => {
+  $("h-from").textContent = t("from");
+  $("h-one").textContent = t("one");
+  title();
+  soon();
+});
+</script>
+</body>
+</html>

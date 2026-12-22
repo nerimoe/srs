@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>srs WebUI</title>
+<title>srs</title>
 <style>
   :root {
     --bg: #0f131a;
@@ -234,7 +234,7 @@
 <header>
   <div class="brand">
     <span id="status-dot" class="dot"></span>
-    <span>srs Bus WebUI</span>
+    <span>srs</span>
     <span id="session-label" class="ctrl-id"></span>
   </div>
   <div class="controls-bar">
@@ -315,7 +315,15 @@
   $lang.value = lang;
   applyPageTexts();
 
+  // What is picked on the page around this one counts here, too.
+  function pickedLang() {
+    return localStorage.getItem("srs.language");
+  }
+  addEventListener("storage", () => { if (pickedLang()) setLang(pickedLang()); });
+  if (self !== top) $lang.hidden = true;
+
   function detectLang() {
+    if (pickedLang()) return pickedLang();
     const nav = (navigator.language || "en").toLowerCase();
     if (nav.startsWith("zh")) return "zh";
     if (nav.startsWith("ja")) return "ja";

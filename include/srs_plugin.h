@@ -120,6 +120,7 @@
 
 #define SRS_SETTING_HIDDEN   (1u << 0) /* Don't write the default to the config */
 #define SRS_SETTING_ADVANCED (1u << 1) /* Written with a warning not to change it without knowing why */
+#define SRS_SETTING_SECRET   (1u << 2) /* A token, a password or the like: the web pages do not show it */
 
 /* First byte of a card, matching SEGA eDetectCardType (see docs/plugins.md) */
 #define SRS_CARD_MIFARE 0x10 /* uid_len[1], uid[uid_len], sector0[64] (blocks 0..=3) */

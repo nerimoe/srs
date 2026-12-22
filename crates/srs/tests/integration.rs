@@ -1103,6 +1103,10 @@ enable = true
 [keyboard]
 enable = false
 
+# Tests run side by side, and there is one port.
+[http]
+enable = false
+
 [emulate.nfc.card_file]
 enable = false
 "#;

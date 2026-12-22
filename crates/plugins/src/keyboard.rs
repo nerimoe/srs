@@ -1523,6 +1523,7 @@ mod tests {
                 default: None,
                 range: s.range,
                 level: crate::config::Level::Normal,
+                secret: false,
                 texts: Vec::new(),
             })
             .collect();

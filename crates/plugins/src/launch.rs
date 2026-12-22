@@ -181,7 +181,7 @@ impl Plugin for Launch {
             roles: [settings.daemon_dlls.clone(), settings.game_dlls.clone()],
             debug: srs.debug()?,
         };
-        if srs.describing()? {
+        if srs.describing()? || srs.setting_up()? {
             return Ok(Self { _job: Some(job) });
         }
         let (ready_tx, ready) = mpsc::channel();

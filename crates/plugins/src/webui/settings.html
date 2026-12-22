@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>srs</title>
+<link rel="stylesheet" href="/ui/srs.css">
+<style>
+  main { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 20px; align-items: start; }
+  .list { position: sticky; inset-block-start: 20px; max-block-size: calc(100dvh - 40px); overflow-y: auto; padding: 12px; }
+  .list input { inline-size: 100%; margin-block-end: 8px; }
+  .list h2 { font-size: 13px; color: var(--muted); font-weight: 600; margin: 12px 8px 4px; }
+  .list ul { list-style: none; margin: 0; padding: 0; }
+  .list button { display: block; inline-size: 100%; text-align: start; border-color: transparent; background: none; padding: 6px 8px; }
+  .list button:hover { background: var(--raised); }
+  .list button[aria-current="true"] { background: var(--raised); font-weight: 600; box-shadow: inset 3px 0 var(--accent); }
+  .list .mono { display: block; color: var(--muted); font-weight: 400; }
+  .doc { white-space: pre-line; }
+  .state { margin-block-end: 16px; }
+  .field { padding-block: 14px; border-block-start: 1px solid var(--line); display: grid; gap: 4px; justify-items: start; }
+  .field label { font-weight: 600; }
+  .field .check { display: flex; align-items: center; gap: 10px; }
+  .field input:not([type="checkbox"]), .field textarea { inline-size: min(100%, 520px); }
+  .field input[type="number"] { inline-size: 180px; }
+  .field .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; color: var(--muted); }
+  .field.changed { box-shadow: -10px 0 var(--panel), -13px 0 var(--accent); }
+  .error { color: var(--bad); font-weight: 600; }
+  [aria-invalid="true"] { border-color: var(--bad); }
+  .group { margin: 24px 0 8px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; inline-size: 100%; }
+  .row input { flex: 1 1 160px; inline-size: auto !important; }
+  details { margin-block-start: 20px; }
+  summary { cursor: pointer; font-weight: 600; padding-block: 8px; }
+  .save {
+    position: sticky; inset-block-end: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+    background: var(--panel); border-block-start: 1px solid var(--line); padding-block: 12px; margin-block-start: 16px;
+  }
+  .done { color: var(--ok); font-weight: 600; }
+  iframe { inline-size: 100%; block-size: 420px; border: 1px solid var(--line); border-radius: 8px; margin-block: 8px 16px; }
+  @media (max-width: 800px) {
+    main { grid-template-columns: minmax(0, 1fr); padding: 12px; }
+    .list { position: static; max-block-size: 240px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <nav class="panel list" id="nav">
+    <input type="search" id="search" autocomplete="off" spellcheck="false">
+    <div id="plugins"></div>
+  </nav>
+  <section class="panel" id="plugin"></section>
+</main>
+<script type="module">
+import { bus, declared, el, onLang, say, words } from "/ui/srs.js";
+
+const t = words({
+  plugins: ["Plugins", "插件", "プラグイン"],
+  search: ["Search plugins and settings", "搜索插件和设置", "プラグインと設定を検索"],
+  running: ["Running", "运行中", "実行中"],
+  idle: ["Not running", "未运行", "停止中"],
+  off: ["it is turned off", "已停用", "無効になっています"],
+  why: ["Not running: ", "未运行：", "停止中："],
+  enable: ["Use this plugin", "启用这个插件", "このプラグインを使う"],
+  resident: ["Takes effect when srs starts again.", "重新启动 srs 后生效。", "srs の再起動後に反映されます。"],
+  advanced: ["Advanced: change these only if you know what they do", "进阶：不清楚用途请勿修改", "上級者向け：分からなければ変更しないでください"],
+  default: ["Default: ", "默认：", "既定値："],
+  empty: ["empty", "空", "空"],
+  yes: ["on", "开", "オン"],
+  no: ["off", "关", "オフ"],
+  reset: ["Use the default", "恢复默认", "既定値に戻す"],
+  willReset: ["The default will be used", "将恢复默认", "既定値になります"],
+  undo: ["Undo", "撤销", "元に戻す"],
+  save: ["Save", "保存", "保存"],
+  discard: ["Discard changes", "放弃修改", "変更を破棄"],
+  saved: ["Saved to srs.toml", "已保存到 srs.toml", "srs.toml に保存しました"],
+  isSet: ["Set. Type to replace it.", "已设置，输入新的内容即可替换。", "設定済み。入力すると置き換わります。"],
+  notSet: ["Not set", "未设置", "未設定"],
+  lines: ["One per line", "每行一个", "1 行に 1 つ"],
+  add: ["Add", "添加", "追加"],
+  remove: ["Remove", "删除", "削除"],
+  key: ["Name", "名称", "名前"],
+  value: ["Value", "值", "値"],
+  number: ["A whole number is needed", "需要填整数", "整数を入力してください"],
+  none: ["This plugin has nothing to set.", "这个插件没有可以设置的内容。", "このプラグインに設定項目はありません。"],
+  refused: ["Settings can only be seen and changed on the PC that srs runs on.", "只能在运行 srs 的电脑上查看和修改设置。", "設定は srs が動いている PC でのみ表示・変更できます。"],
+  failed: ["srs does not answer.", "srs 没有响应。", "srs が応答しません。"],
+  leave: ["Discard the changes that are not saved?", "放弃还没保存的修改？", "保存していない変更を破棄しますか？"],
+  version: ["Version", "版本", "バージョン"],
+});
+const $ = (id) => document.getElementById(id);
+let all = [];
+let chosen = decodeURIComponent(location.hash.slice(1)) || "srs";
+let pages = [];
+// What is to be saved: a key -> its value, or null for the default.
+let changes = new Map();
+let message = null;
+
+const nameOf = (p) => say(p.settings.find((s) => s.key === p.name && s.kind === "section")?.texts) || p.name;
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+async function ask(change) {
+  const answer = await fetch("/api/settings", change && { method: "POST", body: JSON.stringify({ set: change }) });
+  if (answer.status === 403) throw new Error("refused");
+  if (!answer.ok) throw new Error("failed");
+  return answer.json();
+}
+
+async function load() {
+  try {
+    all = (await ask()).plugins;
+  } catch (e) {
+    $("nav").hidden = true;
+    $("plugin").replaceChildren(el("p", {}, t(e.message === "refused" ? "refused" : "failed")));
+    return;
+  }
+  $("nav").hidden = false;
+  if (!all.some((p) => p.name === chosen)) chosen = "srs";
+  list();
+  draw();
+}
+
+function list() {
+  const looked = $("search").value.trim().toLowerCase();
+  const fits = (p) => !looked || [p.name, nameOf(p), ...p.settings.flatMap((s) => [s.key, say(s.texts)])]
+    .some((text) => text.toLowerCase().includes(looked));
+  const group = (title, some) => (some.length ? [el("h2", {}, title), el("ul", {}, ...some.map((p) => el("li", {}, el("button", {
+    type: "button",
+    "aria-current": p.name === chosen ? "true" : null,
+    onclick: () => choose(p.name),
+  }, nameOf(p), nameOf(p) !== p.name ? el("span", { class: "mono" }, p.name) : null))))] : []);
+  const shown = all.filter(fits);
+  $("plugins").replaceChildren(
+    ...group(t("running"), shown.filter((p) => p.state === "running")),
+    ...group(t("idle"), shown.filter((p) => p.state !== "running")));
+}
+
+function choose(name) {
+  if (name === chosen || (changes.size && !confirm(t("leave")))) return;
+  chosen = name;
+  changes = new Map();
+  message = null;
+  history.replaceState(null, "", `#${encodeURIComponent(name)}`);
+  list();
+  draw();
+  $("plugin").scrollIntoView({ block: "nearest" });
+}
+
+function shown(value) {
+  if (value === null || value === undefined || value === "" || value.length === 0) return t("empty");
+  if (typeof value === "boolean") return t(value ? "yes" : "no");
+  return Array.isArray(value) ? value.join(", ") : String(value);
+}
+
+/** Notes that the setting is to be `value`, or that it stays as it is. */
+function change(setting, value, field) {
+  const now = setting.is_set ? setting.value : null;
+  const stays = setting.secret ? value === undefined || (value === null && !setting.is_set)
+    : same(value, now) || (!setting.is_set && same(value, setting.default));
+  if (stays) changes.delete(setting.key);
+  else changes.set(setting.key, value);
+  field?.classList.toggle("changed", !stays);
+  message = null;
+  bar();
+}
+
+let ids = 0;
+function field(setting) {
+  const { key, kind, secret } = setting;
+  const id = `f${++ids}`;
+  const box = el("div", { class: "field" });
+  const about = { id, name: key, "aria-describedby": `${id}-doc`, autocomplete: "off", spellcheck: "false", autocapitalize: "none" };
+  const value = changes.has(key) ? changes.get(key) ?? setting.default : setting.is_set ? setting.value : setting.default;
+  const error = el("span", { class: "error", role: "alert" });
+  const wrong = (why) => {
+    error.textContent = why ?? "";
+    if (why) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+  };
+  let input;
+  if (secret) {
+    input = el("input", { ...about, type: "password", autocomplete: "new-password", placeholder: t(setting.is_set ? "isSet" : "notSet"),
+      oninput: () => change(setting, input.value === "" ? undefined : input.value, box) });
+  } else if (kind === "bool") {
+    input = el("input", { ...about, type: "checkbox", checked: value === true, onchange: () => change(setting, input.checked, box) });
+  } else if (kind === "int") {
+    const limit = (n) => (Number.isSafeInteger(n) ? n : null);
+    input = el("input", { ...about, type: "number", step: 1, min: limit(setting.min), max: limit(setting.max), value: value ?? "",
+      oninput: () => { wrong(); if (input.value !== "" && Number.isInteger(input.valueAsNumber)) change(setting, input.valueAsNumber, box); },
+      onblur: () => { if (!Number.isInteger(input.valueAsNumber) && (input.value !== "" || setting.default !== null)) wrong(t("number")); } });
+  } else if (kind === "list") {
+    const items = value ?? [];
+    const numbers = [...items, ...(setting.default ?? [])].some((v) => typeof v === "number");
+    input = el("textarea", { ...about, rows: Math.max(2, Math.min(10, items.length + 1)), value: items.join("\n"),
+      oninput: () => {
+        const lines = input.value.split("\n").map((l) => l.trim()).filter(Boolean);
+        change(setting, numbers ? lines.map((l) => (/^-?\d+$/.test(l) ? Number(l) : l)) : lines, box);
+      } });
+  } else {
+    input = el("input", { ...about, type: "text", value: value ?? "", oninput: () => {
+      const text = input.value;
+      const plain = kind === "any" && /^(true|false|-?\d+)$/.test(text) ? JSON.parse(text) : text;
+      change(setting, plain, box);
+    } });
+  }
+  setting.wrong = wrong;
+  const name = setting.custom ? key : say(setting.texts) || key.split(".").pop();
+  const label = el("label", { for: id }, name);
+  const doc = el("div", { id: `${id}-doc`, class: "doc muted" }, setting.custom ? "" : say(setting.texts, "doc"), kind === "list" ? `${say(setting.texts, "doc") ? "\n" : ""}${t("lines")}` : "");
+  const meta = el("div", { class: "meta" }, setting.custom ? null : el("span", { class: "mono" }, key),
+    setting.default !== null && !secret && !setting.custom ? el("span", {}, t("default") + shown(setting.default)) : null);
+  if (setting.is_set) {
+    const back = el("button", { type: "button", class: "plain", onclick: () => {
+      if (changes.get(key) === null) change(setting, secret ? undefined : setting.value, box);
+      else change(setting, null, box);
+      draw();
+    } }, changes.get(key) === null ? t("undo") : t(setting.custom || (secret && setting.default === null) ? "remove" : "reset"));
+    meta.append(back);
+    if (changes.get(key) === null) {
+      input.disabled = true;
+      meta.append(el("span", {}, setting.custom || secret ? t("remove") : t("willReset")));
+    }
+  }
+  box.classList.toggle("changed", changes.has(key));
+  if (kind === "bool") box.append(el("div", { class: "check" }, input, label), doc, meta, error);
+  else box.append(label, doc, input, meta, error);
+  return box;
+}
+
+/** For a setting that the player names: what is added goes with what is saved. */
+function adder(setting) {
+  const table = setting.key.slice(0, -1);
+  const key = el("input", { "aria-label": t("key"), placeholder: t("key"), autocomplete: "off", spellcheck: "false" });
+  const value = el("input", { "aria-label": t("value"), placeholder: t("value"), autocomplete: "off", spellcheck: "false" });
+  const add = () => {
+    if (!key.value.trim()) return key.focus();
+    const full = table + key.value.trim();
+    const text = value.value;
+    const typed = setting.kind !== "str" && /^(true|false|-?\d+)$/.test(text) ? JSON.parse(text) : text;
+    changes.set(full, setting.kind === "list" ? text.split(",").map((s) => s.trim()).filter(Boolean) : typed);
+    message = null;
+    draw();
+  };
+  const added = [...changes].filter(([k, v]) => k.startsWith(table) && v !== null && !current().settings.some((s) => s.key === k));
+  return el("div", { class: "field" },
+    ...added.map(([k, v]) => el("div", { class: "meta" }, el("span", { class: "mono" }, `${k} = ${shown(v)}`),
+      el("button", { type: "button", class: "plain", onclick: () => { changes.delete(k); draw(); } }, t("undo")))),
+    el("div", { class: "row" }, key, value, el("button", { type: "button", onclick: add }, t("add"))));
+}
+
+const current = () => all.find((p) => p.name === chosen);
+
+function draw() {
+  const p = current();
+  if (!p) return;
+  ids = 0;
+  const own = p.settings.find((s) => s.key === p.name && s.kind === "section");
+  const enable = p.settings.find((s) => s.key === `${p.name}.enable`)
+    ?? { key: `${p.name}.enable`, kind: "bool", default: null, is_set: true, value: p.enabled, texts: {}, level: "normal" };
+  const box = el("div", { class: "field" });
+  const on = el("input", { type: "checkbox", id: "enable", checked: changes.get(enable.key) ?? p.enabled,
+    onchange: () => {
+      if (on.checked === p.enabled) changes.delete(enable.key);
+      else changes.set(enable.key, on.checked);
+      message = null;
+      bar();
+    } });
+  box.append(el("div", { class: "check" }, on, el("label", { for: "enable" }, t("enable"))),
+    p.resident ? el("div", { class: "muted" }, t("resident")) : "");
+
+  // The settings by the section they are in, as the plugin has them; the advanced ones below.
+  const sections = p.settings.filter((s) => s.kind === "section" && s !== own);
+  const home = (s) => sections.filter((x) => s.key.startsWith(`${x.key}.`)).sort((a, b) => b.key.length - a.key.length)[0];
+  const rest = p.settings.filter((s) => s.kind !== "section" && s.key !== enable.key);
+  const group = (some) => [undefined, ...sections].flatMap((section) => {
+    const here = some.filter((s) => home(s) === section);
+    if (!here.length) return [];
+    const title = section && (say(section.texts) || section.key);
+    return [
+      section ? el("h2", { class: "group" }, title) : null,
+      section && say(section.texts, "doc") ? el("div", { class: "doc muted" }, say(section.texts, "doc")) : null,
+      ...here.map((s) => (s.key.endsWith("*") ? adder(s) : field(s))),
+    ];
+  }).filter(Boolean);
+  const normal = group(rest.filter((s) => s.level !== "advanced"));
+  const advanced = group(rest.filter((s) => s.level === "advanced"));
+  const open = $("advanced")?.open && $("advanced").dataset.of === p.name;
+
+  $("plugin").replaceChildren(
+    el("h1", {}, nameOf(p)),
+    el("p", { class: "mono muted" }, [p.name, p.version, p.external ? p.file : ""].filter(Boolean).join("  ")),
+    own ? el("p", { class: "doc" }, say(own.texts, "doc")) : "",
+    p.state !== "running" ? el("p", { class: "state" }, el("strong", {}, t("why")), p.enabled ? p.why ?? p.state : t("off")) : "",
+    ...pages.filter((page) => page.plugin === p.name).map((page) => el("iframe", { src: page.path, title: say(page.texts) || page.id })),
+    el("form", { id: "form", novalidate: true, onsubmit: save },
+      p.name !== "srs" ? box : "",
+      ...normal,
+      advanced.length ? el("details", { id: "advanced", "data-of": p.name, open }, el("summary", {}, t("advanced")), ...advanced) : "",
+      !rest.length && !pages.some((page) => page.plugin === p.name) ? el("p", { class: "field muted" }, t("none")) : "",
+      el("div", { class: "save", id: "save" })));
+  bar();
+}
+
+function bar() {
+  if (!$("save")) return;
+  $("save").hidden = !changes.size && !message;
+  $("save").replaceChildren(
+    ...(changes.size ? [el("button", { class: "primary", type: "submit" }, `${t("save")} (${changes.size})`),
+      el("button", { type: "button", onclick: () => { changes = new Map(); message = null; draw(); } }, t("discard"))] : []),
+    message ? el("span", { class: message.bad ? "error" : "done", role: "status" }, message.text) : "");
+}
+
+async function save(e) {
+  e.preventDefault();
+  const bad = $("form").querySelector('[aria-invalid="true"]');
+  if (bad) return bad.focus();
+  let answer;
+  try {
+    answer = await ask(Object.fromEntries(changes));
+  } catch (why) {
+    message = { bad: true, text: t(why.message === "refused" ? "refused" : "failed") };
+    return bar();
+  }
+  if (answer.error) {
+    message = { bad: true, text: `${answer.key}: ${answer.error}` };
+    current().settings.find((s) => s.key === answer.key)?.wrong?.(answer.error);
+    $("form").querySelector('[aria-invalid="true"]')?.focus();
+    return bar();
+  }
+  changes = new Map();
+  message = { text: t("saved") };
+  bar();
+  // srs reads the file once it stays as it is for a moment.
+  setTimeout(() => { if (!changes.size) load(); }, 1000);
+}
+
+$("search").addEventListener("input", list);
+addEventListener("beforeunload", (e) => { if (changes.size) e.preventDefault(); });
+bus.watch("webui.pages", (state) => {
+  pages = declared(state).filter((p) => p.place === "settings" && /^\/(?!\/)/.test(p.path));
+  if (all.length && !changes.size) draw();
+});
+let seq = 0;
+bus.onGraph((graph) => {
+  // Plugins may have come or gone. What is being changed stays.
+  const services = graph.services.length;
+  if (services !== seq && !changes.size) load();
+  seq = services;
+});
+onLang(() => {
+  $("nav").setAttribute("aria-label", t("plugins"));
+  $("search").setAttribute("aria-label", t("search"));
+  $("search").placeholder = t("search");
+  if (all.length) { list(); draw(); }
+});
+load();
+</script>
+</body>
+</html>

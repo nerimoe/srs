@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>srs</title>
+<link rel="stylesheet" href="/ui/srs.css">
+<style>
+  main { display: grid; gap: 20px; max-width: 900px; }
+  dl { margin: 12px 0 0; display: grid; grid-template-columns: max-content 1fr; gap: 6px 20px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .wide { overflow-x: auto; }
+  table { border-collapse: collapse; inline-size: 100%; }
+  th { text-align: start; color: var(--muted); font-weight: 600; }
+  th, td { padding: 6px 12px 6px 0; border-block-end: 1px solid var(--line); vertical-align: top; }
+  .running { color: var(--ok); font-weight: 600; white-space: nowrap; }
+</style>
+</head>
+<body>
+<main>
+  <section class="panel">
+    <h1>srs</h1>
+    <a href="https://github.com/nerimoe/srs" target="_blank" rel="noreferrer">github.com/nerimoe/srs</a>
+    <dl id="facts"></dl>
+  </section>
+  <section class="panel" id="plugins" hidden>
+    <h2 id="h-plugins"></h2>
+    <div class="wide"><table><thead><tr id="head"></tr></thead><tbody id="rows"></tbody></table></div>
+  </section>
+</main>
+<script type="module">
+import { bus, el, onLang, words } from "/ui/srs.js";
+
+const t = words({
+  version: ["Version", "版本", "バージョン"],
+  game: ["Game", "游戏", "ゲーム"],
+  platform: ["Cabinet", "机台类型", "筐体"],
+  config: ["Settings file", "配置文件", "設定ファイル"],
+  folder: ["Plugin folder", "插件文件夹", "プラグインのフォルダー"],
+  unknown: ["not known", "未知", "不明"],
+  plugins: ["Plugins", "插件", "プラグイン"],
+  name: ["Name", "名字", "名前"],
+  state: ["State", "状态", "状態"],
+  off: ["Off", "已停用", "無効"],
+  running: ["Running", "运行中", "実行中"],
+});
+const $ = (id) => document.getElementById(id);
+const FACTS = ["srs.version", "srs.commit", "srs.game_id", "srs.game_version", "srs.platform_id", "srs.config", "srs.plugins"];
+let plugins = [];
+let config = "";
+
+function draw() {
+  const text = (id) => bus.state(id).value?.text ?? "";
+  const commit = text("srs.commit").slice(0, 7);
+  const facts = [
+    ["version", text("srs.version") + (commit ? ` (${commit})` : "")],
+    ["game", `${text("srs.game_id")} ${text("srs.game_version")}`.trim()],
+    ["platform", text("srs.platform_id")],
+    ["config", config || text("srs.config")],
+    ["folder", text("srs.plugins")],
+  ];
+  $("facts").replaceChildren(...facts.flatMap(([what, value]) => [el("dt", {}, t(what)), el("dd", {}, value || t("unknown"))]));
+  $("h-plugins").textContent = t("plugins");
+  $("head").replaceChildren(...["name", "version", "state"].map((what) => el("th", { scope: "col" }, t(what))));
+  $("rows").replaceChildren(...plugins.map((p) => el("tr", {},
+    el("td", { class: "mono" }, p.name + (p.external ? ` (${p.file})` : "")),
+    el("td", {}, p.version || "–"),
+    p.state === "running" ? el("td", { class: "running" }, t("running")) : el("td", {}, p.enabled ? p.why ?? p.state : t("off")))));
+  $("plugins").hidden = !plugins.length;
+}
+
+async function load() {
+  try {
+    const answer = await fetch("/api/settings");
+    if (answer.ok) ({ plugins, config } = await answer.json());
+  } catch {
+    // What the bus says is there anyway.
+  }
+  draw();
+}
+
+for (const id of FACTS) bus.watch(id, draw);
+bus.onGraph((graph) => { if (graph.members.length) load(); });
+onLang(draw);
+</script>
+</body>
+</html>

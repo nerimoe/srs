@@ -78,9 +78,21 @@ pub enum Level {
 pub struct About {
     pub texts: Vec<Text>,
     pub level: Level,
+    /// A token, a password or the like: nobody is told what it is set to.
+    pub secret: bool,
 }
 
 impl About {
+    /// `abi::SETTING_*`
+    pub(crate) fn flags(&self) -> u32 {
+        let level = match self.level {
+            Level::Normal => 0,
+            Level::Advanced => abi::SETTING_ADVANCED,
+            Level::Hidden => abi::SETTING_HIDDEN,
+        };
+        level | if self.secret { abi::SETTING_SECRET } else { 0 }
+    }
+
     fn text(&mut self, lang: &str) -> &mut Text {
         match self.texts.iter().position(|t| t.lang == lang) {
             Some(at) => &mut self.texts[at],
@@ -154,7 +166,14 @@ impl Setting {
         self
     }
 
+    /// A token, a password or the like, see [`About::secret`].
+    pub fn secret(mut self) -> Self {
+        self.about.secret = true;
+        self
+    }
+
     fn with(mut self, about: &About) -> Self {
+        self.about.secret |= about.secret;
         for text in &about.texts {
             self.about.name(&text.lang, &text.name).doc(&text.lang, &text.doc);
         }
@@ -435,7 +454,8 @@ impl Config for () {
 /// The same on the struct describes the section, e.g. the plugin itself.
 ///
 /// `#[advanced]` adds a warning not to change it without knowing what it does, and `#[hidden]`
-/// keeps it out of the config.
+/// keeps it out of the config. `#[secret]` is for tokens and passwords: the web pages say whether one
+/// is set, but not what it is.
 ///
 /// ```
 /// use srs_plugin::{config, settings::Section};
@@ -484,6 +504,9 @@ macro_rules! config {
     (@about $a:ident doc = $text:literal) => {};
     (@about $a:ident advanced) => {
         $a.level = $a.level.max($crate::settings::Level::Advanced);
+    };
+    (@about $a:ident secret) => {
+        $a.secret = true;
     };
     (@about $a:ident hidden) => {
         $a.level = $crate::settings::Level::Hidden;

@@ -7,9 +7,11 @@
 //! - Which devices it has beyond those of every cabinet, and where (to `devices`), its DIP
 //!   switches (to `srs`), what amdaemon needs changed for it to run outside a shop (to
 //!   `amdaemon`), and whether the game talks to devices itself (to `launch`).
+//! - What it looks like, for the dashboard (to `dashboard`), see [`crate::panels`].
 //!
 //! CHUNITHM comes in two kinds of cabinet, `[game.chusan] cabinet`, which tell all of that apart.
 
+use crate::panels;
 use srs_plugin::control::Control;
 use srs_plugin::device::{Devices, Transport};
 use srs_plugin::game_files::{GameFiles, Place};
@@ -31,6 +33,8 @@ trait Game {
     const CABINET_ORDER: u16;
     type Config;
     fn cabinet(config: &Self::Config) -> Cabinet;
+    /// The cabinet as the dashboard shows it, see [`panels`].
+    fn panel() -> String;
 }
 
 /// What a game knows of its cabinet beyond the controls.
@@ -76,7 +80,8 @@ impl Controls for (Io4, Slider) {
 macro_rules! game {
     (
         $game:ident, $name:literal, $service:literal, $ids:expr, $buttons:expr,
-        $cabinet_order:expr, $uses:ty, $config:ty, $files:expr, $cabinet:expr $(, $flag:ident)?
+        $cabinet_order:expr, $uses:ty, $config:ty, $files:expr, $panel:path, $cabinet:expr
+        $(, $flag:ident)?
     ) => {
         struct $game {
             #[allow(dead_code)]
@@ -94,6 +99,9 @@ macro_rules! game {
             fn cabinet(config: &$config) -> Cabinet {
                 let cabinet: fn(&$config) -> Cabinet = $cabinet;
                 cabinet(config)
+            }
+            fn panel() -> String {
+                $panel()
             }
         }
 
@@ -141,6 +149,7 @@ game!(
             keys: UNITY_VERSION,
         }],
     },
+    panels::mai2,
     |()| {
         Cabinet {
             devices: vec![("led15070.0", serial(21)), ("led15070.1", serial(23))],
@@ -169,6 +178,7 @@ game!(
             keys: UNITY_VERSION,
         }],
     },
+    panels::mu3,
     |()| {
         Cabinet {
             devices: vec![("led15070.0", serial(20)), ("led15070.1", serial(21))],
@@ -195,6 +205,7 @@ game!(
         id: CHUNITHM_ID,
         version: CHUNITHM_VERSIONS,
     },
+    panels::chusan,
     ChusanSettings::cabinet
 );
 game!(
@@ -213,6 +224,7 @@ game!(
         id: CHUNITHM_ID,
         version: CHUNITHM_VERSIONS,
     },
+    panels::chuni,
     |()| { Cabinet { devices: vec![], dipsw: &[], changes: &[], game_hook: true } }
 );
 
@@ -396,6 +408,11 @@ fn start<G: Game + FromGameHandles>(
     devices: impl Controls,
 ) -> Result<G> {
     describe(ctx, cabinet)?;
+    ctx.when_service("dashboard", |_, dashboard| {
+        let state = dashboard.state("panels")?;
+        state.set(G::panel().as_bytes());
+        Ok(state)
+    })?;
     let io4 = devices.io4();
     let svc = ctx.provide(G::SERVICE)?;
     let active_low = io4.set_active_low(active_low_mask(G::BUTTONS))?;
@@ -578,6 +595,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_the_dashboard_shows_is_there() {
+        fn check<G: Plugin + Game>(id: &str) {
+            let (t, _board, _g) = setup::<G>(id);
+            let (_, viewer) = t.plugin("viewer");
+            let graph = viewer.graph();
+            let (_, panel) =
+                G::panel().split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())).unwrap();
+            let panel: serde_json::Value = serde_json::from_str(&panel).unwrap();
+            let mut controls = Vec::new();
+            for shape in panel["shapes"].as_array().unwrap() {
+                let shows = shape["shows"].as_array().into_iter().flatten().map(|s| &s["id"]);
+                for id in shows.chain([&shape["control"]]).filter_map(|id| id.as_str()) {
+                    assert!(graph.find(id).is_some(), "there is no {id}");
+                }
+                controls.extend(shape["control"].as_str().map(String::from));
+            }
+            // All of the game's own, once.
+            for spec in G::BUTTONS {
+                let name = format!("{}.{}", G::SERVICE, spec.name);
+                assert_eq!(controls.iter().filter(|c| **c == name).count(), 1, "{name}");
+            }
+        }
+        check::<Mai2Game>("SDEZ");
+        check::<Mu3Game>("SDDT");
+        check::<ChusanGame>("SDHD");
+        check::<ChuniGame>("SDBT");
     }
 
     #[test]

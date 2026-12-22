@@ -86,6 +86,9 @@ pub const VALUE_ANY: u8 = 0;
 pub const SETTING_HIDDEN: u32 = 1 << 0;
 /// Flags for `CSetting`: written to the config with a warning not to change it without knowing why.
 pub const SETTING_ADVANCED: u32 = 1 << 1;
+/// Flags for `CSetting`: a token, a password or the like. It is in the config as others are, but
+/// nobody is told what it is set to.
+pub const SETTING_SECRET: u32 = 1 << 2;
 
 /// Flags for `register_transport`.
 pub const TRANSPORT_FLAG_THROTTLE_ASYNC_READ: u32 = 1 << 0;

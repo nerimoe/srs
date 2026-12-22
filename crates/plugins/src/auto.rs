@@ -382,6 +382,7 @@ fn refresh(
     if !allowed("AUTO_WRITE") || declared.settings.is_empty() {
         return AutoAction::NoOp;
     }
+    let _writing = crate::config::WRITING.lock().unwrap();
     let Ok(existing) = std::fs::read_to_string(config_path) else {
         return AutoAction::NoOp;
     };
@@ -504,7 +505,7 @@ fn refresh(
         text.push('\n');
         text.extend(off_header(lang).lines().map(|line| format!("# {line}\n")));
         text.extend(
-            off.iter().map(|(key, value)| format!("{OFF_MARK} {key} = {}\n", toml_value(value))),
+            off.iter().map(|(key, value)| format!("{OFF_MARK} {key} = {}\n", value.to_toml())),
         );
     }
     let nl = if existing.contains("\r\n") { "\r\n" } else { "\n" };
@@ -625,7 +626,7 @@ pub fn merge_missing_keys_into_toml(
         }
         lines.extend(doc.lines().map(|line| format!("# {line}").trim_end().to_string()));
         let hash = if defaults.contains(full_key) { "# " } else { "" };
-        lines.push(format!("{hash}{leaf} = {}", toml_value(val)));
+        lines.push(format!("{hash}{leaf} = {}", val.to_toml()));
     }
     if table_order.is_empty() {
         return None;
@@ -725,38 +726,6 @@ fn find_table_header(lines: &[String], table: &str) -> Option<usize> {
             && !s.starts_with("[[")
             && s[1..s.len() - 1].trim() == table
     })
-}
-
-fn toml_value(val: &TomlValue) -> String {
-    match val {
-        TomlValue::Bool(b) => b.to_string(),
-        TomlValue::Int(n) => n.to_string(),
-        TomlValue::Str(s) => toml_str(s),
-        TomlValue::Array(items) => {
-            format!("[{}]", items.iter().map(toml_value).collect::<Vec<_>>().join(", "))
-        }
-    }
-}
-
-/// A TOML string. Paths and commands are easier to read in single quotes, which leave `\` alone.
-fn toml_str(s: &str) -> String {
-    if !s.contains(['\'', '\n', '\r', '\t']) && (s.contains('\\') || s.contains('"')) {
-        return format!("'{s}'");
-    }
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// Checks `config_path` against `dir`:
@@ -1271,10 +1240,11 @@ mod tests {
             "tab\there",
             "",
         ] {
-            let doc = TomlDoc::parse(&format!("key = {}", toml_str(text)));
+            let doc =
+                TomlDoc::parse(&format!("key = {}", TomlValue::Str(text.to_string()).to_toml()));
             assert_eq!(doc.get_str("key", "?"), text);
         }
-        assert_eq!(toml_str(r"bin\a.exe"), r"'bin\a.exe'");
+        assert_eq!(TomlValue::Str(r"bin\a.exe".into()).to_toml(), r"'bin\a.exe'");
     }
 
     #[test]

@@ -1,15 +1,13 @@
-//! Built-in `webui` plugin (off by default): attaches to `http`'s `request` hook to serve a
-//! cabinet-agnostic web UI driven completely by `/api/graph`, `/api/states`, and `/api/ws`.
-//! Uses only the public [`srs_plugin`] SDK.
+//! Built-in `page.bus`: the page of `webui` with all that is on the bus: every control with who sets
+//! it, and what is behind it. It knows no cabinet, and is driven completely by `/api/graph`,
+//! `/api/states`, and `/api/ws`.
 
 use serde_json::{json, Map, Value};
-use srs_plugin::plugin::register;
 use srs_plugin::settings::Text;
-use srs_plugin::{config, service, Ctx, Flow, Plugin, Registrar, Result, Update};
+use srs_plugin::web::{Http, Page, WebUi};
+use srs_plugin::{Ctx, Plugin, Result, State};
 
-pub const ALL: [fn(&mut Registrar<'_>); 1] = [register::<WebUi>];
-
-const HTML: &str = include_str!("webui.html");
+const HTML: &str = include_str!("bus.html");
 
 /// Where the page takes its words from.
 const TEXTS_SLOT: &str = "/*SRS_UI_TEXTS*/{}";
@@ -123,68 +121,19 @@ fn page() -> String {
     HTML.replacen(TEXTS_SLOT, &words_json().to_string(), 1)
 }
 
-service! {
-    pub struct Http("http");
+pub struct BusPage {
+    _page: State,
 }
 
-config! {
-    #[name(en = "Web UI", zh = "网页控制台", ja = "Web UI")]
-    #[doc(
-        en = "Serves an interactive browser UI through the http plugin, built from live bus descriptors.",
-        zh = "通过 http 插件提供交互式网页界面，完全由总线实时描述符动态构建。",
-        ja = "バスのライブ記述子から動的に構築される対話型 Web UI を http プラグイン経由で提供します。",
-    )]
-    pub struct Settings {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[doc(
-            en = "Serve the Web UI on / and /index.html via [http].",
-            zh = "通过 [http] 在 / 与 /index.html 提供网页控制台。",
-            ja = "[http] を通じて / および /index.html で Web UI を配信します。",
-        )]
-        enable: bool = false,
-    }
-}
+impl Plugin for BusPage {
+    const NAME: &'static str = "page.bus";
+    type Config = ();
+    type Uses = (Http, WebUi);
 
-pub struct WebUi;
-
-impl Plugin for WebUi {
-    const NAME: &'static str = "webui";
-    type Config = Settings;
-    type Uses = Http;
-
-    fn start(_: Ctx, _: Settings, http: Http) -> Result<Self> {
-        let html = page();
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            html.len()
-        );
-        let mut response = head.into_bytes();
-        response.extend_from_slice(html.as_bytes());
-
-        http.hook("request")?.attach(move |hook| {
-            let req = match std::str::from_utf8(hook.data()) {
-                Ok(s) => s,
-                Err(_) => return Flow::Continue,
-            };
-            let Some(line) = req.lines().next() else {
-                return Flow::Continue;
-            };
-            let mut parts = line.split_whitespace();
-            let method = parts.next().unwrap_or("");
-            let target = parts.next().unwrap_or("");
-            let path = target.split('?').next().unwrap_or(target);
-            if method == "GET" && (path == "/" || path == "/index.html") {
-                hook.set(&response);
-                return Flow::Stop;
-            }
-            Flow::Continue
-        })?;
-
-        Ok(Self)
-    }
-
-    fn update(&mut self, _: Ctx, _: Settings) -> Result<Update> {
-        Ok(Update::Applied)
+    fn start(_: Ctx, (): (), (http, webui): (Http, WebUi)) -> Result<Self> {
+        let tab =
+            Page::new("bus").order(900).text("en", "Bus").text("zh", "总线").text("ja", "バス");
+        Ok(Self { _page: webui.page(&http, &tab, &page())? })
     }
 }
 
@@ -201,9 +150,9 @@ mod tests {
     use winhook::toml::TomlDoc;
 
     use crate::host::Context;
-    use crate::http::Http;
     use crate::loader::{builtin_spec, collect_builtin};
-    use bus::PluginOrder;
+    use ::bus::PluginOrder;
+    use srs_plugin::plugin::register;
 
     use super::*;
 
@@ -283,7 +232,7 @@ mod tests {
 
     #[test]
     fn webui_served_through_http_hook_and_uses_api() {
-        let bus: &'static bus::Bus = Box::leak(Box::default());
+        let bus: &'static ::bus::Bus = Box::leak(Box::default());
         let doc = TomlDoc::parse(
             "[http]\nenable = true\nlisten = \"127.0.0.1:0\"\n[webui]\nenable = true\n",
         );
@@ -316,9 +265,11 @@ mod tests {
                 Ok(())
             });
         });
-        let http_spec = collect_builtin(PluginOrder::builtin(0, 10), register::<Http>);
-        let webui_spec = collect_builtin(PluginOrder::builtin(0, 11), register::<WebUi>);
-        context.instances.add([io4, game, http_spec, webui_spec]);
+        let http_spec = collect_builtin(PluginOrder::builtin(0, 10), register::<crate::http::Http>);
+        let webui_spec =
+            collect_builtin(PluginOrder::builtin(0, 11), register::<crate::webui::WebUi>);
+        let page_spec = collect_builtin(PluginOrder::builtin(0, 12), register::<BusPage>);
+        context.instances.add([io4, game, http_spec, webui_spec, page_spec]);
         context.instances.configure_quietly(context);
 
         let listen_bytes = bus
@@ -326,14 +277,14 @@ mod tests {
             .unwrap()
             .member("listen")
             .and_then(|m| match m {
-                bus::Member::State(s) => s.value_bytes(),
-                bus::Member::Hook(_) => None,
+                ::bus::Member::State(s) => s.value_bytes(),
+                ::bus::Member::Hook(_) => None,
             })
             .unwrap();
         let addr: SocketAddr = String::from_utf8(listen_bytes).unwrap().parse().unwrap();
 
-        // Served cleanly on `/` via http Hook("request").
-        let (code, html) = http_raw(addr, "GET", "/", None);
+        // Served via http Hook("request").
+        let (code, html) = http_raw(addr, "GET", "/pages/bus/", None);
         assert_eq!(code, 200);
         assert!(html.contains("/api/ws"));
         assert!(!html.contains("/api/events"));

@@ -109,6 +109,12 @@ impl Srs {
         Ok(self.text("describe")? == "1")
     }
 
+    /// Whether srs was started to set it up and not to play (`srs.exe --setup`), so that no game is
+    /// to start.
+    pub fn setting_up(&self) -> Result<bool> {
+        Ok(self.text("setup")? == "1")
+    }
+
     /// Ends srs, with `code` for whoever started it.
     pub fn exit(&self, code: u32) -> Result<()> {
         self.interface.state("exit")?.set(&code.to_le_bytes());

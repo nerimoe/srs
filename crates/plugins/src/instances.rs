@@ -88,6 +88,17 @@ enum State {
     Off(String),
 }
 
+/// What there is to say of a plugin, see [`Instances::overview`].
+pub struct Overview {
+    pub spec: Arc<Spec>,
+    /// The settings that it has described while it runs.
+    pub described: Arc<[Setting]>,
+    /// `running`, `waiting`, `failed`, `stuck`, `displaced` or `off`.
+    pub state: &'static str,
+    /// Why it does not run, if srs knows.
+    pub why: Option<String>,
+}
+
 struct Unit {
     id: usize,
     spec: Arc<Spec>,
@@ -872,6 +883,29 @@ impl Instances {
         all
     }
 
+    /// All plugins, running or not, by name.
+    pub fn overview(&self, context: &Context) -> Vec<Overview> {
+        let units = self.units.lock().unwrap();
+        let top = units.iter().filter(|u| !matches!(u.parent, Some(Parent::Scope(_))));
+        let mut all: Vec<Overview> = top
+            .map(|unit| Overview {
+                spec: unit.spec.clone(),
+                described: unit.live.as_ref().map_or_else(|| Arc::new([]) as _, |l| l.described()),
+                state: match unit.state {
+                    State::Running => "running",
+                    State::Waiting => "waiting",
+                    State::Failed => "failed",
+                    State::Stuck => "stuck",
+                    State::Displaced(_) => "displaced",
+                    State::Off(_) => "off",
+                },
+                why: Plan(&units).obstacle(unit).or_else(|| loader::objection(context, &unit.spec)),
+            })
+            .collect();
+        all.sort_by(|a, b| a.spec.name.cmp(&b.spec.name));
+        all
+    }
+
     /// Lets everything clean up before srs ends.
     pub fn stop_all(&self, context: &'static Context) {
         let _busy = self.busy.lock().unwrap();
@@ -1159,7 +1193,7 @@ mod tests {
 
     impl Instances {
         /// What `enable` in the config does.
-        fn switch(&self, context: &'static Context, name: &str, on: bool) {
+        pub fn switch(&self, context: &'static Context, name: &str, on: bool) {
             let _busy = self.busy.lock().unwrap();
             let id = self.units.lock().unwrap().iter().find(|u| u.spec.name == name).unwrap().id;
             if !on {

@@ -64,6 +64,7 @@ mod mux;
 pub mod plugin;
 pub mod settings;
 pub mod srs;
+pub mod web;
 
 pub use plugin::{Plugin, Update};
 pub use srs::{DipSwitch, Srs};
@@ -585,7 +586,6 @@ impl Ctx {
     /// when the plugin stops. What is checked and what [`Self::settings`] gives stay as
     /// registered, so register `*` to go with them, and fill in their defaults yourself.
     pub fn describe_settings(&self, settings: &[Setting]) -> Result<()> {
-        use settings::Level;
         let keys: Vec<CString> = settings.iter().map(|s| c_str(&s.key)).collect();
         let defaults: Vec<Option<Vec<u8>>> =
             settings.iter().map(|s| s.default.as_ref().map(|d| d.encode())).collect();
@@ -596,11 +596,7 @@ impl Ctx {
                 described.push(abi::CSetting {
                     struct_size: size_of::<abi::CSetting>() as u32,
                     kind: setting.kind.into(),
-                    flags: match setting.about.level {
-                        Level::Normal => 0,
-                        Level::Advanced => abi::SETTING_ADVANCED,
-                        Level::Hidden => abi::SETTING_HIDDEN,
-                    },
+                    flags: setting.about.flags(),
                     key: key.as_ptr(),
                     default_value: default.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
                     default_len: default.as_ref().map_or(0, |d| d.len()),
@@ -1023,19 +1019,13 @@ impl Registrar<'_> {
     /// Describes a setting, or a section with [`settings::SECTION`]. The user is told about others
     /// in the plugin's section.
     pub fn setting(&mut self, setting: &Setting) -> &mut Self {
-        use settings::Level;
         let key = c_str(&setting.key);
         if setting.kind != settings::SECTION {
             let default = setting.default.as_ref().map(|d| d.encode());
-            let flags = match setting.about.level {
-                Level::Normal => 0,
-                Level::Advanced => abi::SETTING_ADVANCED,
-                Level::Hidden => abi::SETTING_HIDDEN,
-            };
             let c_setting = abi::CSetting {
                 struct_size: std::mem::size_of::<abi::CSetting>() as u32,
                 kind: setting.kind.into(),
-                flags,
+                flags: setting.about.flags(),
                 key: key.as_ptr(),
                 default_value: default.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
                 default_len: default.as_ref().map_or(0, |d| d.len()),

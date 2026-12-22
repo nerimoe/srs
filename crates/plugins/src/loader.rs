@@ -15,7 +15,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 use bus::{Bus, PluginOrder};
 use srs_plugin::abi::{
     CFile, CRegistrar, CSetting, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL, SETTING_ADVANCED,
-    SETTING_HIDDEN,
+    SETTING_HIDDEN, SETTING_SECRET,
 };
 use srs_plugin::plugin::register;
 use srs_plugin::Registrar;
@@ -29,8 +29,8 @@ use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::{
     allnet, amdaemon, amvideo, auto, clock, config, data, devices, dns, duolinguo, dvd, emulate,
-    frame, games, http, keyboard, keychip, launch, legacy, mux, netenv, pcbid, real, relay, system,
-    system_info, update, vfs, webui, windows,
+    frame, games, http, keyboard, keychip, launch, legacy, manage, mux, netenv, pcbid, real, relay,
+    system, system_info, update, vfs, webui, windows,
 };
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
@@ -267,6 +267,7 @@ pub(crate) unsafe fn add_setting(settings: &mut Vec<Setting>, setting: &CSetting
         default: default.and_then(TomlValue::decode),
         range: (setting.min, setting.max),
         level,
+        secret: setting.flags & SETTING_SECRET != 0,
         texts,
     });
 }
@@ -470,17 +471,9 @@ pub fn objection(context: &Context, plugin: &Spec) -> Option<String> {
     objection_by(plugin, &context.doc(), &context.game_id_str())
 }
 
-pub(crate) fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Option<String> {
-    let valid = !plugin.name.is_empty()
-        && !plugin.name.contains(' ')
-        && plugin.name.split('.').all(|seg| !seg.is_empty());
-    if !valid {
-        return Some(format!("'{}' is not a valid name", plugin.name));
-    }
-    // `[srs.*]` are the settings of srs itself.
-    if plugin.order.external && config::is_core(&plugin.name) {
-        return Some(format!("the name '{}' belongs to srs itself", plugin.name));
-    }
+/// Whether the player wants `plugin`: `enable` of its section, else of one that its name is under,
+/// else what it says itself.
+pub fn enabled(plugin: &Spec, doc: &TomlDoc) -> bool {
     let mut wanted = plugin
         .settings
         .iter()
@@ -498,7 +491,21 @@ pub(crate) fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Optio
         prefix.push_str(seg);
         wanted = doc.get_bool(&format!("{prefix}.enable"), wanted);
     }
-    if !wanted {
+    wanted
+}
+
+pub(crate) fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Option<String> {
+    let valid = !plugin.name.is_empty()
+        && !plugin.name.contains(' ')
+        && plugin.name.split('.').all(|seg| !seg.is_empty());
+    if !valid {
+        return Some(format!("'{}' is not a valid name", plugin.name));
+    }
+    // `[srs.*]` are the settings of srs itself.
+    if plugin.order.external && config::is_core(&plugin.name) {
+        return Some(format!("the name '{}' belongs to srs itself", plugin.name));
+    }
+    if !enabled(plugin, doc) {
         return Some("it is disabled".into());
     }
     let own_games = doc.get_string_list(&format!("{}.games", plugin.name));
@@ -592,7 +599,7 @@ fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
         &real::ALL,
         &relay::ALL,
         &http::ALL,
-        &webui::ALL,
+        webui::ALL,
         &[legacy::register, duolinguo::register, data::register],
     ];
     all.into_iter().flatten().copied()
@@ -686,6 +693,12 @@ impl Host {
             };
             plugins.push(spec);
         }
+        // Like `srs`, more than a plugin of its own: it can see and change the settings of all.
+        let position = plugins.len();
+        let config = self.config;
+        plugins.push(webui::settings_page(PluginOrder::builtin(0, position), move |request| {
+            manage::answer(context, config, request)
+        }));
         // Before any plugin runs: which of them are for the game depends on which game it is.
         self.bridge.know_games(&plugins);
 

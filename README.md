@@ -23,6 +23,8 @@ Plugins and the bus run once inside `srs.exe`, shared by all game processes it s
 
 A lightweight hook DLL (`srs_hook.dll`, embedded in `srs.exe` and extracted to `%LOCALAPPDATA%\srs`) runs inside each game process, x64 or x86 alike: `srs.exe` carries one of each and loads the one that fits, so the x64 amdaemon and the x86 game of CHUNITHM run with the same `srs.exe`. It is there to handle Win32 platform hooks and forward raw COM/HID/IOCTL I/O to `srs.exe` over Named Pipe IPC. Protocol codecs and device emulation run inside `srs.exe`.
 
+While srs runs, http://127.0.0.1:48080 shows the cabinet with its lights, who presses what, and all settings. `srs.exe --setup` opens that page without starting the game. Only this PC can reach it unless `[http] allow_remote` says otherwise, and `[http] enable = false` turns it off.
+
 To change what plugins say, such as where a board is, put a `.toml` file into `srs_plugins`; `srs.exe --describe` shows every value and which plugin said it. See `data` in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 srs logs to its console, where the game processes log, too, and to `srs.log` next to `srs.toml`, which starts anew each time; each line there says when and which process. `SRS_LOG_STDERR=0` keeps the console quiet, `SRS_LOG_COMMANDS=1` also logs every command the game sends to a device, and `srs.exe -d` adds what the game itself says through `OutputDebugString`.

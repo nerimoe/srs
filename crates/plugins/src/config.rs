@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use srs_plugin::abi;
 pub use srs_plugin::settings::{Level, Text, SECTION};
@@ -10,8 +10,11 @@ use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::host::Context;
 
+/// Held while srs changes the config: it reads it, and writes what it has made of it.
+pub static WRITING: Mutex<()> = Mutex::new(());
+
 /// Settings that say how to run a plugin, rather than being its own.
-const RESERVED: [&str; 3] = ["enable", "use", "games"];
+pub const RESERVED: [&str; 3] = ["enable", "use", "games"];
 
 /// What a plugin has said about one of its settings, or about a section of them.
 #[derive(Clone, Debug)]
@@ -23,6 +26,8 @@ pub struct Setting {
     pub default: Option<TomlValue>,
     pub range: (i64, i64),
     pub level: Level,
+    /// Nobody is told what it is set to.
+    pub secret: bool,
     pub texts: Vec<Text>,
 }
 
@@ -36,6 +41,7 @@ impl Setting {
             default: None,
             range,
             level: Level::Normal,
+            secret: false,
             texts: Vec::new(),
         }
     }
@@ -47,7 +53,7 @@ impl Setting {
     }
 
     /// What is wrong with `value`, if anything.
-    fn objection(&self, value: &TomlValue) -> Option<String> {
+    pub fn objection(&self, value: &TomlValue) -> Option<String> {
         let what = match (self.kind, value) {
             (abi::VALUE_ANY, _)
             | (abi::VALUE_BOOL, TomlValue::Bool(_))
@@ -160,7 +166,7 @@ pub fn resolve(
 }
 
 /// What a plugin has said about `key` of its section, if anything.
-fn described<'a>(settings: &'a [Setting], key: &str) -> Option<&'a Setting> {
+pub fn described<'a>(settings: &'a [Setting], key: &str) -> Option<&'a Setting> {
     let described = settings.iter().filter(|s| s.kind != SECTION);
     // `*` is any key, `urls.*` any key of `[<name>.urls]`.
     let any = |s: &&Setting| match s.key.strip_suffix('*') {

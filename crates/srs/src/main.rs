@@ -114,13 +114,14 @@ fn cleanup_old_exe() {
 }
 
 fn usage() {
-    eprintln!("Usage: srs [-d] [-k <dll>]... [<target.exe> [args...]]");
+    eprintln!("Usage: srs [-d] [--setup] [-k <dll>]... [<target.exe> [args...]]");
     eprintln!("       srs --describe | --version | --self-check | --check-plugin <dll>");
     eprintln!("Starts a game with srs. Settings come from srs.toml in the current directory,");
     eprintln!("plugins from the srs_plugins folder next to srs.exe.");
     eprintln!("Without a target, [launch] in srs.toml specifies daemon and/or game.");
     eprintln!("  -d           Print debug output");
     eprintln!("  -k <dll>     Also load this DLL before the game starts");
+    eprintln!("  --setup      Start no game, and open the page to set srs up in the browser");
     eprintln!("  -V, --version");
     eprintln!("               Print version and exit");
     eprintln!("  --describe   Start nothing, and print what plugins say: each value on the bus,");
@@ -138,6 +139,7 @@ fn usage() {
 struct Args {
     debug: bool,
     describe: bool,
+    setup: bool,
     dlls: Vec<String>,
     /// What to start instead of what the config says.
     command: String,
@@ -145,11 +147,13 @@ struct Args {
 
 fn parse_args() -> Args {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut debug, mut describe, mut dlls, mut idx) = (false, false, Vec::new(), 0);
+    let (mut debug, mut describe, mut setup) = (false, false, false);
+    let (mut dlls, mut idx) = (Vec::new(), 0);
     while idx < args.len() {
         match args[idx].as_str() {
             "-d" => debug = true,
             "--describe" => describe = true,
+            "--setup" => setup = true,
             "-k" => {
                 let Some(dll) = args.get(idx + 1) else {
                     eprintln!("srs: -k requires a DLL path");
@@ -196,7 +200,7 @@ fn parse_args() -> Args {
         idx += 1;
     }
     let command = args[idx..].iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
-    Args { debug, describe, dlls, command }
+    Args { debug, describe, setup, dlls, command }
 }
 
 fn fail(e: impl std::fmt::Display) -> ! {
@@ -294,6 +298,7 @@ fn main() {
             dlls: args.dlls,
             debug: args.debug,
             describe: args.describe,
+            setup: args.setup,
             exit: Some(Arc::new(move |code| _ = exit_tx.send(code))),
         },
     );
@@ -324,6 +329,15 @@ fn main() {
 
     host.start();
     dprintf!("---  End  srs startup (game={}) ---\n", host.game_id());
+    if args.setup {
+        if bus.service("webui").is_none() {
+            let log = log.display();
+            fail(format!(
+                "cannot show the page to set srs up. If srs is running already, its page is there; else [http] or [webui] may be off. See {log}"
+            ));
+        }
+        eprintln!("srs: set srs up in the browser, and close this window when done");
+    }
 
     // Until a plugin, usually `launch`, says that it is over.
     let code = exit.recv().unwrap_or(0);

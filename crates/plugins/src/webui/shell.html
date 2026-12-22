@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>srs</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/ui/srs.css">
+<style>
+  body { block-size: 100dvh; display: grid; grid-template-rows: auto 1fr; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0 20px;
+    padding-inline: 20px; background: var(--panel); border-block-end: 1px solid var(--line);
+  }
+  .brand { font-weight: 700; font-size: 16px; }
+  nav { flex: 1 1 0; min-inline-size: 0; }
+  nav ul { list-style: none; margin: 0; padding: 0; display: flex; overflow-x: auto; }
+  nav a {
+    display: block; padding: 12px 14px 9px; color: var(--muted); text-decoration: none;
+    white-space: nowrap; border-block-end: 3px solid transparent;
+  }
+  nav a:hover { color: var(--text); }
+  nav a:focus-visible { outline-offset: -3px; }
+  nav a[aria-current="page"] { color: var(--text); font-weight: 600; border-color: var(--accent); }
+  .side { display: flex; align-items: center; gap: 12px; padding-block: 6px; margin-inline-start: auto; }
+  #status { color: var(--bad); font-weight: 600; }
+  iframe { inline-size: 100%; block-size: 100%; border: 0; display: block; }
+  @media (max-width: 700px) {
+    header { padding-inline: 12px; }
+    nav { order: 1; flex-basis: 100%; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">srs</span>
+  <nav id="nav"><ul id="tabs"></ul></nav>
+  <div class="side">
+    <span id="status" role="status"></span>
+    <select id="lang"><option value="en">English</option><option value="zh">中文</option><option value="ja">日本語</option></select>
+  </div>
+</header>
+<iframe id="page" title="srs"></iframe>
+<script type="module">
+import { bus, declared, el, onLang, pickLang, say, words } from "/ui/srs.js";
+
+const t = words({
+  pages: ["Pages", "页面", "ページ"],
+  language: ["Language", "语言", "言語"],
+  lost: ["Not connected to srs", "没有连上 srs", "srs に接続していません"],
+});
+const $ = (id) => document.getElementById(id);
+let pages = [];
+let shown = null;
+
+function draw() {
+  const id = decodeURIComponent(location.hash.slice(1));
+  const page = pages.find((p) => p.id === id) ?? pages[0];
+  if (!page) return;
+  $("tabs").replaceChildren(...pages.map((p) => el("li", {}, el("a", {
+    href: `#${encodeURIComponent(p.id)}`,
+    "aria-current": p === page ? "page" : null,
+  }, say(p.texts) || p.id))));
+  $("page").title = say(page.texts) || page.id;
+  document.title = `${$("page").title} - srs`;
+  if (shown !== page.path) {
+    shown = page.path;
+    // Not one more step to go back from.
+    $("page").contentWindow.location.replace(page.path);
+  }
+}
+
+function status() {
+  $("status").textContent = bus.connected ? "" : t("lost");
+}
+
+bus.watch("webui.pages", (state) => {
+  // A path of this server, not of another one.
+  const now = declared(state).filter((p) => p.place !== "settings" && /^\/(?!\/)/.test(p.path));
+  // While srs is away, what was there stays.
+  if (now.length) {
+    pages = now;
+    draw();
+  }
+});
+addEventListener("hashchange", draw);
+bus.onStatus(status);
+onLang((l) => {
+  $("lang").value = l;
+  $("lang").setAttribute("aria-label", t("language"));
+  $("nav").setAttribute("aria-label", t("pages"));
+  status();
+  draw();
+});
+$("lang").onchange = () => pickLang($("lang").value);
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-//! Built-in `http` plugin (off by default): exposes a std-only HTTP + RFC 6455 WebSocket API on
+//! Built-in `http` plugin: exposes a std-only HTTP + RFC 6455 WebSocket API on
 //! top of the public [`srs_plugin`] SDK for inspecting the live bus graph, subscribing on demand
 //! to state and topology changes, driving described controls for the lifetime of a socket, and
 //! delegating custom HTTP routes via `Hook("request")`.
@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use srs_plugin::control::{Control, ControlKind, Level};
 use srs_plugin::graph::{Graph, MemberInfo, MemberKind};
 use srs_plugin::plugin::register;
+use srs_plugin::web::PEER_HEADER;
 use srs_plugin::{
     config, Ctx, Error, Hook, Interface, MergeMode, Plugin, RefTransform, Registrar, Result, State,
     Stop, Subscription, Update,
@@ -46,7 +47,7 @@ config! {
             zh = "启动 HTTP API 服务。",
             ja = "HTTP API サーバーを起動します。",
         )]
-        enable: bool = false,
+        enable: bool = true,
         #[name(en = "Listen address", zh = "监听地址", ja = "待ち受けアドレス")]
         #[doc(
             en = "TCP socket address to bind. Use port 0 for an ephemeral port.",
@@ -1051,13 +1052,9 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
         }
     }
 
-    if req.path.starts_with("/api/") {
-        write_json(&mut stream, 404, &json!({ "error": format!("not found: {}", req.path) }));
-        return;
-    }
-
-    // Dispatch non-/api/* routes (such as webui) through `Hook("request")`.
-    let raw_req = format_hook_request(&req);
+    // Everything else is up to other plugins, such as `webui`, through `Hook("request")`.
+    let local = stream.peer_addr().is_ok_and(|peer| peer.ip().to_canonical().is_loopback());
+    let raw_req = format_hook_request(&req, local);
     let (outcome, reply) = engine.request_hook.run(&raw_req);
     if outcome.stopped_by.is_some() && !reply.is_empty() {
         let _ = stream.write_all(&reply);
@@ -1644,9 +1641,11 @@ fn read_http_request(stream: &TcpStream) -> Option<(HttpRequest, BufReader<TcpSt
     Some((HttpRequest { method, target, path, query, headers, body }, reader))
 }
 
-fn format_hook_request(req: &HttpRequest) -> Vec<u8> {
-    let mut out = format!("{} {} HTTP/1.1\r\n", req.method, req.target);
-    for (k, v) in &req.headers {
+/// `local` is whether it comes from this PC, which is told as [`PEER_HEADER`].
+fn format_hook_request(req: &HttpRequest, local: bool) -> Vec<u8> {
+    let peer = if local { "local" } else { "remote" };
+    let mut out = format!("{} {} HTTP/1.1\r\n{PEER_HEADER}: {peer}\r\n", req.method, req.target);
+    for (k, v) in req.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case(PEER_HEADER)) {
         out.push_str(k);
         out.push_str(": ");
         out.push_str(v);
