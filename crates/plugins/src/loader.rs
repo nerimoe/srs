@@ -158,6 +158,10 @@ impl Unknown {
     pub fn file_name(&self) -> String {
         file_name(&self.path)
     }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// Result of asking a loader to handle a non-native file in the plugins folder.
@@ -506,43 +510,51 @@ pub(crate) fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Optio
 }
 
 /// Everything in the plugins folder `dir`, by name.
-fn find_files(dir: PathBuf) -> Vec<PathBuf> {
+pub fn files(dir: &Path) -> Vec<PathBuf> {
     let Ok(dir) = std::path::absolute(dir) else {
         return Vec::new();
     };
     let entries = std::fs::read_dir(&dir).into_iter().flatten().flatten();
     let mut paths: Vec<PathBuf> = entries.map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort_by_key(|p| p.to_string_lossy().to_lowercase());
-    dprintf!("Plugins: looking in {}\n", dir.display());
     paths
 }
 
-/// Looks at everything in the plugins folder.
-fn scan(dir: PathBuf) -> (Vec<Spec>, Vec<Unknown>) {
+/// What the file at `path` in the plugins folder is: a plugin, something a loader may know, or
+/// nothing that can be used, which `Err` says why. `position` is its place among the files.
+pub fn look(
+    path: PathBuf,
+    position: usize,
+) -> std::result::Result<(Vec<Spec>, Vec<Unknown>), String> {
+    let order = PluginOrder::external(0, position);
+    let is_dll = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+    let dll = match is_dll {
+        true => std::fs::read(&path).map_or(Dll::Invalid, |bytes| inspect(&bytes)),
+        false => Dll::Exports { names: Vec::new(), native: true },
+    };
+    match dll {
+        Dll::Exports { names, native } if names.iter().any(|e| e == ABI_EXPORT) => match native {
+            true => load_native(&path, order).map(|plugin| (vec![plugin], Vec::new())),
+            false => Err("it is not a 64-bit DLL".to_string()),
+        },
+        // Loaders may know what to do with it, also with one of another kind.
+        Dll::Exports { names, .. } => {
+            Ok((Vec::new(), vec![Unknown { path, exports: names, order }]))
+        }
+        Dll::Invalid => Err("it is not a DLL".to_string()),
+    }
+}
+
+/// Looks at everything in the plugins folder, which has `files`.
+fn scan(files: &[PathBuf]) -> (Vec<Spec>, Vec<Unknown>) {
     let (mut plugins, mut unknown) = (Vec::new(), Vec::new());
-    for (position, path) in find_files(dir).into_iter().enumerate() {
-        let order = PluginOrder::external(0, position);
-        let is_dll = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
-        let dll = match is_dll {
-            true => std::fs::read(&path).map_or(Dll::Invalid, |bytes| inspect(&bytes)),
-            false => Dll::Exports { names: Vec::new(), native: true },
-        };
-        let result = match dll {
-            Dll::Exports { names, native } if names.iter().any(|e| e == ABI_EXPORT) => match native
-            {
-                true => load_native(&path, order),
-                false => Err("it is not a 64-bit DLL".to_string()),
-            },
-            // Loaders may know what to do with it, also with one of another kind.
-            Dll::Exports { names, .. } => {
-                unknown.push(Unknown { path, exports: names, order });
-                continue;
+    for (position, path) in files.iter().enumerate() {
+        match look(path.clone(), position) {
+            Ok((specs, files)) => {
+                plugins.extend(specs);
+                unknown.extend(files);
             }
-            Dll::Invalid => Err("it is not a DLL".to_string()),
-        };
-        match result {
-            Ok(plugin) => plugins.push(plugin),
-            Err(why) => dprintf!("Plugins: {} is not used: {why}\n", file_name(&path)),
+            Err(why) => dprintf!("Plugins: {} is not used: {why}\n", file_name(path)),
         }
     }
     (plugins, unknown)
@@ -654,13 +666,18 @@ impl Host {
     }
 
     /// Loads all built-in plugins and those in the plugins folder, and starts those that can run.
-    /// From then on they follow changes of the settings.
+    /// From then on they follow changes of the settings, and files that come into the folder are
+    /// taken like those that were there.
     pub fn start(&self) {
         let context = self.context;
         // Whoever waits for plugins, such as the game, waits for all of them.
         let _changing = context.bus.changing();
-        let (mut plugins, unknown) =
-            scan(self.bridge.plugins_dir(&self.doc().get_str("srs.plugins", "")));
+        let folder = self.bridge.plugins_dir(&self.doc().get_str("srs.plugins", ""));
+        let folder = std::path::absolute(&folder).unwrap_or(folder);
+        dprintf!("Plugins: looking in {}\n", folder.display());
+        // As it is before any plugin runs: what comes later is taken when it comes.
+        let files = files(&folder);
+        let (mut plugins, unknown) = scan(&files);
         for (position, register) in builtin().enumerate() {
             let spec = if position == 0 {
                 core::spec(PluginOrder::builtin(0, position), Arc::clone(self.bridge))
@@ -692,7 +709,7 @@ impl Host {
         }
 
         context.bus.log_handlers();
-        instances::watch(context, self.config.to_path_buf());
+        instances::watch(context, self.config.to_path_buf(), folder, files);
     }
 
     /// Lets plugins clean up before srs exits.

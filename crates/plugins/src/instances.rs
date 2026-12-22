@@ -9,7 +9,7 @@
 //! Whenever something changes, [`Instances::settle`] takes one step after the other until that is the
 //! case again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -271,6 +271,23 @@ impl Instances {
 
     pub fn add_unknown(&self, files: Vec<Unknown>) {
         self.unknown.lock().unwrap().extend(files);
+    }
+
+    /// Files have come into the plugins folder while srs runs: the plugins in them, and what
+    /// loaders may know. They are taken as those that were there when srs started.
+    pub fn arrive(&self, context: &'static Context, plugins: Vec<Spec>, unknown: Vec<Unknown>) {
+        let came: Vec<PathBuf> = unknown.iter().map(|file| file.path().to_path_buf()).collect();
+        self.add(plugins);
+        self.add_unknown(unknown);
+        {
+            let _busy = self.busy.lock().unwrap();
+            self.ask_loaders(context);
+        }
+        self.configure(context);
+        let unknown = self.unknown.lock().unwrap();
+        for file in unknown.iter().filter(|f| f.is_dll() && came.iter().any(|p| p == f.path())) {
+            dprintf!("Plugins: {} is not used: it is not a plugin\n", file.file_name());
+        }
     }
 
     /// Files that still nobody knows.
@@ -981,8 +998,9 @@ impl Instances {
 /// How often to look whether the config file has changed.
 const WATCH_INTERVAL: Duration = Duration::from_millis(300);
 
-/// Follows changes of the config, on a thread of its own, as long as srs runs.
-pub fn watch(context: &'static Context, path: PathBuf) {
+/// Follows changes of the config and of the plugins folder, which had `files` when srs looked at
+/// it, on threads of their own, as long as srs runs.
+pub fn watch(context: &'static Context, path: PathBuf, folder: PathBuf, files: Vec<PathBuf>) {
     let file = path.clone();
     let stamp = move || {
         let meta = std::fs::metadata(&file).ok()?;
@@ -1017,9 +1035,45 @@ pub fn watch(context: &'static Context, path: PathBuf) {
             context.instances.configure(context);
         }
     });
-    // Plugin DLLs, which may be replaced.
+    // Plugin DLLs, which may be replaced, and files that come into the folder.
+    let mut known: BTreeMap<PathBuf, loader::Stamp> = BTreeMap::new();
+    // Those that were no use as they were: they may have been half written.
+    let mut useless: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut count = files.len();
+    for file in files {
+        let stamp = loader::stamp(&file);
+        known.insert(file, stamp);
+    }
     std::thread::spawn(move || loop {
         std::thread::sleep(WATCH_INTERVAL);
+        for file in loader::files(&folder) {
+            let now = loader::stamp(&file);
+            let new = !known.contains_key(&file);
+            if !(new || (useless.contains(&file) && known.get(&file) != Some(&now))) {
+                continue;
+            }
+            // Whoever puts it there may write in several steps.
+            std::thread::sleep(Duration::from_millis(300));
+            if loader::stamp(&file) != now {
+                continue;
+            }
+            known.insert(file.clone(), now);
+            let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if new {
+                dprintf!("Plugins: {name} has come\n");
+                count += 1;
+            }
+            match loader::look(file.clone(), count - 1) {
+                Ok((plugins, unknown)) => {
+                    useless.remove(&file);
+                    context.instances.arrive(context, plugins, unknown);
+                }
+                Err(why) => {
+                    dprintf!("Plugins: {name} is not used: {why}\n");
+                    useless.insert(file);
+                }
+            }
+        }
         for (source, order) in context.instances.sources() {
             let now = loader::stamp(&source.path);
             if now.is_none() || now == source.stamp {
@@ -2141,6 +2195,38 @@ mod tests {
         ]);
         c.instances.settle(c);
         assert_eq!(c.instances.running(), ["handled", "loader"]);
+        assert_eq!(c.instances.unknown_files(), ["c.dll"]);
+        c.instances.stop_all(c);
+    }
+
+    /// A file that comes into the plugins folder while srs runs is taken like one that was there.
+    #[test]
+    fn what_comes_into_the_folder_later_starts_like_what_was_there() {
+        let c = context();
+        add(c, None, |reg| {
+            reg.name("loader").on_init(|ctx| {
+                ctx.add_loader(|file, reg| {
+                    if file.has_export("handle") {
+                        reg.name("handled").on_init(|_| Ok(()));
+                    }
+                    file.has_export("handle")
+                })
+            });
+        });
+        c.instances.settle(c);
+        assert_eq!(c.instances.running(), ["loader"]);
+        let plugin = builtin_spec(|reg| {
+            reg.name("late").on_init(|_| Ok(()));
+        });
+        c.instances.arrive(
+            c,
+            vec![plugin],
+            vec![
+                Unknown::for_test("a.dll", vec!["handle".into()]),
+                Unknown::for_test("c.dll", vec!["other".into()]),
+            ],
+        );
+        assert_eq!(c.instances.running(), ["handled", "late", "loader"]);
         assert_eq!(c.instances.unknown_files(), ["c.dll"]);
         c.instances.stop_all(c);
     }

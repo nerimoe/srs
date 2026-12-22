@@ -350,9 +350,9 @@ impl Import {
         }];
         if !self.placed.is_empty() {
             lines.push(match lang {
-                "zh" => "以下 DLL 已放进 srs_plugins 文件夹，下次启动 srs 时生效：".into(),
-                "ja" => "次の DLL は srs_plugins フォルダーに入れました。次に srs を起動したときから使われます：".into(),
-                _ => "These DLLs are in the srs_plugins folder now, and count from the next start of srs:".into(),
+                "zh" => "以下 DLL 已放进 srs_plugins 文件夹：".into(),
+                "ja" => "次の DLL は srs_plugins フォルダーに入れました：".into(),
+                _ => "These DLLs are in the srs_plugins folder now:".into(),
             });
             lines.extend(self.placed.iter().map(|dll| format!("- {dll}")));
         }
