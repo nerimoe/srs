@@ -348,7 +348,7 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `amdaemon` | `State`: `path`, where amdaemon is (set by `auto`); `change` (`MergeMode::Keyed`), changes to its JSON, one per line, `key = <JSON>`, the plugin loaded last counting for a key. Setting: `delivery`, `server` or `client`, which is DIP switch 1. It gives `launch` the command line and `devices` the card reader | — |
 | `mux.<device>` | `Hook`: `command`, `reply`; `State`: `snapshot` (`MergeMode::Latest`), `mirror.per_read` (`MergeMode::Keyed`), `refresh` (`MergeMode::Latest`). Use `command::Mux` or `srs_on_command` | `commands`, `commands.dropped` |
 | *(commands)* | Some commands are asked by the frame parser, not by the game: `io4` `0x100` for each report (`Io4::POLL`), `slider` `0x01` for each report while the scan runs (`Slider::REPORT`) | — |
-| `frame.<device>` | `Hook`: `commands`, for one plugin alone; `State`: `snapshot` (`MergeMode::Latest`), `answer.<name>` (`MergeMode::Highest`). Use `command::Frame` or `srs_claim_commands` | — |
+| `frame.<device>` | `Hook`: `commands`, for one plugin alone; `State`: `snapshot` (`MergeMode::Latest`; `[1]` while the game side may use answers made ahead, `[0]` while it may not, which the mux says before it hands back an answer that is not to be used again), `snapshot.refresh` (`MergeMode::Latest`; set to have the answers made again, which says nothing about whether they may be used), `answer.<name>` (`MergeMode::Highest`). Use `command::Frame` or `srs_claim_commands` | — |
 
 ## HTTP & WebSocket API (`http`)
 

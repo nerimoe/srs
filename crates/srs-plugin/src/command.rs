@@ -126,7 +126,16 @@ impl Commands {
     pub(crate) fn snapshot_state(&self) -> Option<State> {
         self.iface.has("snapshot").then(|| self.iface.state("snapshot").ok()).flatten()
     }
+
+    /// Where the frame parser is asked to make its answers again, if it mirrors any.
+    pub(crate) fn snapshot_refresh_state(&self) -> Option<State> {
+        let has = self.iface.has(SNAPSHOT_REFRESH);
+        has.then(|| self.iface.state(SNAPSHOT_REFRESH).ok()).flatten()
+    }
 }
+
+/// The state of a frame parser that asks it to make its mirrored answers again.
+const SNAPSHOT_REFRESH: &str = "snapshot.refresh";
 
 /// See [`Mux`]. For every command, plugins are asked one after the other, external ones before built-in
 /// ones:
@@ -580,27 +589,46 @@ impl Dispatcher {
     }
 
     /// Registers a handler invoked when upstream mux availability for fast device snapshots
-    /// changes or a refresh is requested. It [feeds](Subscription::feeds) the answer states of
-    /// `answers`: the handler is what rebuilds them.
+    /// changes (state `snapshot`) or a refresh is requested (state `snapshot.refresh`), with
+    /// whether the game side may use the answers. It [feeds](Subscription::feeds) the answer
+    /// states of `answers`: the handler is what rebuilds them.
+    ///
+    /// The two are states of their own, as only one of them says whether: a request to make the
+    /// answers again that is late does not say that the game side may use them.
     pub fn on_snapshot(
         &self,
         answers: &[&State],
         f: impl Fn(bool) + Send + Sync + 'static,
-    ) -> Result<Subscription> {
-        let iface = self.export.as_interface();
-        let state = self
-            .export
-            .state("snapshot", MergeMode::Latest)
-            .or_else(|_| iface.state("snapshot"))?;
-        let subscription = state.subscribe(false, move |u| {
+    ) -> Result<()> {
+        let f = std::sync::Arc::new(f);
+        let may = self.snapshot()?;
+        let changed = f.clone();
+        let subscription = may.subscribe(false, move |u| {
             if let Some(data) = u.data {
-                f(data.first().copied().unwrap_or(0) != 0);
+                changed(data.first().copied().unwrap_or(0) != 0);
             }
+        })?;
+        let iface = self.export.as_interface();
+        let again = self
+            .export
+            .state(SNAPSHOT_REFRESH, MergeMode::Latest)
+            .or_else(|_| iface.state(SNAPSHOT_REFRESH))?;
+        let refresh = again.subscribe(false, move |_| {
+            f(may.value(|v| v.is_some_and(|v| v.first().is_some_and(|b| *b != 0))));
         })?;
         for answer in answers {
             subscription.feeds(answer)?;
+            refresh.feeds(answer)?;
         }
-        Ok(subscription)
+        Ok(())
+    }
+
+    /// What the mux says of fast device snapshots: `[1]` while the game side may use answers made
+    /// ahead, `[0]` while it may not. It says so before it hands back an answer that is not to be
+    /// used again, so whoever keeps answers asks this, and does not wait for [`Self::on_snapshot`].
+    pub fn snapshot(&self) -> Result<State> {
+        let iface = self.export.as_interface();
+        self.export.state("snapshot", MergeMode::Latest).or_else(|_| iface.state("snapshot"))
     }
 
     /// Returns `true` when `SRS_LOG_COMMANDS` logging is active.

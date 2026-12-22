@@ -238,15 +238,20 @@ impl Multiplexer {
         Ok(handle)
     }
 
+    /// Whether somebody has to be asked every time the game reads, see `require_per_read`.
+    fn every_read(&self) -> bool {
+        self.per_read.value(|v| v.is_some_and(|b| !b.is_empty()))
+    }
+
     fn can_snapshot(&self) -> bool {
-        self.snapshot_requested.load(Ordering::Acquire)
-            && self.per_read.value(|v| v.is_none_or(|b| b.is_empty()))
+        self.snapshot_requested.load(Ordering::Acquire) && !self.every_read()
     }
 
     fn sync_snapshot(&self, force_refresh: bool) {
-        let can = self.can_snapshot();
         let mut last = self.snapshot_sent.lock().unwrap();
         let mut refreshing = self.refreshing.lock().unwrap();
+        // Under the locks: of two threads, the one that looks later also says so later.
+        let can = self.can_snapshot();
         if !can {
             if let Some(forward) = refreshing.take() {
                 forward.cancel();
@@ -259,8 +264,9 @@ impl Multiplexer {
         }
         // Before the rebuild below, so that no change falls in between.
         if refreshing.is_none() {
-            let snapshot = self.commands.snapshot_state();
-            *refreshing = snapshot.and_then(|s| self.refresh.forward_to(&s, &[1]).ok());
+            // Not to the state that says whether: a forward that is late would say yes again.
+            let again = self.commands.snapshot_refresh_state();
+            *refreshing = again.and_then(|s| self.refresh.forward_to(&s, &[1]).ok());
         }
         if force_refresh || *last != Some(true) {
             *last = Some(true);
@@ -318,6 +324,16 @@ impl Multiplexer {
         raw.handled = 0;
         let deadline = Instant::now() + TIMEOUT;
         if self.ask(raw, deadline, prebuild) {
+            // Whoever made this answer may want to be asked every time, and have said so only
+            // now: the frame parser hears of it before it gets the answer, so that it does not
+            // take it for one that the game side may use again. An answer made ahead is none then.
+            if self.every_read() {
+                self.sync_snapshot(false);
+                if prebuild {
+                    raw.handled = 0;
+                    return;
+                }
+            }
             self.remember(raw);
             return;
         }
