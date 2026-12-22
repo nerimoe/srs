@@ -29,6 +29,7 @@ use srs_plugin::{
 };
 use srs_sega::relay::{header, split, Exchange};
 use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
+use windows_sys::Win32::System::IO::CancelIoEx;
 use winhook::dns::{parse_line, DnsDecision};
 
 pub const ALL: [fn(&mut Registrar<'_>); 1] = [register::<Relay>];
@@ -333,6 +334,8 @@ impl Engine {
         let mut open = self.open.lock().unwrap();
         for stream in open.streams.values() {
             let _ = stream.shutdown(Shutdown::Both);
+            // A thread that already waits for the other side is not woken by that on Windows.
+            unsafe { CancelIoEx(stream.as_raw_socket() as _, std::ptr::null()) };
         }
         open = self.closed.wait_timeout_while(open, STOP, |open| open.threads > 0).unwrap().0;
         drop(open);
