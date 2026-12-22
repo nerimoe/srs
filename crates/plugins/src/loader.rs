@@ -29,7 +29,7 @@ use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::{
     allnet, amdaemon, amvideo, auto, clock, config, data, devices, dns, duolinguo, dvd, emulate,
-    frame, games, http, keyboard, keychip, launch, legacy, mux, netenv, pcbid, relay, system,
+    frame, games, http, keyboard, keychip, launch, legacy, mux, netenv, pcbid, real, relay, system,
     system_info, update, vfs, webui, windows,
 };
 
@@ -551,7 +551,7 @@ fn scan(dir: PathBuf) -> (Vec<Spec>, Vec<Unknown>) {
 /// The plugins that are part of srs, in no particular order: what starts when is only a matter of the
 /// services they use.
 fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
-    let all: [&[fn(&mut Registrar<'_>)]; 10] = [
+    let all: [&[fn(&mut Registrar<'_>)]; 11] = [
         &[
             register::<core::Srs>,
             register::<auto::Auto>,
@@ -577,6 +577,7 @@ fn builtin() -> impl Iterator<Item = fn(&mut Registrar<'_>)> {
         &emulate::ALL,
         &games::ALL,
         &keyboard::ALL,
+        &real::ALL,
         &relay::ALL,
         &http::ALL,
         &webui::ALL,

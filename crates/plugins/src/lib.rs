@@ -31,6 +31,7 @@ mod loader;
 mod mux;
 mod netenv;
 mod pcbid;
+mod real;
 mod relay;
 mod segatools;
 mod system;

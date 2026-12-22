@@ -64,11 +64,14 @@ impl Config for Disabled {
             ]),
             section("io4", [
                 ("en", "I/O board", "Buttons, coins and lights.
-                    enable = false only for a real IO4 board, or one that works like it. The keyboard, controllers and other plugins cannot press buttons then."),
+                    A real IO4 board, or one that works like it, needs nothing here: [real.io4] passes it on, together with the keyboard and other plugins.
+                    enable = false only to have the game talk to such a board by itself. The keyboard, controllers and other plugins cannot press buttons then."),
                 ("zh", "I/O 板", "按键、投币和灯光。
-                    只有使用真实的 IO4 板或兼容板时才写 enable = false。那之后键盘、手柄等插件都无法按键。"),
+                    真实的 IO4 板或兼容板不用改这里：[real.io4] 会把它和键盘、其他插件一起送给游戏。
+                    只有想让游戏自己直接和这块板通信时才写 enable = false。那之后键盘、手柄等插件都无法按键。"),
                 ("ja", "I/O ボード", "ボタン、コイン、ライト。
-                    enable = false にするのは本物の IO4 ボードか互換ボードを使うときだけです。その場合キーボードやコントローラーなどのプラグインではボタンを押せません。"),
+                    本物の IO4 ボードや互換ボードはここを変える必要はありません。[real.io4] がキーボードやほかのプラグインと一緒にゲームへ渡します。
+                    enable = false にするのは、ゲームに自分でそのボードと通信させたいときだけです。その場合キーボードやコントローラーなどのプラグインではボタンを押せません。"),
             ]),
             section("nfc", [
                 ("en", "Card reader port", "The COM port that the game reaches the card reader on.
