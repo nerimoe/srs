@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>srs</title>
+<link rel="stylesheet" href="/ui/srs.css">
+<style>
+  /* It is shown in the box of the settings, so it has no box of its own. */
+  body { background: var(--panel); position: relative; }
+  main { padding: 16px 0 4px; max-width: none; }
+  #said { min-block-size: 22px; margin-block: 4px 12px; max-width: none; }
+  #said.bad { color: var(--bad); font-weight: 500; }
+  #said.warn { color: var(--warn); }
+  /* As dark in both themes, as the dashboard has it. */
+  .cabinet { background: #131314; border-radius: var(--round); padding: 16px; margin-block-end: 14px; }
+  svg { display: block; inline-size: 100%; block-size: auto; max-block-size: 60dvh; user-select: none; -webkit-user-select: none; }
+  .shape { fill: #1e1f20; stroke: #37393b; stroke-width: 1; }
+  .input { fill: #282a2c; stroke: #5c5f5e; cursor: pointer; }
+  .input:hover { stroke: #c4c7c5; }
+  .input:focus { outline: none; }
+  .input:focus-visible { stroke: #ffd166; stroke-width: 4; }
+  .input.set { fill: #37393b; }
+  .input.on { fill: #0b57d0; }
+  .input.asking { stroke: #a8c7fa; stroke-width: 4; }
+  text {
+    fill: #e3e3e3; font: 600 14px var(--sans); text-anchor: middle; dominant-baseline: central;
+    pointer-events: none; paint-order: stroke; stroke: #131314; stroke-width: 3px;
+  }
+  h2 { margin: 22px 0 0; display: flex; align-items: baseline; gap: 10px; }
+  h2 .mono { font-weight: 400; color: var(--muted); }
+  h3 { margin: 14px 0 6px; font-size: 12px; font-weight: 500; color: var(--muted); }
+  .rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 2px 20px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-block: 5px; border-block-end: 1px solid var(--line-soft); min-inline-size: 0; }
+  .row .what { min-inline-size: 0; }
+  .row .name, .row .to { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .to, #ask .to { font: 11.5px var(--mono); color: var(--muted); }
+  .cap {
+    flex: none; min-inline-size: 64px; padding: 5px 12px; border-radius: 8px; text-align: center;
+    font: 500 12.5px var(--mono); background: var(--raised); color: var(--text);
+    box-shadow: inset 0 -2px 0 var(--line);
+  }
+  .cap.none { color: var(--muted); box-shadow: inset 0 0 0 1px var(--line); background: none; font-weight: 400; }
+  .cap.own { color: var(--nav-on-fg); background: var(--nav-on); box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--nav-on-fg) 30%, transparent); }
+  .cap.on { background: var(--accent); color: var(--on-accent); }
+  .cap.asking { outline: 2px solid var(--accent); outline-offset: 2px; }
+  details { margin-block-start: 22px; border-block-start: 1px solid var(--line-soft); }
+  summary { cursor: pointer; color: var(--nav-on-fg); padding-block: 12px; border-radius: 8px; }
+  .all { margin-block-start: 20px; }
+  #ask {
+    position: absolute; z-index: 5; inline-size: min(340px, calc(100% - 16px)); padding: 16px 18px;
+    background: var(--panel); border-radius: var(--round);
+    box-shadow: 0 1px 3px rgb(60 64 67 / 30%), 0 8px 28px rgb(60 64 67 / 22%), 0 0 0 1px var(--line-soft);
+  }
+  #ask p { margin: 0 0 4px; }
+  #ask .do { display: flex; flex-wrap: wrap; gap: 8px; margin-block-start: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <p id="hint" class="muted"></p>
+  <p id="said" role="status"></p>
+  <div id="panels"></div>
+  <div id="lists"></div>
+  <button type="button" class="plain all" id="all" hidden></button>
+</main>
+<div id="ask" hidden></div>
+<script type="module">
+import { bus, declared, el, onLang, say, sketch, words } from "/ui/srs.js";
+
+// What srs calls the key with each code of Windows.
+const NAMES = /*KEYS*/[];
+// Keys that have no name, by what is on them, and how the long names are written in a small place.
+const SIGNS = {
+  "0xBA": ";", "0xBB": "=", "0xBC": ",", "0xBD": "-", "0xBE": ".", "0xBF": "/", "0xC0": "`",
+  "0xDB": "[", "0xDC": "\\", "0xDD": "]", "0xDE": "'",
+};
+const SHORT = {
+  Backspace: "Bksp", PageUp: "PgUp", PageDown: "PgDn", Insert: "Ins", Delete: "Del",
+  NumpadMultiply: "N*", NumpadAdd: "N+", NumpadSubtract: "N-", NumpadDecimal: "N.", NumpadDivide: "N/",
+};
+const KINDS = ["button", "pressure", "pulse", "axis"];
+const MOUSE = "Mouse";
+const ME = "keyboard";
+
+const t = words({
+  hint: ["Pick a control, then press the key for it. The keys are those of the PC that srs runs on.", "点一个位置，再按下要用的键。按键以运行 srs 的这台电脑的键盘为准。", "操作を選んで、使うキーを押してください。キーは srs が動いている PC のものです。"],
+  press: ["Press the key for", "按下要用的键：", "使うキーを押してください："],
+  axis: ["Moved by", "控制方式：", "動かす方法："],
+  esc: ["Esc leaves it as it is.", "按 Esc 取消。", "Esc でキャンセル。"],
+  mouse: ["The mouse", "用鼠标", "マウス"],
+  none: ["No key", "不绑定", "割り当てなし"],
+  default: ["Default: ", "恢复默认：", "既定値："],
+  cancel: ["Cancel", "取消", "キャンセル"],
+  saved: ["Saved.", "已保存。", "保存しました。"],
+  also: ["is also the key of", "也是这些操作的键：", "は次の操作にも使われています："],
+  refused: ["Settings can only be changed on the PC that srs runs on.", "只能在运行 srs 的电脑上修改。", "設定は srs が動いている PC でのみ変更できます。"],
+  failed: ["srs does not answer.", "srs 没有响应。", "srs が応答しません。"],
+  more: ["Other controls", "其他操作", "その他の操作"],
+  all: ["Use the defaults for all", "全部恢复默认", "すべて既定値に戻す"],
+  sure: ["Use the default keys for everything?", "把所有按键恢复成默认？", "すべてのキーを既定値に戻しますか？"],
+  nothing: ["There is nothing that a key can work yet.", "还没有可以用按键控制的东西。", "キーで操作できるものがまだありません。"],
+});
+const $ = (id) => document.getElementById(id);
+
+let known = new Map();   // a control -> { default, set, value }, as the settings have it
+let mine = new Map();    // what was set here and srs has not told yet: a control -> a key, or null for the default
+let spots = [];          // what shows keys: { ids, node, write }
+let built = "";
+let asked = null;        // { id, spot }: the control that a key is being picked for
+let swallow = false;     // the key that was just taken is let go of yet
+
+const sign = (key) => SIGNS[key] ?? key;
+const short = (key) => SIGNS[key] ?? SHORT[key] ?? key.replace(/^Numpad/, "N");
+const nameOf = (id) => say(bus.member(id)?.control?.texts) || id;
+const kindOf = (id) => bus.member(id)?.control?.kind;
+const serviceOf = (id) => bus.member(id)?.service ?? id.split(".")[0];
+/** What the control is another name of, and that of what, to where the value is. */
+function leads(id) {
+  const way = [];
+  for (let m = bus.member(id); m?.ref_target && way.length < 8; m = bus.member(way.at(-1))) {
+    way.push(`${m.ref_target.service}.${m.ref_target.member}`);
+  }
+  return way;
+}
+const arrows = (id) => leads(id).map((to) => `→ ${to}`).join(" ");
+
+/** As srs writes the key, however the config has it. */
+function plain(key) {
+  if (!key) return "";
+  if (key.toLowerCase() === "mouse") return MOUSE;
+  const hex = /^0x[0-9a-f]+$/i.test(key) ? NAMES[Number(key)] : undefined;
+  return hex ?? NAMES.find((n) => n && n.toLowerCase() === key.toLowerCase()) ?? key;
+}
+const preset = (id) => plain(known.get(id)?.default ?? "");
+function bound(id) {
+  if (mine.has(id)) return mine.get(id) ?? preset(id);
+  const one = known.get(id);
+  return one?.set ? plain(one.value) : preset(id);
+}
+
+// What the settings have -------------------------------------------------------------------------
+
+async function ask(change) {
+  const answer = await fetch("/api/settings", change && { method: "POST", body: JSON.stringify({ set: change }) });
+  if (answer.status === 403) throw new Error("refused");
+  if (!answer.ok) throw new Error("failed");
+  return answer.json();
+}
+
+let loads = 0;
+async function load() {
+  const mark = ++loads;
+  let all;
+  try {
+    all = await ask();
+  } catch (e) {
+    return tell(t(e.message), "bad");
+  }
+  if (mark !== loads) return;
+  const settings = all.plugins.find((p) => p.name === ME)?.settings ?? [];
+  known = new Map(settings
+    .filter((s) => s.kind !== "section" && !s.key.endsWith("*") && s.key !== `${ME}.enable`)
+    .map((s) => [s.key.slice(ME.length + 1), { default: s.custom ? "" : s.default, set: s.is_set, value: s.value }]));
+  // What was set here is in there by now, unless more has been set since.
+  if (!saving) mine = new Map();
+  if (started) build(panels);
+  paint();
+}
+
+let saving = 0;
+async function set(change) {
+  for (const [id, key] of Object.entries(change)) mine.set(id, key);
+  paint();
+  saving += 1;
+  try {
+    const answer = await ask(Object.fromEntries(Object.entries(change).map(([id, key]) => [`${ME}.${id}`, key])));
+    if (answer.error) throw new Error(`${answer.key}: ${answer.error}`);
+  } catch (e) {
+    for (const id of Object.keys(change)) mine.delete(id);
+    saving -= 1;
+    paint();
+    return tell(e.message in { refused: 1, failed: 1 } ? t(e.message) : e.message, "bad");
+  }
+  // srs reads the file once it stays as it is for a moment.
+  setTimeout(() => { saving -= 1; load(); }, 1200);
+}
+
+/** Gives the control the key, or none with `""`. */
+function give(id, key) {
+  const one = known.get(id);
+  // What is the default anyway is not written.
+  const value = key === preset(id) ? null : key;
+  if (value !== null || one?.set) set({ [id]: value });
+  const others = key ? bindable().filter((m) => m.id !== id && m.service === serviceOf(id) && bound(m.id) === key) : [];
+  if (others.length) tell(`${sign(key)} ${t("also")} ${others.map((m) => nameOf(m.id)).join(", ")}`, "warn");
+  else tell(t("saved"));
+}
+
+function tell(text, how = "") {
+  $("said").textContent = text;
+  $("said").className = how;
+}
+
+// Picking a key ----------------------------------------------------------------------------------
+
+function begin(spot) {
+  // Of a part that several controls press, the one that has a key is meant.
+  const id = spot.ids.find((i) => bound(i)) ?? spot.ids[0];
+  asked = { id, spot };
+  const axis = kindOf(id) === "axis";
+  const now = bound(id);
+  const usual = preset(id);
+  const pick = (key) => () => { end(); give(id, key); };
+  $("ask").replaceChildren(
+    el("p", {}, t(axis ? "axis" : "press"), " ", el("strong", {}, nameOf(id))),
+    el("p", { class: "mono muted" }, id),
+    leads(id).length ? el("p", { class: "to" }, arrows(id)) : "",
+    axis ? "" : el("p", { class: "muted" }, t("esc")),
+    el("div", { class: "do" },
+      axis && now !== MOUSE ? el("button", { type: "button", class: "primary", onclick: pick(MOUSE) }, t("mouse")) : "",
+      now ? el("button", { type: "button", onclick: pick("") }, t("none")) : "",
+      usual && usual !== now && !(axis && usual === MOUSE) ? el("button", { type: "button", onclick: pick(usual) }, t("default") + sign(usual)) : "",
+      el("button", { type: "button", onclick: end }, t("cancel"))));
+  $("ask").hidden = false;
+  // Below what was picked, and all of it on the page.
+  const box = spot.node.getBoundingClientRect();
+  const wide = $("ask").offsetWidth;
+  const left = Math.min(Math.max(8, box.left + box.width / 2 - wide / 2), document.documentElement.clientWidth - wide - 8);
+  $("ask").style.insetInlineStart = `${left}px`;
+  $("ask").style.insetBlockStart = `${box.bottom + scrollY + 10}px`;
+  paint();
+}
+
+function end() {
+  asked = null;
+  $("ask").hidden = true;
+  paint();
+}
+
+/** The key of an event as srs calls it. Some browsers have codes of their own for three keys. */
+function keyOf(e) {
+  const code = { 59: 0xba, 61: 0xbb, 173: 0xbd }[e.keyCode] ?? e.keyCode;
+  return NAMES[code] || null;
+}
+
+addEventListener("keydown", (e) => {
+  if (!asked) return;
+  // Every key may be picked, also those that do something on a page.
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.repeat) return;
+  const { id } = asked;
+  if (e.key === "Escape") return end();
+  const key = keyOf(e);
+  if (!key || kindOf(id) === "axis") return;
+  swallow = true;
+  end();
+  give(id, key);
+}, true);
+addEventListener("keyup", (e) => {
+  if (!swallow && !asked) return;
+  swallow = false;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+document.addEventListener("pointerdown", (e) => {
+  if (asked && !$("ask").contains(e.target) && !spots.some((s) => s.node === e.target)) end();
+});
+addEventListener("blur", () => { if (asked) end(); });
+
+// What there is to see ---------------------------------------------------------------------------
+
+const bindable = () => bus.graph.members.filter((m) => m.control && KINDS.includes(m.control.kind));
+
+/** The controls to show. What another of them is a name of is not shown again as itself, unless
+    the player gave it a key of its own. */
+function shown() {
+  const all = bindable();
+  const named = new Set(all.flatMap((m) => leads(m.id)));
+  return all.filter((m) => !named.has(m.id) || mine.has(m.id) || known.get(m.id)?.set);
+}
+
+function build(panels) {
+  const members = shown();
+  const now = JSON.stringify([panels, members.map((m) => [m.id, m.control.order, m.control.level, leads(m.id)]), document.documentElement.lang]);
+  if (now === built) return;
+  built = now;
+  if (asked) end();
+  spots = [];
+  const can = new Set(members.map((m) => m.id));
+  const watch = (id) => bus.watch(id, soon);
+
+  $("panels").replaceChildren(...panels.map((panel) => {
+    const { root, parts, write } = sketch(panel);
+    root.setAttribute("aria-label", say(panel.texts));
+    for (const part of parts) {
+      const { control, shows = [] } = part.shape;
+      // Those that say where in a state they are, are not controls of their own.
+      const ids = [control, ...shows.filter((s) => s.at === undefined).map((s) => s.id)].filter((id) => can.has(id));
+      const { node } = part;
+      // What only shows something, such as a light, has no key.
+      if (!ids.length) {
+        node.remove();
+        part.text?.remove();
+        continue;
+      }
+      node.classList.add("input");
+      node.setAttribute("tabindex", "0");
+      node.setAttribute("role", "button");
+      const spot = { ids, node, write: (keys) => write(part, keys.map(short).join(" ")) };
+      node.addEventListener("click", () => begin(spot));
+      node.addEventListener("keydown", (e) => { if (!asked && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); swallow = true; begin(spot); } });
+      ids.forEach(watch);
+      spots.push(spot);
+    }
+    return el("div", { class: "cabinet" }, root);
+  }));
+  // Only as large as what is left of it.
+  for (const root of $("panels").querySelectorAll("svg")) {
+    const { x, y, width, height } = root.getBBox();
+    if (width && height) root.setAttribute("viewBox", `${x - 6} ${y - 6} ${width + 12} ${height + 12}`);
+  }
+
+  const games = new Set(panels.flatMap((p) => p.shapes.map((s) => s.control?.split(".")[0]).filter(Boolean)));
+  const title = (service) => say(panels.find((p) => p.shapes.some((s) => s.control?.startsWith(`${service}.`)))?.texts);
+  const row = (m) => {
+    const cap = el("button", { type: "button", class: "cap" });
+    const spot = { ids: [m.id], node: cap, write: (keys) => { cap.textContent = keys.map(sign).join(" ") || "–"; } };
+    cap.addEventListener("click", () => begin(spot));
+    watch(m.id);
+    spots.push(spot);
+    const to = arrows(m.id);
+    return el("div", { class: "row" },
+      el("span", { class: "what", title: m.id }, el("span", { class: "name" }, nameOf(m.id)), to ? el("span", { class: "to", title: to }, to) : ""),
+      cap);
+  };
+  // The controls of a service in the groups that it has them in, each in its order.
+  const group = (service, some) => {
+    some.sort((a, b) => a.control.order - b.control.order || a.id.localeCompare(b.id));
+    const groups = [...new Set(some.map((m) => m.control.group))];
+    return [
+      el("h2", {}, title(service) || service, title(service) ? el("span", { class: "mono" }, service) : ""),
+      ...groups.flatMap((g) => {
+        const here = some.filter((m) => m.control.group === g);
+        const name = say(here[0].control.group_texts) || g;
+        return [name ? el("h3", {}, name) : "", el("div", { class: "rows" }, ...here.map(row))];
+      }),
+    ];
+  };
+  const first = (m) => (games.has(m.service) || m.service === "nfc") && m.control.level === "normal";
+  const by = (some) => [...new Set(some.map((m) => m.service))]
+    .sort((a, b) => games.has(b) - games.has(a) || a.localeCompare(b))
+    .flatMap((service) => group(service, some.filter((m) => m.service === service)));
+  const rest = members.filter((m) => !first(m));
+  const open = $("more")?.open;
+  $("lists").replaceChildren(
+    ...by(members.filter(first)),
+    rest.length ? el("details", { id: "more", open }, el("summary", {}, t("more")), ...by(rest)) : "",
+    members.length ? "" : el("p", { class: "muted" }, t("nothing")));
+}
+
+/** The controls that are there and have a key that the player gave them. Keys for what is not
+    there now, such as those of another game, are left alone. */
+const changed = () => shown().map((m) => m.id).filter((id) => mine.has(id) || known.get(id)?.set);
+
+let waiting = false;
+function soon() {
+  if (waiting) return;
+  waiting = true;
+  requestAnimationFrame(() => {
+    waiting = false;
+    paint();
+  });
+}
+
+function paint() {
+  for (const { ids, node, write } of spots) {
+    const keys = [...new Set(ids.map(bound).filter(Boolean))];
+    write(keys);
+    const label = `${nameOf(ids[0])}: ${keys.map(sign).join(", ") || t("none")}`;
+    if (node.getAttribute("aria-label") !== label) node.setAttribute("aria-label", label);
+    node.classList.toggle("set", keys.length > 0);
+    node.classList.toggle("none", !keys.length);
+    node.classList.toggle("own", ids.some((id) => bound(id) !== preset(id)));
+    node.classList.toggle("on", ids.some((id) => kindOf(id) !== "axis" && bus.state(id).value?.bytes.some((b) => b !== 0)));
+    node.classList.toggle("asking", asked !== null && ids.includes(asked.id));
+  }
+  $("all").hidden = !changed().length;
+}
+
+let panels = [];
+let started = false;
+bus.onGraph((graph) => {
+  // The graph says what kind each control is, so nothing is drawn before it is there.
+  if (!graph.members.length) return;
+  if (!started) {
+    started = true;
+    bus.watch("webui.panels", (state) => {
+      panels = declared(state);
+      build(panels);
+      paint();
+    });
+    load();
+  }
+  build(panels);
+  paint();
+});
+onLang(() => {
+  $("hint").textContent = t("hint");
+  $("all").textContent = t("all");
+  if (started) {
+    build(panels);
+    paint();
+  }
+});
+$("all").onclick = () => {
+  if (!confirm(t("sure"))) return;
+  set(Object.fromEntries(changed().map((id) => [id, null])));
+  tell(t("saved"));
+};
+</script>
+</body>
+</html>

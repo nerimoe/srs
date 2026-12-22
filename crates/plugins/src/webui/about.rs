@@ -15,6 +15,7 @@ impl Plugin for About {
     fn start(_: Ctx, (): (), (http, webui): (Http, WebUi)) -> Result<Self> {
         let page = Page::new("about")
             .order(1000)
+            .icon("M11 7h2v2h-2V7zm0 4h2v6h-2v-6zm1-9a10 10 0 100 20 10 10 0 000-20zm0 18a8 8 0 110-16 8 8 0 010 16z")
             .text("en", "About")
             .text("zh", "关于")
             .text("ja", "情報");

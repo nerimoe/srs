@@ -198,18 +198,13 @@ impl Chusan {
         self.interface.state("touch")
     }
 
-    /// Column `1..=16` of the slider from the left (`slider.<n>`), as
-    /// [`crate::Slider::column`].
-    pub fn slider(&self, column: u8) -> Result<State> {
-        self.interface.state(&format!("slider.{column}"))
-    }
-
-    /// The upper cell of column `1..=16` alone (`slider.<n>.up`).
+    /// The upper cell of column `1..=16` of the slider from the left (`slider.<n>.up`), as
+    /// [`crate::Slider::column_up`].
     pub fn slider_up(&self, column: u8) -> Result<State> {
         self.interface.state(&format!("slider.{column}.up"))
     }
 
-    /// The lower cell of column `1..=16` alone (`slider.<n>.down`).
+    /// The lower cell of column `1..=16` (`slider.<n>.down`).
     pub fn slider_down(&self, column: u8) -> Result<State> {
         self.interface.state(&format!("slider.{column}.down"))
     }

@@ -4,7 +4,7 @@
 //! Configuration lives in `[keyboard]`:
 //! - `enable = true`
 //! - `<service>.<member> = "<key>"` (or `"Mouse"` for `Axis`, `""` to disable), e.g.
-//!   `mai2.p1_button1 = "W"`, `io4.switch.0.2 = "Space"`, `chusan.slider.1 = "Z"`,
+//!   `mai2.p1_button1 = "W"`, `io4.switch.0.2 = "Space"`, `chusan.slider.1.up = "S"`,
 //!   `nfc.scan = "Enter"` (TOML `[keyboard.mai2]\np1_button1 = "W"` flattens identically).
 //!
 //! Default presets cover all built-in game services (`mai2`, `mu3`, `chusan`, `chuni`) and
@@ -46,6 +46,7 @@ use srs_plugin::control::ControlKind;
 use srs_plugin::graph::{MemberInfo, MemberKind};
 use srs_plugin::plugin::register;
 use srs_plugin::settings::{Config, Setting, Settings};
+use srs_plugin::web::{Http, Page, Place, WebUi};
 use srs_plugin::{Ctx, Interface, Plugin, Registrar, Result, State, Update};
 
 use crate::keys::Key;
@@ -103,38 +104,55 @@ const PRESETS: &[(&str, &str)] = &[
     ("chusan.test", "F1"),
     ("chusan.service", "F2"),
     ("chusan.coin", "F3"),
-    ("chusan.ir1", "1"),
-    ("chusan.ir2", "2"),
-    ("chusan.ir3", "3"),
-    ("chusan.ir4", "4"),
-    ("chusan.ir5", "5"),
-    ("chusan.ir6", "6"),
-    ("chusan.slider.1", "Z"),
-    ("chusan.slider.2", "S"),
-    ("chusan.slider.3", "X"),
-    ("chusan.slider.4", "D"),
-    ("chusan.slider.5", "C"),
-    ("chusan.slider.6", "F"),
-    ("chusan.slider.7", "V"),
-    ("chusan.slider.8", "G"),
-    ("chusan.slider.9", "B"),
-    ("chusan.slider.10", "H"),
-    ("chusan.slider.11", "N"),
-    ("chusan.slider.12", "J"),
-    ("chusan.slider.13", "M"),
-    ("chusan.slider.14", "K"),
-    ("chusan.slider.15", "0xBC"),
-    ("chusan.slider.16", "L"),
+    ("chusan.ir1", "4"),
+    ("chusan.ir2", "5"),
+    ("chusan.ir3", "6"),
+    ("chusan.ir4", "7"),
+    ("chusan.ir5", "8"),
+    ("chusan.ir6", "9"),
+    // As segatools has them: a key for two columns of the slider, both cells of each.
+    ("chusan.slider.1.up", "S"),
+    ("chusan.slider.1.down", "S"),
+    ("chusan.slider.2.up", "S"),
+    ("chusan.slider.2.down", "S"),
+    ("chusan.slider.3.up", "D"),
+    ("chusan.slider.3.down", "D"),
+    ("chusan.slider.4.up", "D"),
+    ("chusan.slider.4.down", "D"),
+    ("chusan.slider.5.up", "F"),
+    ("chusan.slider.5.down", "F"),
+    ("chusan.slider.6.up", "F"),
+    ("chusan.slider.6.down", "F"),
+    ("chusan.slider.7.up", "G"),
+    ("chusan.slider.7.down", "G"),
+    ("chusan.slider.8.up", "G"),
+    ("chusan.slider.8.down", "G"),
+    ("chusan.slider.9.up", "H"),
+    ("chusan.slider.9.down", "H"),
+    ("chusan.slider.10.up", "H"),
+    ("chusan.slider.10.down", "H"),
+    ("chusan.slider.11.up", "J"),
+    ("chusan.slider.11.down", "J"),
+    ("chusan.slider.12.up", "J"),
+    ("chusan.slider.12.down", "J"),
+    ("chusan.slider.13.up", "K"),
+    ("chusan.slider.13.down", "K"),
+    ("chusan.slider.14.up", "K"),
+    ("chusan.slider.14.down", "K"),
+    ("chusan.slider.15.up", "L"),
+    ("chusan.slider.15.down", "L"),
+    ("chusan.slider.16.up", "L"),
+    ("chusan.slider.16.down", "L"),
     // Legacy CHUNITHM (`chuni`)
     ("chuni.test", "F1"),
     ("chuni.service", "F2"),
     ("chuni.coin", "F3"),
-    ("chuni.ir1", "1"),
-    ("chuni.ir2", "2"),
-    ("chuni.ir3", "3"),
-    ("chuni.ir4", "4"),
-    ("chuni.ir5", "5"),
-    ("chuni.ir6", "6"),
+    ("chuni.ir1", "4"),
+    ("chuni.ir2", "5"),
+    ("chuni.ir3", "6"),
+    ("chuni.ir4", "7"),
+    ("chuni.ir5", "8"),
+    ("chuni.ir6", "9"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,17 +197,17 @@ impl Config for KeyboardConfig {
                 .text(
                     "en",
                     "Keyboard",
-                    "Plays games and triggers controls using keys or the mouse. Map any control by full ID (<service>.<member> = \"Key\"), such as mai2.test = \"F1\", chusan.slider.1 = \"Z\", nfc.scan = \"Enter\", or io4.switch.0.2 = \"Space\"; use \"Mouse\" for axis controls or \"\" to disable. Built-in presets cover standard game keys automatically. Run `srs.exe --describe` to inspect all live controls and IDs.",
+                    "Plays games and triggers controls using keys or the mouse. Map any control by full ID (<service>.<member> = \"Key\"), such as mai2.test = \"F1\", chusan.slider.1.up = \"S\", nfc.scan = \"Enter\", or io4.switch.0.2 = \"Space\"; use \"Mouse\" for axis controls or \"\" to disable. Built-in presets cover standard game keys automatically. Run `srs.exe --describe` to inspect all live controls and IDs.",
                 )
                 .text(
                     "zh",
                     "键盘",
-                    "用键盘或鼠标控制游戏。按完整 ID（<服务>.<成员> = \"按键\"）绑定任意操作，例如 mai2.test = \"F1\"、chusan.slider.1 = \"Z\"、nfc.scan = \"Enter\"、io4.switch.0.2 = \"Space\"；摇杆/轴向可用 \"Mouse\"，留空 \"\" 可禁用。常用游戏按键已自带预设。运行 `srs.exe --describe` 可查看所有可用操作及其 ID。",
+                    "用键盘或鼠标控制游戏。按完整 ID（<服务>.<成员> = \"按键\"）绑定任意操作，例如 mai2.test = \"F1\"、chusan.slider.1.up = \"S\"、nfc.scan = \"Enter\"、io4.switch.0.2 = \"Space\"；摇杆/轴向可用 \"Mouse\"，留空 \"\" 可禁用。常用游戏按键已自带预设。运行 `srs.exe --describe` 可查看所有可用操作及其 ID。",
                 )
                 .text(
                     "ja",
                     "キーボード",
-                    "キーボードやマウスでゲームを操作します。完全 ID（<サービス>.<メンバー> = \"キー\"）で任意の操作を割り当てられます（例: mai2.test = \"F1\"、chusan.slider.1 = \"Z\"、nfc.scan = \"Enter\"、io4.switch.0.2 = \"Space\"）。軸操作には \"Mouse\"、無効化には \"\" を使います。標準キーはプリセット済みです。`srs.exe --describe` で全コントロールと ID を確認できます。",
+                    "キーボードやマウスでゲームを操作します。完全 ID（<サービス>.<メンバー> = \"キー\"）で任意の操作を割り当てられます（例: mai2.test = \"F1\"、chusan.slider.1.up = \"S\"、nfc.scan = \"Enter\"、io4.switch.0.2 = \"Space\"）。軸操作には \"Mouse\"、無効化には \"\" を使います。標準キーはプリセット済みです。`srs.exe --describe` で全コントロールと ID を確認できます。",
                 ),
             Setting::new("enable", Some(true))
                 .text("en", "On", "")
@@ -694,6 +712,13 @@ fn resolve_member<'a>(
     None
 }
 
+/// The page of the settings, with what each key is called here.
+fn page_html() -> String {
+    let names: Vec<String> = (0..=255u16).map(|code| Key(code).label()).collect();
+    let names = serde_json::to_string(&names).expect("names of keys are text");
+    include_str!("keyboard.html").replacen("/*KEYS*/[]", &names, 1)
+}
+
 struct Keyboard {
     coord: Arc<Coordinator>,
 }
@@ -704,6 +729,15 @@ impl Plugin for Keyboard {
     type Uses = ();
 
     fn start(ctx: Ctx, config: KeyboardConfig, (): ()) -> Result<Self> {
+        // Where there are pages, its settings are one on which a key is picked by pressing it.
+        ctx.when(|_, (http, webui): (Http, WebUi)| {
+            let page = Page::new("keyboard")
+                .place(Place::Settings)
+                .text("en", "Keys")
+                .text("zh", "按键")
+                .text("ja", "キー");
+            webui.page(&http, &page, &page_html())
+        })?;
         Self::start_with_counter(ctx, config, Arc::new(AtomicUsize::new(0)))
     }
 
@@ -1345,6 +1379,19 @@ mod tests {
     use winhook::toml::TomlDoc;
 
     #[test]
+    fn the_page_knows_the_keys_by_the_names_that_the_config_has() {
+        let page = page_html();
+        assert!(!page.contains("/*KEYS*/"));
+        let names = page.split_once("const NAMES = ").unwrap().1.split_once(";\n").unwrap().0;
+        let names: Vec<String> = serde_json::from_str(names).unwrap();
+        assert_eq!(names.len(), 256);
+        for (code, name) in names.iter().enumerate().skip(1) {
+            assert_eq!(Key::parse(name), Some(Key(code as u16)), "{name}");
+        }
+        assert_eq!((&*names[0], &*names[0x68], &*names[0xBC]), ("", "Numpad8", "0xBC"));
+    }
+
+    #[test]
     fn only_controls_of_a_fitting_kind_are_bound() {
         let member = |kind, control: Option<srs_plugin::control::Control>| MemberInfo {
             service: "svc".into(),
@@ -1432,7 +1479,7 @@ mod tests {
                     let exp = ctx.provide("slider")?;
                     let mut keep = vec![exp.state("touch", MergeMode::Max)?];
                     for c in 1..=16 {
-                        for part in ["", ".up", ".down"] {
+                        for part in [".up", ".down"] {
                             let name = format!("column.{c}{part}");
                             keep.push(exp.state(&name, MergeMode::Max)?);
                             exp.describe(
@@ -1475,7 +1522,12 @@ mod tests {
         let services: Vec<String> = graph.services().into_iter().map(|s| s.name).collect();
         let members = graph.members(None);
 
-        let mut per_service_keys: HashMap<String, BTreeSet<u16>> = HashMap::new();
+        // A key is that of one control of a service, or of several cells of its slider.
+        let mut per_service_keys: HashMap<String, BTreeSet<(u16, String)>> = HashMap::new();
+        let among = |id: &str, control: &srs_plugin::control::Control| match control.kind {
+            ControlKind::Pressure => control.group.clone(),
+            _ => id.to_string(),
+        };
         for &(id, raw_val) in PRESETS {
             assert!(!id.starts_with("io4.") && !id.starts_with("slider."), "raw preset: {id}");
             let member = resolve_member(id, &services, &members)
@@ -1488,17 +1540,21 @@ mod tests {
                 (ControlKind::Axis, BindingValue::Mouse) => {}
                 (ControlKind::Pulse, BindingValue::Key(k)) => {
                     assert_eq!(member.kind, MemberKind::State);
+                    let keys = per_service_keys.entry(member.service.clone()).or_default();
                     assert!(
-                        per_service_keys.entry(member.service.clone()).or_default().insert(k.0),
+                        keys.iter().all(|(key, of)| *key != k.0 || *of == among(id, &ctrl)),
                         "key collision on {id} ({raw_val})"
                     );
+                    keys.insert((k.0, among(id, &ctrl)));
                 }
                 (ControlKind::Button | ControlKind::Pressure, BindingValue::Key(k)) => {
                     assert_eq!(member.kind, MemberKind::State);
+                    let keys = per_service_keys.entry(member.service.clone()).or_default();
                     assert!(
-                        per_service_keys.entry(member.service.clone()).or_default().insert(k.0),
+                        keys.iter().all(|(key, of)| *key != k.0 || *of == among(id, &ctrl)),
                         "key collision on {id} ({raw_val})"
                     );
+                    keys.insert((k.0, among(id, &ctrl)));
                 }
                 other => panic!("mismatch on preset '{id}': {other:?}"),
             }

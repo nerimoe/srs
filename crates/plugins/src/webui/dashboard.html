@@ -6,39 +6,45 @@
 <title>srs</title>
 <link rel="stylesheet" href="/ui/srs.css">
 <style>
-  main { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; align-items: start; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 14px; align-items: start; }
   .game { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-block-end: 12px; }
+  .game h1 { font-size: 15px; font-weight: 500; margin: 0; }
   /* As dark in both themes: it is there to show lights. */
-  .cabinet { background: #12151b; border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-block-end: 16px; }
-  svg { display: block; inline-size: 100%; block-size: auto; max-block-size: 68dvh; touch-action: none; user-select: none; -webkit-user-select: none; }
-  .shape { fill: #262c37; stroke: #4a5465; stroke-width: 1; }
+  .cabinet { background: #131314; border-radius: var(--round); padding: 16px; margin-block-end: 14px; box-shadow: var(--shadow); }
+  svg { display: block; inline-size: 100%; block-size: auto; max-block-size: 66dvh; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .shape { fill: #282a2c; stroke: #5c5f5e; stroke-width: 1; }
   .input { cursor: pointer; }
-  .input:hover { stroke: #aebbd0; }
+  .input:hover { stroke: #c4c7c5; }
   .input:focus { outline: none; }
-  .mine { stroke: #6aa9ff; stroke-width: 3; }
+  .mine { stroke: #a8c7fa; stroke-width: 3; }
   .input.on { stroke: #fff; stroke-width: 5; }
   .input:focus-visible { stroke: #ffd166; stroke-width: 4; }
-  .knob { fill: #c5cedb; pointer-events: none; }
+  .knob { fill: #c4c7c5; pointer-events: none; }
   text {
-    fill: #e7ebf1; font: 600 13px system-ui, sans-serif; text-anchor: middle; dominant-baseline: central;
-    pointer-events: none; paint-order: stroke; stroke: #12151b; stroke-width: 3px;
+    fill: #e3e3e3; font: 500 13px var(--sans); text-anchor: middle; dominant-baseline: central;
+    pointer-events: none; paint-order: stroke; stroke: #131314; stroke-width: 3px;
   }
   .rest { display: flex; flex-wrap: wrap; gap: 8px; }
-  .rest button { touch-action: none; user-select: none; -webkit-user-select: none; min-block-size: 36px; }
+  .rest button { touch-action: none; user-select: none; -webkit-user-select: none; min-block-size: 36px; background: var(--panel); box-shadow: var(--shadow); }
+  .rest button:hover { background: var(--press); }
   .rest button.down { background: var(--accent); color: var(--on-accent); }
-  .rest button.mine { border-color: var(--accent); }
-  aside { display: grid; gap: 16px; }
+  .rest button.mine { box-shadow: inset 0 0 0 2px var(--accent); }
+  aside { display: grid; gap: 14px; }
   aside ul { list-style: none; margin: 0; padding: 0; }
+  aside li + li { margin-block-start: 2px; }
   .plugin {
-    display: flex; justify-content: space-between; gap: 8px; text-align: start;
-    inline-size: calc(100% + 16px); margin-inline: -8px; padding: 6px 8px; border-color: transparent; background: none;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; text-align: start;
+    inline-size: calc(100% + 24px); margin-inline: -12px; padding: 8px 12px; background: none; color: var(--text);
   }
-  .plugin[aria-pressed="true"] { background: var(--raised); border-color: var(--accent); }
-  .now { color: var(--ok); font-weight: 600; }
-  dl { margin: 0 0 8px; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; }
+  .plugin[aria-pressed="true"] { background: var(--nav-on); color: var(--nav-on-fg); font-weight: 500; }
+  .plugin .muted, .plugin .now { font-size: 12.5px; font-weight: 400; }
+  .plugin[aria-pressed="true"] .muted { color: inherit; }
+  .now { color: var(--ok); font-weight: 500; }
+  #one li { padding-block: 6px; border-block-start: 1px solid var(--line-soft); font-size: 13px; }
+  dl { margin: 0 0 10px; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
   dt { color: var(--muted); }
   dd { margin: 0; }
-  @media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); padding: 12px; } }
+  @media (max-width: 1000px) { main { grid-template-columns: minmax(0, 1fr); } }
 </style>
 </head>
 <body>
@@ -54,7 +60,7 @@
   </aside>
 </main>
 <script type="module">
-import { bus, declared, el, onLang, say, words } from "/ui/srs.js";
+import { bus, declared, el, onLang, say, sketch, svg, words } from "/ui/srs.js";
 
 const t = words({
   from: ["Plugins that press", "影响输入的插件", "入力に関わるプラグイン"],
@@ -76,12 +82,6 @@ const t = words({
 });
 const $ = (id) => document.getElementById(id);
 const LABEL = "page";
-
-function svg(tag, props) {
-  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-  for (const [k, v] of Object.entries(props)) node.setAttribute(k, v);
-  return node;
-}
 
 // Parts of the drawing, and buttons for what is not in it: { control, light, node, reads }.
 // `reads` is what presses it: states, with the byte `at` of those that have several inputs.
@@ -169,12 +169,8 @@ function watchLight(id) {
 
 // The drawing ------------------------------------------------------------------------------------
 
-function make(shape) {
-  const { rect, circle, path, control, light } = shape;
-  const node = path ? svg("path", { d: path })
-    : circle ? svg("circle", { cx: circle[0], cy: circle[1], r: circle[2] })
-    : svg("rect", { x: rect[0], y: rect[1], width: rect[2], height: rect[3], rx: shape.round ?? 2 });
-  node.classList.add("shape");
+function make({ shape, node }) {
+  const { rect, control, light } = shape;
   const part = { control, light, node, rect, reads: control ? [{ id: control }, ...(shape.shows ?? [])] : [] };
   if (control) {
     node.classList.add("input");
@@ -194,25 +190,16 @@ function draw(state) {
   parts = [];
   detail = null;
   $("panels").replaceChildren(...panels.map((panel) => {
-    const root = svg("svg", { viewBox: `0 0 ${panel.size[0]} ${panel.size[1]}`, role: "group" });
-    const above = [];
-    for (const shape of panel.shapes) {
-      const part = make(shape);
+    const { root, parts: shapes } = sketch(panel);
+    for (const one of shapes) {
+      const part = make(one);
       parts.push(part);
-      root.append(part.node);
-      const { rect, circle } = shape;
-      if (rect && isAxis(shape.control)) {
+      const { rect } = one.shape;
+      if (rect && isAxis(one.shape.control)) {
         part.knob = svg("rect", { class: "knob", y: rect[1], width: 14, height: rect[3], rx: 3 });
-        above.push(part.knob);
-      }
-      if (shape.label) {
-        const [x, y] = shape.middle ?? circle ?? [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2];
-        const label = svg("text", { x, y });
-        label.textContent = shape.label;
-        above.push(label);
+        root.append(part.knob);
       }
     }
-    root.append(...above);
     const box = el("div", { class: "cabinet" }, root);
     box.texts = panel.texts;
     return box;
@@ -417,7 +404,7 @@ bus.onGraph((graph) => {
   if (!graph.members.length) return;
   if (!started) {
     started = true;
-    bus.watch("dashboard.panels", (state) => {
+    bus.watch("webui.panels", (state) => {
       draw(state);
       title();
       soon();

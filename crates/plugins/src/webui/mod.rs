@@ -12,6 +12,8 @@
 //! - `State`: `pages` (`MergeMode::Keyed`), one page per line, `<id> <JSON>`, with its `path`,
 //!   its `order` among the tabs, `place` (`tab`, or `settings` for with the settings of the plugin)
 //!   and `texts`, what it is called by language
+//! - `State`: `panels` (`MergeMode::Keyed`), one drawing of a cabinet per line, `<id> <JSON>`, for
+//!   any page to show. See "Drawings" in `docs/plugins.md`
 
 mod about;
 mod bus;
@@ -62,6 +64,7 @@ impl Plugin for WebUi {
     fn start(ctx: Ctx, _: Settings, http: Http) -> Result<Self> {
         let service = ctx.provide("webui")?;
         let _pages = service.state("pages", MergeMode::Keyed)?;
+        let _panels = service.state("panels", MergeMode::Keyed)?;
         http.on_request(|request| {
             let path = request.path.strip_suffix("index.html").unwrap_or(request.path);
             match (request.method, path) {

@@ -159,13 +159,14 @@ pub struct Page {
     id: String,
     order: i32,
     place: Place,
+    icon: Option<String>,
     texts: Vec<(String, String)>,
 }
 
 impl Page {
     /// `id` is part of its address: letters, digits, `.`, `-` and `_`.
     pub fn new(id: &str) -> Self {
-        Self { id: id.into(), order: 100, place: Place::Tab, texts: Vec::new() }
+        Self { id: id.into(), order: 100, place: Place::Tab, icon: None, texts: Vec::new() }
     }
 
     /// Tabs come in this order. Those of srs are 0 to 1000; 100 unless set.
@@ -176,6 +177,13 @@ impl Page {
 
     pub fn place(mut self, place: Place) -> Self {
         self.place = place;
+        self
+    }
+
+    /// What is drawn next to its name: the `d` of one SVG path in a box of 24 by 24, as the
+    /// Material icons are. Without it, the page gets the same picture as others without.
+    pub fn icon(mut self, path: &str) -> Self {
+        self.icon = Some(path.into());
         self
     }
 
@@ -200,8 +208,10 @@ impl Page {
             Place::Tab => "tab",
             Place::Settings => "settings",
         };
+        let icon =
+            self.icon.as_deref().map(|d| format!("\"icon\":{},", json(d))).unwrap_or_default();
         format!(
-            "{} {{\"path\":{},\"order\":{},\"place\":\"{place}\",\"texts\":{{{}}}}}",
+            "{} {{\"path\":{},\"order\":{},\"place\":\"{place}\",{icon}\"texts\":{{{}}}}}",
             self.id,
             json(&self.path()),
             self.order,

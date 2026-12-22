@@ -20,14 +20,10 @@ impl Emulator for Slider {
 
     fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
         let touch = svc.state("touch", MergeMode::Max)?;
-        // Each column as a whole, then its upper and its lower cell alone.
+        // The upper and the lower cell of each column.
         let mut columns = Vec::with_capacity(SLIDER_COLUMNS);
         for c in 1..=SLIDER_COLUMNS {
-            let parts = [
-                ("", "", "", ""),
-                (".up", ", upper", "上", "上"),
-                (".down", ", lower", "下", "下"),
-            ];
+            let parts = [(".up", ", upper", "上", "上"), (".down", ", lower", "下", "下")];
             let mut states = Vec::with_capacity(parts.len());
             for (at, (part, en, zh, ja)) in parts.into_iter().enumerate() {
                 let name = format!("column.{c}{part}");
@@ -38,7 +34,7 @@ impl Emulator for Slider {
                         .advanced()
                         .group("slider")
                         .group_texts(&[("en", "Slider"), ("zh", "滑条"), ("ja", "スライダー")])
-                        .order((at * SLIDER_COLUMNS + c) as u16)
+                        .order((c * 2 + at) as u16)
                         .text("en", &format!("Slider column {c}{en}"), "")
                         .text("zh", &format!("滑条第 {c} 列{zh}"), "")
                         .text("ja", &format!("スライダー列 {c}{ja}"), ""),
@@ -46,8 +42,8 @@ impl Emulator for Slider {
                 commands.refresh_on(&state)?;
                 states.push(state);
             }
-            let [whole, up, down] = <[_; 3]>::try_from(states).ok().expect("three of them");
-            columns.push((whole, up, down));
+            let [up, down] = <[_; 2]>::try_from(states).ok().expect("two of them");
+            columns.push((up, down));
         }
         let lights = svc.state("slider.lights", MergeMode::Latest)?;
         commands.refresh_on(&touch)?;
@@ -67,11 +63,10 @@ impl Emulator for Slider {
                     let pressure = |state: &State| {
                         state.value(|data| data.and_then(|d| d.first().copied()).unwrap_or(0))
                     };
-                    for (i, (whole, up, down)) in columns.iter().enumerate() {
+                    for (i, (up, down)) in columns.iter().enumerate() {
                         let at = (SLIDER_COLUMNS - 1 - i) * 2;
-                        let whole = pressure(whole);
-                        cells[at] = cells[at].max(whole).max(pressure(up));
-                        cells[at + 1] = cells[at + 1].max(whole).max(pressure(down));
+                        cells[at] = cells[at].max(pressure(up));
+                        cells[at + 1] = cells[at + 1].max(pressure(down));
                     }
                     cmd.reply(&cells);
                 }
@@ -129,13 +124,17 @@ mod tests {
     }
 
     #[test]
-    fn columns_count_from_the_left_and_press_both_cells() {
+    fn columns_count_from_the_left() {
         let rig = Rig::new("slider", "", "SDHD", Frame::new);
         let slider = rig.service_as::<Touch>();
-        let _c1 = slider.column(1).unwrap();
-        _c1.set(&[128]);
-        let _c16 = slider.column(16).unwrap();
-        _c16.set(&[60]);
+        let _c1 = [slider.column_up(1).unwrap(), slider.column_down(1).unwrap()];
+        _c1.iter().for_each(|cell| {
+            cell.set(&[128]);
+        });
+        let _c16 = [slider.column_up(16).unwrap(), slider.column_down(16).unwrap()];
+        _c16.iter().for_each(|cell| {
+            cell.set(&[60]);
+        });
         rig.device.process(&request(0x03, &[]));
         let mut out = [0u8; 256];
         let n = srs_plugin::device::RawDevice::on_read(&rig.device, &mut out).unwrap();
@@ -147,15 +146,17 @@ mod tests {
     }
 
     #[test]
-    fn the_cells_of_a_column_are_pressed_alone_too() {
+    fn the_cells_of_a_column_are_pressed_alone() {
         let rig = Rig::new("slider", "", "SDHD", Frame::new);
         let slider = rig.service_as::<Touch>();
         let up = slider.column_up(1).unwrap();
         up.set(&[100]);
         let down = slider.column_down(16).unwrap();
         down.set(&[50]);
-        let whole = slider.column(2).unwrap();
-        whole.set(&[70]);
+        let all = slider.touch().unwrap();
+        let mut touch = [0u8; SLIDER_CELLS];
+        touch[28..30].fill(70);
+        all.set(&touch);
         let harder = slider.column_up(2).unwrap();
         harder.set(&[90]);
         rig.device.process(&request(0x03, &[]));
@@ -165,7 +166,7 @@ mod tests {
         // The cells count from the right, the upper one of a column first.
         assert_eq!(cells[30..32], [100, 0]);
         assert_eq!(cells[0..2], [0, 50]);
-        // The column presses both, and the harder one counts.
+        // With what sets all cells at once, the harder one counts.
         assert_eq!(cells[28..30], [90, 70]);
     }
 

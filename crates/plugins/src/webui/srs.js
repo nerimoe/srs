@@ -58,6 +58,40 @@ export function el(tag, props = {}, ...children) {
   return node;
 }
 
+export function svg(tag, props = {}) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(props)) node.setAttribute(k, v);
+  return node;
+}
+
+/**
+ * A drawing of the state `panels` of `webui` as an SVG: `{ root, parts }`, with a part
+ * `{ shape, node, text, middle }` for each of its shapes. `text` is what is written on it, if
+ * anything, and `write(part, words)` writes on it.
+ */
+export function sketch(panel) {
+  const root = svg("svg", { viewBox: `0 0 ${panel.size[0]} ${panel.size[1]}`, role: "group" });
+  const parts = panel.shapes.map((shape) => {
+    const { rect, circle, path } = shape;
+    const node = path ? svg("path", { d: path })
+      : circle ? svg("circle", { cx: circle[0], cy: circle[1], r: circle[2] })
+      : svg("rect", { x: rect[0], y: rect[1], width: rect[2], height: rect[3], rx: shape.round ?? 2 });
+    node.classList.add("shape");
+    root.append(node);
+    const middle = shape.middle ?? circle ?? (rect ? [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2] : [0, 0]);
+    return { shape, node, middle, text: null };
+  });
+  const write = (part, words) => {
+    if (!part.text) {
+      part.text = svg("text", { x: part.middle[0], y: part.middle[1] });
+      root.append(part.text);
+    }
+    part.text.textContent = words;
+  };
+  for (const part of parts) if (part.shape.label) write(part, part.shape.label);
+  return { root, parts, write };
+}
+
 /** What plugins have declared in a state, one `<id> <JSON>` per line: `[{ id, plugin, ... }]`. */
 export function declared(state) {
   const all = new Map();

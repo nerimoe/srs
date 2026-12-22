@@ -559,7 +559,7 @@ fn header(lang: &str) -> String {
 前面带 # 的 键 = 值 是默认值，去掉 # 再改才算你的设置；没去掉的，默认值变了也会跟着变。
 
 常见情况
-- 用键盘玩：保持默认即可。要改键时在 [keyboard] 里写完整操作 ID（如 mai2.test = 'F1'、chusan.slider.1 = 'Z'、nfc.scan = 'Enter'）；运行 `srs.exe --describe` 可列出所有操作。
+- 用键盘玩：保持默认即可。要改键时在 [keyboard] 里写完整操作 ID（如 mai2.test = 'F1'、chusan.slider.1.up = 'S'、nfc.scan = 'Enter'）；运行 `srs.exe --describe` 可列出所有操作。
 - 刷卡：按住 nfc.scan（默认 Enter），读卡器上就是卡号文件里的卡，见 [emulate.nfc.card_file]。
 - 读卡器有 srs 插件或 aimeio DLL：把它放进 srs_plugins 文件夹，其余保持默认。
 - 读卡器能直接和游戏通信（官方读卡器或兼容的）：在 [devices.nfc] 写 enable = false。
@@ -573,7 +573,7 @@ enable = false で無効にしたり、別のプラグインに置き換えた�
 # が付いた キー = 値 は初期値です。# を外して変えるとあなたの設定になります。付いたままなら、初期値が変わればそれに従います。
 
 よくある使い方
-- キーボードで遊ぶ：そのままで大丈夫です。変更する場合は [keyboard] に完全 ID（mai2.test = 'F1'、chusan.slider.1 = 'Z'、nfc.scan = 'Enter' など）を書きます。一覧は `srs.exe --describe` で確認できます。
+- キーボードで遊ぶ：そのままで大丈夫です。変更する場合は [keyboard] に完全 ID（mai2.test = 'F1'、chusan.slider.1.up = 'S'、nfc.scan = 'Enter' など）を書きます。一覧は `srs.exe --describe` で確認できます。
 - カードをかざす：nfc.scan（初期設定は Enter）を押している間、カードファイルのカードがリーダーに置かれます。[emulate.nfc.card_file] を参照。
 - カードリーダーに srs のプラグインか aimeio DLL がある：srs_plugins フォルダーに入れ、ほかはそのままにします。
 - カードリーダーがそれ自体でゲームと通信できる（純正品か互換品）：[devices.nfc] に enable = false と書きます。
@@ -587,7 +587,7 @@ turn it off with enable = false, or replace it with another one. Settings of plu
 A key = value after # is a default. Take the # away to make it yours; while it is there, it follows the default.
 
 What people usually want
-- Play with the keyboard: nothing to change. Override keys under [keyboard] by full ID (e.g. mai2.test = 'F1', chusan.slider.1 = 'Z', nfc.scan = 'Enter'); run `srs.exe --describe` to list all live IDs.
+- Play with the keyboard: nothing to change. Override keys under [keyboard] by full ID (e.g. mai2.test = 'F1', chusan.slider.1.up = 'S', nfc.scan = 'Enter'); run `srs.exe --describe` to list all live IDs.
 - Scan a card: while nfc.scan (Enter by default) is held, the card of the card files is on the reader, see [emulate.nfc.card_file].
 - A card reader that comes with a plugin for srs or an aimeio DLL: put it into the srs_plugins folder, and change nothing else.
 - A card reader that talks to the game by itself (an original one, or one that works like it): write enable = false in [devices.nfc].

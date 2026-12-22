@@ -1,40 +1,87 @@
-/* The looks of the pages of srs, for pages of plugins as well: /ui/srs.css */
+/* The looks of the pages of srs, for pages of plugins as well: /ui/srs.css
+   Cards have no outline: they stand out by their tone and their round corners. */
 :root {
   color-scheme: light dark;
-  --bg: #f4f5f7; --panel: #ffffff; --raised: #eceef2; --line: #d3d8e0;
-  --text: #1a1f29; --muted: #5a6475; --accent: #0b62d6; --on-accent: #ffffff;
-  --ok: #12803c; --warn: #9a5b00; --bad: #b3261e;
-  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --bg: #f8fafd; --panel: #ffffff; --raised: #eff3fa; --press: #e2e8f1;
+  --line: #d5dae1; --line-soft: #e8ecf1;
+  --text: #1f1f1f; --text-2: #3c4043; --muted: #5f6368;
+  --accent: #0b57d0; --on-accent: #ffffff; --nav-on: #d3e3fd; --nav-on-fg: #0b57d0;
+  --ok: #146c2e; --ok-bg: #e6f4ea; --warn: #8f5000; --warn-bg: #fdf0e0; --bad: #b3261e; --bad-bg: #fceeee;
+  --shadow: 0 1px 2px rgb(60 64 67 / 6%), 0 1px 3px 1px rgb(60 64 67 / 5%);
+  --round: 16px; --pill: 999px;
+  --sans: "Google Sans Text", "Google Sans", system-ui, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei UI", "Yu Gothic UI", sans-serif;
+  --mono: "Roboto Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #101318; --panel: #181c23; --raised: #232933; --line: #343c49;
-    --text: #e7ebf1; --muted: #9aa5b5; --accent: #6aa9ff; --on-accent: #08121f;
-    --ok: #4ccb7a; --warn: #f0b357; --bad: #ff8a80;
+    --bg: #131314; --panel: #1e1f20; --raised: #282a2c; --press: #37393b;
+    --line: #5c5f5e; --line-soft: #333537;
+    --text: #e3e3e3; --text-2: #c4c7c5; --muted: #a3a9ae;
+    --accent: #a8c7fa; --on-accent: #062e6f; --nav-on: #004a77; --nav-on-fg: #c2e7ff;
+    --ok: #6dd58c; --ok-bg: #12331e; --warn: #ffb95c; --warn-bg: #3d2c0e; --bad: #f2b8b5; --bad-bg: #4a1d1a;
+    --shadow: none;
   }
 }
 * { box-sizing: border-box; }
 body {
   margin: 0; background: var(--bg); color: var(--text);
-  font: 14px/1.5 system-ui, "Segoe UI", "Microsoft YaHei UI", "Yu Gothic UI", sans-serif;
+  font: 14px/1.55 var(--sans); -webkit-font-smoothing: antialiased;
 }
-main { padding: 20px; max-width: 1280px; margin-inline: auto; }
-h1 { font-size: 20px; line-height: 1.3; margin: 0 0 4px; text-wrap: balance; }
-h2 { font-size: 15px; margin: 0 0 8px; }
+::selection { background: var(--nav-on); color: var(--nav-on-fg); }
+main { padding: 4px 24px 36px; max-width: 1360px; }
+h1 { font-size: 20px; font-weight: 400; line-height: 1.3; letter-spacing: -.01em; margin: 0 0 4px; text-wrap: balance; }
+h2 { font-size: 15px; font-weight: 500; margin: 0 0 10px; }
 p { margin: 0 0 8px; max-width: 72ch; }
-a { color: var(--accent); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
 .muted { color: var(--muted); }
 .mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
-.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
-button, input, select, textarea {
-  font: inherit; color: var(--text); background: var(--panel);
-  border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px;
+.panel { background: var(--panel); border-radius: var(--round); padding: 20px 22px; box-shadow: var(--shadow); }
+
+button, input, select, textarea { font: inherit; color: var(--text); }
+button {
+  cursor: pointer; border: 0; border-radius: var(--pill); padding: 7px 16px;
+  background: var(--raised); color: var(--text-2); transition: background .15s;
 }
-input[type="checkbox"] { inline-size: 18px; block-size: 18px; accent-color: var(--accent); margin: 0; }
-button { cursor: pointer; }
-button:hover { background: var(--raised); }
-button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
-button.primary:hover { filter: brightness(1.08); }
-button.plain { border-color: transparent; background: none; color: var(--accent); padding: 2px 6px; }
+button:hover { background: var(--press); }
+button.primary { background: var(--accent); color: var(--on-accent); font-weight: 500; }
+button.primary:hover { background: var(--accent); filter: brightness(1.1); }
+button.plain { background: none; color: var(--accent); padding: 2px 10px; }
+button.plain:hover { background: var(--raised); }
+button:disabled { opacity: .38; cursor: default; pointer-events: none; }
+input:not([type="checkbox"], [type="range"]), select, textarea {
+  background: var(--raised); border: 1px solid transparent; border-radius: 10px; padding: 7px 12px;
+  transition: border-color .15s, background .15s;
+}
+select { cursor: pointer; }
+input:not([type="checkbox"], [type="range"]):focus, select:focus, textarea:focus { border-color: var(--accent); background: var(--panel); outline: none; }
+textarea { font-family: var(--mono); font-size: 12px; resize: vertical; }
+input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--bad); }
+/* A switch. */
+input[type="checkbox"] {
+  appearance: none; flex: none; margin: 0; padding: 0; cursor: pointer; position: relative;
+  inline-size: 36px; block-size: 20px; border: 0; border-radius: var(--pill); background: var(--line);
+}
+input[type="checkbox"]::before {
+  content: ""; position: absolute; inset-block-start: 2px; inset-inline-start: 2px;
+  inline-size: 16px; block-size: 16px; border-radius: 50%; background: #fff;
+  box-shadow: 0 1px 2px rgb(60 64 67 / 30%); transition: translate .15s;
+}
+input[type="checkbox"]:checked { background: var(--accent); }
+input[type="checkbox"]:checked::before { translate: 16px; background: var(--on-accent); }
+input[type="checkbox"]:disabled { opacity: .38; cursor: default; }
+input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input[type="range"] { accent-color: var(--accent); }
+
+.badge {
+  display: inline-block; padding: 3px 10px; border-radius: var(--pill); font-size: 11.5px; line-height: 1.4;
+  white-space: nowrap; background: var(--raised); color: var(--muted);
+}
+.badge.ok { background: var(--ok-bg); color: var(--ok); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
+.badge.bad { background: var(--bad-bg); color: var(--bad); }
+
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 [hidden] { display: none !important; }
+@media (max-width: 900px) { main { padding: 4px 14px 28px; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

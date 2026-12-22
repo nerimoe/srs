@@ -6,15 +6,16 @@
 <title>srs</title>
 <link rel="stylesheet" href="/ui/srs.css">
 <style>
-  main { display: grid; gap: 20px; max-width: 900px; }
-  dl { margin: 12px 0 0; display: grid; grid-template-columns: max-content 1fr; gap: 6px 20px; }
-  dt { color: var(--muted); }
+  main { display: grid; gap: 14px; max-width: 960px; }
+  dl { margin: 14px 0 0; display: grid; grid-template-columns: max-content 1fr; font-size: 13px; }
+  dt, dd { padding-block: 9px; border-block-start: 1px solid var(--line-soft); }
+  dt { color: var(--muted); padding-inline-end: 24px; }
   dd { margin: 0; overflow-wrap: anywhere; }
   .wide { overflow-x: auto; }
-  table { border-collapse: collapse; inline-size: 100%; }
-  th { text-align: start; color: var(--muted); font-weight: 600; }
-  th, td { padding: 6px 12px 6px 0; border-block-end: 1px solid var(--line); vertical-align: top; }
-  .running { color: var(--ok); font-weight: 600; white-space: nowrap; }
+  table { border-collapse: collapse; inline-size: 100%; font-size: 13px; }
+  th { text-align: start; color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+  th, td { padding: 10px 12px 10px 0; border-block-end: 1px solid var(--line-soft); vertical-align: top; }
+  tbody tr:last-child td { border-block-end: 0; }
 </style>
 </head>
 <body>
@@ -66,7 +67,8 @@ function draw() {
   $("rows").replaceChildren(...plugins.map((p) => el("tr", {},
     el("td", { class: "mono" }, p.name + (p.external ? ` (${p.file})` : "")),
     el("td", {}, p.version || "–"),
-    p.state === "running" ? el("td", { class: "running" }, t("running")) : el("td", {}, p.enabled ? p.why ?? p.state : t("off")))));
+    el("td", {}, p.state === "running" ? el("span", { class: "badge ok" }, t("running"))
+      : p.enabled ? p.why ?? p.state : el("span", { class: "badge" }, t("off"))))));
   $("plugins").hidden = !plugins.length;
 }
 

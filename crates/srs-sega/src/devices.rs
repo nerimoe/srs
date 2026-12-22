@@ -592,18 +592,13 @@ impl Slider {
         self.state("touch")
     }
 
-    /// How hard column `1..=16` is pressed, counted from the left as the player sees it: `u8`, 0
-    /// for not at all. Both of its cells; merged with [`Self::touch`], the highest value counts.
-    pub fn column(&self, column: u8) -> Result<State> {
-        self.state(&format!("column.{column}"))
-    }
-
-    /// The upper cell of column `1..=16` alone, as [`Self::column`].
+    /// How hard the upper cell of column `1..=16` is pressed, counted from the left as the player
+    /// sees it: `u8`, 0 for not at all. Merged with [`Self::touch`], the highest value counts.
     pub fn column_up(&self, column: u8) -> Result<State> {
         self.state(&format!("column.{column}.up"))
     }
 
-    /// The lower cell of column `1..=16` alone, as [`Self::column`].
+    /// The lower cell of column `1..=16`, as [`Self::column_up`].
     pub fn column_down(&self, column: u8) -> Result<State> {
         self.state(&format!("column.{column}.down"))
     }

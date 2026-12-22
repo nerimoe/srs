@@ -1,9 +1,9 @@
-//! The cabinets of the built-in games as the dashboard shows them: where each control is, and which
+//! The cabinets of the built-in games as pages show them: where each control is, and which
 //! light the game has for it. See "Drawings" in `docs/plugins.md`.
 
 use serde_json::{json, Value};
 
-/// The drawing `id`, as the state `panels` of `dashboard` has it.
+/// The drawing `id`, as the state `panels` of `webui` has it.
 fn panel(id: &str, texts: [&str; 3], size: [u32; 2], shapes: Vec<Value>) -> String {
     let [en, zh, ja] = texts;
     let texts = json!({ "en": en, "zh": zh, "ja": ja });
@@ -140,12 +140,8 @@ pub fn chusan() -> String {
                 "rect": [left + (column - 1) * width, y, width - 5, 60],
                 "round": 3,
                 "control": format!("chusan.slider.{column}.{part}"),
-                // The whole column presses it too, and so do those who set all cells at once,
-                // which count from the right.
-                "shows": [
-                    { "id": format!("chusan.slider.{column}") },
-                    { "id": "slider.touch", "at": from_right * 2 + cell },
-                ],
+                // Those who set all cells at once press it too, and they count from the right.
+                "shows": [{ "id": "slider.touch", "at": from_right * 2 + cell }],
                 "light": slider(from_right * 2),
             });
             if part == "up" {
@@ -197,6 +193,6 @@ mod tests {
         // The leftmost column has the last of the LEDs of the slider and the last of its cells.
         let first = shapes(&chusan());
         let first = first.iter().find(|s| s["control"] == "chusan.slider.1.down").unwrap();
-        assert_eq!((&first["light"]["at"], &first["shows"][1]["at"]), (&json!(90), &json!(31)));
+        assert_eq!((&first["light"]["at"], &first["shows"][0]["at"]), (&json!(90), &json!(31)));
     }
 }

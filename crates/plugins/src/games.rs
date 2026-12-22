@@ -7,7 +7,7 @@
 //! - Which devices it has beyond those of every cabinet, and where (to `devices`), its DIP
 //!   switches (to `srs`), what amdaemon needs changed for it to run outside a shop (to
 //!   `amdaemon`), and whether the game talks to devices itself (to `launch`).
-//! - What it looks like, for the dashboard (to `dashboard`), see [`crate::panels`].
+//! - What it looks like, for pages (to `webui`), see [`crate::panels`].
 //!
 //! CHUNITHM comes in two kinds of cabinet, `[game.chusan] cabinet`, which tell all of that apart.
 
@@ -33,7 +33,7 @@ trait Game {
     const CABINET_ORDER: u16;
     type Config;
     fn cabinet(config: &Self::Config) -> Cabinet;
-    /// The cabinet as the dashboard shows it, see [`panels`].
+    /// The cabinet as pages show it, see [`panels`].
     fn panel() -> String;
 }
 
@@ -231,9 +231,9 @@ game!(
 config! {
     #[name(en = "CHUNITHM", zh = "中二节奏", ja = "CHUNITHM")]
     #[doc(
-        en = "What the cabinet of CHUNITHM is like. The controls are called chusan.ir1 to chusan.ir6 and chusan.slider.1 to chusan.slider.16, from the left. chusan.slider.1.up and chusan.slider.1.down are the upper and the lower half of a column alone.",
-        zh = "中二节奏的机台是什么样的。操作的名字是 chusan.ir1 到 chusan.ir6，以及从左往右的 chusan.slider.1 到 chusan.slider.16。chusan.slider.1.up 和 chusan.slider.1.down 是单独的上半格和下半格。",
-        ja = "CHUNITHM の筐体がどういうものか。操作の名前は chusan.ir1 から chusan.ir6、左から chusan.slider.1 から chusan.slider.16 です。chusan.slider.1.up と chusan.slider.1.down は列の上半分と下半分だけです。",
+        en = "What the cabinet of CHUNITHM is like. The controls are called chusan.ir1 to chusan.ir6, and chusan.slider.1.up and chusan.slider.1.down to chusan.slider.16.up and chusan.slider.16.down: the upper and the lower cell of each column of the slider, from the left.",
+        zh = "中二节奏的机台是什么样的。操作的名字是 chusan.ir1 到 chusan.ir6，以及滑条从左往右每一列的上下两格：chusan.slider.1.up、chusan.slider.1.down 到 chusan.slider.16.up、chusan.slider.16.down。",
+        ja = "CHUNITHM の筐体がどういうものか。操作の名前は chusan.ir1 から chusan.ir6 と、スライダーの各列の上下のセルで、左から chusan.slider.1.up、chusan.slider.1.down … chusan.slider.16.up、chusan.slider.16.down です。",
     )]
     struct ChusanSettings {
         #[name(en = "Kind of cabinet", zh = "机台类型", ja = "筐体の種類")]
@@ -408,8 +408,8 @@ fn start<G: Game + FromGameHandles>(
     devices: impl Controls,
 ) -> Result<G> {
     describe(ctx, cabinet)?;
-    ctx.when_service("dashboard", |_, dashboard| {
-        let state = dashboard.state("panels")?;
+    ctx.when_service("webui", |_, webui| {
+        let state = webui.state("panels")?;
         state.set(G::panel().as_bytes());
         Ok(state)
     })?;
@@ -495,14 +495,10 @@ fn start<G: Game + FromGameHandles>(
 
     if let Some(slider) = devices.slider() {
         svc.reference("touch", slider.target("touch"), RefTransform::Identity)?;
-        // Each column as a whole, which presses both of its cells, then the cells alone.
-        let parts = [
-            ("", "", "", ""),
-            (".up", ", upper", " 上", " 上"),
-            (".down", ", lower", " 下", " 下"),
-        ];
-        for (at, (part, en, zh, ja)) in parts.into_iter().enumerate() {
-            for column in 1..=SLIDER_COLUMNS {
+        // The upper and the lower cell of each column, from the left.
+        let parts = [(".up", ", upper", " 上", " 上"), (".down", ", lower", " 下", " 下")];
+        for column in 1..=SLIDER_COLUMNS {
+            for (at, (part, en, zh, ja)) in parts.into_iter().enumerate() {
                 svc.control(
                     &format!("slider.{column}{part}"),
                     slider.target(&format!("column.{column}{part}")),
@@ -510,7 +506,7 @@ fn start<G: Game + FromGameHandles>(
                     Control::pressure()
                         .group("slider")
                         .group_texts(GROUP_SLIDER)
-                        .order((5 + at * SLIDER_COLUMNS + column) as u16)
+                        .order((5 + column * 2 + at) as u16)
                         .text("en", &format!("Slider {column}{en}"), "")
                         .text("zh", &format!("滑条 {column}{zh}"), "")
                         .text("ja", &format!("スライダー {column}{ja}"), ""),
@@ -644,7 +640,7 @@ mod tests {
             "红外感应"
         );
         assert_eq!(
-            graph.find("chusan.slider.1").unwrap().control().unwrap().kind,
+            graph.find("chusan.slider.1.up").unwrap().control().unwrap().kind,
             ControlKind::Pressure
         );
         assert_eq!(graph.find("chusan.coin").unwrap().kind, srs_plugin::graph::MemberKind::State);
@@ -737,8 +733,10 @@ mod tests {
         cells[5] = 200;
         let _touch = chusan.touch().unwrap();
         _touch.set(&cells);
-        let _s1 = chusan.slider(1).unwrap();
-        _s1.set(&[128]);
+        let _s1 = [chusan.slider_up(1).unwrap(), chusan.slider_down(1).unwrap()];
+        _s1.iter().for_each(|cell| {
+            cell.set(&[128]);
+        });
         slider.process(&request(0x03, &[]));
         let mut out = [0u8; 64];
         let n = slider.on_read(&mut out).unwrap();

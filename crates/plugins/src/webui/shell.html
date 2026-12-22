@@ -7,40 +7,86 @@
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/ui/srs.css">
 <style>
-  body { block-size: 100dvh; display: grid; grid-template-rows: auto 1fr; }
-  header {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 0 20px;
-    padding-inline: 20px; background: var(--panel); border-block-end: 1px solid var(--line);
+  /* The side is as the page is, with no line between them. */
+  body { block-size: 100dvh; display: flex; overflow: hidden; }
+  .side {
+    inline-size: 244px; flex: none; display: flex; flex-direction: column; padding: 10px 12px 14px;
+    transition: inline-size .2s cubic-bezier(.2, 0, 0, 1);
   }
-  .brand { font-weight: 700; font-size: 16px; }
-  nav { flex: 1 1 0; min-inline-size: 0; }
-  nav ul { list-style: none; margin: 0; padding: 0; display: flex; overflow-x: auto; }
+  .side.narrow { inline-size: 72px; }
+  .top { display: flex; align-items: center; gap: 6px; block-size: 60px; flex: none; }
+  .round {
+    inline-size: 40px; block-size: 40px; flex: none; padding: 0; background: none;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .brand { font-size: 16px; font-weight: 500; color: var(--text-2); padding-inline-start: 4px; }
+  svg { inline-size: 20px; block-size: 20px; flex: none; fill: currentColor; }
+  nav { margin-block-start: 6px; overflow-y: auto; }
+  nav ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
   nav a {
-    display: block; padding: 12px 14px 9px; color: var(--muted); text-decoration: none;
-    white-space: nowrap; border-block-end: 3px solid transparent;
+    display: flex; align-items: center; gap: 14px; padding: 10px 16px; border-radius: var(--pill);
+    color: var(--text-2); white-space: nowrap; overflow: hidden; transition: background .15s;
   }
-  nav a:hover { color: var(--text); }
-  nav a:focus-visible { outline-offset: -3px; }
-  nav a[aria-current="page"] { color: var(--text); font-weight: 600; border-color: var(--accent); }
-  .side { display: flex; align-items: center; gap: 12px; padding-block: 6px; margin-inline-start: auto; }
-  #status { color: var(--bad); font-weight: 600; }
-  iframe { inline-size: 100%; block-size: 100%; border: 0; display: block; }
-  @media (max-width: 700px) {
-    header { padding-inline: 12px; }
-    nav { order: 1; flex-basis: 100%; }
+  nav a:hover { background: var(--press); text-decoration: none; }
+  nav a svg { opacity: .75; }
+  nav a[aria-current="page"] { background: var(--nav-on); color: var(--nav-on-fg); font-weight: 600; }
+  nav a[aria-current="page"] svg { opacity: 1; }
+  nav a:focus-visible { outline-offset: -2px; }
+  .foot { margin-block-start: auto; padding: 12px 16px 2px; font-size: 12px; color: var(--muted); }
+  .foot div { display: flex; justify-content: space-between; gap: 8px; padding-block: 3px; }
+  .foot b { color: var(--text-2); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .narrow :is(.brand, .name, .foot) { display: none; }
+  .narrow nav a { justify-content: center; padding-inline: 0; }
+
+  .content { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; }
+  .bar {
+    block-size: 60px; flex: none; display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; padding-inline: 24px;
+  }
+  .bar h1 { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .right { display: flex; align-items: center; gap: 12px; }
+  #status { color: var(--bad); font-weight: 500; font-size: 12.5px; }
+  .dot { inline-size: 8px; block-size: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 16%, transparent); }
+  .dot.lost { background: var(--bad); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bad) 16%, transparent); }
+  iframe { flex: 1; min-block-size: 0; inline-size: 100%; border: 0; display: block; }
+
+  @media (max-width: 900px) {
+    body { flex-direction: column; }
+    .side, .side.narrow { inline-size: 100%; padding: 4px 12px; flex-direction: row; align-items: center; gap: 8px; }
+    .top { block-size: 48px; }
+    .top .round, .foot, .narrow .foot { display: none; }
+    .brand, .narrow .brand { display: block; }
+    nav { margin: 0; flex: 1; min-inline-size: 0; overflow-x: auto; scrollbar-width: none; }
+    nav ul { flex-direction: row; }
+    nav a, .narrow nav a { padding: 8px 14px; gap: 8px; }
+    .narrow .name { display: inline; }
+    .bar { block-size: 48px; padding-inline: 14px; }
   }
 </style>
 </head>
 <body>
-<header>
-  <span class="brand">srs</span>
-  <nav id="nav"><ul id="tabs"></ul></nav>
-  <div class="side">
-    <span id="status" role="status"></span>
-    <select id="lang"><option value="en">English</option><option value="zh">中文</option><option value="ja">日本語</option></select>
+<aside class="side" id="side">
+  <div class="top">
+    <button class="round" id="fold" type="button" aria-controls="side"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v2H3V6zm0 5h18v2H3v-2zm0 5h18v2H3v-2z"/></svg></button>
+    <span class="brand">srs</span>
   </div>
-</header>
-<iframe id="page" title="srs"></iframe>
+  <nav id="nav"><ul id="tabs"></ul></nav>
+  <div class="foot">
+    <div><span id="l-version"></span><b id="version"></b></div>
+    <div><span id="l-game"></span><b id="game"></b></div>
+  </div>
+</aside>
+<div class="content">
+  <div class="bar">
+    <h1 id="title"></h1>
+    <div class="right">
+      <span id="status" role="status"></span>
+      <span class="dot" id="dot" aria-hidden="true"></span>
+      <select id="lang"><option value="en">English</option><option value="zh">中文</option><option value="ja">日本語</option></select>
+    </div>
+  </div>
+  <iframe id="page" title="srs"></iframe>
+</div>
 <script type="module">
 import { bus, declared, el, onLang, pickLang, say, words } from "/ui/srs.js";
 
@@ -48,21 +94,39 @@ const t = words({
   pages: ["Pages", "页面", "ページ"],
   language: ["Language", "语言", "言語"],
   lost: ["Not connected to srs", "没有连上 srs", "srs に接続していません"],
+  fold: ["Show or hide the names", "收起或展开侧边栏", "サイドバーを開閉"],
+  version: ["Version", "版本", "バージョン"],
+  game: ["Game", "游戏", "ゲーム"],
 });
 const $ = (id) => document.getElementById(id);
+// A page that names no picture gets this one.
+const PLAIN = "M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5C13 2.12 11.88 1 10.5 1S8 2.12 8 3.5V5H4c-1.1 0-1.99.9-1.99 2v3.8H3.5c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2V20c0 1.1.9 2 2 2h3.8v-1.5c0-1.49 1.21-2.7 2.7-2.7 1.49 0 2.7 1.21 2.7 2.7V22H17c1.1 0 2-.9 2-2v-4h1.5c1.38 0 2.5-1.12 2.5-2.5S21.88 11 20.5 11z";
+const FOLDED = "srs.side";
 let pages = [];
 let shown = null;
+
+function icon(d) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  path.setAttribute("d", typeof d === "string" && d ? d : PLAIN);
+  svg.append(path);
+  return svg;
+}
 
 function draw() {
   const id = decodeURIComponent(location.hash.slice(1));
   const page = pages.find((p) => p.id === id) ?? pages[0];
   if (!page) return;
+  const name = (p) => say(p.texts) || p.id;
   $("tabs").replaceChildren(...pages.map((p) => el("li", {}, el("a", {
     href: `#${encodeURIComponent(p.id)}`,
+    title: name(p),
     "aria-current": p === page ? "page" : null,
-  }, say(p.texts) || p.id))));
-  $("page").title = say(page.texts) || page.id;
-  document.title = `${$("page").title} - srs`;
+  }, icon(p.icon), el("span", { class: "name" }, name(p))))));
+  $("title").textContent = $("page").title = name(page);
+  document.title = `${name(page)} - srs`;
   if (shown !== page.path) {
     shown = page.path;
     // Not one more step to go back from.
@@ -72,6 +136,18 @@ function draw() {
 
 function status() {
   $("status").textContent = bus.connected ? "" : t("lost");
+  $("dot").classList.toggle("lost", !bus.connected);
+}
+
+function fold(narrow) {
+  $("side").classList.toggle("narrow", narrow);
+  $("fold").setAttribute("aria-expanded", !narrow);
+}
+
+function facts() {
+  const text = (id) => bus.state(id).value?.text ?? "";
+  $("version").textContent = text("srs.version") || "–";
+  $("game").textContent = `${text("srs.game_id")} ${text("srs.game_version")}`.trim() || "–";
 }
 
 bus.watch("webui.pages", (state) => {
@@ -83,16 +159,27 @@ bus.watch("webui.pages", (state) => {
     draw();
   }
 });
+for (const id of ["srs.version", "srs.game_id", "srs.game_version"]) bus.watch(id, facts);
 addEventListener("hashchange", draw);
 bus.onStatus(status);
 onLang((l) => {
   $("lang").value = l;
   $("lang").setAttribute("aria-label", t("language"));
   $("nav").setAttribute("aria-label", t("pages"));
+  $("fold").setAttribute("aria-label", t("fold"));
+  $("fold").title = t("fold");
+  $("l-version").textContent = t("version");
+  $("l-game").textContent = t("game");
   status();
   draw();
 });
 $("lang").onchange = () => pickLang($("lang").value);
+$("fold").onclick = () => {
+  const narrow = !$("side").classList.contains("narrow");
+  localStorage.setItem(FOLDED, narrow ? "narrow" : "");
+  fold(narrow);
+};
+fold(localStorage.getItem(FOLDED) === "narrow");
 </script>
 </body>
 </html>

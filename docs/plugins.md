@@ -334,7 +334,7 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `nfc` | `State`: `card`, `scan` (`Control::button` Normal); `Hook`: `emulate` | `nfc.polling.changed`, `nfc.card.detected`, `nfc.card.read`, `nfc.card.removed`, `nfc.led.changed`, `nfc.led.thinca`, `nfc.mode.normal` |
 | `led15070` | — | `led15070.fet.updated`, `led15070.dc.updated`, `led15070.gs.updated` |
 | `led15093` | — *(the light boards of CHUNITHM)* | `led15093.updated` |
-| `slider` | `State`: `touch`, `column.1..16`, `column.1..16.up`, `column.1..16.down` (`Control::pressure` Advanced) *(the slider of CHUNITHM)* | `slider.lights` |
+| `slider` | `State`: `touch`, `column.1..16.up`, `column.1..16.down` (`Control::pressure` Advanced) *(the slider of CHUNITHM)* | `slider.lights` |
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |
 | `hwmon` | `State`: `cpu_temp` | — |
@@ -343,10 +343,9 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | `update` | — *(replaceable via `provide("update")`; checks `[update] url` and the plugins that say where their updates are in the background, and replaces `srs.exe` and their DLLs for the next launch, see [Updates](#updates))* | — |
 | `http` | *(`[http] enable = false` turns it off, `listen = "127.0.0.1:48080"`, `allow_remote = false`, `names = []`)* `State`: `listen`; `Hook`: `request` (receives HTTP/1.1 request bytes, return `Flow::Stop` with full HTTP response bytes for what `http` does not answer itself). Read-only REST (`/api/graph`, `/api/states`) + single RFC 6455 WebSocket (`/api/ws`) with client-driven ref-counted subscriptions and socket-scoped control inputs. No CORS: browsers may only call or upgrade it from its own pages (`Origin` / `Sec-Fetch-Site` checked), and the `Host` must name this PC: `localhost`, an address (a loopback one unless `allow_remote`) or one of `names`, so that a page of another site cannot reach it by pointing a name of its own at this PC (DNS rebinding), with `allow_remote` neither | — |
 | `relay` | *(off by default; `[relay] enable = true`, `Uses = Srs`)* Passes what the game sends to its servers through srs, and logs every connection and every HTTP request. It says nothing in `names`, but changes what comes of it (`Srs::on_tables`), so that it counts whichever plugin leads a name where. For each name that leads to a server, it listens at an address of this PC (127.83.82.x, at the ports of `[relay] ports`; names that lead to one server as they are first seen share an address, as amdaemon needs it) and passes on what arrives to the server that the name leads to at that time; names lead to 192.0.2.x, which `addresses` leads to where it listens, since amdaemon does not take an address of this PC for a server. HTTP requests get the name of the server as `Host`, and one connection each. `State`: `paths` (`MergeMode::Keyed`), the paths of questions over HTTP that plugins want to see, one per line; `Hook`: `exchange`, such a question and its answer before the game gets it, which handlers may change. It also has an address of the relay that a handler can give to the game in place of one more server. Use `srs_sega::Relay::on_exchange`; the bytes are described at `srs_sega::relay::Exchange`. The built-in plugin `allnet` puts the server of the game itself there, which the startup server names. So a name may lead to another server while the game runs, such as with another `default` in `[dns]`: what arrives from then on goes there, and the relay asks the new server again what led to one more server, for the one that goes with it. Change servers between two plays only; what the game got from the old server as it started stays until it starts again | — |
-| `webui` | `State`: `pages` (`MergeMode::Keyed`), the pages of plugins, one `<id> <JSON>` per line, see [Pages](#pages). Serves the page around them at `/`, and `/ui/srs.css` and `/ui/srs.js` for them; with `srs.exe --setup` it opens the browser | — |
-| `dashboard` | *(from `page.dashboard`)* `State`: `panels` (`MergeMode::Keyed`), the cabinets of games as they are drawn, see [Pages](#pages) | — |
+| `webui` | `State`: `pages` (`MergeMode::Keyed`), the pages of plugins, and `panels` (`MergeMode::Keyed`), the cabinets of games as they are drawn, each one `<id> <JSON>` per line, see [Pages](#pages). Serves the page around them at `/`, and `/ui/srs.css` and `/ui/srs.js` for them; with `srs.exe --setup` it opens the browser | — |
 | `devices` | `State`: `declare` (`MergeMode::Keyed`), which devices the cabinet has and how the game reaches them, one per line (`device::Devices::declare`); of several plugins, the one loaded last counts for a key. io4, nfc, vfd, nusec and hwmon are declared by `devices` itself. The game learns them when it starts. Settings: `[devices.<id>] enable = false` only, for a real device. `Hook`: `resolve` (`device::Devices::get(name)` resolves aliases & on-demand `com<N>` ports; a device may be claimed before it is declared; replaceable via `provide("devices")`) | — |
-| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; declarative `Control` refs onto `io4` and `slider`)* `State`: player buttons, `test`, `service`, `mu3` `lever` (`IntConvert` `Axis`), `chusan` `slider.1`..`slider.16` (a column, both of its cells) and `slider.<n>.up`/`.down` (one cell alone), `coin` (ref onto `io4.coin`), plus the undescribed internal ref `chusan.touch` | `coin` |
+| `mai2` / `mu3` / `chusan` / `chuni` | *(provided by `game.*` plugins; declarative `Control` refs onto `io4` and `slider`)* `State`: player buttons, `test`, `service`, `mu3` `lever` (`IntConvert` `Axis`), `chusan` `slider.<n>.up`/`.down` (the upper and the lower cell of column 1 to 16 of the slider), `coin` (ref onto `io4.coin`), plus the undescribed internal ref `chusan.touch` | `coin` |
 | `launch` | `State`: `game`, the game with its arguments when `[launch]` names none; `game_hook`, `[0]` when the game leaves its devices to amdaemon; `Hook`: `daemon`, run before the processes start, for a plugin that sets what to start first. `State`: `game_dlls`, `daemon_dlls`, more DLLs to load into the game or amdaemon, one path per line, merged with those of `[launch]`; only those of the kind of the process are loaded *(settings in `[launch]`; disable it to start the game some other way)* | `launch.process.started`, `launch.process.exited` |
 | `amdaemon` | `State`: `path`, where amdaemon is (set by `auto`); `change` (`MergeMode::Keyed`), changes to its JSON, one per line, `key = <JSON>`, the plugin loaded last counting for a key. Setting: `delivery`, `server` or `client`, which is DIP switch 1. It gives `launch` the command line and `devices` the card reader | — |
 | `mux.<device>` | `Hook`: `command`, `reply`; `State`: `snapshot` (`MergeMode::Latest`), `mirror.per_read` (`MergeMode::Keyed`), `refresh` (`MergeMode::Latest`). Use `command::Mux` or `srs_on_command` | `commands`, `commands.dropped` |
@@ -371,11 +370,12 @@ fn start(_: Ctx, _: Settings, (http, webui): (Http, WebUi)) -> Result<Self> {
 }
 ```
 
-- `.place(Place::Settings)` shows it with the settings of the plugin instead of in a tab.
+- `.place(Place::Settings)` makes it the settings of the plugin instead of a tab: the page of settings shows it in place of the form that srs makes, below the switch that turns the plugin on and off, and as high as what it shows. Such a page saves what is set in it itself, with `POST /api/settings`. While the plugin does not run its page is not there, so the form is. `keyboard` has such a page: a key is picked for a control by pressing it, on the drawing of the cabinet or in the list below it.
+- `.icon("M3 13h8V3H3v10z...")` is the picture next to its name on the side: the `d` of one SVG path in a box of 24 by 24, as the Material icons are. Without the SDK it is `"icon"` in the JSON. A page without one gets a picture that all such pages share.
 - `http.on_request(|request| ...)` answers anything else, also below `/api/`, such as what the page asks for. `request.is_local()` says whether it comes from this PC. What `http` answers itself (`/api/graph`, `/api/states`, `/api/ws`) does not get there.
 - Without the SDK: attach to the hook `request` of `http`, and set the state `pages` of `webui` to `<id> <JSON>` on one line: `lamps {"path":"/pages/lamps/","order":200,"place":"tab","texts":{"en":"Lamps"}}`.
 
-`/ui/srs.css` has the looks of the other pages, light and dark. `/ui/srs.js` has what most pages need; it only uses the API below:
+`/ui/srs.css` has the looks of the other pages, light and dark. A page has a `<main>` with what it shows in boxes of the class `panel`; its name is above it already, so it needs no heading of its own. `button.primary`, `button.plain`, `.badge` (with `ok`, `warn` or `bad`), `.muted` and `.mono` are there, and a checkbox is a switch. `/ui/srs.js` has what most pages need; it only uses the API below:
 
 ```html
 <link rel="stylesheet" href="/ui/srs.css">
@@ -387,7 +387,7 @@ bus.release("chusan.ir1");
 </script>
 ```
 
-**Drawings.** The dashboard knows no cabinet: the plugin of a game says what it looks like, in the state `panels` of the service `dashboard`, as `<id> <JSON>` on one line. Set it in `ctx.when_service("dashboard", ...)`.
+**Drawings.** No page knows a cabinet: the plugin of a game says what it looks like, in the state `panels` of the service `webui`, as `<id> <JSON>` on one line. Set it in `ctx.when_service("webui", ...)`. The dashboard and the keys of `keyboard` show it.
 
 | Key | Meaning |
 |---|---|
@@ -480,7 +480,7 @@ Everything is little endian and without padding unless noted. The `srs-sega` cra
 | Name | Payload |
 |---|---|
 | `io4` `switch.<group>.<bit>`, `test`, `service`, and all buttons of `mai2` / `mu3` / `chusan` / `chuni` | `u8`: 1 = pressed |
-| `slider` `column.<n>`, `chusan` `slider.<n>` | `u8`: how hard column `n` (1 to 16, from the left as the player sees it) is pressed, both of its cells. `column.<n>.up`/`.down` and `slider.<n>.up`/`.down`: its upper or its lower cell alone |
+| `slider` `column.<n>.up`/`.down`, `chusan` `slider.<n>.up`/`.down` | `u8`: how hard the upper or the lower cell of column `n` (1 to 16, from the left as the player sees it) is pressed. A column has no state of its own: who presses a whole column sets both |
 | `io4` `active_low` | `[u16; 2]`: one bit per switch of each group, that of the plugin loaded last |
 | `io4` `adc.<n>`, `spinner.<n>` | `u16` |
 | `io4` `unique` | Up to 29 raw bytes of the report |

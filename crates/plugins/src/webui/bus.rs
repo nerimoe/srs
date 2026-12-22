@@ -131,8 +131,12 @@ impl Plugin for BusPage {
     type Uses = (Http, WebUi);
 
     fn start(_: Ctx, (): (), (http, webui): (Http, WebUi)) -> Result<Self> {
-        let tab =
-            Page::new("bus").order(900).text("en", "Bus").text("zh", "总线").text("ja", "バス");
+        let tab = Page::new("bus")
+            .order(900)
+            .icon("M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z")
+            .text("en", "Bus")
+            .text("zh", "总线")
+            .text("ja", "バス");
         Ok(Self { _page: webui.page(&http, &tab, &page())? })
     }
 }

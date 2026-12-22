@@ -162,7 +162,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | **`keyboard`** | `RESIDENT`，按需 `when_service` | 单一内置键盘/鼠标映射插件，根据 `[keyboard]` 与 `Graph` 中的已描述控件动态建立绑定，使用带按键标签的连接写入 `State`（`Pulse` 类亦作为 `State` 写入） |
 | **`http`** | `provides = ["http"]` | 仅基于公共 SDK 与 `std::net` 实现的只读 HTTP + RFC 6455 WebSocket API：提供只读 `/api/graph`、`/api/states`，以及唯一实时/输入通道 `GET /api/ws`；按客户端请求按需引用计数订阅状态（无客户端时零订阅，`prefixes` 默认不匹配 `mux.*.commands` 等高频内部日志以保住共享内存快照快路径），仅允许向已描述控件发送输入并在断开或心跳超时时立即释放该连接打开的全部输入；自己不处理的请求（含其他 `/api/*`）经 `Hook("request")` 交给别的插件，并注明是否来自本机（`x-srs-peer`）。默认仅允许 loopback 地址，绑定非回环地址需显式开启 `allow_remote`；无 CORS，WebSocket 握手同样严格校验 `Origin`、`Sec-Fetch-Site` 与 `Host`（`Host` 须指本机：`localhost`、地址（未开 `allow_remote` 时仅回环地址）或 `[http] names` 中的名称，开了 `allow_remote` 也挡住 DNS 重绑定）；`http` 停止后连接线程不再调用它（等正在进行的调用结束，并关闭套接字） |
 | **`webui`** | `provides = ["webui"]`, `uses = ["http"]` | 网页外壳：把各插件在状态 `pages` 里声明的页面各放进一个标签页（独立 iframe），并提供公共的 `/ui/srs.css`、`/ui/srs.js`。它不认识任何页面，第三方插件用同一条路（`srs_plugin::web`）。`srs.exe --setup`（状态 `srs.setup`）时打开浏览器，`launch` 则不启动游戏 |
-| **`page.dashboard`** | `provides = ["dashboard"]`, `uses = ["http", "webui"]` | 仪表板：按状态 `panels` 画出机台，同步灯光，点按即输入，并标出哪些插件能按到哪里。它不懂任何机台，图由 `game.*` 声明（`crates/plugins/src/panels.rs`） |
+| **`page.dashboard`** | `uses = ["http", "webui"]` | 仪表板：按 `webui` 的状态 `panels` 画出机台，同步灯光，点按即输入，并标出哪些插件能按到哪里。它不懂任何机台，图由 `game.*` 声明（`crates/plugins/src/panels.rs`） |
 | **`page.settings`** | `uses = ["http", "webui"]` | 设置页与 `/api/settings`，表单由各插件声明的设置项生成。和 `srs` 一样由宿主直接交给它能力（`manage.rs`：列出插件与设置、校验并就地改 `srs.toml`、保留注释），因为插件之间看不到彼此的设置。只接受本机请求；`secret` 的设置只说有没有设 |
 | **`page.bus`** / **`page.about`** | `uses = ["http", "webui"]` | 总线上的全部控件与来源；版本、路径与插件状态 |
 | **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载 segatools 的 `aimeio` / `mai2io` / `mu3io` / `chuniio` DLL 的 `legacy` 插件（DLL 导出的每一组都会初始化，与游戏无关，因为 DLL 内部可能互相依赖）。各适配器只通过 `dllhost` 按名字调用函数：x64 DLL 在 srs.exe 里调用；x86 DLL 由 SysWOW64 的 rundll32 加载 x86 hook（入口 `DllHostW`）作宿主，经两条命名管道（调用 / 回调）转发，宿主随 srs 退出 |
@@ -240,11 +240,11 @@ dipsw 和一个 io4 按键在总线看来是同一种东西：某个插件以自
 | 映射 | 是什么 | 归谁 |
 | :--- | :--- | :--- |
 | 硬件地址 → 名字与控件描述 | 机台知识，固定不变：`chusan.ir1` 是 `io4.switch.0.13` | 游戏插件，用 `Export::control` 一步定义引用、声明式 `RefTransform` 与 `Control` 描述 |
-| 名字 → 按键 | 玩家的意图 | 单一 `keyboard` 插件的配置 `[keyboard]`（如 `chusan.ir1 = "1"`、`io4.switch.0.2 = "Space"`、`nfc.scan = "Enter"`） |
+| 名字 → 按键 | 玩家的意图 | 单一 `keyboard` 插件的配置 `[keyboard]`（如 `chusan.ir1 = "4"`、`io4.switch.0.2 = "Space"`、`nfc.scan = "Enter"`） |
 | 输入设备本身 | 键盘、鼠标、手柄、网页面板、手台 | 各自独立的插件，通过 `Graph` 发现控件并打开带标签的 `Interface::state_as` 连接 |
 
 - `emulate.io4`、`emulate.slider` 将硬件引脚/滑条列描述为 `Advanced` 控件；`emulate.nfc` 提供 `Normal` 级别的 `scan` 状态供 `card_file` 触发，彻底不再直接读键盘。
-- 游戏插件用 `control` 在单一真值表上声明玩家按键（`Normal` 级别，含多语言、分组、顺序）、`test`/`service`/`coin`（作为到 `io4` 的透明 `Ref`）、`mu3.lever`（双向 `IntConvert` `Axis`）以及 `chusan.slider.1..16`；`touch` 保留为无描述的内部引用供 `legacy/*` 使用。按键没有整块位图入口：一次读出多个键的来源（`legacy/*`）用 `srs_sega::Buttons` 逐键写，只写变了的键。
+- 游戏插件用 `control` 在单一真值表上声明玩家按键（`Normal` 级别，含多语言、分组、顺序）、`test`/`service`/`coin`（作为到 `io4` 的透明 `Ref`）、`mu3.lever`（双向 `IntConvert` `Axis`）以及 `chusan.slider.1..16.up`/`.down`（滑条每列的上下两格）；`touch` 保留为无描述的内部引用供 `legacy/*` 使用。按键没有整块位图入口：一次读出多个键的来源（`legacy/*`）用 `srs_sega::Buttons` 逐键写，只写变了的键。
 - 单一 `keyboard` 插件通过 `Ctx::graph()` 发现活跃控件，为需要的服务动态挂载 `ctx.when_service`，并在专用线程上使用事件驱动的 Win32 底层钩子（`WH_KEYBOARD_LL`，绑定 `Mouse` 时按需加挂 `WH_MOUSE_LL`；挂载失败、前台为高完整性进程受 UIPI 拦截或周期性 `GetAsyncKeyState` 交叉检查发现漏键时记录原因并退回 1 ms 轮询）按不可变快照即时写入 `State`；服务或拓扑变更时重建并释放消失的连接，保证不卡键。
 - 只能依赖轮询的旧式 segatools IO DLL（`legacy`）支持通过 `[legacy].poll_rate_hz`（默认 `1000` Hz，范围 `60..=4000`）配置并热更新轮询频率：更高频率缩短采样延迟但提高 CPU 与 `dllhost` IPC 开销，更低频率省 CPU 但增加最多一个周期延迟。
 
