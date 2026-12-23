@@ -197,17 +197,17 @@ impl Config for KeyboardConfig {
                 .text(
                     "en",
                     "Keyboard",
-                    "Plays games and triggers controls using keys or the mouse. Map any control by full ID (<service>.<member> = \"Key\"), such as mai2.test = \"F1\", chusan.slider.1.up = \"S\", nfc.scan = \"Enter\", or io4.switch.0.2 = \"Space\"; use \"Mouse\" for axis controls or \"\" to disable. Built-in presets cover standard game keys automatically. Run `srs.exe --describe` to inspect all live controls and IDs.",
+                    "Plays the game with the keyboard and the mouse. The usual controls have keys already. \"Mouse\" for a lever or another axis, \"\" for no key.",
                 )
                 .text(
                     "zh",
                     "键盘",
-                    "用键盘或鼠标控制游戏。按完整 ID（<服务>.<成员> = \"按键\"）绑定任意操作，例如 mai2.test = \"F1\"、chusan.slider.1.up = \"S\"、nfc.scan = \"Enter\"、io4.switch.0.2 = \"Space\"；摇杆/轴向可用 \"Mouse\"，留空 \"\" 可禁用。常用游戏按键已自带预设。运行 `srs.exe --describe` 可查看所有可用操作及其 ID。",
+                    "用键盘和鼠标操作游戏。常用操作已有预设。摇杆等轴向操作可绑定为 \"Mouse\"，留空 \"\" 则不绑定。",
                 )
                 .text(
                     "ja",
                     "キーボード",
-                    "キーボードやマウスでゲームを操作します。完全 ID（<サービス>.<メンバー> = \"キー\"）で任意の操作を割り当てられます（例: mai2.test = \"F1\"、chusan.slider.1.up = \"S\"、nfc.scan = \"Enter\"、io4.switch.0.2 = \"Space\"）。軸操作には \"Mouse\"、無効化には \"\" を使います。標準キーはプリセット済みです。`srs.exe --describe` で全コントロールと ID を確認できます。",
+                    "キーボードとマウスでゲームを操作します。よく使う操作にはキーが割り当て済みです。レバーなどの軸には \"Mouse\"、割り当てない場合は \"\" とします。",
                 ),
             Setting::new("enable", Some(true))
                 .text("en", "On", "")
@@ -1382,8 +1382,10 @@ mod tests {
     fn the_page_knows_the_keys_by_the_names_that_the_config_has() {
         let page = page_html();
         assert!(!page.contains("/*KEYS*/"));
-        let names = page.split_once("const NAMES = ").unwrap().1.split_once(";\n").unwrap().0;
-        let names: Vec<String> = serde_json::from_str(names).unwrap();
+        // Read as far as the list goes: how the line ends depends on how the file was checked out.
+        let names = page.split_once("const NAMES = ").unwrap().1;
+        let names: Vec<String> =
+            serde_json::Deserializer::from_str(names).into_iter().next().unwrap().unwrap();
         assert_eq!(names.len(), 256);
         for (code, name) in names.iter().enumerate().skip(1) {
             assert_eq!(Key::parse(name), Some(Key(code as u16)), "{name}");

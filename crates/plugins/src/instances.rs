@@ -1306,7 +1306,10 @@ mod tests {
         std::env::set_var("SRS_PLUGINS", dir.join("plugins"));
         for game_id in ["SDEZ", "SDDT", "SDHD", "SDBT"] {
             let config = dir.join("srs.toml");
-            std::fs::write(&config, format!("[srs.platform]\ngame_id = '{game_id}'\n")).unwrap();
+            // A port of its own: other tests have plugins listen as well, and http has to start.
+            let text =
+                format!("[srs.platform]\ngame_id = '{game_id}'\n[http]\nlisten = '127.0.0.1:0'\n");
+            std::fs::write(&config, text).unwrap();
             let bus: &'static bus::Bus = Box::leak(Box::default());
             let host = Host::new(bus, crate::Core { config: config.clone(), ..Default::default() });
             host.start();
