@@ -13,6 +13,7 @@ pub struct Dashboard {
 
 impl Plugin for Dashboard {
     const NAME: &'static str = "page.dashboard";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::SRS;
     type Config = ();
     type Uses = (Http, WebUi);
 

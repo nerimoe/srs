@@ -725,6 +725,7 @@ struct Keyboard {
 
 impl Plugin for Keyboard {
     const NAME: &'static str = "keyboard";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::INPUT;
     type Config = KeyboardConfig;
     type Uses = ();
 

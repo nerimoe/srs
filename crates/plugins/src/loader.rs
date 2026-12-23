@@ -193,6 +193,7 @@ struct RegistrarState {
     update_url: String,
     former: Vec<String>,
     game_files: Vec<String>,
+    category: crate::instances::Category,
     init: Option<(InitFn, UserData)>,
 }
 
@@ -213,6 +214,12 @@ unsafe extern "C" fn reg_add_game(user_data: *mut c_void, game_id: Str) {
 
 unsafe extern "C" fn reg_set_min_srs(user_data: *mut c_void, min_srs: Str) {
     (*(user_data as *mut RegistrarState)).min_srs = text(min_srs);
+}
+
+unsafe extern "C" fn reg_add_category(user_data: *mut c_void, order: u32, lang: Str, name: Str) {
+    let category = &mut (*(user_data as *mut RegistrarState)).category;
+    category.order = order;
+    category.texts.push((text(lang), text(name)));
 }
 
 unsafe extern "C" fn reg_set_update_url(user_data: *mut c_void, url: Str) {
@@ -336,6 +343,7 @@ fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
         set_update_url: reg_set_update_url,
         add_former_name: reg_add_former_name,
         add_game_files: reg_add_game_files,
+        add_category: reg_add_category,
     }
 }
 
@@ -361,6 +369,7 @@ fn spec_from_state(
         update_url: state.update_url,
         former: state.former,
         game_files: state.game_files,
+        category: state.category,
         source: None,
         init,
         init_data,

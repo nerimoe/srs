@@ -245,6 +245,7 @@ pub struct DeviceTable(Arc<Mutex<Table>>);
 
 impl Plugin for DeviceTable {
     const NAME: &'static str = "devices";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
     const PROVIDES: &'static [&'static str] = &["devices"];
     type Config = Disabled;
     type Uses = Srs;

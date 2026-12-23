@@ -230,6 +230,7 @@ pub struct Amdaemon {
 
 impl Plugin for Amdaemon {
     const NAME: &'static str = "amdaemon";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::GAME;
     const PROVIDES: &'static [&'static str] = &["amdaemon"];
     type Config = Settings;
     type Uses = ();

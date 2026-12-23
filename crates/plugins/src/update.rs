@@ -114,6 +114,7 @@ pub struct Updater {
 
 impl Plugin for Updater {
     const NAME: &'static str = "update";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::SRS;
     const PROVIDES: &'static [&'static str] = &["update"];
     type Config = Settings;
     type Uses = Srs;

@@ -37,6 +37,7 @@ pub struct SystemInfo;
 
 impl Plugin for SystemInfo {
     const NAME: &'static str = "system_info";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
     type Config = ();
     type Uses = Srs;
 

@@ -66,7 +66,7 @@ pub mod settings;
 pub mod srs;
 pub mod web;
 
-pub use plugin::{Plugin, Update};
+pub use plugin::{Category, Plugin, Update};
 pub use srs::{DipSwitch, Srs};
 
 use std::any::Any;
@@ -1054,6 +1054,17 @@ impl Registrar<'_> {
     pub fn update_url(&mut self, url: impl AsRef<str>) -> &mut Self {
         let s = c_str(url.as_ref());
         unsafe { (self.0.set_update_url)(self.0.opaque, s.as_ptr()) };
+        self
+    }
+
+    /// What the plugin is for, see [`Category`].
+    pub fn category(&mut self, category: &Category) -> &mut Self {
+        for (lang, name) in category.texts {
+            let (lang, name) = (c_str(lang), c_str(name));
+            unsafe {
+                (self.0.add_category)(self.0.opaque, category.order, lang.as_ptr(), name.as_ptr())
+            };
+        }
         self
     }
 

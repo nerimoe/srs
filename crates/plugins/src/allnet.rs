@@ -156,6 +156,7 @@ pub struct Allnet;
 
 impl Plugin for Allnet {
     const NAME: &'static str = "allnet";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::NETWORK;
     type Config = ();
     type Uses = ();
 

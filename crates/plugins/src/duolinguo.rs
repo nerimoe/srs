@@ -16,7 +16,7 @@ fn is_duolinguo(path: &std::path::Path, exports: &[String]) -> bool {
 }
 
 pub fn register(reg: &mut Registrar<'_>) {
-    reg.name("duolinguo");
+    reg.name("duolinguo").category(&srs_sega::category::SRS);
     reg.on_init(|ctx| {
         ctx.add_loader(|file, reg| {
             if !is_duolinguo(file.path(), &file.exports()) {

@@ -1,5 +1,6 @@
 //! Typed SEGA arcade device and game service wrappers built on [`srs_plugin`].
 
+pub mod category;
 pub mod devices;
 pub mod games;
 pub mod relay;

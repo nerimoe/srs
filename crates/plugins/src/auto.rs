@@ -62,6 +62,7 @@ pub struct Auto;
 
 impl Plugin for Auto {
     const NAME: &'static str = "auto";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::SRS;
     const PROVIDES: &'static [&'static str] = &["auto"];
     type Config = Settings;
     type Uses = Srs;

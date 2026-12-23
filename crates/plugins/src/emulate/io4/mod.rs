@@ -152,6 +152,7 @@ pub struct Io4Board;
 
 impl Emulator for Io4Board {
     const NAME: &'static str = "io4";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::INPUT;
     const PLUGIN: &'static str = "emulate.io4";
     type Device = builtin::Io4;
     type Config = Settings;

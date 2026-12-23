@@ -14,6 +14,7 @@ pub struct Slider;
 
 impl Emulator for Slider {
     const NAME: &'static str = "slider";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::INPUT;
     const PLUGIN: &'static str = "emulate.slider";
     type Device = builtin::Slider;
     type Config = ();

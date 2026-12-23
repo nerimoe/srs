@@ -53,6 +53,7 @@ pub struct Amvideo;
 
 impl Plugin for Amvideo {
     const NAME: &'static str = "amvideo";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
     const FORMERLY: &'static [&'static str] = &["srs.amvideo"];
     type Config = Settings;
     type Uses = Srs;

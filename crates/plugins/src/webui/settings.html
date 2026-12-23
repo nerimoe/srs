@@ -28,6 +28,7 @@
   .list li button { display: block; inline-size: 100%; text-align: start; background: none; color: var(--text); padding: 8px 14px; border-radius: 18px; }
   .list li button:hover { background: var(--press); }
   .list li button.idle { color: var(--muted); }
+  .list li .badge { margin-inline-start: 8px; padding: 1px 8px; font-size: 11px; vertical-align: 1px; }
   .list button[aria-current="true"] { background: var(--nav-on); color: var(--nav-on-fg); font-weight: 600; }
   .list .mono { display: block; color: var(--muted); font-weight: 400; font-size: 11.5px; }
   .list button[aria-current="true"] .mono { color: inherit; }
@@ -125,6 +126,7 @@ const t = words({
   onlyRunning: ["Running", "运行中", "実行中"],
   withInner: ["Internal ones too", "含内部插件", "内部用も表示"],
   nothing: ["No plugin fits.", "没有符合的插件。", "該当するプラグインはありません。"],
+  other: ["Other", "其他", "その他"],
   needs: ["Needs", "需要", "必要"],
   uses: ["Uses", "使用", "利用"],
   gives: ["Provides", "提供", "提供"],
@@ -230,7 +232,8 @@ function list() {
     "aria-current": p.name === chosen ? "true" : null,
     class: up(p) ? null : "idle",
     onclick: () => choose(p.name),
-  }, nameOf(p), nameOf(p) !== p.name ? el("span", { class: "mono" }, p.name) : null))))] : []);
+  }, nameOf(p), up(p) ? null : el("span", { class: "badge" }, t("idle")),
+    nameOf(p) !== p.name ? el("span", { class: "mono" }, p.name) : null))))] : []);
   // What has neither a name for players nor anything to set is how srs works inside: only for those who ask or look for it.
   const inner = (p) => nameOf(p) === p.name && !hasSettings(p);
   const shown = all.filter((p) => fits(p) && (!only.settings || hasSettings(p)) && (!only.running || up(p))
@@ -238,9 +241,12 @@ function list() {
   const chip = (what, text) => el("button", { type: "button", "aria-pressed": String(only[what]),
     onclick: () => { only[what] = !only[what]; list(); } }, text);
   $("chips").replaceChildren(chip("settings", t("hasSettings")), chip("running", t("onlyRunning")), chip("inner", t("withInner")));
+  // By what they are for, as they say themselves; those that say nothing come last.
+  const kind = (p) => say(p.category.texts);
+  const kinds = [...new Map(shown.map((p) => [kind(p), kind(p) ? p.category.order : Infinity])).entries()]
+    .sort(([a, first], [b, second]) => first - second || a.localeCompare(b));
   $("plugins").replaceChildren(
-    ...group(t("running"), shown.filter(up)),
-    ...group(t("idle"), shown.filter((p) => !up(p))),
+    ...kinds.flatMap(([name]) => group(name || t("other"), shown.filter((p) => kind(p) === name))),
     shown.length ? "" : el("p", { class: "muted" }, t("nothing")));
 }
 

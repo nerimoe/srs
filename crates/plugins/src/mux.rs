@@ -46,6 +46,7 @@ pub struct NfcMultiplexer;
 
 impl Plugin for NfcMultiplexer {
     const NAME: &'static str = Nfc::MUX;
+    const CATEGORY: srs_plugin::Category = srs_sega::category::CARDS;
     const PROVIDES: &'static [&'static str] = &[Nfc::MUX];
     type Config = NfcSettings;
     type Uses = Frame<Nfc>;

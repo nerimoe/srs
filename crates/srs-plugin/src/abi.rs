@@ -578,6 +578,9 @@ pub struct CRegistrar {
     /// Text that says what the game of the plugin looks like on disk, for srs to recognize it, see
     /// "Games" in `docs/plugins.md`.
     pub add_game_files: unsafe extern "C" fn(opaque: *mut c_void, text: Str),
+    /// What the plugin is for, as a word in the language `lang`: lists of plugins show those of a
+    /// category together, the categories by their `order`. Once for each language.
+    pub add_category: unsafe extern "C" fn(opaque: *mut c_void, order: u32, lang: Str, name: Str),
 }
 
 /// Entrypoint exported by native plugin DLLs (`srs_plugin_register`).
@@ -654,6 +657,6 @@ mod tests {
             size_of::<super::CSetting>(),
             size_of::<super::CSettingText>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [432, 88, 80, 120, 32, 56, 40]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [432, 88, 80, 128, 32, 56, 40]));
     }
 }

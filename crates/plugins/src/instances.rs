@@ -48,10 +48,19 @@ pub struct Spec {
     pub former: Vec<String>,
     /// What its game looks like on disk, see "Games" in `docs/plugins.md`.
     pub game_files: Vec<String>,
+    /// What it is for, as it says.
+    pub category: Category,
     /// The DLL, for a plugin from one, which may be replaced.
     pub source: Option<loader::Source>,
     pub init: InitFn,
     pub init_data: UserData,
+}
+
+/// What a plugin is for, as it says: a word by language, and where it is among the others.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Category {
+    pub order: u32,
+    pub texts: Vec<(String, String)>,
 }
 
 /// A plugin from a DLL that says where its updates are.

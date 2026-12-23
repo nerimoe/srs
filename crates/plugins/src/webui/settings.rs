@@ -21,7 +21,7 @@ pub fn spec(
     let settings = Arc::new(settings);
     crate::loader::collect_builtin(order, |reg| {
         reg.name("page.settings").version(env!("CARGO_PKG_VERSION"));
-        reg.uses("http").uses("webui");
+        reg.uses("http").uses("webui").category(&srs_sega::category::SRS);
         reg.on_init(move |ctx| {
             let (http, webui) = (ctx.service_as::<Http>()?, ctx.service_as::<WebUi>()?);
             let settings = Arc::clone(&settings);

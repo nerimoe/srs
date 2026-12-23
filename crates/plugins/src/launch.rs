@@ -154,6 +154,7 @@ pub struct Launch {
 
 impl Plugin for Launch {
     const NAME: &'static str = "launch";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::GAME;
     const PROVIDES: &'static [&'static str] = &["launch"];
     type Config = Settings;
     type Uses = Srs;

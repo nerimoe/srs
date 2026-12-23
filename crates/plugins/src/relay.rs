@@ -719,6 +719,7 @@ pub struct Relay {
 
 impl Plugin for Relay {
     const NAME: &'static str = NAME;
+    const CATEGORY: srs_plugin::Category = srs_sega::category::NETWORK;
     const PROVIDES: &'static [&'static str] = &[NAME];
     type Config = Settings;
     type Uses = Srs;

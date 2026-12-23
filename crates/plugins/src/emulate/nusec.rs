@@ -177,6 +177,7 @@ pub struct Nusec;
 
 impl Emulator for Nusec {
     const NAME: &'static str = "nusec";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::NETWORK;
     const PLUGIN: &'static str = "emulate.nusec";
     type Device = builtin::Nusec;
     type Config = Settings;

@@ -25,7 +25,7 @@ use srs_plugin::Registrar;
 use winhook::toml::{TomlDoc, TomlValue};
 
 pub fn register(reg: &mut Registrar<'_>) {
-    reg.name("data");
+    reg.name("data").category(&srs_sega::category::SRS);
     reg.on_init(|ctx| {
         ctx.add_loader(|file, reg| {
             let is_toml = file.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("toml"));

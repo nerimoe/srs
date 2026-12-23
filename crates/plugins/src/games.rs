@@ -107,6 +107,7 @@ macro_rules! game {
 
         impl Plugin for $game {
             const NAME: &'static str = $name;
+            const CATEGORY: srs_plugin::Category = srs_sega::category::GAME;
             const GAMES: &'static [&'static str] = &$ids;
             const PROVIDES: &'static [&'static str] = &[$service];
             const GAME_FILES: &'static [GameFiles] = &[$files];

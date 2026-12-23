@@ -584,6 +584,7 @@ pub(crate) fn spec(order: bus::PluginOrder, bridge: Arc<CoreBridge>) -> Spec {
 
 impl Plugin for Srs {
     const NAME: &'static str = "srs";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::SRS;
     const PROVIDES: &'static [&'static str] = &["srs"];
     type Config = Settings;
     type Uses = ();

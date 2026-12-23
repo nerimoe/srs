@@ -28,6 +28,8 @@ pub trait Emulator: 'static {
     const NAME: &'static str;
     /// `emulate.<NAME>`
     const PLUGIN: &'static str;
+    /// What the device is for, see [`srs_plugin::Category`].
+    const CATEGORY: srs_plugin::Category;
     type Device: HasCommands;
     type Config: Config;
 
@@ -39,6 +41,7 @@ pub struct Emulate<E>(PhantomData<fn() -> E>);
 
 impl<E: Emulator> Plugin for Emulate<E> {
     const NAME: &'static str = E::PLUGIN;
+    const CATEGORY: srs_plugin::Category = E::CATEGORY;
     const PROVIDES: &'static [&'static str] = &[E::NAME];
     type Config = E::Config;
     type Uses = Mux<E::Device>;

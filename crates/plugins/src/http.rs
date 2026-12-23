@@ -111,6 +111,7 @@ pub struct Http {
 
 impl Plugin for Http {
     const NAME: &'static str = "http";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::SRS;
     const PROVIDES: &'static [&'static str] = &["http"];
     type Config = Settings;
     type Uses = ();

@@ -42,6 +42,7 @@ pub struct Pcbid(Srs);
 
 impl Plugin for Pcbid {
     const NAME: &'static str = "pcbid";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
     const FORMERLY: &'static [&'static str] = &["srs.pcbid"];
     type Config = Settings;
     type Uses = Srs;

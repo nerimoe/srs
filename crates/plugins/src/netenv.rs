@@ -135,6 +135,7 @@ pub struct Netenv(Shared);
 
 impl Plugin for Netenv {
     const NAME: &'static str = "netenv";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::NETWORK;
     const FORMERLY: &'static [&'static str] = &["srs.netenv"];
     type Config = Settings;
     type Uses = Srs;

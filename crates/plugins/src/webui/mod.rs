@@ -51,6 +51,7 @@ pub struct WebUi {
 
 impl Plugin for WebUi {
     const NAME: &'static str = "webui";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::SRS;
     const PROVIDES: &'static [&'static str] = &["webui"];
     type Config = Settings;
     type Uses = Http;

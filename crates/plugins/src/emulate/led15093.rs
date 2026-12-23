@@ -165,6 +165,7 @@ pub struct Led15093;
 
 impl Emulator for Led15093 {
     const NAME: &'static str = "led15093";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::LIGHTS;
     const PLUGIN: &'static str = "emulate.led15093";
     type Device = builtin::Led15093;
     type Config = Settings;

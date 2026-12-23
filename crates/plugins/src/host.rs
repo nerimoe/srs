@@ -1218,6 +1218,7 @@ unsafe extern "C" fn when(
         update_url: String::new(),
         former: Vec::new(),
         game_files: Vec::new(),
+        category: Default::default(),
         source: None,
         init,
         init_data: UserData(user_data),

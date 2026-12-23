@@ -26,6 +26,8 @@ pub trait Plugin: Sized + Send + 'static {
     /// Where srs looks for new versions of the DLL: the URL of an update manifest, see "Updates" in
     /// `docs/plugins.md`. Empty for none.
     const UPDATE_URL: &'static str = "";
+    /// What it is for, see [`Category`]. Lists of plugins show those of a category together.
+    const CATEGORY: Category = Category::NONE;
     /// Names that its section had in earlier versions, such as `hinata_srs`. What users have set
     /// there, and nothing uses any more, moves to `[<NAME>]` by itself.
     const FORMERLY: &'static [&'static str] = &[];
@@ -47,6 +49,23 @@ pub trait Plugin: Sized + Send + 'static {
     fn update(&mut self, _ctx: Ctx, _config: Self::Config) -> Result<Update> {
         Ok(Update::Restart)
     }
+}
+
+/// What a plugin is for, in a word, such as "Lights": lists of plugins show those of a category
+/// together, under its name in the language of the reader, and the categories by their `order`.
+/// srs does not know what any of them means. For plugins of SEGA's cabinets there are some in
+/// `srs_sega::category`; a plugin for something else makes its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Category {
+    /// Categories with a lower number come first.
+    pub order: u32,
+    /// The name by language, such as `("en", "Lights")`.
+    pub texts: &'static [(&'static str, &'static str)],
+}
+
+impl Category {
+    /// For a plugin that says nothing: it is listed after all others.
+    pub const NONE: Self = Self { order: u32::MAX, texts: &[] };
 }
 
 /// What to do after new settings.
@@ -78,6 +97,7 @@ pub fn register<P: Plugin>(reg: &mut Registrar<'_>) {
     if !P::UPDATE_URL.is_empty() {
         reg.update_url(P::UPDATE_URL);
     }
+    reg.category(&P::CATEGORY);
     for name in P::FORMERLY {
         reg.former_name(name);
     }

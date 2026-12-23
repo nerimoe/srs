@@ -339,6 +339,9 @@ typedef struct srs_registrar {
     /* Text that says what the game of the plugin looks like on disk, for srs to recognize it, see
        "Games" in docs/plugins.md. */
     void (*add_game_files)(void *opaque, const char *text);
+    /* What the plugin is for, as a word in the language `lang`: lists of plugins show those of a
+       category together, the categories by their `order`. Once for each language. */
+    void (*add_category)(void *opaque, uint32_t order, const char *lang, const char *name);
 } srs_registrar;
 
 /* Return S_OK after registering a plugin in `reg`, or S_FALSE if you don't know this file. */
@@ -960,6 +963,16 @@ static inline void srs_reg_former_name(srs_registrar *reg, const char *name)
 static inline void srs_reg_game_files(srs_registrar *reg, const char *text)
 {
     reg->add_game_files(reg->opaque, text);
+}
+
+/* What the plugin is for, in a word such as "Lights", in the language `lang` ("en", "zh", "ja"):
+   lists of plugins show those of a category together, the categories by their `order`. Call it
+   once for each language. Those of srs: 100 Input, 200 Card readers, 300 Lights, 400 Network,
+   500 Cabinet, 600 Game, 700 srs. */
+static inline void srs_reg_category(
+        srs_registrar *reg, uint32_t order, const char *lang, const char *name)
+{
+    reg->add_category(reg->opaque, order, lang, name);
 }
 
 static inline srs_exported *srs_open_service(srs_ctx *ctx, const char *name)

@@ -380,6 +380,7 @@ pub struct NfcReader;
 
 impl Emulator for NfcReader {
     const NAME: &'static str = "nfc";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::CARDS;
     const PLUGIN: &'static str = "emulate.nfc";
     type Device = Nfc;
     type Config = Settings;

@@ -104,6 +104,7 @@ pub struct Vfd;
 
 impl Emulator for Vfd {
     const NAME: &'static str = "vfd";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
     const PLUGIN: &'static str = "emulate.vfd";
     type Device = builtin::Vfd;
     type Config = ();

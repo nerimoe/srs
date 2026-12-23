@@ -9,6 +9,7 @@ pub struct About {
 
 impl Plugin for About {
     const NAME: &'static str = "page.about";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::SRS;
     type Config = ();
     type Uses = (Http, WebUi);
 

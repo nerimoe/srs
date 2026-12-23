@@ -11,6 +11,7 @@ pub struct Hwmon;
 
 impl Emulator for Hwmon {
     const NAME: &'static str = "hwmon";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
     const PLUGIN: &'static str = "emulate.hwmon";
     type Device = builtin::Hwmon;
     type Config = ();

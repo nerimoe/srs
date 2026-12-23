@@ -173,6 +173,7 @@ pub struct Legacy {
 
 impl Plugin for Legacy {
     const NAME: &'static str = "legacy";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::INPUT;
     const RESIDENT: bool = true;
     type Config = LegacySettings;
     type Uses = ();

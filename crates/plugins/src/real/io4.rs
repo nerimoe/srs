@@ -226,6 +226,7 @@ pub struct RealIo4;
 
 impl Plugin for RealIo4 {
     const NAME: &'static str = "real.io4";
+    const CATEGORY: srs_plugin::Category = srs_sega::category::INPUT;
     type Config = Settings;
     type Uses = Io4;
 
