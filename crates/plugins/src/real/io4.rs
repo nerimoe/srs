@@ -43,13 +43,13 @@ const OUTPUTS: [(&str, u8); 3] =
     [("io4.gpio.changed", 0x04), ("io4.pwm.changed", 0x05), ("io4.unique.changed", 0x41)];
 
 config! {
-    #[name(en = "Real I/O board", zh = "真实 I/O 板", ja = "本物の I/O ボード")]
+    #[name(en = "Input from a real IO4 board", zh = "实体 IO4 板输入", ja = "実機 IO4 ボードの入力")]
     #[doc(
-        en = "An IO4 board or a compatible one connected to this PC. Its inputs are merged with those of the keyboard and other plugins, and the game's lights are output to it. Hot-plugging is supported.
+        en = "Reads an IO4 board, or a compatible one, connected to this PC and passes its inputs to the emulated IO4 board, where they are merged with those of the keyboard and other plugins. The game's lights are output to the real board. Hot-plugging is supported.
               No settings are needed. [devices.io4] must stay on.",
-        zh = "连接本机的 IO4 板或兼容板。它的输入与键盘等插件的输入合并后送给游戏，游戏的灯光同时输出到它。支持热插拔。
+        zh = "读取连接本机的 IO4 板或兼容板，把它的输入交给模拟的 IO4 板，与键盘等插件的输入合并后送给游戏；游戏的灯光同时输出到实体板。支持热插拔。
               无需任何设置，[devices.io4] 须保持开启。",
-        ja = "この PC に接続した IO4 ボードまたは互換ボード。その入力はキーボードなどのプラグインの入力と統合されてゲームに届き、ゲームのライトはボードに出力されます。ホットプラグに対応しています。
+        ja = "この PC に接続した IO4 ボードまたは互換ボードを読み取り、その入力をエミュレートした IO4 ボードに渡します。入力はキーボードなどのプラグインの入力と統合されてゲームに届き、ゲームのライトは実機ボードに出力されます。ホットプラグに対応しています。
               設定は不要です。[devices.io4] は有効のままにします。",
     )]
     pub struct Settings {}

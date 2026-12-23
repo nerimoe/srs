@@ -63,13 +63,13 @@ impl Config for Disabled {
                     そのデバイスに依存するプラグインの機能は無効になります。ゲームの再起動後に反映されます。"),
             ]),
             section("io4", [
-                ("en", "I/O board", "Buttons, coins and lights.
+                ("en", "IO4 board", "Buttons, coins and lights.
                     Leave it on with a real IO4 board or a compatible one: [real.io4] merges its inputs with those of the keyboard and other plugins.
                     Turn it off only if the game must talk to the real board directly. Keyboard, controller and other input plugins then stop working."),
-                ("zh", "I/O 板", "按键、投币和灯光。
+                ("zh", "IO4 板", "按键、投币和灯光。
                     使用真实 IO4 板或兼容板时无需关闭：[real.io4] 会把它的输入与键盘等插件的输入合并。
                     仅在需要游戏直接与真实板通信时关闭；关闭后键盘、手柄等插件无法输入。"),
-                ("ja", "I/O ボード", "ボタン、コイン、ライト。
+                ("ja", "IO4 ボード", "ボタン、コイン、ライト。
                     本物の IO4 ボードや互換ボードを使う場合もオンのままにします。[real.io4] がその入力をキーボードなどのプラグインの入力と統合します。
                     ゲームを本物のボードと直接通信させる場合にのみオフにします。オフにすると、キーボードやコントローラーなどのプラグインは入力できません。"),
             ]),
