@@ -4,7 +4,7 @@
 //! What it starts comes from `srs.exe <command>`, or else from `[launch]`: the game, or without one
 //! that of the state `game`, after the daemon, or without one what the hook `daemon` says, such as
 //! amdaemon as the plugin `amdaemon` has it. Notification states of `launch`:
-//! - `launch.process.started`: `"<role>\t<command line>"`
+//! - `launch.process.started`: `"<role>\t<process ID>\t<command line>"`
 //! - `launch.process.exited`: `"<role>\t<exit code>"`
 //!
 //! where the role is `daemon`, `game` or `single`. States of `launch`, which plugins set and
@@ -295,7 +295,7 @@ impl Processes {
                 let Some(child) = self.spawn(command, *hook, *role, false) else {
                     return Some(1);
                 };
-                tell(started, "single", command);
+                tell(started, "single", &format!("{}\t{command}", child.pid));
                 let code = child.wait(stop)?;
                 tell(exited, "single", &code.to_string());
                 Some(code)
@@ -304,7 +304,7 @@ impl Processes {
                 let Some(mut daemon_process) = self.spawn(daemon, true, Role::Daemon, false) else {
                     return Some(1);
                 };
-                tell(started, "daemon", daemon);
+                tell(started, "daemon", &format!("{}\t{daemon}", daemon_process.pid));
                 // Let the daemon connect and finish starting the hook before the game comes.
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < deadline && !daemon_process.has_exited() {
@@ -326,7 +326,7 @@ impl Processes {
                     daemon_process.terminate();
                     return Some(1);
                 };
-                tell(started, "game", game);
+                tell(started, "game", &format!("{}\t{game}", game_process.pid));
                 let code = game_process.wait(stop)?;
                 tell(exited, "game", &code.to_string());
                 daemon_process.terminate();
@@ -454,6 +454,8 @@ unsafe fn run_debug_loop(hproc: HANDLE) {
 }
 
 struct Child {
+    /// The ID of the process, for whoever wants to find it or its windows.
+    pid: u32,
     hproc: HANDLE,
     hthread: HANDLE,
     debug_thread: Option<JoinHandle<()>>,
@@ -558,7 +560,7 @@ impl Child {
             };
 
             ResumeThread(pi.hThread);
-            Ok(Self { hproc: pi.hProcess, hthread: pi.hThread, debug_thread })
+            Ok(Self { pid: pi.dwProcessId, hproc: pi.hProcess, hthread: pi.hThread, debug_thread })
         }
     }
 
