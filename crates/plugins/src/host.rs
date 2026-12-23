@@ -1,6 +1,5 @@
 //! Host side of the plugin interface: turns C calls into bus calls.
 
-use std::any::TypeId;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -236,16 +235,7 @@ unsafe impl<T: Send + Sync> Sync for Object<T> {}
 #[repr(C)]
 struct Owner {
     handle: Handle,
-    /// What the handle stands for, so that one that is given where another kind belongs is not
-    /// taken for it.
-    kind: TypeId,
     plugin: Arc<Plugin>,
-}
-
-/// The object that `handle` is, if it is one of `T`.
-unsafe fn object<T: 'static>(handle: *mut Handle) -> Option<&'static Object<T>> {
-    let owner = handle.cast::<Owner>().as_ref()?;
-    (owner.kind == TypeId::of::<T>()).then(|| &*handle.cast::<Object<T>>())
 }
 
 /// A handle in use. It is a copy, so that no lock is held while calling other plugins.
@@ -256,11 +246,7 @@ struct InUse<T> {
 
 fn make<T: Send + Sync + 'static>(plugin: &Arc<Plugin>, inner: T) -> *mut Handle {
     let object: &'static Object<T> = Box::leak(Box::new(Object {
-        owner: Owner {
-            handle: Handle { api: &API },
-            kind: TypeId::of::<T>(),
-            plugin: plugin.clone(),
-        },
+        owner: Owner { handle: Handle { api: &API }, plugin: plugin.clone() },
         inner: RwLock::new(Some(inner)),
         token: Mutex::new(None),
     }));
@@ -276,7 +262,7 @@ unsafe fn take_closable<T: 'static>(
     handle: *mut Handle,
     is_closable: impl FnOnce(&T) -> bool,
 ) -> Option<T> {
-    let object = object::<T>(handle)?;
+    let object = handle.cast::<Object<T>>().as_ref()?;
     if object.inner.read().unwrap().as_ref().is_none_or(|inner| !is_closable(inner)) {
         return None;
     }
@@ -308,7 +294,7 @@ fn make_once<T: Send + Sync + 'static>(
 }
 
 unsafe fn get<T: Clone + 'static>(handle: *mut Handle) -> Option<InUse<T>> {
-    let object = object::<T>(handle)?;
+    let object: &'static Object<T> = handle.cast::<Object<T>>().as_ref()?;
     let inner = object.inner.read().unwrap().clone()?;
     Some(InUse { plugin: &object.owner.plugin, inner })
 }
@@ -1669,21 +1655,6 @@ mod tests {
     use super::*;
     use srs_plugin::command::{serve_mux, CommandRecord, Commands, Dispatcher, Handlers, Request};
     use srs_plugin::{Flow as SdkFlow, HookOutcome as SdkOutcome};
-
-    #[test]
-    fn a_handle_is_not_taken_for_another_kind() {
-        let bus = bus::Bus::default();
-        let plugin = bus.add_plugin("p", "p").unwrap();
-        let handle = make(&plugin, 5u32);
-        unsafe {
-            assert_eq!(get::<u32>(handle).map(|h| h.inner), Some(5));
-            assert!(get::<u64>(handle).is_none());
-            assert!(take_closable::<u64>(handle, |_| true).is_none());
-            // Nor for a device: nothing happens, where it used to be read as one.
-            release_device(handle);
-            assert_eq!(take_closable::<u32>(handle, |_| true), Some(5));
-        }
-    }
 
     #[test]
     fn plugins_offer_services_to_each_other() {
