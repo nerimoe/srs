@@ -187,7 +187,7 @@ class Bus {
   }
 
   #connect() {
-    const socket = new WebSocket(`ws://${location.host}/api/ws`);
+    const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`);
     this.#socket = socket;
     socket.onopen = () => {
       this.#wait = 250;

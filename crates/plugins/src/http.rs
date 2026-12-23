@@ -1082,8 +1082,10 @@ fn check_origin(req: &HttpRequest, hosts: &Hosts) -> std::result::Result<(), &'s
         }
     }
     if let Some(origin) = req.header("origin") {
+        // Over TLS too, as when something before srs speaks it to the browser.
         let same = origin
             .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
             .is_some_and(|authority| authority.eq_ignore_ascii_case(host));
         if !same {
             return Err("cross-origin requests are not allowed");
@@ -2258,6 +2260,7 @@ mod tests {
         };
         assert!(ok(&[("host", "127.0.0.1:48080")], &local));
         assert!(ok(&[("host", "localhost:48080"), ("origin", "http://localhost:48080")], &local));
+        assert!(ok(&[("host", "localhost"), ("origin", "https://localhost")], &local));
         assert!(ok(&[("host", "[::1]:48080"), ("sec-fetch-site", "same-origin")], &local));
         assert!(!ok(&[("host", "127.0.0.1:48080"), ("origin", "https://evil.example")], &local));
         assert!(!ok(&[("host", "127.0.0.1:48080"), ("sec-fetch-site", "cross-site")], &local));
