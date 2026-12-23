@@ -2,6 +2,10 @@
 // Functions that install hooks take an `HMODULE`: a loaded module, or null for all of them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+/// The name of the variable by which a process learns that its hook is only there for some
+/// devices: their IDs, separated by commas. Such a process gets these of srs and nothing more.
+pub const HOOK_DEVICES: &str = "SRS_HOOK_DEVICES";
+
 pub mod ansi;
 pub mod connect;
 pub mod dll;

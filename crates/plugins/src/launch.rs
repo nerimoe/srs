@@ -10,7 +10,10 @@
 //! where the role is `daemon`, `game` or `single`. States of `launch`, which plugins set and
 //! `launch` reads when it starts the processes:
 //! - `game`: the game, with its arguments, for when `[launch]` names none, as `auto` finds it.
-//! - `game_hook`: `[0]` if only amdaemon needs srs, as the game leaves its devices to it.
+//! - `game_devices`: the devices that the game opens itself, one ID per line, for a game that
+//!   leaves all else to amdaemon: it gets these of srs and nothing more. Not set: all of srs.
+//! - `game_args`: more to start the game with, after what `game` says, for when `[launch]` names
+//!   no game.
 //! - `game_dlls`, `daemon_dlls`: more DLLs to load into the game or the daemon, one path per line,
 //!   as `[launch]` has them too. Only those of the kind of the process are loaded.
 //!
@@ -106,28 +109,41 @@ config! {
 /// What to start.
 #[derive(Clone, PartialEq)]
 enum Plan {
-    Single { command: String, hook: bool, role: Role },
-    Pair { daemon: String, game: String, game_hook: bool, delay: Duration, new_console: bool },
+    Single { command: String, hook: Hooked, role: Role },
+    Pair { daemon: String, game: String, game_hook: Hooked, delay: Duration, new_console: bool },
+}
+
+/// What of srs a process gets.
+#[derive(Clone, PartialEq)]
+enum Hooked {
+    All,
+    /// Only these devices, see `game_devices`. None of them: nothing.
+    Devices(Vec<String>),
 }
 
 /// What plugins say, see the states of `launch`.
 struct Said {
     daemon: String,
     game: String,
-    game_hook: bool,
+    game_args: String,
+    game_hook: Hooked,
 }
 
 impl Plan {
     fn new(command: String, settings: &Settings, said: Said) -> Option<Self> {
         if !command.is_empty() {
-            return Some(Plan::Single { command, hook: true, role: Role::Game });
+            return Some(Plan::Single { command, hook: Hooked::All, role: Role::Game });
         }
         let daemon = match settings.daemon.trim() {
             "" => said.daemon.trim().to_string(),
             daemon => daemon.to_string(),
         };
         let game = match settings.game.trim() {
-            "" => said.game.trim().to_string(),
+            // What plugins add is for the game that was found, and no game by itself.
+            "" => match said.game.trim() {
+                "" => String::new(),
+                found => format!("{found} {}", said.game_args.trim()).trim().to_string(),
+            },
             game => game.to_string(),
         };
         match (daemon.is_empty(), game.is_empty()) {
@@ -138,7 +154,9 @@ impl Plan {
                 delay: Duration::from_millis(settings.game_delay_ms.into()),
                 new_console: settings.game_new_console,
             }),
-            (false, true) => Some(Plan::Single { command: daemon, hook: true, role: Role::Daemon }),
+            (false, true) => {
+                Some(Plan::Single { command: daemon, hook: Hooked::All, role: Role::Daemon })
+            }
             (true, false) => {
                 Some(Plan::Single { command: game, hook: said.game_hook, role: Role::Game })
             }
@@ -168,8 +186,9 @@ impl Plugin for Launch {
         let command = srs.command()?;
         // Not every game has amdaemon, so `launch` does not wait for it.
         let daemon = svc.hook("daemon")?;
-        let (game, game_hook) =
-            (svc.state("game", MergeMode::Highest)?, svc.state("game_hook", MergeMode::Highest)?);
+        let game = svc.state("game", MergeMode::Highest)?;
+        let game_args = svc.state("game_args", MergeMode::Highest)?;
+        let game_devices = svc.state("game_devices", MergeMode::Highest)?;
         let job = Job::new()?;
         let added = [
             svc.state("daemon_dlls", MergeMode::Highest)?,
@@ -202,7 +221,11 @@ impl Plugin for Launch {
             let said = Said {
                 daemon: text(&daemon.run(&[]).1),
                 game: game.value(|g| g.map(text).unwrap_or_default()),
-                game_hook: game_hook.value(|on| on.is_none_or(|b| b.first() != Some(&0))),
+                game_args: game_args.value(|g| g.map(text).unwrap_or_default()),
+                game_hook: game_devices.value(|ids| match ids {
+                    None => Hooked::All,
+                    Some(ids) => Hooked::Devices(text(ids).lines().map(String::from).collect()),
+                }),
             };
             let Some(plan) = Plan::new(command, &settings, said) else {
                 dprintf!("Launch: nothing to start, set 'game' in [launch]\n");
@@ -246,9 +269,14 @@ struct Processes {
 impl Processes {
     /// The DLLs for a process of `arch`: the hook of that kind, then those from the command line
     /// and those for its role, of that kind.
-    fn dlls(&self, arch: Arch, hook: bool, role: Role) -> std::result::Result<Vec<String>, String> {
+    fn dlls(
+        &self,
+        arch: Arch,
+        hook: &Hooked,
+        role: Role,
+    ) -> std::result::Result<Vec<String>, String> {
         let mut dlls = Vec::new();
-        if hook {
+        if *hook != Hooked::Devices(Vec::new()) {
             let found = self.hooks.iter().find(|dll| Arch::of_dll(dll) == Some(arch));
             dlls.push(found.cloned().ok_or_else(|| format!("srs has no hook for {arch} games"))?);
         }
@@ -263,9 +291,17 @@ impl Processes {
         Ok(dlls)
     }
 
-    fn spawn(&self, command: &str, hook: bool, role: Role, new_console: bool) -> Option<Child> {
+    fn spawn(&self, command: &str, hook: &Hooked, role: Role, new_console: bool) -> Option<Child> {
         let dlls = |arch| self.dlls(arch, hook, role);
-        match Child::spawn(command, dlls, self.job as HANDLE, self.debug, new_console) {
+        // The hook learns from its process what it is there for.
+        let mut vars: Vec<(String, String)> = Vec::new();
+        if new_console {
+            vars.push((OWN_CONSOLE.into(), "1".into()));
+        }
+        if let Hooked::Devices(ids) = hook {
+            vars.push((winhook::HOOK_DEVICES.into(), ids.join(",")));
+        }
+        match Child::spawn(command, dlls, self.job as HANDLE, self.debug, new_console, &vars) {
             Ok(child) => Some(child),
             Err(e) => {
                 dprintf!("Launch: {e}\n");
@@ -293,7 +329,7 @@ impl Processes {
         };
         match plan {
             Plan::Single { command, hook, role } => {
-                let Some(child) = self.spawn(command, *hook, *role, false) else {
+                let Some(child) = self.spawn(command, hook, *role, false) else {
                     return Some(1);
                 };
                 tell(started, "single", &format!("{}\t{command}", child.pid));
@@ -302,7 +338,9 @@ impl Processes {
                 Some(code)
             }
             Plan::Pair { daemon, game, game_hook, delay, new_console } => {
-                let Some(mut daemon_process) = self.spawn(daemon, true, Role::Daemon, false) else {
+                let Some(mut daemon_process) =
+                    self.spawn(daemon, &Hooked::All, Role::Daemon, false)
+                else {
                     return Some(1);
                 };
                 tell(started, "daemon", &format!("{}\t{daemon}", daemon_process.pid));
@@ -322,7 +360,7 @@ impl Processes {
                         return None;
                     }
                 }
-                let Some(game_process) = self.spawn(game, *game_hook, Role::Game, *new_console)
+                let Some(game_process) = self.spawn(game, game_hook, Role::Game, *new_console)
                 else {
                     daemon_process.terminate();
                     return Some(1);
@@ -469,6 +507,7 @@ impl Child {
         job: HANDLE,
         debug_mode: bool,
         new_console: bool,
+        vars: &[(String, String)],
     ) -> std::result::Result<Self, String> {
         let mut cmdline_w = to_wide(cmdline);
         unsafe {
@@ -479,10 +518,10 @@ impl Child {
             // Always create suspended so job assignment and DLL injection finish before OEP runs.
             // Windows only gives programs of the console a console of their own, so the hook makes
             // one for others, which most games are.
-            let environment = new_console.then(|| {
+            let environment = (!vars.is_empty()).then(|| {
                 let mut block: Vec<u16> = Vec::new();
-                let vars = std::env::vars_os().chain([(OWN_CONSOLE.into(), "1".into())]);
-                for (key, value) in vars {
+                let more = vars.iter().map(|(key, value)| (key.into(), value.into()));
+                for (key, value) in std::env::vars_os().chain(more) {
                     let entry = format!("{}={}", key.to_string_lossy(), value.to_string_lossy());
                     block.extend(entry.encode_utf16().chain([0]));
                 }
@@ -490,7 +529,8 @@ impl Child {
                 block
             });
             let flags = CREATE_SUSPENDED
-                | if new_console { CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT } else { 0 };
+                | if new_console { CREATE_NEW_CONSOLE } else { 0 }
+                | if environment.is_some() { CREATE_UNICODE_ENVIRONMENT } else { 0 };
             let ok = CreateProcessW(
                 ptr::null(),
                 cmdline_w.as_mut_ptr(),

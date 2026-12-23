@@ -26,6 +26,7 @@ config! {
         io4_per_read: String = "",
         log_io4: bool = false,
         watch: String = "",
+        game_devices: String = "",
     }
 }
 
@@ -164,6 +165,15 @@ impl Plugin for TestPlugin {
             ctx.when(move |ctx, srs: srs_plugin::srs::Srs| {
                 srs.set_watched(&[&watch])?;
                 srs.on_file_written(move |path| ctx.log(format!("written: {path}")))
+            })?;
+        }
+
+        if !config.game_devices.is_empty() {
+            let devices = config.game_devices.clone();
+            ctx.when_service("launch", move |_, launch| {
+                let state = launch.state("game_devices")?;
+                state.set(devices.as_bytes());
+                Ok(state)
             })?;
         }
 

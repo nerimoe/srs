@@ -73,6 +73,18 @@ extern "system" fn pre_startup() -> u32 {
         Err(err) => fatal(&format!("cannot connect to srs.exe: {err}")),
     };
 
+    // A process that opens some devices itself and leaves all else to amdaemon gets those and
+    // nothing more of srs: no table of plugins, and nothing of the platform.
+    if let Ok(ids) = std::env::var(winhook::HOOK_DEVICES) {
+        let ids: Vec<&str> = ids.split(',').filter(|id| !id.is_empty()).collect();
+        if let Err(hr) = transport::init(&client, Some(&ids)) {
+            fatal(&format!("transport failed: 0x{:08x}", hr as u32));
+        }
+        drop(client);
+        dprintf!("---  End  srs hook startup (only {}) ---\n", ids.join(", "));
+        return resume();
+    }
+
     let self_mod = SELF_MOD.load(Ordering::Acquire) as HMODULE;
     let doc = match client.config().map(|bytes| TomlDoc::from_bytes(&bytes)) {
         Ok(Some(doc)) => doc,
@@ -130,7 +142,7 @@ extern "system" fn pre_startup() -> u32 {
     let hr = platform_hook_init(&PlatformConfig::load(&doc));
     check("platform", hr);
     // 2. Devices: pure raw Win32 I/O proxies backed by srs.exe over IPC
-    if let Err(hr) = transport::init(&client) {
+    if let Err(hr) = transport::init(&client, None) {
         check("transport", hr);
     }
 
@@ -151,7 +163,11 @@ extern "system" fn pre_startup() -> u32 {
     }
 
     dprintf!("---  End  srs hook startup (game={game_id}, platform={platform_id}) ---\n");
+    resume()
+}
 
+/// Goes on with what the process was about to do when the hook came in.
+fn resume() -> u32 {
     let orig_addr = ORIG_STARTUP.load(Ordering::Acquire);
     if orig_addr != 0 {
         unsafe {

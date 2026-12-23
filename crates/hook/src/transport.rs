@@ -886,13 +886,17 @@ struct Registry {
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
 
 /// Installs raw Win32 transport proxies for every device announced by `srs.exe`.
-pub fn init(client: &Client) -> Result<(), HRESULT> {
+/// Hooks the devices of srs.exe, or only those of `only` if it names some.
+pub fn init(client: &Client, only: Option<&[&str]>) -> Result<(), HRESULT> {
     let mut serials = Vec::new();
     let mut hids = Vec::new();
     let mut ioctls = Vec::new();
 
     for dev in client.devices() {
         if dev.transport == Transport::Virtual {
+            continue;
+        }
+        if only.is_some_and(|ids| !ids.contains(&dev.id.as_str())) {
             continue;
         }
         let endpoint: Arc<dyn RawDevice> = match client.attach(&dev.id) {

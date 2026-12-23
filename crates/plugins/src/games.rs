@@ -45,8 +45,11 @@ struct Cabinet {
     dipsw: &'static [(u8, bool)],
     /// For amdaemon, `key = <JSON>`.
     changes: &'static [&'static str],
-    /// Whether the game talks to devices itself, too, and so needs srs as well as amdaemon.
-    game_hook: bool,
+    /// The devices that the game opens itself, where it leaves all else to amdaemon: it gets
+    /// these of srs and nothing more. `None` for a game that needs all of srs, as amdaemon does.
+    game_devices: Option<&'static [&'static str]>,
+    /// What the game is started with besides what is always the same, such as how big it shows.
+    args: String,
 }
 
 /// Where lights and the like are.
@@ -138,10 +141,10 @@ game!(
     MAI2_BUTTONS,
     18,
     Io4,
-    (),
+    Mai2Settings,
     GameFiles {
         exe: "Sinmai.exe",
-        args: "-screen-fullscreen 0 -popupwindow -screen-width 2160 -screen-height 1920",
+        args: "",
         platform: "ACA1",
         // The regions share the name of the exe.
         id: &[Place::Literal { file: "Sinmai_Data/Managed/Assembly-CSharp.dll" }],
@@ -151,12 +154,14 @@ game!(
         }],
     },
     panels::mai2,
-    |()| {
+    |settings| {
         Cabinet {
             devices: vec![("led15070.0", serial(21)), ("led15070.1", serial(23))],
             dipsw: &[],
             changes: &[],
-            game_hook: false,
+            // The game drives the lights of the buttons and of the cabinet itself.
+            game_devices: Some(&["led15070.0", "led15070.1"]),
+            args: settings.args(),
         }
     }
 );
@@ -168,7 +173,7 @@ game!(
     MU3_BUTTONS,
     11,
     Io4,
-    (),
+    Mu3Settings,
     GameFiles {
         exe: "mu3.exe",
         args: "",
@@ -180,12 +185,14 @@ game!(
         }],
     },
     panels::mu3,
-    |()| {
+    |settings| {
         Cabinet {
-            devices: vec![("led15070.0", serial(20)), ("led15070.1", serial(21))],
+            // The board of the billboard and the towers, which the game drives itself.
+            devices: vec![("led15093.0", serial(3))],
             dipsw: &[],
             changes: &[],
-            game_hook: false,
+            game_devices: Some(&["led15093.0"]),
+            args: settings.args(),
         }
     },
     LEVER
@@ -226,8 +233,104 @@ game!(
         version: CHUNITHM_VERSIONS,
     },
     panels::chuni,
-    |()| { Cabinet { devices: vec![], dipsw: &[], changes: &[], game_hook: true } }
+    |()| {
+        Cabinet {
+            devices: vec![],
+            dipsw: &[],
+            changes: &[],
+            game_devices: None,
+            args: String::new(),
+        }
+    }
 );
+
+config! {
+    #[name(en = "maimai DX", zh = "舞萌 DX", ja = "maimai でらっくす")]
+    #[doc(
+        en = "The layout and the controls of the maimai DX cabinet, and how the game shows.",
+        zh = "舞萌 DX的机台布局和操作，以及游戏画面的显示方式。",
+        ja = "maimai でらっくす の筐体の配置と操作、およびゲーム画面の表示方法。",
+    )]
+    struct Mai2Settings {
+        #[name(en = "Full screen", zh = "全屏", ja = "フルスクリーン")]
+        #[doc(
+            en = "Off: a window without a border, of the size below. Takes effect when the game starts again.",
+            zh = "关闭时以无边框窗口显示，大小为下面的宽度和高度。重新启动游戏后生效。",
+            ja = "オフにすると、下の幅と高さの枠なしウィンドウで表示します。ゲームの再起動後に反映されます。",
+        )]
+        fullscreen: bool = false,
+        #[name(en = "Width", zh = "宽度", ja = "幅")]
+        #[doc(
+            en = "The width of the picture in pixels. Takes effect when the game starts again.",
+            zh = "画面宽度，单位为像素。重新启动游戏后生效。",
+            ja = "画面の幅（ピクセル）。ゲームの再起動後に反映されます。",
+        )]
+        width: u32 = 2160,
+        #[name(en = "Height", zh = "高度", ja = "高さ")]
+        #[doc(
+            en = "The height of the picture in pixels. Takes effect when the game starts again.",
+            zh = "画面高度，单位为像素。重新启动游戏后生效。",
+            ja = "画面の高さ（ピクセル）。ゲームの再起動後に反映されます。",
+        )]
+        height: u32 = 1920,
+    }
+}
+
+impl Mai2Settings {
+    /// What a game made with Unity is started with to show so.
+    fn args(&self) -> String {
+        let window = if self.fullscreen {
+            "-screen-fullscreen 1"
+        } else {
+            "-screen-fullscreen 0 -popupwindow"
+        };
+        format!("{window} -screen-width {} -screen-height {}", self.width, self.height)
+    }
+}
+
+config! {
+    #[name(en = "O.N.G.E.K.I.", zh = "音击", ja = "オンゲキ")]
+    #[doc(
+        en = "The layout and the controls of the O.N.G.E.K.I. cabinet, and how the game shows.",
+        zh = "音击的机台布局和操作，以及游戏画面的显示方式。",
+        ja = "オンゲキ の筐体の配置と操作、およびゲーム画面の表示方法。",
+    )]
+    struct Mu3Settings {
+        #[name(en = "Full screen", zh = "全屏", ja = "フルスクリーン")]
+        #[doc(
+            en = "Off: a window without a border, of the size below. Takes effect when the game starts again.",
+            zh = "关闭时以无边框窗口显示，大小为下面的宽度和高度。重新启动游戏后生效。",
+            ja = "オフにすると、下の幅と高さの枠なしウィンドウで表示します。ゲームの再起動後に反映されます。",
+        )]
+        fullscreen: bool = false,
+        #[name(en = "Width", zh = "宽度", ja = "幅")]
+        #[doc(
+            en = "The width of the picture in pixels. Takes effect when the game starts again.",
+            zh = "画面宽度，单位为像素。重新启动游戏后生效。",
+            ja = "画面の幅（ピクセル）。ゲームの再起動後に反映されます。",
+        )]
+        width: u32 = 1080,
+        #[name(en = "Height", zh = "高度", ja = "高さ")]
+        #[doc(
+            en = "The height of the picture in pixels. Takes effect when the game starts again.",
+            zh = "画面高度，单位为像素。重新启动游戏后生效。",
+            ja = "画面の高さ（ピクセル）。ゲームの再起動後に反映されます。",
+        )]
+        height: u32 = 1920,
+    }
+}
+
+impl Mu3Settings {
+    /// What a game made with Unity is started with to show so.
+    fn args(&self) -> String {
+        let window = if self.fullscreen {
+            "-screen-fullscreen 1"
+        } else {
+            "-screen-fullscreen 0 -popupwindow"
+        };
+        format!("{window} -screen-width {} -screen-height {}", self.width, self.height)
+    }
+}
 
 config! {
     #[name(en = "CHUNITHM", zh = "中二节奏", ja = "CHUNITHM")]
@@ -275,7 +378,7 @@ impl ChusanSettings {
         }
         let dipsw: &[(u8, bool)] =
             if cvt { &[(2, true), (3, true)] } else { &[(2, false), (3, false)] };
-        Cabinet { devices, dipsw, changes: CHUSAN_CHANGES, game_hook: true }
+        Cabinet { devices, dipsw, changes: CHUSAN_CHANGES, game_devices: None, args: String::new() }
     }
 }
 
@@ -394,11 +497,19 @@ fn describe(ctx: Ctx, cabinet: Cabinet) -> Result<()> {
             Ok(state)
         })?;
     }
-    let game_hook = [u8::from(cabinet.game_hook)];
     ctx.when_service("launch", move |_, launch| {
-        let state = launch.state("game_hook")?;
-        state.set(&game_hook);
-        Ok(state)
+        let mut said = Vec::new();
+        if let Some(devices) = cabinet.game_devices {
+            let state = launch.state("game_devices")?;
+            state.set(devices.join("\n").as_bytes());
+            said.push(state);
+        }
+        if !cabinet.args.is_empty() {
+            let state = launch.state("game_args")?;
+            state.set(cabinet.args.as_bytes());
+            said.push(state);
+        }
+        Ok(said)
     })?;
     Ok(())
 }

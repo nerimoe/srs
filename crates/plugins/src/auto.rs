@@ -1002,7 +1002,8 @@ mod tests {
             assert!(doc.get(key).is_none(), "{key}");
         }
         let found = find_game_dir(&dir, &games).unwrap();
-        assert!(found.command().starts_with(r"Package\Sinmai.exe -screen-fullscreen 0"));
+        // How it shows is what its plugin says while it runs, see `game_args` of `launch`.
+        assert_eq!(found.command(), r"Package\Sinmai.exe");
         assert_eq!(found.amdaemon().as_deref(), Some(r"Package\amdaemon.exe"));
         // What plugins declare is theirs to write, see `srs.settings.declared`.
         assert!(doc.get("srs.keychip.id").is_none());

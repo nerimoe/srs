@@ -559,6 +559,24 @@ fn fake_game_drives() {
     assert!(options.ends_with(r"\option\"), "{options}");
 }
 
+/// A game that opens one device itself and leaves all else to amdaemon: it has that device of
+/// srs, and nothing more.
+#[test]
+#[ignore]
+fn fake_game_only_devices() {
+    let com7 = open_device(r"\\.\COM7");
+    write_bytes(&com7, b"hello");
+    assert_eq!(read_bytes(&com7, 64), b"RAW:hello");
+    // No other device, and the PC is as it is.
+    let io4 = to_wide(r"$io4\vid_0ca3");
+    let none = unsafe {
+        CreateFileW(io4.as_ptr(), GENERIC_READ, 0, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut())
+    };
+    assert_eq!(none, INVALID_HANDLE_VALUE);
+    let (name, _) = this_pc();
+    assert_eq!(name.to_lowercase(), std::env::var("COMPUTERNAME").unwrap().to_lowercase());
+}
+
 /// Writes to a file in a folder that a plugin watches, and to one next to it.
 #[test]
 #[ignore]
@@ -1004,7 +1022,7 @@ fn sg_decode_full(raw: &[u8]) -> (u8, u8, u8, u8, Vec<u8>) {
 #[test]
 #[ignore]
 fn fake_game_unhooked() {
-    // When game_hook = false, the hook DLL is not loaded so virtual devices do not exist.
+    // The game of maimai only gets its light boards of srs, so the I/O board is not there for it.
     let w = to_wide(r"$io4\vid_0ca3");
     let h = unsafe {
         CreateFileW(
@@ -1049,13 +1067,27 @@ impl TestDir {
 
     /// Runs one of the fake games above in `srs.exe`, and returns the log.
     fn run(&self, fake_game: &str) -> String {
+        let game = std::env::current_exe().unwrap();
+        self.run_with(&[game.to_str().unwrap(), "--ignored", "--exact", fake_game, "--nocapture"])
+    }
+
+    /// What `[launch]` says how to start one of the fake games above.
+    fn launch_of(fake_game: &str) -> String {
+        let game = std::env::current_exe().unwrap();
+        format!(
+            "[launch]\ngame = '\"{}\" --ignored --exact {fake_game} --nocapture'\n",
+            game.display()
+        )
+    }
+
+    /// Runs `srs.exe` with `args`, and returns the log. Without any, it starts what the config says.
+    fn run_with(&self, args: &[&str]) -> String {
         let out = Command::new(srs_exe())
             .current_dir(&self.0)
             .env("SRS_PLUGINS", self.0.join("plugins"))
             .env("SRS_LOG_STDERR", "1")
             .env("SRS_UPDATE", "0")
-            .arg(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", fake_game, "--nocapture"])
+            .args(args)
             .output()
             .expect("run srs.exe");
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -1295,6 +1327,19 @@ fn the_pc_that_the_game_sees_is_what_plugins_say() {
 }
 
 #[test]
+fn a_game_that_opens_some_devices_itself_gets_those_and_nothing_more() {
+    let dir = TestDir::new("only_devices");
+    dir.install_test_plugin();
+    let launch = TestDir::launch_of("fake_game_only_devices");
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[amdaemon]\nenable = false\n{launch}[test_plugin]\ngame_devices = 'com7'\n"
+    ));
+    let log = dir.run_with(&[]);
+    assert!(log.contains("srs hook startup (only com7)"), "{log}");
+    assert!(log.contains("Transport: hooked COM7") && !log.contains("for 'io4'"), "{log}");
+}
+
+#[test]
 fn plugins_hear_when_the_game_writes_to_files_they_watch() {
     let dir = TestDir::new("written");
     dir.install_test_plugin();
@@ -1389,7 +1434,7 @@ fn settings_take_effect_while_the_game_runs() {
 }
 
 #[test]
-fn launch_game_hook_false_and_log_commands() {
+fn the_game_has_only_its_own_devices_and_commands_are_logged() {
     let dir = TestDir::new("unhooked_game");
     let marker = dir.0.join("daemon_ready.txt");
     let exe = self_exe_quoted();
