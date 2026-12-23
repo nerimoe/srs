@@ -13,13 +13,13 @@ const PORTS: [&str; 8] =
     ["port_1", "port_2", "port_3", "port_4", "port_5", "port_6", "port_7", "port_8"];
 
 config! {
-    #[name(en = "Screen", zh = "屏幕", ja = "画面")]
+    #[name(en = "amvideo (emulated)", zh = "amvideo（模拟）", ja = "amvideo（エミュレート）")]
     #[doc(
-        en = "Replaces the cabinet component that sets the screen resolution and orientation (amvideo.dll). When turned off, the game needs the real amvideo.dll for the graphics card and its registry settings.
+        en = "The cabinet component that the game asks to set the screen resolution and orientation (amvideo.dll), emulated by srs: the game is told that all is set, and the screen is left as it is. How the game shows is set in \"Display\". When turned off, the game needs the real amvideo.dll for the graphics card and its registry settings.
               Takes effect when the game starts again.",
-        zh = "代替机台上设置屏幕分辨率和方向的组件（amvideo.dll）。关闭时，游戏需要与显卡对应的真实 amvideo.dll 及其注册表设置。
+        zh = "游戏用来设置屏幕分辨率和方向的机台组件（amvideo.dll），由 srs 模拟：只向游戏回答“已设置”，不改动实际屏幕。画面的显示方式在“画面”中设置。关闭时，游戏需要与显卡对应的真实 amvideo.dll 及其注册表设置。
               重新启动游戏后生效。",
-        ja = "画面の解像度と向きを設定する筐体のコンポーネント（amvideo.dll）を代替します。オフにすると、グラフィックカードに対応した本物の amvideo.dll とそのレジストリ設定が必要です。
+        ja = "ゲームが画面の解像度と向きの設定に使う筐体のコンポーネント（amvideo.dll）。srs がエミュレートし、ゲームには設定済みと答えるだけで、実際の画面は変更しません。表示方法は「画面表示」で設定します。オフにすると、グラフィックカードに対応した本物の amvideo.dll とそのレジストリ設定が必要です。
               ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {}
