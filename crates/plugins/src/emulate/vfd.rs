@@ -103,11 +103,11 @@ impl Display {
 pub struct Vfd;
 
 config! {
-    #[name(en = "Small display (emulated)", zh = "小显示屏（模拟）", ja = "小型ディスプレイ（エミュレート）")]
+    #[name(en = "VFD (emulated)", zh = "VFD（模拟）", ja = "VFD（エミュレート）")]
     #[doc(
-        en = "The small display above the screen that the game talks to, emulated by srs. Plugins get what it shows.",
-        zh = "游戏所连接的屏幕上方小显示屏，由 srs 模拟，并把显示内容提供给插件。",
-        ja = "ゲームが接続する画面上の小型ディスプレイ。srs がエミュレートし、表示内容をプラグインに提供します。",
+        en = "The VFD that the game talks to, the character display above the screen, emulated by srs. Plugins get what it shows.",
+        zh = "游戏所连接的 VFD（屏幕上方的字符显示屏），由 srs 模拟，并把显示内容提供给插件。",
+        ja = "ゲームが接続する VFD（画面上の文字表示器）。srs がエミュレートし、表示内容をプラグインに提供します。",
     )]
     pub struct Settings {}
 }

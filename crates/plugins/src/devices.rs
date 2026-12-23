@@ -63,14 +63,14 @@ impl Config for Disabled {
                     そのデバイスに依存するプラグインの機能は無効になります。ゲームの再起動後に反映されます。"),
             ]),
             section("io4", [
-                ("en", "IO4 board", "Buttons, coins and lights.
-                    Leave it on with a real IO4 board or a compatible one: [real.io4] merges its inputs with those of the keyboard and other plugins.
+                ("en", "IO4", "Buttons, coins and lights.
+                    Leave it on with a real IO4 or a compatible one: [real.io4] merges its inputs with those of the keyboard and other plugins.
                     Turn it off only if the game must talk to the real board directly. Keyboard, controller and other input plugins then stop working."),
-                ("zh", "IO4 板", "按键、投币和灯光。
-                    使用真实 IO4 板或兼容板时无需关闭：[real.io4] 会把它的输入与键盘等插件的输入合并。
+                ("zh", "IO4", "按键、投币和灯光。
+                    使用真实 IO4 或兼容板时无需关闭：[real.io4] 会把它的输入与键盘等插件的输入合并。
                     仅在需要游戏直接与真实板通信时关闭；关闭后键盘、手柄等插件无法输入。"),
-                ("ja", "IO4 ボード", "ボタン、コイン、ライト。
-                    本物の IO4 ボードや互換ボードを使う場合もオンのままにします。[real.io4] がその入力をキーボードなどのプラグインの入力と統合します。
+                ("ja", "IO4", "ボタン、コイン、ライト。
+                    本物の IO4 や互換ボードを使う場合もオンのままにします。[real.io4] がその入力をキーボードなどのプラグインの入力と統合します。
                     ゲームを本物のボードと直接通信させる場合にのみオフにします。オフにすると、キーボードやコントローラーなどのプラグインは入力できません。"),
             ]),
             section("nfc", [
@@ -85,11 +85,11 @@ impl Config for Disabled {
                     プラグインで対応するリーダーの場合はオンのままにします。"),
             ]),
             section("vfd", [
-                ("en", "Small display", "The small display above the screen.
+                ("en", "VFD", "The character display (VFD) above the screen.
                     When turned off, plugins no longer receive its contents, and some games report an error without a real display."),
-                ("zh", "小显示屏", "屏幕上方的小显示屏。
+                ("zh", "VFD", "屏幕上方的字符显示屏（VFD）。
                     关闭时插件无法获取显示内容；没有真实显示屏时部分游戏会报错。"),
-                ("ja", "小型ディスプレイ", "画面の上にある小さなディスプレイ。
+                ("ja", "VFD", "画面の上にある文字表示器（VFD）。
                     オフにするとプラグインは表示内容を受け取れなくなり、本物がなければエラーになるゲームもあります。"),
             ]),
             section("nusec", [

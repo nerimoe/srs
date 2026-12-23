@@ -139,11 +139,11 @@ fn reply_utf16(cmd: &mut Request, text: &str) {
 }
 
 config! {
-    #[name(en = "IO4 board (emulated)", zh = "IO4 板（模拟）", ja = "IO4 ボード（エミュレート）")]
+    #[name(en = "IO4 (emulated)", zh = "IO4（模拟）", ja = "IO4（エミュレート）")]
     #[doc(
-        en = "The IO4 board that the game talks to, emulated by srs. Inputs from the keyboard, controllers, a real board and other plugins reach the game through it.",
-        zh = "游戏所连接的 IO4 板，由 srs 模拟。键盘、手柄、实体板等各插件的输入都经由它送给游戏。",
-        ja = "ゲームが接続する IO4 ボード。srs がエミュレートします。キーボード、コントローラー、実機ボードなど各プラグインの入力は、これを経由してゲームに届きます。",
+        en = "The IO4 that the game talks to, emulated by srs. Inputs from the keyboard, controllers, a real board and other plugins reach the game through it.",
+        zh = "游戏所连接的 IO4，由 srs 模拟。键盘、手柄、实体板等各插件的输入都经由它送给游戏。",
+        ja = "ゲームが接続する IO4。srs がエミュレートします。キーボード、コントローラー、実機ボードなど各プラグインの入力は、これを経由してゲームに届きます。",
     )]
     pub struct Settings {}
 }

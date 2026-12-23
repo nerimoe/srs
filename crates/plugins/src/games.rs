@@ -239,11 +239,11 @@ config! {
     struct ChusanSettings {
         #[name(en = "Kind of cabinet", zh = "机台类型", ja = "筐体の種類")]
         #[doc(
-            en = "sp: 120 Hz, with the small display and e-money. cvt: 60 Hz, without either.
+            en = "sp: 120 Hz, with the VFD and e-money. cvt: 60 Hz, without either.
                   Determines the DIP switches, the ports of the light boards and the configuration amdaemon uses. Takes effect when the game starts again.",
-            zh = "sp：120 Hz，带小显示屏和电子支付。cvt：60 Hz，两者皆无。
+            zh = "sp：120 Hz，带 VFD 和电子支付。cvt：60 Hz，两者皆无。
                   决定 DIP 开关、灯光板端口和 amdaemon 使用的配置。重新启动游戏后生效。",
-            ja = "sp：120 Hz、小型ディスプレイと電子マネーあり。cvt：60 Hz、どちらもなし。
+            ja = "sp：120 Hz、VFD と電子マネーあり。cvt：60 Hz、どちらもなし。
                   DIP スイッチ、ライトボードのポート、amdaemon が使う設定を決定します。ゲームの再起動後に反映されます。",
         )]
         cabinet: String = "sp",
