@@ -128,13 +128,13 @@ impl Config for LegacySettings {
                 .text(
                     "en",
                     "Legacy IO",
-                    "Segatools IO DLLs (mai2io, mu3io, chuniio, aimeio).",
+                    "Loads segatools IO DLLs (mai2io, mu3io, chuniio, aimeio).",
                 )
-                .text("zh", "旧版 IO", "segatools IO DLL（mai2io、mu3io、chuniio、aimeio）。")
+                .text("zh", "旧版 IO", "加载 segatools 的 IO DLL（mai2io、mu3io、chuniio、aimeio）。")
                 .text(
                     "ja",
                     "レガシー IO",
-                    "segatools IO DLL（mai2io、mu3io、chuniio、aimeio）。",
+                    "segatools の IO DLL（mai2io、mu3io、chuniio、aimeio）を読み込みます。",
                 ),
             Setting {
                 range: (MIN_POLL_RATE_HZ, MAX_POLL_RATE_HZ),
@@ -143,17 +143,17 @@ impl Config for LegacySettings {
             .text(
                     "en",
                     "Poll rate (Hz)",
-                    "How often polled legacy IO DLLs are read (default 1000 Hz = 1 ms interval).\nLegacy DLLs only expose poll functions, so higher rates reduce input latency at the cost of higher CPU and dllhost IPC overhead; lower rates save CPU while adding up to one period of sampling delay.",
+                    "How often the inputs of the IO DLLs are read. A higher rate means less input delay and more CPU use.",
                 )
                 .text(
                     "zh",
                     "轮询频率 (Hz)",
-                    "轮询旧版 IO DLL 的频率（默认 1000 Hz = 1 ms 间隔）。\n旧版 DLL 只提供轮询接口：提高频率可降低输入延迟，但会增加 CPU 与 dllhost IPC 开销；降低频率可节省资源，但会增加最多一个周期的采样延迟。",
+                    "读取 IO DLL 输入的频率。频率越高输入延迟越低，CPU 占用越高。",
                 )
                 .text(
                     "ja",
                     "ポーリングレート (Hz)",
-                    "旧来のポーリング型 IO DLL を読み取る頻度（既定 1000 Hz = 1 ms 間隔）。\n旧型 DLL はポーリング API のみのため、高い値ほど入力遅延は減りますが CPU と dllhost IPC の負荷が増え、低い値では負荷を抑える代わりに最大 1 周期分の遅延が増えます。",
+                    "IO DLL の入力を読み取る頻度。高いほど入力遅延が減り、CPU 使用率が上がります。",
                 ),
         ]
     }

@@ -37,14 +37,14 @@ fn section(key: &str, texts: Texts) -> Setting {
 /// The light boards that some games have, which `auto` writes down.
 const LIGHTS: [Texts; 2] = [
     [
-        ("en", "Light board 1", "Lights of the cabinet, such as those of the buttons.\nenable = false: light plugins get no lights, and without a real board some games report an error."),
-        ("zh", "灯光板 1", "机台的灯光，例如按键灯。\nenable = false 时灯光插件拿不到灯光；没有真实灯光板时，部分游戏会报错。"),
-        ("ja", "ライトボード 1", "ボタンなど筐体のライト。\nenable = false にするとライトのプラグインは何も受け取れず、本物がなければエラーになるゲームもあります。"),
+        ("en", "Light board 1", "Lights of the cabinet, such as those of the buttons.\nWhen turned off, light plugins receive no light data, and some games report an error without a real board."),
+        ("zh", "灯光板 1", "机台的灯光，例如按键灯。\n关闭时灯光插件收不到灯光数据；没有真实灯光板时部分游戏会报错。"),
+        ("ja", "ライトボード 1", "ボタンなど筐体のライト。\nオフにするとライトのプラグインはライトのデータを受け取れません。本物のボードがなければエラーになるゲームもあります。"),
     ],
     [
-        ("en", "Light board 2", "Lights of the cabinet, such as those of the buttons.\nenable = false: light plugins get no lights, and without a real board some games report an error."),
-        ("zh", "灯光板 2", "机台的灯光，例如按键灯。\nenable = false 时灯光插件拿不到灯光；没有真实灯光板时，部分游戏会报错。"),
-        ("ja", "ライトボード 2", "ボタンなど筐体のライト。\nenable = false にするとライトのプラグインは何も受け取れず、本物がなければエラーになるゲームもあります。"),
+        ("en", "Light board 2", "Lights of the cabinet, such as those of the buttons.\nWhen turned off, light plugins receive no light data, and some games report an error without a real board."),
+        ("zh", "灯光板 2", "机台的灯光，例如按键灯。\n关闭时灯光插件收不到灯光数据；没有真实灯光板时部分游戏会报错。"),
+        ("ja", "ライトボード 2", "ボタンなど筐体のライト。\nオフにするとライトのプラグインはライトのデータを受け取れません。本物のボードがなければエラーになるゲームもあります。"),
     ],
 ];
 
@@ -52,73 +52,73 @@ impl Config for Disabled {
     fn describe() -> Vec<Setting> {
         let mut all = vec![
             section("", [
-                ("en", "Devices", "The devices that the game talks to, all of which srs takes care of.
-                    enable = false for one of them: srs leaves it alone, and the game uses the real one of this PC, or reports an error without one.
-                    What goes through it stops working. Takes effect when the game starts again."),
-                ("zh", "设备", "游戏要连接的设备，全部由 srs 接管。
-                    某台设备写 enable = false：srs 不再接管它，游戏会使用这台电脑上真实的设备，没有就会报错。
-                    经过这台设备的功能都会失效。重新启动游戏后生效。"),
-                ("ja", "デバイス", "ゲームがやり取りするデバイスで、すべて srs が引き受けます。
-                    いずれかに enable = false：srs はそれに関わらず、ゲームはこの PC の本物のデバイスを使い、なければエラーになります。
-                    そのデバイスを通る機能は働かなくなります。ゲームの再起動後に反映されます。"),
+                ("en", "Devices", "The devices the game connects to. By default srs handles all of them.
+                    When a device is turned off, srs no longer handles it: the game uses the real device of this PC, or reports an error if there is none.
+                    Plugin features that depend on the device stop working. Takes effect when the game starts again."),
+                ("zh", "设备", "游戏连接的设备，默认全部由 srs 接管。
+                    关闭某台设备后，srs 不再接管它，游戏改用本机的真实设备，没有则报错。
+                    依赖该设备的插件功能同时失效。重新启动游戏后生效。"),
+                ("ja", "デバイス", "ゲームが接続するデバイス。既定ではすべて srs が処理します。
+                    デバイスをオフにすると、srs はそれを処理せず、ゲームはこの PC の本物のデバイスを使います。なければエラーになります。
+                    そのデバイスに依存するプラグインの機能は無効になります。ゲームの再起動後に反映されます。"),
             ]),
             section("io4", [
                 ("en", "I/O board", "Buttons, coins and lights.
-                    A real IO4 board, or one that works like it, needs nothing here: [real.io4] passes it on, together with the keyboard and other plugins.
-                    enable = false only to have the game talk to such a board by itself. The keyboard, controllers and other plugins cannot press buttons then."),
+                    Leave it on with a real IO4 board or a compatible one: [real.io4] merges its inputs with those of the keyboard and other plugins.
+                    Turn it off only if the game must talk to the real board directly. Keyboard, controller and other input plugins then stop working."),
                 ("zh", "I/O 板", "按键、投币和灯光。
-                    真实的 IO4 板或兼容板不用改这里：[real.io4] 会把它和键盘、其他插件一起送给游戏。
-                    只有想让游戏自己直接和这块板通信时才写 enable = false。那之后键盘、手柄等插件都无法按键。"),
+                    使用真实 IO4 板或兼容板时无需关闭：[real.io4] 会把它的输入与键盘等插件的输入合并。
+                    仅在需要游戏直接与真实板通信时关闭；关闭后键盘、手柄等插件无法输入。"),
                 ("ja", "I/O ボード", "ボタン、コイン、ライト。
-                    本物の IO4 ボードや互換ボードはここを変える必要はありません。[real.io4] がキーボードやほかのプラグインと一緒にゲームへ渡します。
-                    enable = false にするのは、ゲームに自分でそのボードと通信させたいときだけです。その場合キーボードやコントローラーなどのプラグインではボタンを押せません。"),
+                    本物の IO4 ボードや互換ボードを使う場合もオンのままにします。[real.io4] がその入力をキーボードなどのプラグインの入力と統合します。
+                    ゲームを本物のボードと直接通信させる場合にのみオフにします。オフにすると、キーボードやコントローラーなどのプラグインは入力できません。"),
             ]),
             section("nfc", [
-                ("en", "Card reader port", "The COM port that the game reaches the card reader on.
-                    enable = false only for a reader that talks to the game by itself (an original one, or one that works like it) on this port. The scan key, phones and card reader plugins do nothing then.
-                    Readers that come as plugins need none of this."),
-                ("zh", "读卡器接口", "游戏连接读卡器用的 COM 口。
-                    只有当读卡器本身就能直接和游戏通信（官方读卡器或兼容的），并接在这个口上时，才写 enable = false。那之后刷卡键、手机和读卡器插件都不再起作用。
-                    以插件方式支持的读卡器不用改这里。"),
-                ("ja", "カードリーダーのポート", "ゲームがカードリーダーとつながる COM ポート。
-                    enable = false にするのは、それ自体でゲームと通信できるリーダー（純正品か互換品）をこのポートにつなぐときだけです。その場合スキャンキー、スマホ、カードリーダーのプラグインは働きません。
-                    プラグインで動くリーダーはここを変える必要はありません。"),
+                ("en", "Card reader port", "The COM port the game uses for the card reader.
+                    Turn it off only if a reader that talks to the game directly (an original or compatible one) is connected to this port. The scan key, phones and card reader plugins then stop working.
+                    Leave it on for readers supported through plugins."),
+                ("zh", "读卡器接口", "游戏连接读卡器的 COM 口。
+                    仅在该端口接有可直接与游戏通信的读卡器（官方或兼容产品）时关闭；关闭后刷卡键、手机和读卡器插件失效。
+                    通过插件支持的读卡器无需关闭。"),
+                ("ja", "カードリーダーのポート", "ゲームがカードリーダーに使う COM ポート。
+                    ゲームと直接通信できるリーダー（純正品または互換品）をこのポートに接続している場合にのみオフにします。オフにすると、スキャンキー、スマートフォン、カードリーダープラグインは無効になります。
+                    プラグインで対応するリーダーの場合はオンのままにします。"),
             ]),
             section("vfd", [
                 ("en", "Small display", "The small display above the screen.
-                    enable = false: plugins no longer see what it shows, and without a real one some games report an error."),
+                    When turned off, plugins no longer receive its contents, and some games report an error without a real display."),
                 ("zh", "小显示屏", "屏幕上方的小显示屏。
-                    enable = false 时插件看不到上面显示的内容；没有真实显示屏时，部分游戏会报错。"),
+                    关闭时插件无法获取显示内容；没有真实显示屏时部分游戏会报错。"),
                 ("ja", "小型ディスプレイ", "画面の上にある小さなディスプレイ。
-                    enable = false にするとプラグインは表示内容を受け取れなくなり、本物がなければエラーになるゲームもあります。"),
+                    オフにするとプラグインは表示内容を受け取れなくなり、本物がなければエラーになるゲームもあります。"),
             ]),
             section("nusec", [
-                ("en", "Keychip", "The keychip that [keychip] describes.
-                    enable = false: without a real keychip, the game does not start."),
-                ("zh", "Keychip", "[keychip] 所描述的 keychip。
-                    enable = false 时，没有真实的 keychip 游戏就无法启动。"),
+                ("en", "Keychip", "The keychip emulated according to [keychip].
+                    When turned off, the game needs a real keychip and does not start without one."),
+                ("zh", "Keychip", "按 [keychip] 的设置模拟的 keychip。
+                    关闭时游戏需要真实的 keychip，否则无法启动。"),
                 ("ja", "キーチップ", "[keychip] で設定するキーチップ。
-                    enable = false にすると、本物のキーチップがなければゲームは起動しません。"),
+                    オフにすると、本物のキーチップがなければゲームは起動しません。"),
             ]),
             section("hwmon", [
-                ("en", "Temperatures", "How hot the board is.
-                    enable = false: the game needs the driver of SEGA, and reports an error without it."),
+                ("en", "Temperatures", "The temperature of the board.
+                    When turned off, the game needs the SEGA driver and reports an error without it."),
                 ("zh", "温度监控", "主板的温度。
-                    enable = false 时游戏需要 SEGA 的驱动，没有就会报错。"),
+                    关闭时游戏需要 SEGA 的驱动，否则报错。"),
                 ("ja", "温度", "基板の温度。
-                    enable = false にすると SEGA のドライバーが必要になり、なければエラーになります。"),
+                    オフにすると SEGA のドライバーが必要になり、なければエラーになります。"),
             ]),
             section("led15070.0", LIGHTS[0]),
             section("led15070.1", LIGHTS[1]),
             section("led15093.0", LIGHTS[0]),
             section("led15093.1", LIGHTS[1]),
             section("slider", [
-                ("en", "Slider", "The touch slider of CHUNITHM, and its lights.
-                    enable = false only for a real slider, or one that works like it, on this port. The keyboard and slider plugins do nothing then."),
-                ("zh", "滑条", "中二节奏的触摸滑条，以及它的灯光。
-                    只有在这个口上接了真实滑条或兼容滑条时才写 enable = false。那之后键盘和滑条插件都不再起作用。"),
+                ("en", "Slider", "The CHUNITHM touch slider and its lights.
+                    Turn it off only if a real or compatible slider is connected to this port. The keyboard and slider plugins then stop working."),
+                ("zh", "滑条", "中二节奏的触摸滑条及其灯光。
+                    仅在该端口接有真实滑条或兼容滑条时关闭；关闭后键盘和滑条插件失效。"),
                 ("ja", "スライダー", "CHUNITHM のタッチスライダーとそのライト。
-                    enable = false にするのは、このポートに本物か互換品のスライダーをつなぐときだけです。その場合キーボードやスライダーのプラグインは働きません。"),
+                    このポートに本物または互換品のスライダーを接続している場合にのみオフにします。オフにすると、キーボードやスライダーのプラグインは無効になります。"),
             ]),
         ];
         // Devices may have any name, so the others cannot be listed.

@@ -16,58 +16,58 @@ pub const SUBNET: Ipv4Addr = Ipv4Addr::new(192, 168, 100, 0);
 config! {
     #[name(en = "Keychip", zh = "Keychip（加密狗）", ja = "キーチップ")]
     #[doc(
-        en = "The keychip of the cabinet. Online, servers tell cabinets apart by its serial number. With enable = false, the game looks for a real keychip, and does not start without one.
+        en = "The keychip of the cabinet. Servers identify a cabinet by its serial number. When turned off, the game needs a real keychip and does not start without one.
               Takes effect when the game starts again.",
-        zh = "机台的 keychip。联网时，服务器靠它的序列号区分各台机器。enable = false 时游戏会寻找真实的 keychip，没有就无法启动。
+        zh = "机台的 keychip。联网时服务器以其序列号识别机台。关闭时游戏需要真实的 keychip，否则无法启动。
               重新启动游戏后生效。",
-        ja = "筐体のキーチップ。オンラインでは、サーバーはそのシリアル番号で筐体を見分けます。enable = false にするとゲームは本物のキーチップを探し、なければ起動しません。
+        ja = "筐体のキーチップ。サーバーはそのシリアル番号で筐体を識別します。オフにすると本物のキーチップが必要になり、なければゲームは起動しません。
               ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
         #[name(en = "Serial number", zh = "序列号", ja = "シリアル番号")]
         #[doc(
-            en = "Such as A69E-01A88888888. Servers may give you one of your own.",
-            zh = "例如 A69E-01A88888888。服务器可能会给你一个专用的序列号。",
-            ja = "A69E-01A88888888 のような形式。サーバーから専用のものをもらうこともあります。",
+            en = "For example A69E-01A88888888. Some servers assign a dedicated serial number.",
+            zh = "例如 A69E-01A88888888。部分服务器会分配专用序列号。",
+            ja = "例：A69E-01A88888888。専用のシリアル番号を割り当てるサーバーもあります。",
         )]
         id: String = "A69E-01A88888888",
         #[name(en = "Other game ID", zh = "另行指定游戏 ID", ja = "別のゲーム ID")]
         #[doc(
-            en = "Empty for that of [srs.platform]. Anything the game does not expect only leads to an error.",
-            zh = "留空则使用 [srs.platform] 的。填和游戏不符的值只会让游戏报错。",
-            ja = "空欄なら [srs.platform] のもの。ゲームが想定しない値はエラーになるだけです。",
+            en = "Empty: the game ID of [srs.platform]. The game reports an error if it does not match.",
+            zh = "留空则使用 [srs.platform] 的游戏 ID。与游戏不符时游戏会报错。",
+            ja = "空欄なら [srs.platform] のゲーム ID。ゲームと一致しないとエラーになります。",
         )]
         #[advanced]
         game_id: String = "",
         #[name(en = "Other platform ID", zh = "另行指定平台 ID", ja = "別のプラットフォーム ID")]
         #[doc(
-            en = "Empty for that of [srs.platform].",
-            zh = "留空则使用 [srs.platform] 的。",
-            ja = "空欄なら [srs.platform] のもの。",
+            en = "Empty: the platform ID of [srs.platform].",
+            zh = "留空则使用 [srs.platform] 的平台 ID。",
+            ja = "空欄なら [srs.platform] のプラットフォーム ID。",
         )]
         #[advanced]
         platform_id: String = "",
         #[name(en = "Network of the shop", zh = "店铺网段", ja = "店舗のネットワーク")]
         #[doc(
-            en = "The network the game believes to be in. The same for every cabinet of a shop.",
-            zh = "游戏认为自己所在的局域网。同一店铺的机台要相同。",
-            ja = "ゲームが自分のいると思うネットワーク。同じ店舗の筐体はすべて同じにします。",
+            en = "The local network reported to the game. It must be the same for all cabinets of a shop.",
+            zh = "向游戏报告的局域网网段。同一店铺的机台须一致。",
+            ja = "ゲームに通知するローカルネットワーク。同じ店舗の筐体はすべて同じ値にします。",
         )]
         #[advanced]
         subnet: String = "192.168.100.0",
         #[name(en = "Region", zh = "地区", ja = "地域")]
         #[doc(
-            en = "1 Japan, 2 USA, 4 export (Asia), 8 China. Most games go by another setting instead.",
-            zh = "1 日本，2 美国，4 出口版（亚洲），8 中国。多数游戏实际以别处的设置为准。",
+            en = "1 Japan, 2 USA, 4 export (Asia), 8 China. Most games use other settings instead.",
+            zh = "1 日本，2 美国，4 出口版（亚洲），8 中国。多数游戏以其他设置为准。",
             ja = "1 日本、2 アメリカ、4 輸出版（アジア）、8 中国。多くのゲームは別の設定に従います。",
         )]
         #[advanced]
         region: u32 = 1,
         #[name(en = "System flags", zh = "系统标志", ja = "システムフラグ")]
         #[doc(
-            en = "Their meaning is unclear. Changing them has no effect on almost any game.",
-            zh = "含义不明。对绝大多数游戏，改了都没有效果。",
-            ja = "意味ははっきりしていません。ほとんどのゲームでは変えても効果がありません。",
+            en = "No effect on almost any game.",
+            zh = "对绝大多数游戏没有影响。",
+            ja = "ほとんどのゲームでは影響がありません。",
         )]
         #[advanced]
         system_flag: u32 = 0x64,

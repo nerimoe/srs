@@ -45,12 +45,12 @@ const OUTPUTS: [(&str, u8); 3] =
 config! {
     #[name(en = "Real I/O board", zh = "真实 I/O 板", ja = "本物の I/O ボード")]
     #[doc(
-        en = "An IO4 board, or one that works like it, plugged into this PC: its buttons reach the game together with the keyboard and other plugins, and the lights of the game reach it. It may be plugged in at any time.
-              Needs nothing set. Leave [devices.io4] as it is.",
-        zh = "接在这台电脑上的 IO4 板或兼容板：它的按键和键盘、其他插件的按键一起送给游戏，游戏的灯光也会送到它上面。随时插上都可以。
-              不需要设置任何东西，[devices.io4] 保持原样即可。",
-        ja = "この PC につないだ IO4 ボードか互換ボード。そのボタンはキーボードやほかのプラグインのものと一緒にゲームに届き、ゲームのライトはボードに届きます。いつつないでもかまいません。
-              設定は不要です。[devices.io4] はそのままにしてください。",
+        en = "An IO4 board or a compatible one connected to this PC. Its inputs are merged with those of the keyboard and other plugins, and the game's lights are output to it. Hot-plugging is supported.
+              No settings are needed. [devices.io4] must stay on.",
+        zh = "连接本机的 IO4 板或兼容板。它的输入与键盘等插件的输入合并后送给游戏，游戏的灯光同时输出到它。支持热插拔。
+              无需任何设置，[devices.io4] 须保持开启。",
+        ja = "この PC に接続した IO4 ボードまたは互換ボード。その入力はキーボードなどのプラグインの入力と統合されてゲームに届き、ゲームのライトはボードに出力されます。ホットプラグに対応しています。
+              設定は不要です。[devices.io4] は有効のままにします。",
     )]
     pub struct Settings {}
 }

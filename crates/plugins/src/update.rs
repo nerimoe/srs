@@ -54,42 +54,39 @@ static UPDATE_SEQ: AtomicU32 = AtomicU32::new(1);
 config! {
     #[name(en = "Updates", zh = "自动更新", ja = "自動更新")]
     #[doc(
-        en = "Checks for new versions of srs.exe, and of the plugins that say where theirs are, in the background, and puts them in place for the next launch.
-              enable = false: srs never connects to check for updates.",
-        zh = "启动后在后台检查新版 srs.exe，以及声明了更新地址的插件的新版，就地替换，下次启动生效。
-              enable = false 时不会联网检查更新。",
-        ja = "起動後にバックグラウンドで新しい srs.exe と、更新元を示しているプラグインの新しい版を確認して置き換え、次回起動時から反映します。
-              enable = false にすると更新を確認しません。",
+        en = "Checks in the background for new versions of srs.exe and of plugins that declare an update address, then downloads and installs them. They take effect at the next start.
+              When turned off, srs never connects to check for updates.",
+        zh = "启动后在后台检查 srs.exe 和已声明更新地址的插件的新版本，下载并替换，下次启动时生效。
+              关闭时不会联网检查更新。",
+        ja = "起動後にバックグラウンドで srs.exe と、更新元を宣言しているプラグインの新しいバージョンを確認し、ダウンロードして置き換えます。次回起動時に反映されます。
+              オフにすると更新を確認しません。",
     )]
     pub struct Settings {
         #[name(en = "Manifest URL", zh = "更新清单地址", ja = "更新マニフェスト URL")]
         #[doc(
-            en = "JSON manifest describing the latest srs.exe (such as GitHub Releases update.json), an https:// address. Empty: srs.exe is not updated, plugins still are.",
-            zh = "描述最新版 srs.exe 的 JSON 清单地址（如 GitHub Releases 的 update.json），须为 https:// 地址。留空则不更新 srs.exe，插件照常更新。",
+            en = "The address of the update manifest (JSON) of srs.exe, such as update.json of GitHub Releases. Must be an https:// address. Empty: srs.exe is not updated; plugins are unaffected.",
+            zh = "srs.exe 更新清单（JSON）的地址，例如 GitHub Releases 中的 update.json，须为 https:// 地址。留空则不更新 srs.exe，插件不受影响。",
             ja = "最新の srs.exe を示す JSON マニフェストの URL（GitHub Releases の update.json など）。https:// のアドレスに限ります。空欄にすると srs.exe は更新せず、プラグインは更新します。",
         )]
         url: String = "https://github.com/nerimoe/srs/releases/latest/download/update.json",
         #[name(en = "Mirror", zh = "镜像", ja = "ミラー")]
         #[doc(
-            en = "Put in front of every address that updates are downloaded from, such as https://ghproxy.net/ for a GitHub proxy. Empty to download directly.
-                  Updates come over https only, through a mirror, too: the checksum comes the same way as the file, so over plain http anyone on the way could hand over a file of theirs.",
-            zh = "加在每个下载更新的地址前面，例如 GitHub 代理 https://ghproxy.net/。留空则直接下载。
-                  更新只经 https 下载，经镜像也一样：校验值与文件来自同一条路，用明文 http 时途中任何人都能换上自己的文件。",
-            ja = "更新をダウンロードするすべてのアドレスの前に付けます。GitHub のプロキシなら https://ghproxy.net/ など。空欄なら直接ダウンロードします。
-                  更新は https でのみダウンロードし、ミラー経由でも同じです。チェックサムはファイルと同じ経路で届くため、平文の http では途中の誰でも自分のファイルにすり替えられます。",
+            en = "A prefix added to every download address, such as the GitHub proxy https://ghproxy.net/. Must be an https:// address. Empty: direct download.",
+            zh = "加在每个下载地址之前的前缀，例如 GitHub 代理 https://ghproxy.net/，须为 https:// 地址。留空则直接下载。",
+            ja = "更新をダウンロードするすべてのアドレスの前に付けます。GitHub のプロキシなら https://ghproxy.net/ など。https:// のアドレスです。空欄なら直接ダウンロードします。",
         )]
         mirror: String = "",
         #[name(en = "Not to update", zh = "不更新", ja = "更新しない")]
         #[doc(
-            en = "What srs leaves as it is: srs for srs.exe itself, or the name of a plugin.",
-            zh = "不更新的对象：srs 表示 srs.exe 本身，其余是插件的名字。",
+            en = "Items that are not updated: srs for srs.exe, otherwise the name of a plugin.",
+            zh = "不更新的项目：srs 代表 srs.exe，其余为插件名。",
             ja = "更新しないもの：srs は srs.exe 自身、それ以外はプラグインの名前です。",
         )]
         skip: Vec<String> = [] as [&str; 0],
         #[name(en = "Manifests of plugins", zh = "插件的更新清单", ja = "プラグインの更新マニフェスト")]
         #[doc(
-            en = "Where a plugin gets its updates from, in place of what the plugin says itself: <name of the plugin> = \"<address of its manifest>\", such as that of its beta versions. An https:// address. That of srs.exe is url above.",
-            zh = "插件从哪里更新，代替插件自己声明的地址：<插件名> = \"<更新清单地址>\"，例如它的测试版清单。须为 https:// 地址。srs.exe 的在上面的 url。",
+            en = "Overrides the update address a plugin declares: <plugin name> = \"<manifest address>\", for example to use its beta manifest. Must be an https:// address. The address for srs.exe is set in \"Manifest URL\".",
+            zh = "覆盖插件自身声明的更新地址，格式为 <插件名> = \"<更新清单地址>\"，例如改用测试版清单。须为 https:// 地址。srs.exe 的地址在“更新清单地址”中设置。",
             ja = "プラグインの更新元を、プラグイン自身が示すものの代わりに指定します：<プラグイン名> = \"<マニフェストのアドレス>\"（ベータ版のマニフェストなど）。https:// のアドレスに限ります。srs.exe のものは上の url です。",
         )]
         urls: Table<String>,

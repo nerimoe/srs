@@ -15,11 +15,11 @@ const PORTS: [&str; 8] =
 config! {
     #[name(en = "Screen", zh = "屏幕", ja = "画面")]
     #[doc(
-        en = "Stands in for the part of the cabinet that sets the resolution and the orientation of the screen (amvideo.dll). With enable = false, the game needs the real amvideo.dll for your graphics card, and the settings in the registry that go with it.
+        en = "Replaces the cabinet component that sets the screen resolution and orientation (amvideo.dll). When turned off, the game needs the real amvideo.dll for the graphics card and its registry settings.
               Takes effect when the game starts again.",
-        zh = "代替机台上负责设置屏幕分辨率和方向的组件（amvideo.dll）。enable = false 时，游戏需要和你的显卡对应的真实 amvideo.dll，以及配套的注册表设置。
+        zh = "代替机台上设置屏幕分辨率和方向的组件（amvideo.dll）。关闭时，游戏需要与显卡对应的真实 amvideo.dll 及其注册表设置。
               重新启动游戏后生效。",
-        ja = "画面の解像度と向きを設定する筐体の部品（amvideo.dll）の代わりをします。enable = false にすると、グラフィックカードに合った本物の amvideo.dll と、対応するレジストリ設定が必要になります。
+        ja = "画面の解像度と向きを設定する筐体のコンポーネント（amvideo.dll）を代替します。オフにすると、グラフィックカードに対応した本物の amvideo.dll とそのレジストリ設定が必要です。
               ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {}

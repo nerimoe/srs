@@ -9,32 +9,32 @@ use srs_sega::Card;
 config! {
     #[name(en = "Card files", zh = "卡号文件", ja = "カードファイル")]
     #[doc(
-        en = "While nfc.scan is active, the card of the card files is on the reader.",
-        zh = "nfc.scan 激活时，卡号文件里的卡就放在读卡器上。",
-        ja = "nfc.scan が有効な間、カードファイルのカードがリーダーに置かれます。",
+        en = "While the scan key is held, the card from the card files is on the reader.",
+        zh = "按住刷卡键时，卡号文件中的卡视为放在读卡器上。",
+        ja = "スキャンキーを押している間、カードファイルのカードがリーダーに置かれた状態になります。",
     )]
     pub struct Settings {
         #[name(en = "On", zh = "启用", ja = "有効")]
         enable: bool = true,
         #[name(en = "Aime card file", zh = "Aime 卡号文件", ja = "Aime カードのファイル")]
         #[doc(
-            en = "Holds the 20 digits of an Aime card. It comes first if both files are there.",
-            zh = "里面写 Aime 卡的 20 位数字。两个文件都在时优先用它。",
-            ja = "Aime カードの 20 桁の数字を書きます。両方のファイルがあればこちらが優先です。",
+            en = "Contains the 20-digit number of an Aime card. Takes precedence when both files exist.",
+            zh = "内容为 Aime 卡的 20 位卡号。两个文件同时存在时优先使用。",
+            ja = "Aime カードの 20 桁の番号を記載します。両方のファイルがある場合はこちらが優先されます。",
         )]
         aime_path: String = r"DEVICE\aime.txt",
         #[name(en = "Make up a card", zh = "自动生成卡号", ja = "カードを自動作成")]
         #[doc(
-            en = "If neither file is there, writes a random Aime card to the Aime card file.",
-            zh = "两个文件都不存在时，随机生成一张 Aime 卡写进 Aime 卡号文件。",
-            ja = "どちらのファイルもなければ、ランダムな Aime カードを Aime カードのファイルに書きます。",
+            en = "When neither file exists, generates a random card number and writes it to the Aime card file.",
+            zh = "两个文件都不存在时，随机生成卡号并写入 Aime 卡号文件。",
+            ja = "どちらのファイルもない場合、カード番号をランダムに生成して Aime カードのファイルに書き込みます。",
         )]
         aime_gen: bool = true,
         #[name(en = "FeliCa card file", zh = "FeliCa 卡号文件", ja = "FeliCa カードのファイル")]
         #[doc(
-            en = "Holds the IDm of a FeliCa card, 16 hexadecimal digits.",
-            zh = "里面写 FeliCa 卡的 IDm，16 位十六进制数。",
-            ja = "FeliCa カードの IDm（16 桁の 16 進数）を書きます。",
+            en = "Contains the IDm of a FeliCa card (16 hexadecimal digits).",
+            zh = "内容为 FeliCa 卡的 IDm（16 位十六进制数）。",
+            ja = "FeliCa カードの IDm（16 桁の 16 進数）を記載します。",
         )]
         felica_path: String = r"DEVICE\felica.txt",
     }

@@ -6,19 +6,19 @@ use srs_plugin::{config, Ctx, Plugin, Result, Srs, Update};
 config! {
     #[name(en = "Windows", zh = "Windows", ja = "Windows")]
     #[doc(
-        en = "What the game may do to Windows. With enable = false, anything that Windows lets it do.
+        en = "Restricts what the game may do to Windows. When turned off, nothing is restricted.
               Takes effect when the game starts again.",
-        zh = "游戏可以对 Windows 做的事。enable = false 时不加限制。
+        zh = "限制游戏对 Windows 的操作。关闭时不作限制。
               重新启动游戏后生效。",
-        ja = "ゲームが Windows に対してできること。enable = false にすると制限しません。
+        ja = "ゲームが Windows に対して行える操作を制限します。オフにすると制限しません。
               ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
         #[name(en = "Let the game restart Windows", zh = "允许游戏重启电脑", ja = "Windows の再起動を許可")]
         #[doc(
-            en = "Games sometimes restart the cabinet, e.g. after maintenance. Off: that is stopped.",
-            zh = "游戏有时会重启机台，例如维护之后。关闭时会拦下来。",
-            ja = "ゲームはメンテナンス後などに筐体を再起動することがあります。オフならそれを止めます。",
+            en = "Games restart the cabinet in some situations, e.g. after maintenance. When turned off, the restart is blocked.",
+            zh = "游戏会在某些情况下重启机台，例如维护结束后。关闭时拦截重启。",
+            ja = "ゲームはメンテナンス後などに筐体を再起動する場合があります。オフにすると再起動をブロックします。",
         )]
         allow_reboot: bool = false,
     }

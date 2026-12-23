@@ -26,16 +26,16 @@ impl<D: HasCommands> Plugin for Multiplexer<D> {
 config! {
     #[name(en = "Card reader commands", zh = "读卡器命令", ja = "カードリーダーのコマンド")]
     #[doc(
-        en = "Lets any number of plugins answer the card reader of the game.",
-        zh = "让任意多个插件应答游戏的读卡器。",
-        ja = "ゲームのカードリーダーに、いくつのプラグインでも応答できるようにします。",
+        en = "Allows several plugins to answer the game's card reader commands.",
+        zh = "允许多个插件同时应答游戏的读卡器命令。",
+        ja = "複数のプラグインがゲームのカードリーダーコマンドに応答できるようにします。",
     )]
     pub struct NfcSettings {
         #[name(en = "Fast read", zh = "快速读卡", ja = "高速読み取り")]
         #[doc(
-            en = "When the game looks for a card and there is none, it is told so only after up to a second, and as soon as there is one, of whichever plugin: a card is read as soon as it is put on, not at the next look of the game, some 300 ms later. As the HINATA firmware does.",
-            zh = "游戏找卡而没有卡时，最多等一秒再告诉它，期间不论哪个插件一有卡就立刻回答：卡一放上就读，不用等游戏约 300 毫秒后的下一次找卡。和 HINATA 固件的做法一样。",
-            ja = "ゲームがカードを探してないとき、最大 1 秒待ってから伝え、その間にどのプラグインでもカードが来ればすぐ答えます：約 300 ミリ秒後の次の探索を待たずに、置いたらすぐ読めます。HINATA のファームウェアと同じです。",
+            en = "Reads a card as soon as it is placed on the reader, without waiting about 300 ms for the game's next poll.",
+            zh = "卡片放上读卡器后立即读取，无需等待游戏约 300 毫秒后的下一次寻卡。",
+            ja = "カードをリーダーに置くと即座に読み取ります。ゲームの次のポーリングまでの約 300 ミリ秒を待つ必要がありません。",
         )]
         fast_read: bool = false,
     }

@@ -326,47 +326,47 @@ impl Reader {
 config! {
     #[name(en = "Card reader", zh = "读卡器", ja = "カードリーダー")]
     #[doc(
-        en = "Answers the game in place of the card reader. Cards come from the scan key and the card files,
+        en = "Emulates the card reader. Cards come from the scan key and the card files,
               from phones, or from card reader plugins in the srs_plugins folder, aimeio DLLs included.
-              Leave it on in nearly every case, with card reader plugins, too.
-              enable = false: the game reports a card reader error, unless a plugin answers instead.",
-        zh = "替游戏应答读卡器。卡片可以来自刷卡键和卡号文件、手机，
-              或放在 srs_plugins 文件夹里的读卡器插件（包括 aimeio DLL）。
-              绝大多数情况都应保持开启，使用读卡器插件时也是。
-              enable = false 时游戏会提示读卡器错误，除非另有插件接手。",
-        ja = "カードリーダーの代わりにゲームに応答します。カードは、スキャンキーとカードファイル、スマホ、
+              Keep it on when using card reader plugins as well.
+              When turned off, the game reports a card reader error unless another plugin answers.",
+        zh = "模拟读卡器。卡片来自刷卡键与卡号文件、手机，
+              或 srs_plugins 文件夹中的读卡器插件（含 aimeio DLL）。
+              使用读卡器插件时也需保持开启。
+              关闭时游戏会报读卡器错误，除非有其他插件应答。",
+        ja = "カードリーダーをエミュレートします。カードは、スキャンキーとカードファイル、スマートフォン、
               srs_plugins フォルダーのカードリーダープラグイン（aimeio DLL を含む）から来ます。
-              ほとんどの場合オンのままにしてください。カードリーダープラグインを使うときもです。
-              enable = false にすると、代わりに応答するプラグインがない限りカードリーダーのエラーになります。",
+              カードリーダープラグインを使う場合もオンのままにします。
+              オフにすると、代わりに応答するプラグインがない限りカードリーダーのエラーになります。",
     )]
     pub struct Settings {
         #[name(en = "Reader model", zh = "读卡器型号", ja = "リーダーの型")]
         #[doc(
-            en = "The reader that the game gets to see: 1 for the oldest, 3 for the current one. It has to suit the game, or the game reports a card reader error.",
-            zh = "游戏看到的读卡器：1 为最早的型号，3 为现行型号。要和游戏相符，否则游戏会报读卡器错误。",
-            ja = "ゲームに見せるリーダー：1 が最も古い型、3 が現行の型。ゲームに合わないとカードリーダーのエラーになります。",
+            en = "The reader model reported to the game: 1 is the oldest, 3 the current one. It must match the game, or the game reports a card reader error.",
+            zh = "向游戏报告的读卡器型号：1 为最早的型号，3 为现行型号。须与游戏相符，否则游戏会报读卡器错误。",
+            ja = "ゲームに通知するリーダーの型：1 が最も古い型、3 が現行の型。ゲームと一致しないとカードリーダーのエラーになります。",
         )]
         #[advanced]
         gen: u8 = 3,
         #[name(en = "FeliCa as a phone", zh = "FeliCa 视为手机", ja = "FeliCa を携帯として")]
         #[doc(
-            en = "FeliCa cards look like phones (Osaifu-Keitai) to the game.",
-            zh = "让游戏把 FeliCa 卡当作手机（Osaifu-Keitai）。",
-            ja = "FeliCa カードをゲームにおサイフケータイとして見せます。",
+            en = "Reports FeliCa cards to the game as phones (Osaifu-Keitai).",
+            zh = "向游戏报告 FeliCa 卡为手机（Osaifu-Keitai）。",
+            ja = "FeliCa カードをおサイフケータイとしてゲームに通知します。",
         )]
         #[advanced]
         mobile_felica: bool = false,
         #[name(en = "E-money flag", zh = "电子支付标志", ja = "電子マネーのフラグ")]
         #[doc(
-            en = "For e-money: 2 or 3 depending on the game (useProxy in its env.json).",
-            zh = "电子支付用：根据游戏为 2 或 3（游戏 env.json 里的 useProxy）。",
-            ja = "電子マネー用：ゲームによって 2 か 3（ゲームの env.json にある useProxy）。",
+            en = "For e-money. 2 or 3, matching useProxy in the game's env.json.",
+            zh = "用于电子支付。取值 2 或 3，与游戏 env.json 中的 useProxy 一致。",
+            ja = "電子マネー用。2 または 3 で、ゲームの env.json の useProxy と一致させます。",
         )]
         #[advanced]
         proxy_flag: u8 = 2,
         #[name(en = "E-money file", zh = "电子支付认证文件", ja = "電子マネーの認証ファイル")]
         #[doc(
-            en = "What the reader hands to the game for e-money.",
+            en = "The authentication data the reader gives the game for e-money.",
             zh = "电子支付时读卡器交给游戏的认证数据。",
             ja = "電子マネーでリーダーがゲームに渡す認証データ。",
         )]
@@ -394,9 +394,13 @@ impl Emulator for NfcReader {
                 .group("card")
                 .group_texts(&[("en", "Card Reader"), ("zh", "读卡器"), ("ja", "カードリーダー")])
                 .order(0)
-                .text("en", "Scan card", "Hold to place card on the reader")
-                .text("zh", "刷卡", "按住以将卡片放在读卡器上")
-                .text("ja", "カードをかざす", "押し続けている間カードをリーダーに置きます"),
+                .text("en", "Scan card", "While held, the card is on the reader.")
+                .text("zh", "刷卡", "按住时，卡片视为放在读卡器上。")
+                .text(
+                    "ja",
+                    "カードをかざす",
+                    "押している間、カードがリーダーに置かれた状態になります。",
+                ),
         )?;
         let polling_changed = svc.state("nfc.polling.changed", MergeMode::Latest)?;
         let card_detected = svc.state("nfc.card.detected", MergeMode::Latest)?;

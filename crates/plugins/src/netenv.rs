@@ -16,27 +16,27 @@ const MAC: [u8; 6] = [1, 2, 3, 4, 5, 6];
 config! {
     #[name(en = "Network of the shop", zh = "店内网络", ja = "店内ネットワーク")]
     #[doc(
-        en = "Makes the game believe that it is in the network of a shop. Without it, most games report a network error. With enable = false, the game sees the actual network of this PC.
+        en = "Emulates the local network of a shop. Most games report a network error without it. When turned off, the game uses the actual network of this PC.
               Takes effect when the game starts again.",
-        zh = "让游戏以为自己接在店铺的局域网里。没有它，多数游戏会报网络错误。enable = false 时游戏看到的是这台电脑真实的网络。
+        zh = "向游戏模拟店铺的局域网，多数游戏缺少它会报网络错误。关闭时游戏使用本机的真实网络。
               重新启动游戏后生效。",
-        ja = "ゲームに店舗のネットワークにいると思わせます。これがないと多くのゲームはネットワークエラーになります。enable = false にすると、ゲームはこの PC の実際のネットワークを見ます。
+        ja = "店舗のローカルネットワークをエミュレートします。これがないと多くのゲームはネットワークエラーになります。オフにすると、ゲームはこの PC の実際のネットワークを使います。
               ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
         #[name(en = "Network", zh = "网段", ja = "ネットワーク")]
         #[doc(
-            en = "Empty for that of [keychip], which is where to set it. Only for a real keychip, which srs cannot ask: the network that it has.",
-            zh = "留空则使用 [keychip] 的 subnet，平时在那里设置即可。只有用真实 keychip 时才需要填，因为 srs 读不到它里面的网段。",
-            ja = "空欄なら [keychip] の subnet（通常はそちらで設定します）。本物のキーチップを使うときだけ、srs には読めないそのネットワークをここに書きます。",
+            en = "Empty: the shop network of [keychip]. Required only with a real keychip, whose network srs cannot read.",
+            zh = "留空则使用 [keychip] 的店铺网段。仅在使用真实 keychip 时需要填写：srs 无法读取其中的网段。",
+            ja = "空欄なら [keychip] の店舗のネットワーク。本物のキーチップを使う場合にのみ必要です。srs はそのネットワークを読み取れません。",
         )]
         #[advanced]
         subnet: String = "",
         #[name(en = "Number of this cabinet", zh = "本机编号", ja = "この筐体の番号")]
         #[doc(
-            en = "The last part of its address, e.g. 11 for 192.168.100.11. Different for each cabinet that plays together.",
-            zh = "本机地址的最后一段，例如 11 即 192.168.100.11。一起联机的每台机器都要不同。",
-            ja = "アドレスの最後の部分。例えば 11 なら 192.168.100.11。一緒に遊ぶ筐体ごとに変えます。",
+            en = "The last part of its address, e.g. 11 for 192.168.100.11. It must differ for each cabinet that plays together.",
+            zh = "本机地址的最后一段，例如 11 即 192.168.100.11。联机的各台机台须互不相同。",
+            ja = "アドレスの最後の部分。例えば 11 なら 192.168.100.11。一緒に遊ぶ筐体ごとに異なる値にします。",
         )]
         addr_suffix: u8 = 11,
         #[name(en = "Number of the router", zh = "路由器编号", ja = "ルーターの番号")]
@@ -49,25 +49,25 @@ config! {
         router_suffix: u8 = 254,
         #[name(en = "MAC address", zh = "MAC 地址", ja = "MAC アドレス")]
         #[doc(
-            en = "Such as 01:02:03:04:05:06, which it is when empty.",
-            zh = "形如 01:02:03:04:05:06，留空时就是这个。",
-            ja = "01:02:03:04:05:06 のような形式。空欄ならこの値です。",
+            en = "Format: 01:02:03:04:05:06. Empty: that value.",
+            zh = "格式为 01:02:03:04:05:06。留空则使用该值。",
+            ja = "形式：01:02:03:04:05:06。空欄ならこの値になります。",
         )]
         #[advanced]
         mac_addr: String = "",
         #[name(en = "Pass on broadcasts", zh = "转发广播", ja = "ブロードキャストを転送")]
         #[doc(
-            en = "Sends what the game says to every cabinet of the shop to the broadcast address below, so that cabinets on your network find each other.",
-            zh = "把游戏发给店内所有机台的消息转发到下面的广播地址，让你网络里的机台能互相找到。",
-            ja = "ゲームが店内の全筐体に送るものを下のブロードキャストアドレスへ送り、ネットワーク内の筐体が互いを見つけられるようにします。",
+            en = "Forwards the game's broadcasts to all cabinets of the shop to the broadcast address below, so that cabinets on the same network can find each other.",
+            zh = "把游戏发往店内全部机台的广播转发到下方的广播地址，使同一网络中的机台能互相发现。",
+            ja = "ゲームが店内の全筐体に送るブロードキャストを下のブロードキャストアドレスへ転送し、同じネットワーク内の筐体が互いを検出できるようにします。",
         )]
         #[advanced]
         redirect_broadcast: bool = true,
         #[name(en = "Broadcast address", zh = "广播地址", ja = "ブロードキャストアドレス")]
         #[doc(
-            en = "Empty for 255.255.255.255, which reaches every PC of your network.",
-            zh = "留空则为 255.255.255.255，即你网络里的所有电脑。",
-            ja = "空欄なら 255.255.255.255（ネットワーク内のすべての PC）。",
+            en = "Empty: 255.255.255.255, which reaches every device on the local network.",
+            zh = "留空则为 255.255.255.255，即本地网络中的全部设备。",
+            ja = "空欄なら 255.255.255.255（ローカルネットワーク内のすべての機器）。",
         )]
         #[advanced]
         broadcast: String = "",

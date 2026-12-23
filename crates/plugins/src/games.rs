@@ -231,19 +231,19 @@ game!(
 config! {
     #[name(en = "CHUNITHM", zh = "中二节奏", ja = "CHUNITHM")]
     #[doc(
-        en = "What the cabinet of CHUNITHM is like. The controls are called chusan.ir1 to chusan.ir6, and chusan.slider.1.up and chusan.slider.1.down to chusan.slider.16.up and chusan.slider.16.down: the upper and the lower cell of each column of the slider, from the left.",
-        zh = "中二节奏的机台是什么样的。操作的名字是 chusan.ir1 到 chusan.ir6，以及滑条从左往右每一列的上下两格：chusan.slider.1.up、chusan.slider.1.down 到 chusan.slider.16.up、chusan.slider.16.down。",
-        ja = "CHUNITHM の筐体がどういうものか。操作の名前は chusan.ir1 から chusan.ir6 と、スライダーの各列の上下のセルで、左から chusan.slider.1.up、chusan.slider.1.down … chusan.slider.16.up、chusan.slider.16.down です。",
+        en = "The layout and the controls of the CHUNITHM cabinet.",
+        zh = "中二节奏的机台布局和操作。",
+        ja = "CHUNITHM の筐体の配置と操作。",
     )]
     struct ChusanSettings {
         #[name(en = "Kind of cabinet", zh = "机台类型", ja = "筐体の種類")]
         #[doc(
-            en = "sp: at 120 Hz, with the small display and e-money. cvt: at 60 Hz, without them.
-                  The DIP switches, where the lights are and which settings amdaemon uses follow from it. Takes effect when the game starts again.",
-            zh = "sp：120 Hz，有小显示屏和电子支付。cvt：60 Hz，没有这两样。
-                  DIP 开关、灯光板的位置以及 amdaemon 使用哪套设置都由它决定。重新启动游戏后生效。",
-            ja = "sp：120 Hz で、小型ディスプレイと電子マネーがあります。cvt：60 Hz で、それらはありません。
-                  DIP スイッチ、ライトの場所、amdaemon がどの設定を使うかはこれで決まります。ゲームの再起動後に反映されます。",
+            en = "sp: 120 Hz, with the small display and e-money. cvt: 60 Hz, without either.
+                  Determines the DIP switches, the ports of the light boards and the configuration amdaemon uses. Takes effect when the game starts again.",
+            zh = "sp：120 Hz，带小显示屏和电子支付。cvt：60 Hz，两者皆无。
+                  决定 DIP 开关、灯光板端口和 amdaemon 使用的配置。重新启动游戏后生效。",
+            ja = "sp：120 Hz、小型ディスプレイと電子マネーあり。cvt：60 Hz、どちらもなし。
+                  DIP スイッチ、ライトボードのポート、amdaemon が使う設定を決定します。ゲームの再起動後に反映されます。",
         )]
         cabinet: String = "sp",
     }

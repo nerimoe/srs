@@ -156,9 +156,9 @@ impl Keychip {
 config! {
     #[name(en = "Keychip", zh = "Keychip", ja = "キーチップ")]
     #[doc(
-        en = "Answers the game in place of the keychip, as [keychip] says. These are for billing.",
-        zh = "按 [keychip] 的设置替游戏应答 keychip。下面几项与计费有关。",
-        ja = "[keychip] のとおりにキーチップの代わりにゲームに応答します。以下は課金用です。",
+        en = "Emulates the keychip according to [keychip]. The settings below are for billing.",
+        zh = "按 [keychip] 的设置模拟 keychip。以下各项用于计费。",
+        ja = "[keychip] の設定に従ってキーチップをエミュレートします。以下の項目は課金用です。",
     )]
     pub struct Settings {
         #[name(en = "Billing certificate", zh = "计费证书", ja = "課金の証明書")]

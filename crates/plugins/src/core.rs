@@ -309,32 +309,32 @@ impl CoreBridge {
 config! {
     #[name(en = "srs", zh = "srs", ja = "srs")]
     #[doc(
-        en = "The settings of srs itself, mostly for the game. They apply when the game starts again.",
-        zh = "srs 本身的设置，大多是给游戏用的。改动后重新启动游戏才生效。",
-        ja = "srs 本体の設定で、ほとんどはゲーム向けです。変更はゲームを再起動すると反映されます。",
+        en = "The settings of srs itself. Changes take effect when the game starts again.",
+        zh = "srs 本身的设置。修改后在重新启动游戏时生效。",
+        ja = "srs 本体の設定。変更はゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
-        #[name(en = "Language of this file", zh = "本文件的语言", ja = "このファイルの言語")]
+        #[name(en = "Language", zh = "语言", ja = "言語")]
         #[doc(
-            en = "The language of what srs writes to this file: en, zh or ja. Empty for that of Windows.
-                  srs writes all of it anew whenever it starts. Comments of your own stay, unless they are above a setting that srs knows.",
-            zh = "srs 往这个文件里写说明时用的语言：en、zh 或 ja。留空则跟随 Windows。
-                  每次启动 srs 都会重新写一遍所有说明。你自己写的注释会保留，写在 srs 认识的设置上方的除外。",
-            ja = "srs がこのファイルに書く説明の言語：en、zh、ja のいずれか。空欄なら Windows に合わせます。
-                  srs は起動のたびに説明をすべて書き直します。自分で書いたコメントは、srs が知っている設定の上にあるもの以外は残ります。",
+            en = "The language of the notes in the config file and of the web pages: en, zh or ja. Empty for that of Windows.
+                  The notes in the config file are written anew whenever srs starts. Comments of your own stay, unless they are above a setting that srs knows.",
+            zh = "配置文件中的说明和网页界面使用的语言：en、zh 或 ja。留空则跟随 Windows。
+                  配置文件中的说明在每次启动时重新生成。自行添加的注释会保留，位于已知设置上方的除外。",
+            ja = "設定ファイルの説明と Web 画面の言語：en、zh、ja のいずれか。空欄なら Windows に合わせます。
+                  設定ファイルの説明は起動のたびに書き直されます。自分で書いたコメントは、既知の設定の上にあるもの以外は残ります。",
         )]
         language: String = "",
         #[name(en = "Plugin folder", zh = "插件文件夹", ja = "プラグインのフォルダー")]
         #[doc(
-            en = "Where srs looks for plugins, from where the game is. Empty for srs_plugins next to srs.exe. Takes effect when srs starts again.",
-            zh = "srs 寻找插件的文件夹，相对路径从游戏所在目录算起。留空则为 srs.exe 旁边的 srs_plugins。重新启动 srs 后生效。",
-            ja = "srs がプラグインを探すフォルダー。相対パスはゲームのある場所から。空欄なら srs.exe の隣の srs_plugins。srs の再起動後に反映されます。",
+            en = "The folder that contains the plugins. Relative paths start at the game's folder. Empty: srs_plugins next to srs.exe. Takes effect when srs starts again.",
+            zh = "存放插件的文件夹，相对路径以游戏所在目录为基准。留空则为 srs.exe 同目录下的 srs_plugins。重新启动 srs 后生效。",
+            ja = "プラグインを置くフォルダー。相対パスはゲームのフォルダーが基準です。空欄なら srs.exe と同じ場所の srs_plugins。srs の再起動後に反映されます。",
         )]
         plugins: String = "",
         #[name(en = "Ignored sources", zh = "不采用的来源", ja = "無視する入力元")]
         #[doc(
-            en = "What a plugin sets is not used, one \"<name> <plugin>\" each: \"chusan.test legacy\" keeps the IO DLLs of segatools from pressing Test, and the keyboard still can. A third word is for only what the plugin sets under that label. `srs.exe --describe` shows who sets what. Takes effect at once.",
-            zh = "不采用某个插件给出的值，每条写成 \"<名字> <插件>\"：\"chusan.test legacy\" 让 segatools 的 IO DLL 按不了 Test，键盘照常能按。再加第三个词，则只针对该插件以这个标签给出的值。谁给了什么可以用 `srs.exe --describe` 查看。立即生效。",
+            en = "Ignores values set by a plugin, one \"<name> <plugin>\" per entry. For example, \"chusan.test legacy\" prevents the segatools IO DLLs from pressing Test without affecting the keyboard. With a third word, only values the plugin sets under that label are ignored. `srs.exe --describe` shows the source of each value. Takes effect at once.",
+            zh = "忽略指定插件给出的值，每条格式为 \"<名字> <插件>\"。例如 \"chusan.test legacy\" 使 segatools 的 IO DLL 无法按下 Test，键盘不受影响。加上第三项时，只忽略该插件以此标签给出的值。各值的来源可用 `srs.exe --describe` 查看。立即生效。",
             ja = "プラグインが出す値を使わないようにします。1 件ずつ \"<名前> <プラグイン>\" と書きます：\"chusan.test legacy\" なら segatools の IO DLL は Test を押せず、キーボードからは押せます。3 語目を書くと、そのラベルで出された値だけが対象です。誰が何を出しているかは `srs.exe --describe` で確認できます。すぐに反映されます。",
         )]
         ignore: Vec<String> = [] as [&str; 0],
@@ -347,23 +347,23 @@ config! {
 config! {
     #[name(en = "Game", zh = "游戏", ja = "ゲーム")]
     #[doc(
-        en = "Which game and which kind of cabinet this is. auto fills them in from the game.",
-        zh = "这是哪款游戏、哪种机台。由 auto 根据游戏自动填写。",
-        ja = "どのゲームで、どの筐体か。auto がゲームから自動で記入します。",
+        en = "The game and the type of cabinet. Detected and filled in by the auto plugin.",
+        zh = "游戏和机台的型号，由 auto 插件自动识别并填写。",
+        ja = "ゲームと筐体の種類。auto プラグインが自動で検出して記入します。",
     )]
     struct PlatformSettings {
         #[name(en = "Game ID", zh = "游戏 ID", ja = "ゲーム ID")]
         #[doc(
-            en = "Four letters, e.g. SDEZ for maimai DX. The game stops with an error if it does not match.",
-            zh = "四位代码，例如 maimai DX 是 SDEZ。和游戏不符时游戏会报错。",
+            en = "A four-letter code, e.g. SDEZ for maimai DX. The game reports an error if it does not match.",
+            zh = "四位代码，例如 maimai DX 为 SDEZ。与游戏不符时游戏会报错。",
             ja = "4 文字のコード。例えば maimai DX は SDEZ。ゲームと合わないとエラーになります。",
         )]
         #[advanced]
         game_id: String = "",
         #[name(en = "Platform ID", zh = "平台 ID", ja = "プラットフォーム ID")]
         #[doc(
-            en = "The kind of cabinet, e.g. ACA1 for ALLS HX.",
-            zh = "机台类型，例如 ALLS HX 是 ACA1。",
+            en = "The type of cabinet, e.g. ACA1 for ALLS HX.",
+            zh = "机台类型，例如 ALLS HX 为 ACA1。",
             ja = "筐体の種類。例えば ALLS HX は ACA1。",
         )]
         #[advanced]
@@ -374,16 +374,16 @@ config! {
 config! {
     #[name(en = "Graphics", zh = "画面显示", ja = "グラフィック")]
     #[doc(
-        en = "Windowed mode and display settings for D3D9 games such as CHUNITHM. No effect on games whose executable is not hooked.",
-        zh = "用于 CHUNITHM 等 D3D9 游戏的窗口化与显示设置；对不挂载游戏本体的游戏无效。",
-        ja = "CHUNITHM などの D3D9 ゲーム向けのウィンドウ化・表示設定。ゲーム本体をフックしないタイトルには影響しません。",
+        en = "Window and display settings for Direct3D 9 games such as CHUNITHM. No effect on other games.",
+        zh = "CHUNITHM 等 Direct3D 9 游戏的窗口和显示设置，对其他游戏无效。",
+        ja = "CHUNITHM など Direct3D 9 ゲームのウィンドウと表示の設定。ほかのゲームには影響しません。",
     )]
     struct Gfx {
         #[name(en = "On", zh = "启用", ja = "有効")]
         #[doc(
-            en = "Off: leaves window creation and Direct3D9 untouched, e.g. when using an external graphics mod.",
-            zh = "关闭后完全不接管游戏窗口和 Direct3D9（例如改用第三方画面插件时）。",
-            ja = "オフにするとウィンドウ作成と Direct3D9 に介入しません（外部の画面 mod を使う場合など）。",
+            en = "When turned off, srs leaves the game window and Direct3D 9 untouched, for use with a third-party graphics mod.",
+            zh = "关闭后不接管游戏窗口和 Direct3D 9，适用于改用第三方画面插件的情况。",
+            ja = "オフにするとゲームのウィンドウと Direct3D 9 に介入しません。外部の画面 mod を使う場合に適しています。",
         )]
         #[advanced]
         enable: bool = true,
@@ -403,9 +403,9 @@ config! {
         framed: bool = true,
         #[name(en = "Monitor", zh = "显示器编号", ja = "モニター番号")]
         #[doc(
-            en = "Adapter index to run on (0 = primary display).",
-            zh = "使用的显示器适配器编号（0 为主显示器）。",
-            ja = "使用するモニター（アダプター）番号（0 = メインディスプレイ）。",
+            en = "The display the game uses. 0 is the primary display.",
+            zh = "游戏使用的显示器，0 为主显示器。",
+            ja = "ゲームが使うディスプレイ。0 はメインディスプレイです。",
         )]
         monitor: u32 = 0,
         #[name(en = "DPI aware", zh = "DPI 感知", ja = "DPI スケーリング無効化")]
@@ -422,16 +422,16 @@ config! {
 config! {
     #[name(en = "OpenSSL fix", zh = "OpenSSL 修复", ja = "OpenSSL の修正")]
     #[doc(
-        en = "On newer Intel CPUs, the OpenSSL of some games fails and they cannot go online. This works around it.",
-        zh = "在较新的 Intel CPU 上，部分游戏自带的 OpenSSL 会出错导致无法联网，这里会绕过这个问题。",
-        ja = "新しい Intel CPU では、一部のゲームの OpenSSL が失敗してオンラインにつながりません。それを回避します。",
+        en = "The OpenSSL bundled with some games fails on newer Intel CPUs, which prevents them from going online. This works around the problem.",
+        zh = "部分游戏自带的 OpenSSL 在较新的 Intel CPU 上出错，导致无法联网。开启后规避该问题。",
+        ja = "一部のゲームに付属する OpenSSL は新しい Intel CPU で失敗し、オンラインに接続できません。オンにするとこの問題を回避します。",
     )]
     struct Openssl {
         #[name(en = "On", zh = "启用", ja = "有効")]
         #[doc(
-            en = "Only does something on the CPUs that need it.",
-            zh = "只在需要的 CPU 上起作用。",
-            ja = "必要な CPU でのみ働きます。",
+            en = "Applies only on affected CPUs.",
+            zh = "仅在受影响的 CPU 上生效。",
+            ja = "該当する CPU でのみ有効です。",
         )]
         #[advanced]
         enable: bool = true,

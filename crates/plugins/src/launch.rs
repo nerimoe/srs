@@ -52,48 +52,48 @@ use winhook::log::OWN_CONSOLE;
 config! {
     #[name(en = "Start the game", zh = "启动游戏", ja = "ゲームの起動")]
     #[doc(
-        en = "Starts the game when srs runs. What is given on the command line of srs.exe comes first.
-              enable = false: srs starts nothing, and you start the game yourself.",
-        zh = "运行 srs 时自动启动游戏。如果在 srs.exe 的命令行里指定了要启动的程序，则以命令行为准。
-              enable = false 时 srs 什么也不启动，需要你自己启动游戏。",
-        ja = "srs の実行時にゲームを起動します。srs.exe のコマンドラインで指定した場合はそちらが優先です。
-              enable = false なら srs は何も起動しないので、ゲームは自分で起動します。",
+        en = "Starts the game when srs starts. A program given on the command line takes precedence.
+              When turned off, srs starts nothing and the game has to be started manually.",
+        zh = "srs 启动时自动启动游戏。命令行中指定了程序时以命令行为准。
+              关闭时 srs 不启动任何程序，需手动启动游戏。",
+        ja = "srs の起動時にゲームを起動します。コマンドラインでプログラムを指定した場合はそちらが優先されます。
+              オフにすると srs は何も起動しません。ゲームは手動で起動します。",
     )]
     pub struct Settings {
         #[name(en = "amdaemon", zh = "amdaemon", ja = "amdaemon")]
         #[doc(
-            en = "Started first, in place of amdaemon as [amdaemon] has it. Empty: that one, or the game alone for games without amdaemon.",
-            zh = "先启动的程序，填了就代替按 [amdaemon] 启动的 amdaemon。留空则启动那个；没有 amdaemon 的游戏只启动游戏本身。",
-            ja = "最初に起動するもので、書けば [amdaemon] のとおりの amdaemon の代わりになります。空欄ならそれを、amdaemon のないゲームならゲームだけを起動します。",
+            en = "The program started before the game. Empty: the amdaemon found by [amdaemon], or only the game if it has no amdaemon.",
+            zh = "在游戏之前启动的程序。留空则启动 [amdaemon] 找到的 amdaemon；游戏没有 amdaemon 时只启动游戏。",
+            ja = "ゲームより先に起動するプログラム。空欄なら [amdaemon] が見つけた amdaemon を起動し、amdaemon のないゲームではゲームのみを起動します。",
         )]
         #[advanced]
         daemon: String = "",
         #[name(en = "Game", zh = "游戏", ja = "ゲーム")]
         #[doc(
-            en = "The game itself, with its arguments. When it is closed, so is srs. Empty: the one that srs finds.",
-            zh = "游戏本体，可以带参数。游戏关闭时 srs 也会退出。留空则启动 srs 找到的那个。",
-            ja = "ゲーム本体で、引数も書けます。ゲームを閉じると srs も終了します。空欄なら srs が見つけたものを起動します。",
+            en = "The game executable, optionally with arguments. Empty: the game srs finds. srs exits when the game exits.",
+            zh = "游戏程序，可带参数。留空则启动 srs 找到的游戏。游戏退出时 srs 随之退出。",
+            ja = "ゲームの実行ファイル。引数も指定できます。空欄なら srs が見つけたゲームを起動します。ゲームが終了すると srs も終了します。",
         )]
         game: String = "",
         #[name(en = "Wait before the game", zh = "游戏延迟启动", ja = "ゲーム起動までの待ち時間")]
         #[doc(
             en = "Milliseconds to wait after amdaemon is ready.",
-            zh = "amdaemon 准备好之后再等待的毫秒数。",
-            ja = "amdaemon の準備ができてから待つミリ秒数。",
+            zh = "amdaemon 就绪后再等待的毫秒数。",
+            ja = "amdaemon の準備完了後に待機するミリ秒数。",
         )]
         game_delay_ms: u32 = 2000,
         #[name(en = "Window for the game's output", zh = "游戏输出单独开窗口", ja = "ゲームの出力を別ウィンドウに")]
         #[doc(
-            en = "Shows what the game writes in a console window of its own.",
-            zh = "把游戏输出的文字显示在单独的控制台窗口里。",
-            ja = "ゲームが出力する文字を専用のコンソールウィンドウに表示します。",
+            en = "Shows the game's output in a separate console window.",
+            zh = "在单独的控制台窗口中显示游戏的输出。",
+            ja = "ゲームの出力を別のコンソールウィンドウに表示します。",
         )]
         game_new_console: bool = true,
         #[name(en = "DLLs for the game", zh = "注入游戏的 DLL", ja = "ゲームに読み込む DLL")]
         #[doc(
-            en = "Also loaded into the game, such as mods. Plugins may add theirs. Only those of the kind of the game (x64 or x86) are loaded.",
-            zh = "额外注入游戏本体的 DLL，比如各种 mod。插件也可以往里加。只会注入和游戏位数（x64 或 x86）一致的。",
-            ja = "ゲーム本体に追加で読み込む DLL。mod など。プラグインも追加できます。ゲームと同じ種類（x64 か x86）のものだけが読み込まれます。",
+            en = "Additional DLLs injected into the game, such as mods. Plugins can add more. Only DLLs matching the game's architecture (x64 or x86) are injected.",
+            zh = "额外注入游戏程序的 DLL，例如 mod。插件也可以添加。只注入与游戏位数（x64 或 x86）一致的 DLL。",
+            ja = "ゲームに追加で読み込む DLL（mod など）。プラグインも追加できます。ゲームと同じアーキテクチャ（x64 または x86）の DLL のみ読み込まれます。",
         )]
         #[advanced]
         game_dlls: Vec<String> = [] as [&str; 0],

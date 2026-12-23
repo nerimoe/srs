@@ -33,19 +33,19 @@ const NOWHERE: &[&str] = &["mobirouter.loc", "dslrouter.loc"];
 config! {
     #[name(en = "Servers", zh = "服务器", ja = "サーバー")]
     #[doc(
-        en = "Where the game goes online. With enable = false, the game goes to the real servers.
+        en = "The servers the game connects to. When turned off, the game connects to its original servers.
               Takes effect when the game starts again.",
-        zh = "游戏联网时连接的地方。enable = false 时游戏会连到真实的服务器。
+        zh = "游戏联网时连接的服务器。关闭时游戏连接它原本的服务器。
               重新启动游戏后生效。",
-        ja = "ゲームがオンラインで接続する先。enable = false にすると、ゲームは本物のサーバーにつなぎます。
+        ja = "ゲームがオンラインで接続するサーバー。オフにすると、ゲームは本来のサーバーに接続します。
               ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
         #[name(en = "Server", zh = "服务器", ja = "サーバー")]
         #[doc(
-            en = "The address of the server for everything the game does online. Your server tells you what to put here.",
-            zh = "游戏所有联网功能都连到这个地址。填你所用服务器提供的地址。",
-            ja = "ゲームのオンライン機能すべての接続先。使うサーバーから案内されたアドレスを書きます。",
+            en = "The address used for all online features, as given by the server operator.",
+            zh = "所有联网功能使用的地址，由服务器运营方提供。",
+            ja = "すべてのオンライン機能が使うアドレス。サーバーの運営者から提供されます。",
         )]
         default: String = "127.0.0.1",
         #[name(en = "Router", zh = "路由器", ja = "ルーター")]
@@ -74,8 +74,8 @@ config! {
         billing: String = "",
         #[name(en = "Aime", zh = "Aime", ja = "Aime")]
         #[doc(
-            en = "Only for aime.naominet.jp, where cards are looked up. Empty for the server above.",
-            zh = "仅用于 aime.naominet.jp，也就是查询卡片的地方。留空则使用上面的服务器。",
+            en = "Only for aime.naominet.jp (card lookup). Empty for the server above.",
+            zh = "仅用于 aime.naominet.jp（卡片查询）。留空则使用上面的服务器。",
             ja = "aime.naominet.jp（カードの照会先）専用。空欄なら上のサーバー。",
         )]
         #[advanced]

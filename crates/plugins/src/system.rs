@@ -24,19 +24,19 @@ const DIPSW: usize = 0x2800;
 config! {
     #[name(en = "Cabinet", zh = "机台", ja = "筐体")]
     #[doc(
-        en = "Settings of the board of the cabinet. Its DIP switches follow from the kind of cabinet and from [amdaemon] delivery. With enable = false, they stay as the game has them.
+        en = "Settings of the board of the cabinet. Its DIP switches follow from the kind of cabinet and from [amdaemon] delivery. When turned off, the game's own settings are kept.
               Takes effect when the game starts again.",
-        zh = "机台主板的设置。主板上的 DIP 开关由机台类型和 [amdaemon] 的 delivery 决定。enable = false 时保持游戏里原有的设置。
+        zh = "机台主板的设置。主板上的 DIP 开关由机台类型和 [amdaemon] 的 delivery 决定。关闭时沿用游戏原有的设置。
               重新启动游戏后生效。",
-        ja = "筐体の基板の設定。基板の DIP スイッチは筐体の種類と [amdaemon] の delivery で決まります。enable = false にすると、ゲームにある設定のままになります。
+        ja = "筐体の基板の設定。基板の DIP スイッチは筐体の種類と [amdaemon] の delivery で決まります。オフにすると、ゲーム本来の設定を使います。
               ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
         #[name(en = "Free play", zh = "免费游玩", ja = "フリープレイ")]
         #[doc(
-            en = "Play without coins.",
-            zh = "不用投币即可游玩。",
-            ja = "コインなしで遊べます。",
+            en = "Play without inserting coins.",
+            zh = "无需投币即可游玩。",
+            ja = "コインを入れずに遊べます。",
         )]
         freeplay: bool = false,
     }

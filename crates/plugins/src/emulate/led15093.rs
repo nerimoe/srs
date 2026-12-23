@@ -131,18 +131,18 @@ impl Boards {
 }
 
 config! {
-    #[name(en = "Light boards of CHUNITHM", zh = "中二的灯光板", ja = "CHUNITHM のライトボード")]
+    #[name(en = "Light boards (15093)", zh = "灯光板（15093）", ja = "ライトボード（15093）")]
     #[doc(
-        en = "Answers the game in place of the light boards of the billboard and the air towers. Light plugins get the lights from here.",
-        zh = "替游戏应答看板和 AIR 塔的灯光板。灯光插件从这里拿到灯光。",
-        ja = "看板とエアータワーのライトボードの代わりにゲームに応答します。ライトのプラグインはここからライトを受け取ります。",
+        en = "Emulates light boards of model 15093, such as the CHUNITHM billboard and air towers, and provides the light data to light plugins.",
+        zh = "模拟 15093 型号的灯光板（例如中二节奏的看板和 AIR 塔），并把灯光数据提供给灯光插件。",
+        ja = "15093 型のライトボード（CHUNITHM の看板やエアータワーなど）をエミュレートし、ライトのデータをライトのプラグインに提供します。",
     )]
     pub struct Settings {
         #[name(en = "Board number", zh = "板号", ja = "ボード番号")]
         #[doc(
-            en = "What the game is told about the board. It has to be what the game expects.",
-            zh = "报告给游戏的板子信息，必须和游戏期望的一致。",
-            ja = "ゲームに伝えるボードの情報。ゲームが期待するものと一致する必要があります。",
+            en = "The board number reported to the game. It must match what the game expects.",
+            zh = "向游戏报告的板号，须与游戏期望的一致。",
+            ja = "ゲームに通知するボード番号。ゲームが期待する値と一致する必要があります。",
         )]
         #[advanced]
         board_number: String = "15093-06",

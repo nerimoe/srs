@@ -13,32 +13,32 @@ const NO_MAINTENANCE: Day = Day { starts: 22 * 60, lasts: 19 * 60 };
 config! {
     #[name(en = "Clock", zh = "时钟", ja = "時計")]
     #[doc(
-        en = "What time it is for the game. With enable = false, the game sees and sets the clock of Windows.
+        en = "The time reported to the game. When turned off, the game reads and can change the Windows clock.
               Takes effect when the game starts again.",
-        zh = "游戏看到的时间。enable = false 时游戏直接使用并能修改 Windows 的时间。
+        zh = "游戏看到的时间。关闭时游戏直接使用并能修改 Windows 的时间。
               重新启动游戏后生效。",
-        ja = "ゲームから見た時刻。enable = false にすると、ゲームは Windows の時計をそのまま使い、変更もできます。
+        ja = "ゲームに通知する時刻。オフにすると、ゲームは Windows の時計を直接参照し、変更もできます。
               ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
         #[name(en = "Japanese time", zh = "日本时区", ja = "日本時間")]
         #[doc(
-            en = "Makes the game believe that it is in Japan. Games of SEGA misbehave in other time zones.",
-            zh = "让游戏以为自己在日本。SEGA 的游戏在其他时区会出现各种问题。",
-            ja = "ゲームに日本にいると思わせます。SEGA のゲームは他のタイムゾーンでは不具合が出ます。",
+            en = "Reports the Japanese time zone to the game. SEGA games malfunction in other time zones.",
+            zh = "向游戏报告日本时区。SEGA 的游戏在其他时区下会出错。",
+            ja = "ゲームに日本のタイムゾーンを通知します。SEGA のゲームはほかのタイムゾーンでは正しく動作しません。",
         )]
         #[advanced]
         timezone: bool = true,
         #[name(en = "Skip maintenance", zh = "跳过维护时间", ja = "メンテナンスを飛ばす")]
         #[doc(
-            en = "Squeezes each day into 19 hours, so that the game never gets to its daily maintenance. The time in the game is wrong then.",
-            zh = "把每天压缩成 19 小时，让游戏永远不进入每日维护时段。代价是游戏里的时间不准。",
-            ja = "1 日を 19 時間に縮め、ゲームが毎日のメンテナンス時間に入らないようにします。その分ゲーム内の時刻はずれます。",
+            en = "Compresses each day into 19 hours so that the game never enters its daily maintenance period. The in-game time becomes inaccurate.",
+            zh = "把一天压缩为 19 小时，使游戏不进入每日维护时段。游戏内的时间会因此不准。",
+            ja = "1 日を 19 時間に圧縮し、ゲームが毎日のメンテナンス時間帯に入らないようにします。ゲーム内の時刻は不正確になります。",
         )]
         timewarp: bool = false,
         #[name(en = "Let the game set the clock", zh = "允许游戏改时间", ja = "時計の変更を許可")]
         #[doc(
-            en = "Lets the game change the clock and the time zone of Windows.",
+            en = "Allows the game to change the Windows clock and time zone.",
             zh = "允许游戏修改 Windows 的时间和时区。",
             ja = "ゲームが Windows の時刻とタイムゾーンを変更できるようにします。",
         )]

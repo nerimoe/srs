@@ -141,9 +141,9 @@ fn reply_utf16(cmd: &mut Request, text: &str) {
 config! {
     #[name(en = "I/O board", zh = "I/O 板", ja = "I/O ボード")]
     #[doc(
-        en = "Answers the game in place of the I/O board: the buttons of the keyboard and of plugins, such as for controllers, reach the game through it.",
-        zh = "替游戏应答 I/O 板：键盘以及手柄等插件的按键都经由它送给游戏。",
-        ja = "I/O ボードの代わりにゲームに応答します。キーボードやコントローラーなどのプラグインのボタンは、ここを通ってゲームに届きます。",
+        en = "Emulates the I/O board. Inputs from the keyboard, controllers and other plugins reach the game through it.",
+        zh = "模拟 I/O 板。键盘、手柄等插件的输入经由它送给游戏。",
+        ja = "I/O ボードをエミュレートします。キーボードやコントローラーなどのプラグインの入力は、これを経由してゲームに届きます。",
     )]
     pub struct Settings {}
 }

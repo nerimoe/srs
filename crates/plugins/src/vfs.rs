@@ -16,17 +16,17 @@ use crate::icf::{self, IcfStatus, Time};
 config! {
     #[name(en = "Game data folders", zh = "游戏数据文件夹", ja = "ゲームデータのフォルダー")]
     #[doc(
-        en = "The folders that the game takes for the drives of a cabinet, next to the game. With enable = false, the game looks for the drives of a cabinet, and usually does not find its data.
+        en = "The folders the game uses as the drives of a cabinet. Relative paths start at the game's folder. When turned off, the game accesses the original drive paths of a cabinet and usually cannot find its data.
               Takes effect when the game starts again.",
-        zh = "游戏当作机台各个盘使用的文件夹，相对于游戏所在的位置。enable = false 时游戏会去找机台上的盘，通常就找不到数据了。
+        zh = "游戏作为机台各磁盘使用的文件夹，相对路径以游戏所在目录为基准。关闭时游戏访问机台原本的磁盘路径，通常找不到数据。
               重新启动游戏后生效。",
-        ja = "ゲームが筐体のドライブとして使うフォルダー。ゲームのある場所からの相対パスです。enable = false にするとゲームは筐体のドライブを探し、たいていデータが見つからなくなります。
+        ja = "ゲームが筐体の各ドライブとして使うフォルダー。相対パスはゲームのフォルダーが基準です。オフにするとゲームは筐体本来のドライブのパスにアクセスし、通常はデータが見つかりません。
               ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
         #[name(en = "amfs", zh = "amfs", ja = "amfs")]
         #[doc(
-            en = "System files of the cabinet, such as ICF1, which srs makes if it is missing.",
+            en = "System files of the cabinet, such as ICF1. srs creates ICF1 if it is missing.",
             zh = "机台的系统文件，例如 ICF1；缺少时由 srs 生成。",
             ja = "ICF1 などの筐体のシステムファイル。ICF1 がなければ srs が作ります。",
         )]
@@ -40,9 +40,9 @@ config! {
         option: String = "option",
         #[name(en = "appdata", zh = "appdata", ja = "appdata")]
         #[doc(
-            en = "Where the game keeps what it saves.",
-            zh = "游戏保存数据的地方。",
-            ja = "ゲームが保存するデータの置き場所。",
+            en = "Where the game stores its save data.",
+            zh = "游戏保存数据的位置。",
+            ja = "ゲームがデータを保存する場所。",
         )]
         appdata: String = "appdata",
     }

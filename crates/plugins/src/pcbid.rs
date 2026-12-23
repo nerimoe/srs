@@ -7,11 +7,11 @@ use srs_plugin::{config, Ctx, Error, Plugin, Result, Srs, Update};
 config! {
     #[name(en = "Board", zh = "主板", ja = "基板")]
     #[doc(
-        en = "The serial number of the board of the cabinet, which the game takes the name of the computer for. With enable = false, it gets the actual name of this PC.
+        en = "The serial number of the cabinet's board, which the game reads from the computer name. When turned off, the game reads the actual name of this PC.
               Takes effect when the game starts again.",
-        zh = "机台主板的序列号，游戏把电脑名当作它。enable = false 时游戏看到这台电脑真实的名字。
+        zh = "机台主板的序列号，游戏从计算机名读取。关闭时游戏读到本机的真实计算机名。
               重新启动游戏后生效。",
-        ja = "筐体の基板のシリアル番号。ゲームはコンピューター名をこれとして読みます。enable = false にすると、ゲームはこの PC の実際の名前を見ます。
+        ja = "筐体の基板のシリアル番号。ゲームはコンピューター名から読み取ります。オフにすると、ゲームはこの PC の実際のコンピューター名を読み取ります。
               ゲームの再起動後に反映されます。",
     )]
     pub struct Settings {

@@ -38,18 +38,18 @@ pub const FILES: &[&str] = &[
 config! {
     #[name(en = "amdaemon", zh = "amdaemon", ja = "amdaemon")]
     #[doc(
-        en = "SEGA's program that the game talks to about the cabinet and the network. srs finds it in the game, and what the game needs changed in its settings comes from the plugin of the game.",
-        zh = "游戏用来和机台、网络打交道的 SEGA 程序。srs 会在游戏里找到它，游戏需要对它的设置做的改动由游戏插件提供。",
-        ja = "ゲームが筐体やネットワークとやり取りする SEGA のプログラム。srs がゲームの中から見つけ、ゲームに必要な設定の変更はゲームのプラグインが用意します。",
+        en = "The program of SEGA that comes with the game and talks to the cabinet and the network for it.",
+        zh = "游戏附带的 SEGA 程序，负责与机台和网络通信。",
+        ja = "ゲームに付属する SEGA のプログラム。筐体やネットワークとの通信を担います。",
     )]
     pub struct Settings {
         #[name(en = "Delivery", zh = "配信", ja = "配信")]
         #[doc(
-            en = "server: this cabinet is the server of the shop, which the others get updates from. client: another cabinet is. A cabinet alone is the server.
+            en = "server: this cabinet is the shop's server and distributes updates to the others. client: another cabinet is the server. Use server for a single cabinet.
                   Takes effect when the game starts again.",
-            zh = "server：这台机器是店内的服务器，其他机器从它获取更新。client：服务器是另一台机器。单独一台机器时是 server。
+            zh = "server：本机作为店内服务器，向其他机台分发更新。client：由另一台机台担任服务器。只有一台机台时选 server。
                   重新启动游戏后生效。",
-            ja = "server：この筐体が店内のサーバーで、ほかの筐体はここから更新を受け取ります。client：サーバーは別の筐体です。1 台だけなら server です。
+            ja = "server：この筐体が店内サーバーとなり、ほかの筐体に更新を配信します。client：別の筐体がサーバーです。1 台のみの場合は server を選びます。
                   ゲームの再起動後に反映されます。",
         )]
         delivery: String = "server",

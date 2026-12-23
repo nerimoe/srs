@@ -44,21 +44,21 @@ const HEAD_MAX: usize = 64 * 1024;
 config! {
     #[name(en = "Relay", zh = "转发", ja = "中継")]
     #[doc(
-        en = "Passes everything the game sends to its servers through srs, which logs it. With it, another server in [dns] counts at once, while the game runs: change it between two plays, not during one. What the game got from the server as it started, such as events, stays until it starts again.
-              Turning it on or off takes effect when the game starts again.",
-        zh = "让游戏发往服务器的所有流量都经过 srs，并记录下来。开启后，在 [dns] 里换服务器会在游戏运行中立即生效：请在两局之间换，不要在一局当中换。游戏启动时从服务器拿到的内容（例如活动）要到重新启动游戏才会更新。
-              开启或关闭它本身要重新启动游戏后生效。",
-        ja = "ゲームがサーバーへ送るものをすべて srs 経由にして記録します。有効にすると、[dns] のサーバーを変えたときにゲームの実行中でもすぐ反映されます。プレイの途中ではなく、プレイとプレイの間に変えてください。イベントなど、起動時にサーバーから受け取った内容はゲームを再起動するまでそのままです。
-              これ自体のオン・オフはゲームの再起動後に反映されます。",
+        en = "Routes all traffic from the game to its servers through srs and logs it. When on, a server changed in [dns] takes effect immediately while the game runs; change it between plays. Content the game fetched at startup, such as events, is updated when the game starts again.
+              Turning this plugin on or off takes effect when the game starts again.",
+        zh = "游戏发往服务器的流量全部经由 srs 转发并记录。开启后，修改 [dns] 的服务器在游戏运行中立即生效，请在两局之间切换。游戏启动时从服务器获取的内容（例如活动）在重新启动游戏后更新。
+              开启或关闭本插件在重新启动游戏后生效。",
+        ja = "ゲームからサーバーへの通信をすべて srs 経由で中継し、記録します。オンにすると、[dns] のサーバーの変更がゲームの実行中でも即座に反映されます。変更はプレイとプレイの間に行ってください。イベントなど、起動時にサーバーから取得した内容はゲームの再起動後に更新されます。
+              このプラグインのオン・オフはゲームの再起動後に反映されます。",
     )]
     pub struct Settings {
         #[name(en = "On", zh = "启用", ja = "有効")]
-        #[doc(en = "Start the relay.", zh = "启动转发。", ja = "中継を開始します。")]
+        #[doc(en = "", zh = "", ja = "")]
         enable: bool = false,
         #[name(en = "Ports", zh = "端口", ja = "ポート")]
         #[doc(
-            en = "The ports at which the game reaches the servers of [dns], separated by commas. The port of the server of the game itself is added by itself.",
-            zh = "游戏连接 [dns] 里各服务器时使用的端口，以逗号分隔。游戏本体服务器的端口会自动加上。",
+            en = "The ports the game uses for the servers of [dns], separated by commas. The port of the game server is added automatically.",
+            zh = "游戏连接 [dns] 中各服务器的端口，以逗号分隔。游戏服务器的端口自动加入。",
             ja = "ゲームが [dns] のサーバーへつなぐポート。カンマで区切ります。ゲーム本体のサーバーのポートは自動で追加されます。",
         )]
         #[advanced]

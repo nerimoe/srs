@@ -342,15 +342,17 @@ impl Import {
     pub fn note(&self, lang: &str) -> String {
         let file = self.file.display();
         let mut lines = vec![match lang {
-            "zh" => format!("这些设置是从 {file} 导入的，此后以本文件为准。"),
+            "zh" => format!("以下设置导入自 {file}，此后以本文件为准。"),
             "ja" => format!(
                 "これらの設定は {file} から取り込みました。今後はこのファイルが使われます。"
             ),
-            _ => format!("These settings come from {file}. From now on, this file is what counts."),
+            _ => {
+                format!("These settings were imported from {file}. From now on, this file is used.")
+            }
         }];
         if !self.placed.is_empty() {
             lines.push(match lang {
-                "zh" => "以下 DLL 已放进 srs_plugins 文件夹：".into(),
+                "zh" => "以下 DLL 已放入 srs_plugins 文件夹：".into(),
                 "ja" => "次の DLL は srs_plugins フォルダーに入れました：".into(),
                 _ => "These DLLs are in the srs_plugins folder now:".into(),
             });
@@ -360,7 +362,7 @@ impl Import {
             self.dlls.iter().filter(|dll| !self.placed.contains(dll)).collect();
         if !missing.is_empty() {
             lines.push(match lang {
-                "zh" => "以下 DLL 请放进 srs_plugins 文件夹：".into(),
+                "zh" => "请将以下 DLL 放入 srs_plugins 文件夹：".into(),
                 "ja" => "次の DLL は srs_plugins フォルダーに入れてください：".into(),
                 _ => "Put these DLLs into the srs_plugins folder:".into(),
             });
@@ -369,25 +371,25 @@ impl Import {
         if let Some((backup, moved)) = &self.backup {
             let backup = backup.display();
             lines.push(match lang {
-                "zh" => format!("只有 segatools 才用得到的文件已移到 {backup}，想换回 segatools 时把它们放回原处即可："),
+                "zh" => format!("仅 segatools 使用的文件已移至 {backup}。恢复使用 segatools 时，将它们放回原处："),
                 "ja" => format!("segatools だけが使うファイルは {backup} に移しました。segatools に戻すときは元の場所に戻してください："),
-                _ => format!("What only segatools needed is in {backup} now. To go back to segatools, put it back:"),
+                _ => format!("Files used only by segatools were moved to {backup}. To return to segatools, put them back:"),
             });
             lines.push(moved.join(", "));
         }
         if !self.theirs.is_empty() {
             lines.push(match lang {
-                "zh" => "这些 DLL 自己会读取 segatools.ini 里的以下设置，所以请保留 segatools.ini：".into(),
+                "zh" => "上述 DLL 会自行读取 segatools.ini 中的以下设置，请保留 segatools.ini：".into(),
                 "ja" => "これらの DLL は次の設定を segatools.ini から自分で読むので、segatools.ini は残してください：".into(),
-                _ => "Those DLLs read these from segatools.ini themselves, so keep it:".into(),
+                _ => "These DLLs read the following settings from segatools.ini themselves, so keep segatools.ini:".into(),
             });
             lines.push(self.theirs.join(", "));
         }
         if !self.left.is_empty() {
             lines.push(match lang {
-                "zh" => "以下设置 srs 没有对应项，没有导入：".into(),
+                "zh" => "以下设置在 srs 中没有对应项，未导入：".into(),
                 "ja" => "次の設定は srs に対応するものがなく、取り込んでいません：".into(),
-                _ => "srs has nothing for these, so they are not here:".into(),
+                _ => "These settings have no equivalent in srs and were not imported:".into(),
             });
             lines.push(self.left.join(", "));
         }
