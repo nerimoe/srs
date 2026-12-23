@@ -109,8 +109,8 @@ export function declared(state) {
 }
 
 class Bus {
-  /** `{ seq, services, members, connections }`, see /api/graph. */
-  graph = { seq: 0, services: [], members: [], connections: [] };
+  /** `{ seq, services, members, connections, listeners }`, see /api/graph. */
+  graph = { seq: 0, services: [], members: [], connections: [], listeners: [] };
   connected = false;
   #socket = null;
   #states = new Map();

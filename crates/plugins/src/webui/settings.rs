@@ -30,10 +30,10 @@ pub fn spec(
             })?;
             let page = Page::new("settings")
                 .order(500)
-                .icon("M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z")
-                .text("en", "Settings")
-                .text("zh", "设置")
-                .text("ja", "設定");
+                .icon("M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4c-1.1 0-1.99.9-1.99 2v3.8H3.5a2.7 2.7 0 0 1 0 5.4H2V20c0 1.1.9 2 2 2h3.8v-1.5a2.7 2.7 0 0 1 5.4 0V22H17c1.1 0 2-.9 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z")
+                .text("en", "Plugins")
+                .text("zh", "插件")
+                .text("ja", "プラグイン");
             let page = webui.page(&http, &page, include_str!("settings.html"))?;
             ctx.on_stop(move || drop(page));
             Ok(())

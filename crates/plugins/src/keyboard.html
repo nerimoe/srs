@@ -84,8 +84,8 @@ const MOUSE = "Mouse";
 const ME = "keyboard";
 
 const t = words({
-  hint: ["Pick a control, then press the key for it. The keys are those of the PC that srs runs on.", "点一个位置，再按下要用的键。按键以运行 srs 的这台电脑的键盘为准。", "操作を選んで、使うキーを押してください。キーは srs が動いている PC のものです。"],
-  press: ["Press the key for", "按下要用的键：", "使うキーを押してください："],
+  hint: ["Pick a control, then press the key for it. The keys are those of the PC that srs runs on.", "选择一个操作，然后按下要绑定的键。按键以运行 srs 的电脑的键盘为准。", "操作を選んで、使うキーを押してください。キーは srs が動いている PC のものです。"],
+  press: ["Press the key for", "按下要绑定的键：", "使うキーを押してください："],
   axis: ["Moved by", "控制方式：", "動かす方法："],
   esc: ["Esc leaves it as it is.", "按 Esc 取消。", "Esc でキャンセル。"],
   mouse: ["The mouse", "用鼠标", "マウス"],
@@ -93,13 +93,13 @@ const t = words({
   default: ["Default: ", "恢复默认：", "既定値："],
   cancel: ["Cancel", "取消", "キャンセル"],
   saved: ["Saved.", "已保存。", "保存しました。"],
-  also: ["is also the key of", "也是这些操作的键：", "は次の操作にも使われています："],
+  also: ["is also the key of", "同时绑定了以下操作：", "は次の操作にも使われています："],
   refused: ["Settings can only be changed on the PC that srs runs on.", "只能在运行 srs 的电脑上修改。", "設定は srs が動いている PC でのみ変更できます。"],
   failed: ["srs does not answer.", "srs 没有响应。", "srs が応答しません。"],
   more: ["Other controls", "其他操作", "その他の操作"],
   all: ["Use the defaults for all", "全部恢复默认", "すべて既定値に戻す"],
-  sure: ["Use the default keys for everything?", "把所有按键恢复成默认？", "すべてのキーを既定値に戻しますか？"],
-  nothing: ["There is nothing that a key can work yet.", "还没有可以用按键控制的东西。", "キーで操作できるものがまだありません。"],
+  sure: ["Use the default keys for everything?", "将全部按键恢复为默认？", "すべてのキーを既定値に戻しますか？"],
+  nothing: ["There is nothing that a key can work yet.", "暂无可绑定按键的操作。", "キーで操作できるものがまだありません。"],
 });
 const $ = (id) => document.getElementById(id);
 

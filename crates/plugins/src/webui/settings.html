@@ -6,17 +6,59 @@
 <title>srs</title>
 <link rel="stylesheet" href="/ui/srs.css">
 <style>
-  main { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 14px; align-items: start; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-block-end: 12px; }
+  .tabs { display: inline-flex; background: var(--raised); border-radius: var(--pill); padding: 3px; }
+  .tabs button { background: transparent; padding: 5px 16px; }
+  .tabs button:hover { background: var(--press); }
+  .tabs button[aria-pressed="true"] { background: var(--nav-on); color: var(--nav-on-fg); font-weight: 600; }
+  .cols { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 14px; align-items: start; }
   .list { position: sticky; inset-block-start: 4px; max-block-size: calc(100dvh - 40px); overflow-y: auto; padding: 14px 12px; }
   .list input { inline-size: 100%; margin-block-end: 6px; border-radius: var(--pill); padding-inline: 16px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 4px 2px; }
+  .list .chips button, .chip {
+    display: inline-flex; inline-size: auto; align-items: center; gap: 6px; padding: 4px 12px; border-radius: var(--pill);
+    background: var(--raised); color: var(--text-2); font-size: 12.5px;
+  }
+  .list .chips button[aria-pressed="true"] { background: var(--nav-on); color: var(--nav-on-fg); font-weight: 600; }
+  .chip:hover { background: var(--press); }
+  .chip.gone { background: var(--bad-bg); color: var(--bad); }
+  .chip.idle { background: var(--warn-bg); color: var(--warn); }
   .list h2 { font-size: 12px; color: var(--muted); font-weight: 500; margin: 14px 12px 6px; }
   .list ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
-  .list button { display: block; inline-size: 100%; text-align: start; background: none; color: var(--text); padding: 8px 14px; border-radius: 18px; }
-  .list button:hover { background: var(--press); }
+  .list li button { display: block; inline-size: 100%; text-align: start; background: none; color: var(--text); padding: 8px 14px; border-radius: 18px; }
+  .list li button:hover { background: var(--press); }
+  .list li button.idle { color: var(--muted); }
   .list button[aria-current="true"] { background: var(--nav-on); color: var(--nav-on-fg); font-weight: 600; }
   .list .mono { display: block; color: var(--muted); font-weight: 400; font-size: 11.5px; }
   .list button[aria-current="true"] .mono { color: inherit; }
   #plugin { padding: 24px 28px; }
+  .head { display: flex; align-items: flex-start; gap: 16px; }
+  .head > div { flex: 1; min-inline-size: 0; }
+  .head h1 { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .use { display: flex; align-items: center; gap: 10px; flex: none; padding-block-start: 4px; cursor: pointer; color: var(--text-2); }
+  .deps { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; margin: 16px 0 0; align-items: baseline; }
+  .deps dt { color: var(--muted); font-size: 12.5px; }
+  .deps dd { margin: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .deps .by { font-family: var(--sans); opacity: .75; }
+  #graph { padding: 18px 20px; }
+  .about { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; min-block-size: 34px; margin-block-end: 8px; }
+  .scroll { overflow: auto; }
+  #graph svg { display: block; }
+  .node { cursor: pointer; }
+  .node rect { fill: var(--raised); stroke: transparent; stroke-width: 1.5; }
+  .node text { fill: var(--text); font: 11.5px var(--mono); dominant-baseline: central; pointer-events: none; }
+  .node.idle rect { fill: none; stroke: var(--line); stroke-dasharray: 4 3; }
+  .node.idle text { fill: var(--muted); }
+  .node:hover rect { fill: var(--press); }
+  .node.picked rect { fill: var(--nav-on); stroke: var(--accent); }
+  .node.picked text { fill: var(--nav-on-fg); font-weight: 600; }
+  .edge { fill: none; stroke: var(--line); stroke-width: 1.2; }
+  .edge.live { stroke-dasharray: 3 4; }
+  .picking .node, .picking .edge { opacity: .22; }
+  .picking .node.near, .picking .node.picked, .picking .edge.near { opacity: 1; }
+  .edge.near { stroke: var(--accent); stroke-width: 1.6; }
+  .alone { margin-block-start: 18px; padding-block-start: 14px; border-block-start: 1px solid var(--line-soft); }
+  .alone h2 { font-size: 12px; color: var(--muted); font-weight: 500; }
   .doc { white-space: pre-line; font-size: 12.5px; line-height: 1.6; }
   p.doc { font-size: 14px; }
   .state { margin-block: 12px 4px; padding: 10px 14px; border-radius: 12px; background: var(--warn-bg); color: var(--warn); max-width: none; }
@@ -40,10 +82,11 @@
     background: var(--panel); border-block-start: 1px solid var(--line-soft); padding-block: 14px; margin-block-start: 16px;
   }
   .save button { padding: 9px 22px; }
+  .save:has(button:disabled) { position: static; }
   .done { color: var(--ok); font-weight: 500; }
   iframe { display: block; box-sizing: content-box; inline-size: 100%; block-size: 120px; border: 0; border-block-start: 1px solid var(--line-soft); margin-block-start: 8px; }
   @media (max-width: 900px) {
-    main { grid-template-columns: minmax(0, 1fr); }
+    .cols { grid-template-columns: minmax(0, 1fr); }
     .list { position: static; max-block-size: 240px; }
     #plugin { padding: 20px 18px; }
   }
@@ -51,25 +94,49 @@
 </head>
 <body>
 <main>
-  <nav class="panel list" id="nav">
-    <input type="search" id="search" autocomplete="off" spellcheck="false">
-    <div id="plugins"></div>
-  </nav>
-  <section class="panel" id="plugin"></section>
+  <div class="bar" id="bar">
+    <div class="tabs" id="views"></div>
+  </div>
+  <div class="cols" id="cols">
+    <nav class="panel list" id="nav">
+      <input type="search" id="search" autocomplete="off" spellcheck="false">
+      <div class="chips" id="chips"></div>
+      <div id="plugins"></div>
+    </nav>
+    <section class="panel" id="plugin"></section>
+  </div>
+  <section class="panel" id="graph" hidden></section>
 </main>
 <script type="module">
-import { bus, declared, el, onLang, say, words } from "/ui/srs.js";
+import { bus, declared, el, onLang, say, svg, words } from "/ui/srs.js";
 
 const t = words({
   plugins: ["Plugins", "插件", "プラグイン"],
   search: ["Search plugins and settings", "搜索插件和设置", "プラグインと設定を検索"],
   running: ["Running", "运行中", "実行中"],
   idle: ["Not running", "未运行", "停止中"],
+  still: ["Still running", "仍在运行", "まだ実行中"],
   off: ["it is turned off", "已停用", "無効になっています"],
   why: ["Not running: ", "未运行：", "停止中："],
-  enable: ["Use this plugin", "启用这个插件", "このプラグインを使う"],
+  enable: ["Enabled", "启用", "有効"],
+  asList: ["List", "列表", "リスト"],
+  asGraph: ["Dependencies", "依赖关系图", "依存関係図"],
+  hasSettings: ["Has settings", "有设置项", "設定あり"],
+  onlyRunning: ["Running", "运行中", "実行中"],
+  withInner: ["Internal ones too", "含内部插件", "内部用も表示"],
+  nothing: ["No plugin fits.", "没有符合的插件。", "該当するプラグインはありません。"],
+  needs: ["Needs", "需要", "必要"],
+  uses: ["Uses", "使用", "利用"],
+  gives: ["Provides", "提供", "提供"],
+  usedBy: ["Used by", "被使用", "利用元"],
+  alsoUses: ["Also uses", "可选使用", "任意で利用"],
+  nobody: ["no plugin provides it", "没有插件提供", "提供するプラグインがありません"],
+  notUp: ["not running", "未运行", "停止中"],
+  legend: ["An arrow points at what a plugin uses. Solid: required, the plugin does not start without it. Dashed: optional, in use right now. Select a plugin to highlight everything it depends on and everything that depends on it.", "箭头指向被使用的插件。实线为必需：缺少时插件不会启动。虚线为可选：有则使用，当前正在使用。选择插件可高亮它依赖的全部插件和依赖它的全部插件。", "矢印は利用先のプラグインを指します。実線は必須で、なければプラグインは起動しません。破線は任意で、現在利用中です。プラグインを選ぶと、それが依存するすべてと、それに依存するすべてを強調します。"],
+  open: ["Open this plugin", "查看该插件", "このプラグインを開く"],
+  alone: ["Neither need another plugin nor are needed", "与其他插件没有依赖关系", "他のプラグインに依存せず、依存もされていない"],
   resident: ["Takes effect when srs starts again.", "重新启动 srs 后生效。", "srs の再起動後に反映されます。"],
-  advanced: ["Advanced: change these only if you know what they do", "进阶：不清楚用途请勿修改", "上級者向け：分からなければ変更しないでください"],
+  advanced: ["Advanced: change these only if you know what they do", "高级设置：不了解用途时请勿修改", "上級者向け：分からなければ変更しないでください"],
   default: ["Default: ", "默认：", "既定値："],
   empty: ["empty", "空", "空"],
   yes: ["on", "开", "オン"],
@@ -80,7 +147,7 @@ const t = words({
   save: ["Save", "保存", "保存"],
   discard: ["Discard changes", "放弃修改", "変更を破棄"],
   saved: ["Saved to srs.toml", "已保存到 srs.toml", "srs.toml に保存しました"],
-  isSet: ["Set. Type to replace it.", "已设置，输入新的内容即可替换。", "設定済み。入力すると置き換わります。"],
+  isSet: ["Set. Type to replace it.", "已设置。输入新内容可替换。", "設定済み。入力すると置き換わります。"],
   notSet: ["Not set", "未设置", "未設定"],
   lines: ["One per line", "每行一个", "1 行に 1 つ"],
   add: ["Add", "添加", "追加"],
@@ -88,10 +155,10 @@ const t = words({
   key: ["Name", "名称", "名前"],
   value: ["Value", "值", "値"],
   number: ["A whole number is needed", "需要填整数", "整数を入力してください"],
-  none: ["This plugin has nothing to set.", "这个插件没有可以设置的内容。", "このプラグインに設定項目はありません。"],
+  none: ["This plugin has nothing to set.", "该插件没有可设置的项目。", "このプラグインに設定項目はありません。"],
   refused: ["Settings can only be seen and changed on the PC that srs runs on.", "只能在运行 srs 的电脑上查看和修改设置。", "設定は srs が動いている PC でのみ表示・変更できます。"],
   failed: ["srs does not answer.", "srs 没有响应。", "srs が応答しません。"],
-  leave: ["Discard the changes that are not saved?", "放弃还没保存的修改？", "保存していない変更を破棄しますか？"],
+  leave: ["Discard the changes that are not saved?", "放弃尚未保存的修改？", "保存していない変更を破棄しますか？"],
   version: ["Version", "版本", "バージョン"],
 });
 const $ = (id) => document.getElementById(id);
@@ -101,9 +168,38 @@ let pages = [];
 // What is to be saved: a key -> its value, or null for the default.
 let changes = new Map();
 let message = null;
+let view = "list";
+// Which plugins the list shows.
+const only = { settings: false, running: false, inner: false };
+// The plugin that the graph shows the edges of.
+let picked = null;
 
 const nameOf = (p) => say(p.settings.find((s) => s.key === p.name && s.kind === "section")?.texts) || p.name;
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const up = (p) => p.state === "running";
+const isEnable = (p, s) => s.key === `${p.name}.enable`;
+const hasSettings = (p) => p.settings.some((s) => s.kind !== "section" && !isEnable(p, s)) || pages.some((page) => page.plugin === p.name);
+/** The plugin that provides `service`: the one that runs, else one that would. */
+const provider = (service) => all.find((p) => up(p) && p.provides.includes(service)) ?? all.find((p) => p.provides.includes(service));
+
+/** Who needs whom: `{ from, to, service, live }`, `live` for what is connected with nothing said of it. */
+function edges() {
+  const found = [];
+  const add = (from, to, service, live) => {
+    // Not srs itself, which every plugin has to do with.
+    if (!from || !to || from === to || from.name === "srs" || to.name === "srs") return;
+    const known = found.find((e) => e.from === from && e.to === to);
+    if (!known) found.push({ from, to, services: [service], live });
+    else if (!known.services.includes(service)) known.services.push(service);
+  };
+  for (const p of all) for (const service of p.uses) add(p, provider(service), service, false);
+  const by = new Map((bus.graph?.services ?? []).map((s) => [s.name, s.provider_name]));
+  const named = (name) => all.find((p) => p.name === name);
+  // Those that set a state of another, and those that hear one or handle a hook of another.
+  for (const c of bus.graph?.connections ?? []) add(named(c.plugin_name), named(by.get(c.via_service)), c.via_service, true);
+  for (const l of bus.graph?.listeners ?? []) add(named(l.plugin_name), named(by.get(l.service)), l.service, true);
+  return found;
+}
 
 async function ask(change) {
   const answer = await fetch("/api/settings", change && { method: "POST", body: JSON.stringify({ set: change }) });
@@ -122,8 +218,7 @@ async function load() {
   }
   $("nav").hidden = false;
   if (!all.some((p) => p.name === chosen)) chosen = "srs";
-  list();
-  draw();
+  show();
 }
 
 function list() {
@@ -133,23 +228,163 @@ function list() {
   const group = (title, some) => (some.length ? [el("h2", {}, title), el("ul", {}, ...some.map((p) => el("li", {}, el("button", {
     type: "button",
     "aria-current": p.name === chosen ? "true" : null,
+    class: up(p) ? null : "idle",
     onclick: () => choose(p.name),
   }, nameOf(p), nameOf(p) !== p.name ? el("span", { class: "mono" }, p.name) : null))))] : []);
-  const shown = all.filter(fits);
+  // What has neither a name for players nor anything to set is how srs works inside: only for those who ask or look for it.
+  const inner = (p) => nameOf(p) === p.name && !hasSettings(p);
+  const shown = all.filter((p) => fits(p) && (!only.settings || hasSettings(p)) && (!only.running || up(p))
+    && (only.inner || looked || !inner(p) || p.name === chosen));
+  const chip = (what, text) => el("button", { type: "button", "aria-pressed": String(only[what]),
+    onclick: () => { only[what] = !only[what]; list(); } }, text);
+  $("chips").replaceChildren(chip("settings", t("hasSettings")), chip("running", t("onlyRunning")), chip("inner", t("withInner")));
   $("plugins").replaceChildren(
-    ...group(t("running"), shown.filter((p) => p.state === "running")),
-    ...group(t("idle"), shown.filter((p) => p.state !== "running")));
+    ...group(t("running"), shown.filter(up)),
+    ...group(t("idle"), shown.filter((p) => !up(p))),
+    shown.length ? "" : el("p", { class: "muted" }, t("nothing")));
 }
 
 function choose(name) {
-  if (name === chosen || (changes.size && !confirm(t("leave")))) return;
+  if (name === chosen) return show("list");
+  if (changes.size && !confirm(t("leave"))) return;
   chosen = name;
   changes = new Map();
   message = null;
   history.replaceState(null, "", `#${encodeURIComponent(name)}`);
-  list();
-  draw();
+  show("list");
   $("plugin").scrollIntoView({ block: "nearest" });
+}
+
+/** The list with one plugin, or all of them by what they need. */
+function show(which = view) {
+  view = which;
+  $("views").replaceChildren(...[["list", "asList"], ["graph", "asGraph"]].map(([v, text]) =>
+    el("button", { type: "button", "aria-pressed": String(v === view), onclick: () => show(v) }, t(text))));
+  $("cols").hidden = view !== "list";
+  $("graph").hidden = view !== "graph";
+  if (!all.length) return;
+  if (view === "list") { list(); draw(); } else chart();
+}
+
+/** What the plugin has to do with others, as names to go to. */
+function relations(p) {
+  const all_ = edges();
+  const to = (q, service, live) => el("button", { type: "button", class: `chip ${up(q) ? "" : "idle"}`, title: up(q) ? null : t("notUp"),
+    onclick: () => choose(q.name) }, service ? el("span", { class: "mono" }, service) : null,
+    !service || service !== q.name ? el("span", { class: service ? "by" : "mono" }, q.name) : null);
+  const needs = p.uses.map((service) => {
+    const by = provider(service);
+    return by ? to(by, service) : el("span", { class: "chip gone" }, el("span", { class: "mono" }, service), t("nobody"));
+  });
+  const gives = p.provides.map((service) => el("span", { class: "badge mono" }, service));
+  // What it works without, but uses now that it is there.
+  const also = all_.filter((e) => e.live && e.from === p).map((e) => to(e.to));
+  const users = all_.filter((e) => e.to === p).map((e) => to(e.from));
+  const rows = [["needs", needs], ["alsoUses", also], ["gives", gives], ["usedBy", users]].filter(([, some]) => some.length);
+  return rows.length ? el("dl", { class: "deps" }, ...rows.flatMap(([name, some]) => [el("dt", {}, t(name)), el("dd", {}, ...some)])) : "";
+}
+
+/** All plugins that have to do with another, those that are needed on the left of those that need them. */
+function chart() {
+  const all_ = edges();
+  const tied = all.filter((p) => all_.some((e) => e.from === p || e.to === p));
+  // How far a plugin is from one that needs nothing. What goes round is cut where it closes.
+  const depth = new Map();
+  const deep = (p, path = []) => {
+    if (depth.has(p)) return depth.get(p);
+    if (path.includes(p)) return -1;
+    const below = all_.filter((e) => e.from === p).map((e) => deep(e.to, [...path, p]));
+    const at = below.length ? Math.max(...below) + 1 : 0;
+    depth.set(p, at);
+    return at;
+  };
+  tied.forEach((p) => deep(p));
+  const columns = [];
+  for (const p of tied) (columns[depth.get(p)] ??= []).push(p);
+  // Each next to what it is tied to, as far as that goes.
+  const row = new Map();
+  const place = () => columns.forEach((column) => column.forEach((p, i) => row.set(p, i + (tall - column.length) / 2)));
+  const tall = Math.max(1, ...columns.map((c) => c.length));
+  place();
+  const near = (p) => all_.filter((e) => e.from === p || e.to === p).map((e) => row.get(e.from === p ? e.to : e.from));
+  const middle = (p) => { const rows = near(p); return rows.reduce((a, b) => a + b, 0) / rows.length; };
+  for (let turn = 0; turn < 6; turn++) {
+    for (const column of turn % 2 ? [...columns].reverse() : columns) {
+      const at = new Map(column.map((p) => [p, middle(p)]));
+      column.sort((a, b) => at.get(a) - at.get(b) || a.name.localeCompare(b.name));
+      place();
+    }
+  }
+  // All that the picked plugin uses, however far, and all that uses it.
+  const one = all.find((p) => p.name === picked);
+  const reach = (step) => {
+    const found = new Set();
+    for (let next = one ? [one] : []; next.length;) {
+      next = next.flatMap(step).filter((p) => !found.has(p) && found.add(p));
+    }
+    return found;
+  };
+  const below = reach((p) => all_.filter((e) => e.from === p).map((e) => e.to));
+  const above = reach((p) => all_.filter((e) => e.to === p).map((e) => e.from));
+  const onChain = (e) => (below.has(e.to) && (e.from === one || below.has(e.from))) || (above.has(e.from) && (e.to === one || above.has(e.to)));
+  const [wide, high, across, down, edge] = [150, 28, 206, 36, 12];
+  const x = (p) => edge + depth.get(p) * across;
+  const y = (p) => edge + row.get(p) * down;
+  const root = svg("svg", { width: edge * 2 + (columns.length - 1) * across + wide, height: edge * 2 + (tall - 1) * down + high, role: "img" });
+  if (picked) root.classList.add("picking");
+  const defs = svg("defs");
+  for (const [id, color] of [["tip", "var(--line)"], ["tip-near", "var(--accent)"]]) {
+    const tip = svg("marker", { id, viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" });
+    const shape = svg("path", { d: "M0 0 8 4 0 8z" });
+    shape.style.fill = color;
+    tip.append(shape);
+    defs.append(tip);
+  }
+  root.append(defs);
+  for (const e of all_) {
+    const [x1, y1, x2, y2] = [x(e.from), y(e.from) + high / 2, x(e.to) + wide, y(e.to) + high / 2];
+    // Half way for what points to the left, as nearly all do. What does not goes round.
+    const bend = x1 > x2 ? (x1 - x2) / 2 : 46;
+    const isNear = onChain(e);
+    const line = svg("path", { d: `M${x1} ${y1} C${x1 - bend} ${y1} ${x2 + bend} ${y2} ${x2} ${y2}`,
+      class: `edge${e.live ? " live" : ""}${isNear ? " near" : ""}`, "marker-end": `url(#${isNear ? "tip-near" : "tip"})` });
+    const title = svg("title");
+    title.textContent = `${e.from.name} → ${e.to.name}: ${e.services.join(", ")}`;
+    line.append(title);
+    root.append(line);
+  }
+  for (const p of tied) {
+    const isNear = below.has(p) || above.has(p);
+    const node = svg("g", { class: `node${up(p) ? "" : " idle"}${p.name === picked ? " picked" : ""}${isNear ? " near" : ""}`,
+      transform: `translate(${x(p)} ${y(p)})`, tabindex: 0, role: "button" });
+    const text = svg("text", { x: 12, y: high / 2 });
+    text.textContent = p.name;
+    const title = svg("title");
+    title.textContent = nameOf(p);
+    node.append(svg("rect", { width: wide, height: high, rx: high / 2 }), text, title);
+    const pick = (e) => { e.stopPropagation(); picked = picked === p.name ? null : p.name; chart(); };
+    node.addEventListener("click", pick);
+    node.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(e); } });
+    root.append(node);
+  }
+  root.addEventListener("click", () => { if (picked) { picked = null; chart(); } });
+  const names = (some) => some.map((p) => p.name).join(", ");
+  const about = one ? [
+    el("strong", {}, nameOf(one)),
+    ...[["uses", [...below]], ["usedBy", [...above]]]
+      .filter(([, some]) => some.length).map(([name, some]) => el("span", { class: "muted" }, `${t(name)}: `, el("span", { class: "mono" }, names(some)))),
+    el("button", { type: "button", onclick: () => choose(one.name) }, t("open")),
+  ] : [el("span", { class: "muted" }, t("legend"))];
+  const alone = all.filter((p) => !tied.includes(p));
+  const keep = $("graph").querySelector(".scroll");
+  const [left, top] = [keep?.scrollLeft ?? 0, keep?.scrollTop ?? 0];
+  const scroll = el("div", { class: "scroll" }, root);
+  $("graph").replaceChildren(
+    el("div", { class: "about", role: "status" }, ...about),
+    scroll,
+    alone.length ? el("div", { class: "alone" }, el("h2", {}, t("alone")), el("div", { class: "chips" },
+      ...alone.filter((p) => p.name !== "srs").map((p) => el("button", { type: "button", class: `chip ${up(p) ? "" : "idle"}`, onclick: () => choose(p.name) }, el("span", { class: "mono" }, p.name))))) : "");
+  scroll.scrollTo(left, top);
 }
 
 function shown(value) {
@@ -261,23 +496,27 @@ function draw() {
   if (!p) return;
   ids = 0;
   const own = p.settings.find((s) => s.key === p.name && s.kind === "section");
-  const enable = p.settings.find((s) => s.key === `${p.name}.enable`)
-    ?? { key: `${p.name}.enable`, kind: "bool", default: null, is_set: true, value: p.enabled, texts: {}, level: "normal" };
-  const box = el("div", { class: "field" });
-  const on = el("input", { type: "checkbox", id: "enable", checked: changes.get(enable.key) ?? p.enabled,
-    onchange: () => {
-      if (on.checked === p.enabled) changes.delete(enable.key);
-      else changes.set(enable.key, on.checked);
-      message = null;
-      bar();
-    } });
-  box.append(el("div", { class: "check" }, on, el("label", { for: "enable" }, t("enable"))),
-    p.resident ? el("div", { class: "muted" }, t("resident")) : "");
+  // Not one of the settings that wait to be saved: the switch does at once what it says.
+  const on = el("input", { type: "checkbox", role: "switch", checked: p.enabled, onchange: async () => {
+    on.disabled = true;
+    const answer = await ask({ [`${p.name}.enable`]: on.checked }).catch((why) => ({ error: t(why.message === "refused" ? "refused" : "failed") }));
+    if (answer.error) {
+      on.checked = p.enabled;
+      on.disabled = false;
+      message = { bad: true, text: answer.error };
+      return bar();
+    }
+    p.enabled = on.checked;
+    on.disabled = false;
+    // srs reads the file once it stays as it is for a moment.
+    setTimeout(load, 1000);
+  } });
+  const use = el("label", { class: "use" }, t("enable"), on);
 
   // The settings by the section they are in, as the plugin has them; the advanced ones below.
   const sections = p.settings.filter((s) => s.kind === "section" && s !== own);
   const home = (s) => sections.filter((x) => s.key.startsWith(`${x.key}.`)).sort((a, b) => b.key.length - a.key.length)[0];
-  const rest = p.settings.filter((s) => s.kind !== "section" && s.key !== enable.key);
+  const rest = p.settings.filter((s) => s.kind !== "section" && !isEnable(p, s));
   const group = (some) => [undefined, ...sections].flatMap((section) => {
     const here = some.filter((s) => home(s) === section);
     if (!here.length) return [];
@@ -295,12 +534,17 @@ function draw() {
   const mine = pages.filter((page) => page.plugin === p.name);
 
   $("plugin").replaceChildren(
-    el("h1", {}, nameOf(p)),
-    el("p", { class: "mono muted" }, [p.name, p.version, p.external ? p.file : ""].filter(Boolean).join("  ")),
+    el("header", { class: "head" },
+      el("div", {},
+        // Said only where it is not what the switch says.
+        el("h1", {}, nameOf(p), up(p) !== p.enabled ? el("span", { class: "badge warn" }, t(up(p) ? "still" : "idle")) : ""),
+        el("p", { class: "mono muted" }, [p.name, p.version, p.external ? p.file : ""].filter(Boolean).join("  "))),
+      p.name !== "srs" ? use : ""),
     own ? el("p", { class: "doc" }, say(own.texts, "doc")) : "",
-    p.state !== "running" ? el("p", { class: "state" }, el("strong", {}, t("why")), p.enabled ? p.why ?? p.state : t("off")) : "",
+    p.resident ? el("p", { class: "muted" }, t("resident")) : "",
+    !up(p) ? el("p", { class: "state" }, el("strong", {}, t("why")), p.enabled ? p.why ?? p.state : t("off")) : "",
+    relations(p),
     el("form", { id: "form", novalidate: true, onsubmit: save },
-      p.name !== "srs" ? box : "",
       ...(mine.length ? [] : normal),
       advanced.length && !mine.length ? el("details", { id: "advanced", "data-of": p.name, open }, el("summary", {}, t("advanced")), ...advanced) : "",
       !rest.length && !mine.length ? el("p", { class: "field muted" }, t("none")) : "",
@@ -320,10 +564,12 @@ function fit({ target: frame }) {
 
 function bar() {
   if (!$("save")) return;
-  $("save").hidden = !changes.size && !message;
+  const p = current();
+  const form = p.settings.some((s) => s.kind !== "section" && !isEnable(p, s)) && !pages.some((page) => page.plugin === p.name);
+  $("save").hidden = !form && !message;
   $("save").replaceChildren(
-    ...(changes.size ? [el("button", { class: "primary", type: "submit" }, `${t("save")} (${changes.size})`),
-      el("button", { type: "button", onclick: () => { changes = new Map(); message = null; draw(); } }, t("discard"))] : []),
+    ...(form ? [el("button", { class: "primary", type: "submit", disabled: !changes.size }, changes.size ? `${t("save")} (${changes.size})` : t("save")),
+      el("button", { type: "button", disabled: !changes.size, onclick: () => { changes = new Map(); message = null; draw(); } }, t("discard"))] : []),
     message ? el("span", { class: message.bad ? "error" : "done", role: "status" }, message.text) : "");
 }
 
@@ -348,7 +594,7 @@ async function save(e) {
   message = { text: t("saved") };
   bar();
   // srs reads the file once it stays as it is for a moment.
-  setTimeout(() => { if (!changes.size) load(); }, 1000);
+  setTimeout(load, 1000);
 }
 
 $("search").addEventListener("input", list);
@@ -358,7 +604,7 @@ bus.watch("webui.pages", (state) => {
   // Not drawn again for nothing: a page would lose what is being typed into it.
   if (same(now, pages)) return;
   pages = now;
-  if (all.length && !changes.size) draw();
+  if (all.length && !changes.size) show();
 });
 let seq = 0;
 bus.onGraph((graph) => {
@@ -371,7 +617,7 @@ onLang(() => {
   $("nav").setAttribute("aria-label", t("plugins"));
   $("search").setAttribute("aria-label", t("search"));
   $("search").placeholder = t("search");
-  if (all.length) { list(); draw(); }
+  show();
 });
 load();
 </script>

@@ -3,8 +3,7 @@
 //! [`srs_plugin::web`]. Those of srs do so like any other, each a plugin of its own:
 //!
 //! - `page.dashboard` ([`dashboard`]): the cabinet as plugins of games have drawn it.
-//! - `page.settings` ([`settings`]): the settings of all plugins.
-//! - `page.bus` ([`bus`]): all there is on the bus.
+//! - `page.settings` ([`settings`]): all plugins, what they need of each other, and their settings.
 //! - `page.about` ([`about`]): which srs this is, and with which plugins.
 //!
 //! Uses only the public [`srs_plugin`] SDK.
@@ -16,7 +15,6 @@
 //!   any page to show. See "Drawings" in `docs/plugins.md`
 
 mod about;
-mod bus;
 mod dashboard;
 mod settings;
 
@@ -27,12 +25,8 @@ use srs_plugin::web::{Http, Response};
 use srs_plugin::{config, Ctx, Export, MergeMode, Plugin, Registrar, Result, Srs, Update};
 
 /// All but [`settings_page`], which needs more than other plugins do.
-pub const ALL: &[fn(&mut Registrar<'_>)] = &[
-    register::<WebUi>,
-    register::<dashboard::Dashboard>,
-    register::<bus::BusPage>,
-    register::<about::About>,
-];
+pub const ALL: &[fn(&mut Registrar<'_>)] =
+    &[register::<WebUi>, register::<dashboard::Dashboard>, register::<about::About>];
 
 const SHELL: &str = include_str!("shell.html");
 const STYLE: &str = include_str!("srs.css");
@@ -41,9 +35,9 @@ const SCRIPT: &str = include_str!("srs.js");
 config! {
     #[name(en = "Web pages", zh = "网页界面", ja = "Web ページ")]
     #[doc(
-        en = "Shows srs in a browser: the cabinet, the settings and the pages of plugins. Where, [http] says: http://127.0.0.1:48080 unless changed. `srs.exe --setup` opens it without starting the game.",
-        zh = "在浏览器里显示 srs：机台、设置和各插件的页面。地址由 [http] 决定，不改的话是 http://127.0.0.1:48080。用 `srs.exe --setup` 可以不启动游戏直接打开。",
-        ja = "ブラウザーに srs を表示します：筐体、設定、プラグインのページ。場所は [http] によります。変更しなければ http://127.0.0.1:48080 です。`srs.exe --setup` ならゲームを起動せずに開きます。",
+        en = "Shows the cabinet, the plugins and their settings in a browser. The address is set in [http]; the default is http://127.0.0.1:48080. `srs.exe --setup` opens it without starting the game.",
+        zh = "在浏览器中显示机台、插件及其设置。地址由 [http] 决定，默认为 http://127.0.0.1:48080。运行 `srs.exe --setup` 可在不启动游戏的情况下打开。",
+        ja = "筐体、プラグイン、その設定をブラウザーに表示します。アドレスは [http] で決まり、既定は http://127.0.0.1:48080 です。`srs.exe --setup` でゲームを起動せずに開けます。",
     )]
     pub struct Settings {
         #[name(en = "On", zh = "启用", ja = "有効")]
@@ -188,12 +182,12 @@ pub(super) mod test {
             ids
         };
         // Not `settings`, see `settings_page`.
-        assert_eq!(pages(context), ["about", "bus", "dashboard", "mine"]);
+        assert_eq!(pages(context), ["about", "dashboard", "mine"]);
         for id in pages(context) {
             assert_eq!(get(&format!("/pages/{id}/")).0, 200, "{id}");
         }
         context.instances.switch(context, "mine", false);
-        assert_eq!(pages(context), ["about", "bus", "dashboard"]);
+        assert_eq!(pages(context), ["about", "dashboard"]);
         assert_eq!(get("/pages/mine/").0, 404);
         context.instances.stop_all(context);
     }

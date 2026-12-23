@@ -135,6 +135,8 @@ fn list(context: &'static Context, config: &Path) -> Value {
             "external": spec.order.external,
             "copy_of": spec.copy_of,
             "games": spec.games,
+            "provides": spec.provides,
+            "uses": spec.uses,
             "state": state,
             "why": why,
             "enabled": loader::enabled(spec, &doc),

@@ -164,7 +164,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | **`webui`** | `provides = ["webui"]`, `uses = ["http"]` | 网页外壳：把各插件在状态 `pages` 里声明的页面各放进一个标签页（独立 iframe），并提供公共的 `/ui/srs.css`、`/ui/srs.js`。它不认识任何页面，第三方插件用同一条路（`srs_plugin::web`）。`srs.exe --setup`（状态 `srs.setup`）时打开浏览器，`launch` 则不启动游戏 |
 | **`page.dashboard`** | `uses = ["http", "webui"]` | 仪表板：按 `webui` 的状态 `panels` 画出机台，同步灯光，点按即输入，并标出哪些插件能按到哪里。它不懂任何机台，图由 `game.*` 声明（`crates/plugins/src/panels.rs`） |
 | **`page.settings`** | `uses = ["http", "webui"]` | 设置页与 `/api/settings`，表单由各插件声明的设置项生成。和 `srs` 一样由宿主直接交给它能力（`manage.rs`：列出插件与设置、校验并就地改 `srs.toml`、保留注释），因为插件之间看不到彼此的设置。只接受本机请求；`secret` 的设置只说有没有设 |
-| **`page.bus`** / **`page.about`** | `uses = ["http", "webui"]` | 总线上的全部控件与来源；版本、路径与插件状态 |
+| **`page.about`** | `uses = ["http", "webui"]` | 版本、路径与插件状态 |
 | **游戏与兼容插件** | 按需声明 | `mai2`、`mu3`、`chusan`、`chuni` 等游戏适配插件，以及加载 segatools 的 `aimeio` / `mai2io` / `mu3io` / `chuniio` DLL 的 `legacy` 插件（DLL 导出的每一组都会初始化，与游戏无关，因为 DLL 内部可能互相依赖）。各适配器只通过 `dllhost` 按名字调用函数：x64 DLL 在 srs.exe 里调用；x86 DLL 由 SysWOW64 的 rundll32 加载 x86 hook（入口 `DllHostW`）作宿主，经两条命名管道（调用 / 回调）转发，宿主随 srs 退出 |
 
 ### 配置

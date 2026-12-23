@@ -318,7 +318,7 @@ Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_registe
 - Services in `init`: `srs_open_service(ctx, "name")`, `srs_resolve_service(ctx, "name")`
 - Settings: described with `srs_reg_setting_bool`, `srs_reg_setting_int`, `srs_reg_setting_string` (with `SRS_SETTING_ADVANCED` or `SRS_SETTING_HIDDEN` if need be) and `srs_reg_text` for each language, read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`. Texts other than ASCII need `cl /utf-8`.
 - Primitives & Connections: `srs_add_state` (with `SRS_MERGE_{HIGHEST,OR,MAX,LATEST,KEYED}`), `srs_get_state`, `srs_open_state`, `srs_state_set`, `srs_state_release`, `srs_state_close`, `srs_state_value`, `srs_state_sources`, `srs_state_subscribe` (takes an optional `srs_drop_fn` destructor called once when the subscription ends and returns `srs_subscription *`), `srs_state_unsubscribe`, `srs_subscription_feeds`, `srs_state_forward` / `srs_state_unforward` (`srs_forward *`), `srs_state_has_subscribers`, `srs_add_ref` (with `srs_transform` / `SRS_TRANSFORM_*`), `srs_set_descriptor`, `srs_export_change_seq`, `srs_export_wait_changed`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty` / `srs_hook_count`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_has_member`
-- Topology & Graph: `srs_enum_services`, `srs_enum_members`, `srs_enum_connections`, `srs_topology_seq`, `srs_topology_wait_changed`
+- Topology & Graph: `srs_enum_services`, `srs_enum_members`, `srs_enum_connections`, `srs_enum_listeners`, `srs_topology_seq`, `srs_topology_wait_changed`
 - Services that come and go: `srs_when`
 - Cleanup: `srs_on_stop`, `srs_is_stopping`
 - Commands: `srs_on_command`, `srs_on_reply`, `srs_claim_commands`, `srs_reply`, `srs_answer`, `srs_set_status`, `srs_hold`, `srs_release`, `srs_keep`, `srs_require_per_read`, `srs_command_is_prebuild`
@@ -354,7 +354,7 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 
 ## Pages
 
-The built-in `webui` shows pages in a browser, each in a tab, and any plugin can have one. The dashboard (`page.dashboard`), the settings (`page.settings`), the bus (`page.bus`) and "About" (`page.about`) are plugins that do so like any other: turn one off with `enable = false` in its section, or put your own next to them.
+The built-in `webui` shows pages in a browser, each in a tab, and any plugin can have one. The dashboard (`page.dashboard`), the plugins with their settings (`page.settings`) and "About" (`page.about`) are plugins that do so like any other: turn one off with `enable = false` in its section, or put your own next to them.
 
 A page is an HTML document of its own that the plugin serves, so it may be made with anything. `webui` shows it in a frame, and it goes when its tab is left: whatever it had pressed is let go of then.
 
@@ -412,7 +412,7 @@ The built-in `http` plugin exposes a read-only local JSON REST API and an RFC 64
 
 | Endpoint | Response / Behavior |
 |---|---|
-| `GET /api/graph` | `{ seq, services, members, connections }`. `seq` is `Graph::topology_seq()`. Each member includes `ref_target`, `transform`, and decoded `control` (`kind`, `level`, `group`, `group_texts`, `order`, `texts`). Each connection includes `id`, `plugin_id`, `plugin_name`, `via_service`, `via_member`, `label`, allowing clients to resolve every connection that reaches a control or root member through any `ref_target` chain. |
+| `GET /api/graph` | `{ seq, services, members, connections, listeners }`. `listeners` are the plugins that hear a member, each `{ plugin_id, plugin_name, service, member }`: the subscribers of a state, or the handlers of a hook. `seq` is `Graph::topology_seq()`. Each member includes `ref_target`, `transform`, and decoded `control` (`kind`, `level`, `group`, `group_texts`, `order`, `texts`). Each connection includes `id`, `plugin_id`, `plugin_name`, `via_service`, `via_member`, `label`, allowing clients to resolve every connection that reaches a control or root member through any `ref_target` chain. |
 | `GET /api/states` (`?service=...`) | `{ states: [...] }` with each `State` member's merged `value` (`{ hex, bytes, text?, control_value? }` or `null`) and active `sources` (`plugin_id`, `plugin_name`, `conn`, `label`, `rev`, `changed_rev`, `data`). |
 | `GET /api/states/<service>/<member>` | Single `State` object with `value` and `sources`. |
 | `GET /api/ws` | RFC 6455 WebSocket upgrade — the sole live event stream and control input channel. Subscriptions are driven on demand by connected clients and reference-counted per member (`0` clients = `0` bus subscriptions). |

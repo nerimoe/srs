@@ -64,21 +64,21 @@ import { bus, declared, el, onLang, say, sketch, svg, words } from "/ui/srs.js";
 
 const t = words({
   from: ["Plugins that press", "影响输入的插件", "入力に関わるプラグイン"],
-  hint: ["Pick one to mark what it can press.", "点一个插件，标出它能按到的位置。", "選ぶと、押せる場所を示します。"],
-  none: ["No plugin presses anything here yet.", "还没有插件连到这里。", "ここにつながるプラグインはまだありません。"],
+  hint: ["Select a plugin to show what it can control.", "选择插件，显示它能控制的位置。", "選ぶと、押せる場所を示します。"],
+  none: ["No plugin presses anything here yet.", "暂无插件连接。", "ここにつながるプラグインはまだありません。"],
   one: ["Details", "详情", "詳細"],
-  point: ["Point at a part of the cabinet, or press it.", "把鼠标移到机台的某个位置，或直接按下去。", "筐体の部分を指すか、押してください。"],
-  name: ["Name", "名字", "名前"],
-  leads: ["Leads to", "通向", "つながる先"],
+  point: ["Point at or press a part of the cabinet for details.", "指向或按下机台上的位置以查看详情。", "筐体の部分を指すか、押してください。"],
+  name: ["Name", "名称", "名前"],
+  leads: ["Leads to", "指向", "つながる先"],
   light: ["Light", "灯光", "ライト"],
-  dark: ["off", "没亮", "消灯"],
-  pressing: ["pressing", "正在按", "押しています"],
-  idle: ["not pressing", "没有按", "押していません"],
+  dark: ["off", "未亮", "消灯"],
+  pressing: ["pressing", "按下", "押しています"],
+  idle: ["not pressing", "未按下", "押していません"],
   page: ["this page", "本页面", "このページ"],
   web: ["Web pages", "网页", "Web ページ"],
   inputs: ["inputs", "个输入", "個の入力"],
   noPanel: ["No game plugin has drawn its cabinet.", "没有游戏插件提供机台图。", "筐体の図を出すゲームのプラグインがありません。"],
-  noGame: ["No game recognised", "没有识别到游戏", "ゲームが見つかりません"],
+  noGame: ["No game recognised", "未识别到游戏", "ゲームが見つかりません"],
 });
 const $ = (id) => document.getElementById(id);
 const LABEL = "page";
