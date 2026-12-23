@@ -559,6 +559,19 @@ fn fake_game_drives() {
     assert!(options.ends_with(r"\option\"), "{options}");
 }
 
+/// Writes to a file in a folder that a plugin watches, and to one next to it.
+#[test]
+#[ignore]
+fn fake_game_writes() {
+    let here = std::env::current_dir().unwrap();
+    for file in [here.join("kept").join("note.txt"), here.join("other.txt")] {
+        let file = open_device(&file.display().to_string());
+        write_bytes(&file, b"more");
+    }
+    // The hook tells of it on a thread of its own.
+    std::thread::sleep(Duration::from_millis(300));
+}
+
 /// A dump comes without this, and amdaemon does not go on without it.
 #[test]
 #[ignore]
@@ -1279,6 +1292,24 @@ fn the_pc_that_the_game_sees_is_what_plugins_say() {
     for plugin in ["pcbid", "clock"] {
         assert!(log.contains(&format!("Plugins: {plugin} is not used: it is disabled")), "{log}");
     }
+}
+
+#[test]
+fn plugins_hear_when_the_game_writes_to_files_they_watch() {
+    let dir = TestDir::new("written");
+    dir.install_test_plugin();
+    let (kept, other) = (dir.0.join("kept"), dir.0.join("other.txt"));
+    let note = kept.join("note.txt");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(&note, "").unwrap();
+    std::fs::write(&other, "").unwrap();
+    dir.write_config(&format!("{BASE_CONFIG}\n[test_plugin]\nwatch = '{}'\n", kept.display()));
+    let log = dir.run("fake_game_writes");
+    let told: Vec<&str> = log.lines().filter(|line| line.contains("written: ")).collect();
+    assert_eq!(told.len(), 1, "{log}");
+    assert!(told[0].ends_with(&format!("written: {}", note.display())), "{log}");
+    assert_eq!(std::fs::read(&note).unwrap(), b"more");
+    assert_eq!(std::fs::read(&other).unwrap(), b"more");
 }
 
 #[test]

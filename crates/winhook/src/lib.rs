@@ -21,6 +21,7 @@ pub mod reg;
 pub mod serial;
 pub mod setupapi;
 pub mod toml;
+pub mod watch;
 
 pub use iobuf::{hr_from_win32, hr_to_win32, ConstIoBuf, IoBuf};
 pub use pe::{hook_table_apply, pe_patch, HookSymbol};

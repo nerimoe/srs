@@ -488,6 +488,7 @@ const OP_HELLO: u8 = 1;
 const OP_USED_KEYS: u8 = 2;
 const OP_ATTACH: u8 = 3;
 const OP_CONFIG: u8 = 4;
+const OP_WRITTEN: u8 = 5;
 
 // Device operations on an attached pipe.
 const MSG_RAW_OPEN: u8 = 11;
@@ -519,6 +520,8 @@ pub struct Handshake {
     pub config: Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
     /// When a hook reports the config keys it read, which it does once it is ready.
     pub used_keys: Arc<dyn Fn(Vec<String>) + Send + Sync>,
+    /// When a hook tells that its process has written to a file, see [`Client::report_written`].
+    pub written: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 /// Message buffer that avoids heap allocations for normal-sized commands.
@@ -915,6 +918,12 @@ fn serve_connection(
                     Some(&OP_USED_KEYS) => {
                         if let Some(keys) = decode_used_keys(&data[1..]) {
                             (handshake.used_keys)(keys);
+                        }
+                        let _ = write_message(pipe.0, &[0]);
+                    }
+                    Some(&OP_WRITTEN) => {
+                        if let Ok(path) = std::str::from_utf8(&data[1..]) {
+                            (handshake.written)(path.to_string());
                         }
                         let _ = write_message(pipe.0, &[0]);
                     }
@@ -1507,6 +1516,15 @@ impl Client {
         }
         transact_message(self.control.0, &req)
             .map_err(|e| format!("reporting used config keys failed: Win32 error {e}"))?;
+        Ok(())
+    }
+
+    /// Tells `srs.exe` that this process has written to the file at `path`, one of those that it
+    /// was told to watch.
+    pub fn report_written(&self, path: &str) -> Result<(), String> {
+        let req = [&[OP_WRITTEN], path.as_bytes()].concat();
+        transact_message(self.control.0, &req)
+            .map_err(|e| format!("telling of a written file failed: Win32 error {e}"))?;
         Ok(())
     }
 

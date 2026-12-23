@@ -25,6 +25,7 @@ config! {
         io4_reply_byte: u64 = 0,
         io4_per_read: String = "",
         log_io4: bool = false,
+        watch: String = "",
     }
 }
 
@@ -155,6 +156,14 @@ impl Plugin for TestPlugin {
                     Flow::Continue
                 })?;
                 Ok(())
+            })?;
+        }
+
+        if !config.watch.is_empty() {
+            let watch = config.watch.clone();
+            ctx.when(move |ctx, srs: srs_plugin::srs::Srs| {
+                srs.set_watched(&[&watch])?;
+                srs.on_file_written(move |path| ctx.log(format!("written: {path}")))
             })?;
         }
 

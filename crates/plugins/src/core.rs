@@ -116,10 +116,12 @@ pub(crate) fn set_hooks(hooks: &[String]) {
 }
 
 /// What plugins tell games of the cabinet: a state of `srs` each, which a game gets as it starts.
-const TABLES: [&str; 7] = ["registry", "paths", "names", "addresses", "network", "pc", "functions"];
+const TABLES: [&str; 8] =
+    ["registry", "paths", "names", "addresses", "network", "pc", "functions", "watched"];
 
 struct SrsHandles {
     hook_ready: State,
+    file_written: State,
     settings_declared: State,
     settings_unused: State,
     settings_renamed: State,
@@ -244,6 +246,14 @@ impl CoreBridge {
         let state = self.handles.lock().unwrap().as_ref().map(|h| h.hook_ready.clone());
         if let Some(state) = state {
             state.set(&[]);
+        }
+    }
+
+    /// Tells plugins that a process with the hook has written to a file that they watch.
+    pub(crate) fn file_written(&self, path: &str) {
+        let state = self.handles.lock().unwrap().as_ref().map(|h| h.file_written.clone());
+        if let Some(state) = state {
+            state.set(path.as_bytes());
         }
     }
 
@@ -519,6 +529,7 @@ impl Srs {
         }
         states.push(svc.state("game_version", MergeMode::Highest)?);
         let hook_ready = svc.state("srs.hook.ready", MergeMode::Latest)?;
+        let file_written = svc.state("srs.file.written", MergeMode::Latest)?;
         let settings_declared = svc.state("srs.settings.declared", MergeMode::Latest)?;
         let settings_unused = svc.state("srs.settings.unused", MergeMode::Latest)?;
         let settings_renamed = svc.state("srs.settings.renamed", MergeMode::Latest)?;
@@ -539,6 +550,7 @@ impl Srs {
         if let Some(bridge) = &bridge {
             *bridge.handles.lock().unwrap() = Some(SrsHandles {
                 hook_ready,
+                file_written,
                 settings_declared,
                 settings_unused,
                 settings_renamed,

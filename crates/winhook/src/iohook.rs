@@ -266,12 +266,9 @@ fn dispatch_real_irp(irp: &mut Irp) -> HRESULT {
                     u32,
                     HANDLE,
                 ) -> HANDLE = std::mem::transmute(NEXT_CREATE_FILE_W);
-                let w: Vec<u16> = path_transform(&irp.open_filename)
-                    .as_ref()
-                    .unwrap_or(&irp.open_filename)
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
+                let moved = path_transform(&irp.open_filename);
+                let path = moved.as_ref().unwrap_or(&irp.open_filename);
+                let w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
                 let fd = real_create(
                     w.as_ptr(),
                     irp.open_access,
@@ -284,6 +281,7 @@ fn dispatch_real_irp(irp: &mut Irp) -> HRESULT {
                 if fd == INVALID_HANDLE_VALUE {
                     hr_from_win32(GetLastError())
                 } else {
+                    crate::watch::opened(path, irp.open_access, fd);
                     irp.fd = fd;
                     S_OK
                 }
@@ -493,6 +491,7 @@ unsafe extern "system" fn hook_close_handle(fd: HANDLE) -> BOOL {
     if !is_virtual_fd(fd) {
         let next: unsafe extern "system" fn(HANDLE) -> BOOL =
             std::mem::transmute(NEXT_CLOSE_HANDLE);
+        crate::watch::closed(fd);
         return next(fd);
     }
 
@@ -569,7 +568,11 @@ unsafe extern "system" fn hook_write_file(
             *mut u32,
             *mut OVERLAPPED,
         ) -> BOOL = std::mem::transmute(NEXT_WRITE_FILE);
-        return next(fd, buf, nbytes, nwritten, ovl);
+        let done = next(fd, buf, nbytes, nwritten, ovl);
+        if done != 0 {
+            crate::watch::written(fd);
+        }
+        return done;
     }
 
     let mut irp = Irp::new(IrpOp::Write);

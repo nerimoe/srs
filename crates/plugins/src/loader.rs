@@ -661,6 +661,11 @@ impl Host {
         self.bridge.hook_ready();
     }
 
+    /// Tells plugins that a process with the hook has written to a file that they watch.
+    pub fn file_written(&self, path: &str) {
+        self.bridge.file_written(path);
+    }
+
     /// What a process with the hook gets: the settings of `srs`, and what plugins say of the
     /// cabinet, such as its DIP switches.
     pub fn hook_settings(&self) -> TomlDoc {

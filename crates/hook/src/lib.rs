@@ -35,6 +35,30 @@ fn fatal(msg: &str) -> ! {
     };
 }
 
+/// Has srs.exe hear of the writes that `winhook::watch` finds, over `client`. Not on the thread
+/// that writes: that one only hands over the path. Several writes to a file that are found before
+/// srs.exe has heard of the first are told as one.
+fn tell_of_writes(client: Client) {
+    let (written, told) = std::sync::mpsc::channel::<String>();
+    let written = std::sync::Mutex::new(written);
+    winhook::watch::watch_set_sink(move |path| {
+        let _ = written.lock().unwrap().send(path.to_string());
+    });
+    let tell = move || {
+        while let Ok(first) = told.recv() {
+            let mut paths = vec![first];
+            paths.extend(told.try_iter());
+            paths.dedup();
+            for path in paths {
+                if client.report_written(&path).is_err() {
+                    return;
+                }
+            }
+        }
+    };
+    let _ = std::thread::Builder::new().name("srs-written".into()).spawn(tell);
+}
+
 extern "system" fn pre_startup() -> u32 {
     winhook::log::use_own_console();
     winhook::log::init_logging();
@@ -110,11 +134,21 @@ extern "system" fn pre_startup() -> u32 {
         check("transport", hr);
     }
 
+    // And of the files that they want to know of when this process writes to them.
+    let watched = doc.get_string_list("watched");
+    for wrong in winhook::watch::watch_push_lines(watched.iter().map(String::as_str)) {
+        dprintf!("Watched: {wrong}\n");
+    }
+
     // Tell srs.exe which config keys we read so unused-setting warnings cover both processes.
     if let Err(err) = client.report_used_keys(&doc.used_keys()) {
         dprintf!("srs: {err}\n");
     }
-    drop(client);
+    if watched.is_empty() {
+        drop(client);
+    } else {
+        tell_of_writes(client);
+    }
 
     dprintf!("---  End  srs hook startup (game={game_id}, platform={platform_id}) ---\n");
 

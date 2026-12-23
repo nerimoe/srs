@@ -196,6 +196,32 @@ impl Srs {
         Ok(())
     }
 
+    /// Has the processes of the game tell when they write to these files, see
+    /// [`Self::on_file_written`]: absolute paths as they are on this PC, where a folder stands for
+    /// all that is in it. They replace what this plugin has set before, and are gone when it stops.
+    /// Games go by them from when they start.
+    pub fn set_watched(&self, paths: &[&str]) -> Result<()> {
+        let state = self.interface.state("watched")?;
+        let line = |path: &&str| path.replace('%', "%25").replace(' ', "%20");
+        let lines: Vec<String> = paths.iter().map(line).collect();
+        state.set(lines.join("\n").as_bytes());
+        Ok(())
+    }
+
+    /// Fired with the path of a file of [`Self::set_watched`], of whichever plugin, each time a
+    /// process of the game has written to it. Writes that follow each other closely may come as
+    /// one, and the file may still be open and about to be written to again.
+    pub fn on_file_written(
+        &self,
+        f: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Result<Subscription> {
+        self.interface.state("srs.file.written")?.subscribe(false, move |u| {
+            if let Some(path) = u.data.and_then(|data| std::str::from_utf8(data).ok()) {
+                f(path);
+            }
+        })
+    }
+
     /// Makes each name that the game looks up lead to its server instead, such as
     /// `("naominet.jp", "my.server")`: a host name or an address. An empty server is nowhere, so
     /// that the name does not exist; `*` is where Windows says. A name that starts with `*` is

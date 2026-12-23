@@ -321,6 +321,7 @@ fn main() {
         // Hooks get the settings of `srs`, which are for them, and what plugins say of the cabinet.
         config: Arc::new(move || host.hook_settings().to_bytes()),
         used_keys: Arc::new(move |_| host.hook_ready()),
+        written: Arc::new(move |path| host.file_written(&path)),
     };
     let server = bus::ipc::Server::start(bus, handshake).unwrap_or_else(|e| {
         fail(format!("cannot start IPC server: {e}"));
