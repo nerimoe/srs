@@ -116,8 +116,8 @@ pub(crate) fn set_hooks(hooks: &[String]) {
 }
 
 /// What plugins tell games of the cabinet: a state of `srs` each, which a game gets as it starts.
-const TABLES: [&str; 8] =
-    ["registry", "paths", "names", "addresses", "network", "pc", "functions", "watched"];
+const TABLES: [&str; 9] =
+    ["registry", "paths", "names", "addresses", "network", "pc", "functions", "watched", "display"];
 
 struct SrsHandles {
     hook_ready: State,
@@ -349,7 +349,6 @@ config! {
         )]
         ignore: Vec<String> = [] as [&str; 0],
         platform: Section<PlatformSettings>,
-        gfx: Section<Gfx>,
         openssl: Section<Openssl>,
     }
 }
@@ -378,54 +377,6 @@ config! {
         )]
         #[advanced]
         platform_id: String = "ACA1",
-    }
-}
-
-config! {
-    #[name(en = "Graphics", zh = "画面显示", ja = "グラフィック")]
-    #[doc(
-        en = "Window and display settings for Direct3D 9 games such as CHUNITHM. No effect on other games.",
-        zh = "CHUNITHM 等 Direct3D 9 游戏的窗口和显示设置，对其他游戏无效。",
-        ja = "CHUNITHM など Direct3D 9 ゲームのウィンドウと表示の設定。ほかのゲームには影響しません。",
-    )]
-    struct Gfx {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[doc(
-            en = "When turned off, srs leaves the game window and Direct3D 9 untouched, for use with a third-party graphics mod.",
-            zh = "关闭后不接管游戏窗口和 Direct3D 9，适用于改用第三方画面插件的情况。",
-            ja = "オフにするとゲームのウィンドウと Direct3D 9 に介入しません。外部の画面 mod を使う場合に適しています。",
-        )]
-        #[advanced]
-        enable: bool = true,
-        #[name(en = "Windowed", zh = "窗口化", ja = "ウィンドウモード")]
-        #[doc(
-            en = "Forces the game into windowed mode instead of exclusive fullscreen.",
-            zh = "强制游戏以窗口模式运行，而不是独占全屏。",
-            ja = "排他フルスクリーンではなくウィンドウモードで起動します。",
-        )]
-        windowed: bool = false,
-        #[name(en = "Window border", zh = "窗口边框", ja = "ウィンドウ枠")]
-        #[doc(
-            en = "Adds a title bar and border when windowed is enabled. Off: borderless window.",
-            zh = "窗口化时保留标题栏和边框；关闭则为无边框窗口。",
-            ja = "ウィンドウモード時にタイトルバーと枠を付けます。オフなら枠なしになります。",
-        )]
-        framed: bool = true,
-        #[name(en = "Monitor", zh = "显示器编号", ja = "モニター番号")]
-        #[doc(
-            en = "The display the game uses. 0 is the primary display.",
-            zh = "游戏使用的显示器，0 为主显示器。",
-            ja = "ゲームが使うディスプレイ。0 はメインディスプレイです。",
-        )]
-        monitor: u32 = 0,
-        #[name(en = "DPI aware", zh = "DPI 感知", ja = "DPI スケーリング無効化")]
-        #[doc(
-            en = "Marks the game DPI-aware so Windows desktop scaling does not stretch or blur it.",
-            zh = "开启后按 1:1 物理像素显示，避免 Windows 桌面缩放把画面拉大或变糊。",
-            ja = "Windows のデスクトップ倍率で引き伸ばされたりぼやけたりしないようにします。",
-        )]
-        #[advanced]
-        dpi_aware: bool = true,
     }
 }
 

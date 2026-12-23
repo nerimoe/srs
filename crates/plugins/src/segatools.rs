@@ -102,11 +102,11 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("clock", "timewarp", "clock.timewarp", As::Flag),
     ("clock", "writeable", "clock.writeable", As::Flag),
     ("amvideo", "enable", "amvideo.enable", As::Flag),
-    ("gfx", "enable", "srs.gfx.enable", As::Flag),
-    ("gfx", "windowed", "srs.gfx.windowed", As::Flag),
-    ("gfx", "framed", "srs.gfx.framed", As::Flag),
-    ("gfx", "monitor", "srs.gfx.monitor", As::Number),
-    ("gfx", "dpiaware", "srs.gfx.dpi_aware", As::Flag),
+    ("gfx", "enable", "display.enable", As::Flag),
+    ("gfx", "windowed", "display.windowed", As::Flag),
+    ("gfx", "framed", "display.framed", As::Flag),
+    ("gfx", "monitor", "display.monitor", As::Number),
+    ("gfx", "dpiaware", "display.dpi_aware", As::Flag),
     ("hwmon", "enable", "devices.hwmon.enable", As::RealDevice),
     ("aime", "enable", "devices.nfc.enable", As::RealDevice),
     ("aime", "gen", "emulate.nfc.gen", As::Number),
@@ -424,10 +424,10 @@ mod tests {
         assert_eq!(get("devices.nfc.baud"), None);
         assert_eq!(get("keychip.id"), Some(TomlValue::Str("A69E-01A12345678".into())));
         assert_eq!(get("keychip.subnet"), Some(TomlValue::Str("192.168.123.0".into())));
-        assert_eq!(get("srs.gfx.windowed"), Some(TomlValue::Bool(true)));
-        assert_eq!(get("srs.gfx.framed"), Some(TomlValue::Bool(false)));
-        assert_eq!(get("srs.gfx.monitor"), Some(TomlValue::Int(1)));
-        assert_eq!(get("srs.gfx.dpi_aware"), Some(TomlValue::Bool(false)));
+        assert_eq!(get("display.windowed"), Some(TomlValue::Bool(true)));
+        assert_eq!(get("display.framed"), Some(TomlValue::Bool(false)));
+        assert_eq!(get("display.monitor"), Some(TomlValue::Int(1)));
+        assert_eq!(get("display.dpi_aware"), Some(TomlValue::Bool(false)));
         assert_eq!(get("amdaemon.delivery"), Some(TomlValue::Str("client".into())));
         assert_eq!(get("devices.led15070.1.enable"), Some(TomlValue::Bool(true)));
         assert_eq!(get("keyboard.mai2.test"), Some(TomlValue::Str("0x70".into())));

@@ -10,6 +10,7 @@ mod config;
 pub mod core;
 mod data;
 mod devices;
+mod display;
 mod dns;
 mod dump;
 mod duolinguo;

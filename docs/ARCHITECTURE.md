@@ -154,6 +154,7 @@ srs.exe 总线 (bus)，以下每一行都是平级的插件，彼此只通过服
 | **`pcbid`** | `uses = ["srs"]` | 机台主板的序列号（`[pcbid] serial_no`），游戏把电脑名当作它，经 `srs` 的 `pc` 写出。关掉它，游戏看到真实的电脑名 |
 | **`clock`** | `uses = ["srs"]` | 游戏看到的时间：日本时区、把每天压缩成 19 小时以跳过维护、拦下改时间，经 `srs` 的 `pc` 写出。关掉它，游戏直接用 Windows 的时间 |
 | **`dvd`** | `uses = ["srs"]` | 对游戏隐藏光驱，经 `srs` 的 `pc` 写出 |
+| **`display`** | `uses = ["srs"]` | 游戏画面的显示方式（窗口或全屏、边框、大小、显示器），经 `srs` 的 `display` 写出。钩子对把这件事交给 Windows 的游戏（Direct3D 9）照着改窗口；以启动参数接收的游戏（Unity）由游戏插件读出后经 `launch` 的 `game_args` 传入。关掉它则游戏按自身方式显示 |
 | **`windows`** | `uses = ["srs"]` | 游戏可以对 Windows 做什么：默认拦下重启，经 `srs` 的 `pc` 写出 |
 | **`frame.*`（8 个）** | `provides = ["frame.<dev>"]`, `uses = ["devices"]` | 申请设备，在字节与命令之间转换。`nusec`、`hwmon` 没有帧，原样转发 |
 | **`mux.*`（8 个）** | `provides = ["mux.<dev>"]`, `uses = ["frame.<dev>"]` | 同一份实现，把命令分给任意多个插件 |

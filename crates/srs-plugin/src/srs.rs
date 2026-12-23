@@ -268,6 +268,23 @@ impl Srs {
         Ok(())
     }
 
+    /// Says how games show, see [`Display`]. It replaces what this plugin has said before, and is
+    /// gone when it stops: then games show as they do by themselves. Games go by it from when they
+    /// start; of several plugins, the one loaded last counts for each part.
+    pub fn set_display(&self, display: &Display) -> Result<()> {
+        self.interface.state("display")?.set(display.lines().as_bytes());
+        Ok(())
+    }
+
+    /// How games are to show, as plugins say now: for the plugin of a game that takes it as
+    /// arguments. `None` if nobody says anything, so that the game shows as it does by itself.
+    pub fn display(&self) -> Result<Option<Display>> {
+        let text = self.interface.state("display")?.value(|bytes| {
+            bytes.map(|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap_or_default()
+        });
+        Ok(Display::of_lines(&text))
+    }
+
     /// Makes functions of DLLs answer something, for a game that asks for them with
     /// `GetProcAddress`: each is the name of the DLL, that of the function, with `@` and its
     /// ordinal if the game may ask for that, and the answer. They are called as functions of C. A
@@ -326,6 +343,66 @@ impl Network {
             lines.push_str(&format!("\nbroadcast {broadcast}"));
         }
         lines
+    }
+}
+
+/// How a game shows, see [`Srs::set_display`]. The hook goes by it where the game leaves that to
+/// Windows; the plugin of a game that takes it as arguments passes it on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Display {
+    /// In a window, not on the whole screen.
+    pub windowed: bool,
+    /// The window has a title bar and a border.
+    pub framed: bool,
+    /// Width and height in pixels. `None` is as the game has it.
+    pub size: Option<(u32, u32)>,
+    /// The monitor, 0 for the primary one.
+    pub monitor: u32,
+    /// Pixel for pixel, whatever the scaling of the Windows desktop.
+    pub dpi_aware: bool,
+}
+
+impl Display {
+    /// As the state `display` of `srs` has it: `windowed`, `framed` and `dpi_aware` with `yes` or
+    /// `no`, `monitor` with its number, and `size` with width and height if it says any, each on
+    /// a line.
+    pub fn lines(&self) -> String {
+        let said = |on: bool| if on { "yes" } else { "no" };
+        let mut lines = format!(
+            "windowed {}\nframed {}\nmonitor {}\ndpi_aware {}",
+            said(self.windowed),
+            said(self.framed),
+            self.monitor,
+            said(self.dpi_aware)
+        );
+        if let Some((width, height)) = self.size {
+            lines.push_str(&format!("\nsize {width} {height}"));
+        }
+        lines
+    }
+
+    /// What [`Self::lines`] says. `None` if there is no line.
+    pub fn of_lines(text: &str) -> Option<Self> {
+        let mut display =
+            Self { windowed: false, framed: true, size: None, monitor: 0, dpi_aware: true };
+        let mut any = false;
+        for line in text.lines() {
+            let Some((what, value)) = line.trim().split_once(' ') else { continue };
+            any = true;
+            let (value, yes) = (value.trim(), value.trim() == "yes");
+            match what {
+                "windowed" => display.windowed = yes,
+                "framed" => display.framed = yes,
+                "monitor" => display.monitor = value.parse().unwrap_or(0),
+                "dpi_aware" => display.dpi_aware = yes,
+                "size" => {
+                    let mut parts = value.split(' ').filter_map(|n| n.parse().ok());
+                    display.size = parts.next().zip(parts.next());
+                }
+                _ => {}
+            }
+        }
+        any.then_some(display)
     }
 }
 

@@ -16,8 +16,8 @@ use srs_plugin::control::Control;
 use srs_plugin::device::{Devices, Transport};
 use srs_plugin::game_files::{GameFiles, Place};
 use srs_plugin::plugin::register;
-use srs_plugin::srs::{DipSwitch, Srs};
-use srs_plugin::{config, Ctx, Plugin, RefTransform, Registrar, Result, State};
+use srs_plugin::srs::{DipSwitch, Display, Srs};
+use srs_plugin::{config, Ctx, Import, Interface, Plugin, RefTransform, Registrar, Result, State};
 use srs_sega::{Adc, Io4, Slider, SLIDER_COLUMNS};
 
 pub const ALL: [fn(&mut Registrar<'_>); 4] =
@@ -48,8 +48,37 @@ struct Cabinet {
     /// The devices that the game opens itself, where it leaves all else to amdaemon: it gets
     /// these of srs and nothing more. `None` for a game that needs all of srs, as amdaemon does.
     game_devices: Option<&'static [&'static str]>,
-    /// What the game is started with besides what is always the same, such as how big it shows.
-    args: String,
+    /// For a game made with Unity, which is told how to show as it starts: how big it is on a
+    /// cabinet, for when nobody says another size.
+    unity: Option<(u32, u32)>,
+}
+
+/// What a game made with Unity is started with to show as `display` says, at `size` unless that
+/// says another one.
+fn unity_args(display: &Display, size: (u32, u32)) -> String {
+    let (width, height) = display.size.unwrap_or(size);
+    let window = match (display.windowed, display.framed) {
+        (false, _) => "-screen-fullscreen 1",
+        (true, true) => "-screen-fullscreen 0",
+        (true, false) => "-screen-fullscreen 0 -popupwindow",
+    };
+    // Unity counts monitors from 1.
+    let monitor = match display.monitor {
+        0 => String::new(),
+        n => format!(" -monitor {}", n + 1),
+    };
+    format!("{window} -screen-width {width} -screen-height {height}{monitor}")
+}
+
+/// `launch`, with a type so that it can be asked for together with others.
+#[derive(Clone, Copy)]
+struct Launch(Interface);
+
+impl Import for Launch {
+    const INTERFACE: &'static str = "launch";
+    fn new(interface: Interface) -> Result<Self> {
+        Ok(Self(interface))
+    }
 }
 
 /// Where lights and the like are.
@@ -141,7 +170,7 @@ game!(
     MAI2_BUTTONS,
     18,
     Io4,
-    Mai2Settings,
+    (),
     GameFiles {
         exe: "Sinmai.exe",
         args: "",
@@ -154,14 +183,14 @@ game!(
         }],
     },
     panels::mai2,
-    |settings| {
+    |()| {
         Cabinet {
             devices: vec![("led15070.0", serial(21)), ("led15070.1", serial(23))],
             dipsw: &[],
             changes: &[],
             // The game drives the lights of the buttons and of the cabinet itself.
             game_devices: Some(&["led15070.0", "led15070.1"]),
-            args: settings.args(),
+            unity: Some((2160, 1920)),
         }
     }
 );
@@ -173,7 +202,7 @@ game!(
     MU3_BUTTONS,
     11,
     Io4,
-    Mu3Settings,
+    (),
     GameFiles {
         exe: "mu3.exe",
         args: "",
@@ -185,14 +214,14 @@ game!(
         }],
     },
     panels::mu3,
-    |settings| {
+    |()| {
         Cabinet {
             // The board of the billboard and the towers, which the game drives itself.
             devices: vec![("led15093.0", serial(3))],
             dipsw: &[],
             changes: &[],
             game_devices: Some(&["led15093.0"]),
-            args: settings.args(),
+            unity: Some((1080, 1920)),
         }
     },
     LEVER
@@ -233,104 +262,8 @@ game!(
         version: CHUNITHM_VERSIONS,
     },
     panels::chuni,
-    |()| {
-        Cabinet {
-            devices: vec![],
-            dipsw: &[],
-            changes: &[],
-            game_devices: None,
-            args: String::new(),
-        }
-    }
+    |()| { Cabinet { devices: vec![], dipsw: &[], changes: &[], game_devices: None, unity: None } }
 );
-
-config! {
-    #[name(en = "maimai DX", zh = "舞萌 DX", ja = "maimai でらっくす")]
-    #[doc(
-        en = "The layout and the controls of the maimai DX cabinet, and how the game shows.",
-        zh = "舞萌 DX的机台布局和操作，以及游戏画面的显示方式。",
-        ja = "maimai でらっくす の筐体の配置と操作、およびゲーム画面の表示方法。",
-    )]
-    struct Mai2Settings {
-        #[name(en = "Full screen", zh = "全屏", ja = "フルスクリーン")]
-        #[doc(
-            en = "Off: a window without a border, of the size below. Takes effect when the game starts again.",
-            zh = "关闭时以无边框窗口显示，大小为下面的宽度和高度。重新启动游戏后生效。",
-            ja = "オフにすると、下の幅と高さの枠なしウィンドウで表示します。ゲームの再起動後に反映されます。",
-        )]
-        fullscreen: bool = false,
-        #[name(en = "Width", zh = "宽度", ja = "幅")]
-        #[doc(
-            en = "The width of the picture in pixels. Takes effect when the game starts again.",
-            zh = "画面宽度，单位为像素。重新启动游戏后生效。",
-            ja = "画面の幅（ピクセル）。ゲームの再起動後に反映されます。",
-        )]
-        width: u32 = 2160,
-        #[name(en = "Height", zh = "高度", ja = "高さ")]
-        #[doc(
-            en = "The height of the picture in pixels. Takes effect when the game starts again.",
-            zh = "画面高度，单位为像素。重新启动游戏后生效。",
-            ja = "画面の高さ（ピクセル）。ゲームの再起動後に反映されます。",
-        )]
-        height: u32 = 1920,
-    }
-}
-
-impl Mai2Settings {
-    /// What a game made with Unity is started with to show so.
-    fn args(&self) -> String {
-        let window = if self.fullscreen {
-            "-screen-fullscreen 1"
-        } else {
-            "-screen-fullscreen 0 -popupwindow"
-        };
-        format!("{window} -screen-width {} -screen-height {}", self.width, self.height)
-    }
-}
-
-config! {
-    #[name(en = "O.N.G.E.K.I.", zh = "音击", ja = "オンゲキ")]
-    #[doc(
-        en = "The layout and the controls of the O.N.G.E.K.I. cabinet, and how the game shows.",
-        zh = "音击的机台布局和操作，以及游戏画面的显示方式。",
-        ja = "オンゲキ の筐体の配置と操作、およびゲーム画面の表示方法。",
-    )]
-    struct Mu3Settings {
-        #[name(en = "Full screen", zh = "全屏", ja = "フルスクリーン")]
-        #[doc(
-            en = "Off: a window without a border, of the size below. Takes effect when the game starts again.",
-            zh = "关闭时以无边框窗口显示，大小为下面的宽度和高度。重新启动游戏后生效。",
-            ja = "オフにすると、下の幅と高さの枠なしウィンドウで表示します。ゲームの再起動後に反映されます。",
-        )]
-        fullscreen: bool = false,
-        #[name(en = "Width", zh = "宽度", ja = "幅")]
-        #[doc(
-            en = "The width of the picture in pixels. Takes effect when the game starts again.",
-            zh = "画面宽度，单位为像素。重新启动游戏后生效。",
-            ja = "画面の幅（ピクセル）。ゲームの再起動後に反映されます。",
-        )]
-        width: u32 = 1080,
-        #[name(en = "Height", zh = "高度", ja = "高さ")]
-        #[doc(
-            en = "The height of the picture in pixels. Takes effect when the game starts again.",
-            zh = "画面高度，单位为像素。重新启动游戏后生效。",
-            ja = "画面の高さ（ピクセル）。ゲームの再起動後に反映されます。",
-        )]
-        height: u32 = 1920,
-    }
-}
-
-impl Mu3Settings {
-    /// What a game made with Unity is started with to show so.
-    fn args(&self) -> String {
-        let window = if self.fullscreen {
-            "-screen-fullscreen 1"
-        } else {
-            "-screen-fullscreen 0 -popupwindow"
-        };
-        format!("{window} -screen-width {} -screen-height {}", self.width, self.height)
-    }
-}
 
 config! {
     #[name(en = "CHUNITHM", zh = "中二节奏", ja = "CHUNITHM")]
@@ -378,7 +311,7 @@ impl ChusanSettings {
         }
         let dipsw: &[(u8, bool)] =
             if cvt { &[(2, true), (3, true)] } else { &[(2, false), (3, false)] };
-        Cabinet { devices, dipsw, changes: CHUSAN_CHANGES, game_devices: None, args: String::new() }
+        Cabinet { devices, dipsw, changes: CHUSAN_CHANGES, game_devices: None, unity: None }
     }
 }
 
@@ -497,20 +430,25 @@ fn describe(ctx: Ctx, cabinet: Cabinet) -> Result<()> {
             Ok(state)
         })?;
     }
-    ctx.when_service("launch", move |_, launch| {
-        let mut said = Vec::new();
-        if let Some(devices) = cabinet.game_devices {
+    if let Some(devices) = cabinet.game_devices {
+        ctx.when_service("launch", move |_, launch| {
             let state = launch.state("game_devices")?;
             state.set(devices.join("\n").as_bytes());
-            said.push(state);
-        }
-        if !cabinet.args.is_empty() {
-            let state = launch.state("game_args")?;
-            state.set(cabinet.args.as_bytes());
-            said.push(state);
-        }
-        Ok(said)
-    })?;
+            Ok(state)
+        })?;
+    }
+    // How the game shows is what plugins say of it (`display` of `srs`), as the game takes it.
+    if let Some(size) = cabinet.unity {
+        ctx.when(move |_, (srs, launch): (Srs, Launch)| {
+            let args = launch.0.state("game_args")?;
+            let tell = move || match srs.display() {
+                Ok(Some(display)) => _ = args.set(unity_args(&display, size).as_bytes()),
+                _ => args.release(),
+            };
+            tell();
+            srs.state("display")?.subscribe(false, move |_| tell())
+        })?;
+    }
     Ok(())
 }
 
@@ -666,6 +604,7 @@ fn adc_to_lever(adc: u16) -> i16 {
 #[cfg(test)]
 mod tests {
     use srs_plugin::control::{ControlKind, Level};
+    use srs_plugin::srs::Display;
     use srs_sega::games::{Chuni, Chusan, Mai2, Mu3};
     use srs_sega::Io4;
 
@@ -689,6 +628,28 @@ mod tests {
         let config = <G::Config as srs_plugin::settings::Config>::read(&ctx.settings());
         let game = G::start(ctx, config, devices).unwrap();
         (t, board, game)
+    }
+
+    #[test]
+    fn a_game_made_with_unity_is_started_to_show_as_display_says() {
+        let cabinet =
+            Display { windowed: true, framed: false, size: None, monitor: 0, dpi_aware: true };
+        assert_eq!(
+            super::unity_args(&cabinet, (1080, 1920)),
+            "-screen-fullscreen 0 -popupwindow -screen-width 1080 -screen-height 1920"
+        );
+        let own = Display { framed: true, size: Some((540, 960)), monitor: 1, ..cabinet };
+        assert_eq!(
+            super::unity_args(&own, (1080, 1920)),
+            "-screen-fullscreen 0 -screen-width 540 -screen-height 960 -monitor 2"
+        );
+        let whole = Display { windowed: false, ..cabinet };
+        assert!(super::unity_args(&whole, (2160, 1920)).starts_with("-screen-fullscreen 1 "));
+        // What a plugin says of it is read as it was said.
+        for display in [cabinet, own, whole] {
+            assert_eq!(Display::of_lines(&display.lines()), Some(display));
+        }
+        assert_eq!(Display::of_lines(""), None);
     }
 
     #[test]
