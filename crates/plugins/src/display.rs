@@ -1,6 +1,6 @@
 //! Built-in `display` plugin: how the game shows, in a window or on the whole screen, and how big
-//! (`Srs::set_display`). It knows no game: the hook goes by it where the game leaves that to
-//! Windows, and the plugin of a game that takes it as arguments passes it on.
+//! (`Srs::set_display`). It knows no game: the plugin of each game reads it and has its game show
+//! so in the way that game takes.
 
 use srs_plugin::srs::Display;
 use srs_plugin::{config, Ctx, Plugin, Result, Srs};

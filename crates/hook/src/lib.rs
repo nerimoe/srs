@@ -139,9 +139,9 @@ extern "system" fn pre_startup() -> u32 {
         dprintf!("Functions: {wrong}\n");
     }
     // 1. What only the process itself can do
-    // And of how the game shows.
-    let display = doc.get_string_list("display");
-    let hr = platform_hook_init(&PlatformConfig::load(&doc, &display));
+    // And of the windows of a game with Direct3D 9.
+    let d3d9 = doc.get_string_list("d3d9");
+    let hr = platform_hook_init(&PlatformConfig::load(&doc, &d3d9));
     check("platform", hr);
     // 2. Devices: pure raw Win32 I/O proxies backed by srs.exe over IPC
     if let Err(hr) = transport::init(&client, None) {

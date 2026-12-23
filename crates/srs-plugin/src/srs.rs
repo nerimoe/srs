@@ -268,16 +268,28 @@ impl Srs {
         Ok(())
     }
 
-    /// Says how games show, see [`Display`]. It replaces what this plugin has said before, and is
-    /// gone when it stops: then games show as they do by themselves. Games go by it from when they
-    /// start; of several plugins, the one loaded last counts for each part.
+    /// Says how games are to show, see [`Display`]. It replaces what this plugin has said before,
+    /// and is gone when it stops: then games show as they do by themselves. Of several plugins,
+    /// the one loaded last counts for each part.
     pub fn set_display(&self, display: &Display) -> Result<()> {
         self.interface.state("display")?.set(display.lines().as_bytes());
         Ok(())
     }
 
-    /// How games are to show, as plugins say now: for the plugin of a game that takes it as
-    /// arguments. `None` if nobody says anything, so that the game shows as it does by itself.
+    /// For the plugin of a game with Direct3D 9: has the hook in the game make its windows as
+    /// `display` says, or leave them alone for `None`. Its size is not changed. It replaces what
+    /// this plugin has said before, and is gone when it stops. Games go by it from when they start.
+    pub fn set_d3d9_window(&self, display: Option<&Display>) -> Result<()> {
+        let state = self.interface.state("d3d9")?;
+        match display {
+            Some(display) => _ = state.set(Display { size: None, ..*display }.lines().as_bytes()),
+            None => state.release(),
+        }
+        Ok(())
+    }
+
+    /// How games are to show, as plugins say now: for the plugin of a game, which knows how its
+    /// game takes it. `None` if nobody says anything, so that the game shows as it does by itself.
     pub fn display(&self) -> Result<Option<Display>> {
         let text = self.interface.state("display")?.value(|bytes| {
             bytes.map(|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap_or_default()
@@ -346,8 +358,9 @@ impl Network {
     }
 }
 
-/// How a game shows, see [`Srs::set_display`]. The hook goes by it where the game leaves that to
-/// Windows; the plugin of a game that takes it as arguments passes it on.
+/// How a game shows, see [`Srs::set_display`]. No game is told this as it is: the plugin of each
+/// game reads it ([`Srs::display`]) and has its game show so in the way that game takes, such as
+/// arguments to start it with, or [`Srs::set_d3d9_window`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Display {
     /// In a window, not on the whole screen.

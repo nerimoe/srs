@@ -48,9 +48,18 @@ struct Cabinet {
     /// The devices that the game opens itself, where it leaves all else to amdaemon: it gets
     /// these of srs and nothing more. `None` for a game that needs all of srs, as amdaemon does.
     game_devices: Option<&'static [&'static str]>,
-    /// For a game made with Unity, which is told how to show as it starts: how big it is on a
-    /// cabinet, for when nobody says another size.
-    unity: Option<(u32, u32)>,
+    shows: Shows,
+}
+
+/// How a game is made to show as `display` of `srs` says. The plugin of a game knows which way
+/// its game takes.
+#[derive(Clone, Copy)]
+enum Shows {
+    /// It is told as it starts: a game made with Unity, which is this big on a cabinet, for when
+    /// nobody says another size.
+    Unity(u32, u32),
+    /// The hook in its process changes its windows: a game with Direct3D 9.
+    D3d9,
 }
 
 /// What a game made with Unity is started with to show as `display` says, at `size` unless that
@@ -190,7 +199,7 @@ game!(
             changes: &[],
             // The game drives the lights of the buttons and of the cabinet itself.
             game_devices: Some(&["led15070.0", "led15070.1"]),
-            unity: Some((2160, 1920)),
+            shows: Shows::Unity(2160, 1920),
         }
     }
 );
@@ -221,7 +230,7 @@ game!(
             dipsw: &[],
             changes: &[],
             game_devices: Some(&["led15093.0"]),
-            unity: Some((1080, 1920)),
+            shows: Shows::Unity(1080, 1920),
         }
     },
     LEVER
@@ -262,7 +271,15 @@ game!(
         version: CHUNITHM_VERSIONS,
     },
     panels::chuni,
-    |()| { Cabinet { devices: vec![], dipsw: &[], changes: &[], game_devices: None, unity: None } }
+    |()| {
+        Cabinet {
+            devices: vec![],
+            dipsw: &[],
+            changes: &[],
+            game_devices: None,
+            shows: Shows::D3d9,
+        }
+    }
 );
 
 config! {
@@ -311,7 +328,7 @@ impl ChusanSettings {
         }
         let dipsw: &[(u8, bool)] =
             if cvt { &[(2, true), (3, true)] } else { &[(2, false), (3, false)] };
-        Cabinet { devices, dipsw, changes: CHUSAN_CHANGES, game_devices: None, unity: None }
+        Cabinet { devices, dipsw, changes: CHUSAN_CHANGES, game_devices: None, shows: Shows::D3d9 }
     }
 }
 
@@ -438,16 +455,27 @@ fn describe(ctx: Ctx, cabinet: Cabinet) -> Result<()> {
         })?;
     }
     // How the game shows is what plugins say of it (`display` of `srs`), as the game takes it.
-    if let Some(size) = cabinet.unity {
-        ctx.when(move |_, (srs, launch): (Srs, Launch)| {
-            let args = launch.0.state("game_args")?;
-            let tell = move || match srs.display() {
-                Ok(Some(display)) => _ = args.set(unity_args(&display, size).as_bytes()),
-                _ => args.release(),
-            };
-            tell();
-            srs.state("display")?.subscribe(false, move |_| tell())
-        })?;
+    match cabinet.shows {
+        Shows::Unity(width, height) => {
+            ctx.when(move |_, (srs, launch): (Srs, Launch)| {
+                let args = launch.0.state("game_args")?;
+                let tell = move || match srs.display() {
+                    Ok(Some(display)) => {
+                        _ = args.set(unity_args(&display, (width, height)).as_bytes())
+                    }
+                    _ => args.release(),
+                };
+                tell();
+                srs.state("display")?.subscribe(false, move |_| tell())
+            })?;
+        }
+        Shows::D3d9 => {
+            ctx.when(move |_, srs: Srs| {
+                let tell = move || _ = srs.set_d3d9_window(srs.display().ok().flatten().as_ref());
+                tell();
+                srs.state("display")?.subscribe(false, move |_| tell())
+            })?;
+        }
     }
     Ok(())
 }

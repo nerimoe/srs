@@ -117,7 +117,7 @@ pub(crate) fn set_hooks(hooks: &[String]) {
 
 /// What plugins tell games of the cabinet: a state of `srs` each, which a game gets as it starts.
 const TABLES: [&str; 9] =
-    ["registry", "paths", "names", "addresses", "network", "pc", "functions", "watched", "display"];
+    ["registry", "paths", "names", "addresses", "network", "pc", "functions", "watched", "d3d9"];
 
 struct SrsHandles {
     hook_ready: State,
@@ -479,6 +479,8 @@ impl Srs {
             states.push(st);
         }
         states.push(svc.state("game_version", MergeMode::Highest)?);
+        // How games are to show, for the plugins of games: no game is told this as it is.
+        states.push(svc.state("display", MergeMode::Keyed)?);
         let hook_ready = svc.state("srs.hook.ready", MergeMode::Latest)?;
         let file_written = svc.state("srs.file.written", MergeMode::Latest)?;
         let settings_declared = svc.state("srs.settings.declared", MergeMode::Latest)?;
