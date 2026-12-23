@@ -290,6 +290,14 @@ pub type ConnectionEnumFn = unsafe extern "C" fn(
     via_member: Str,
     label: Str,
 );
+/// A plugin that hears a member: a subscriber of a state, or a handler of a hook.
+pub type ListenerEnumFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    plugin_id: u32,
+    plugin_name: Str,
+    service: Str,
+    member: Str,
+);
 
 /// Cleans up. Returns a failure if parts of the plugin are still running.
 pub type StopFn = unsafe extern "C" fn(user_data: *mut c_void) -> HResult;
@@ -482,6 +490,11 @@ pub struct Api {
         texts: *const CSettingText,
         text_count: usize,
     ) -> HResult,
+
+    /// Who hears what: the subscribers of states and the handlers of hooks. Those that set states
+    /// are in `enum_connections`.
+    pub enum_listeners:
+        unsafe extern "C" fn(ctx: H, cb: Option<ListenerEnumFn>, user_data: *mut c_void),
 }
 
 /// A file in the plugins folder. Only valid during the call.
@@ -641,6 +654,6 @@ mod tests {
             size_of::<super::CSetting>(),
             size_of::<super::CSettingText>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 80, 120, 32, 56, 40]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [432, 88, 80, 120, 32, 56, 40]));
     }
 }

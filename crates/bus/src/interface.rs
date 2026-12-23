@@ -205,6 +205,15 @@ pub struct ConnectionInfo {
     pub ignored: bool,
 }
 
+/// A plugin that hears a member: what a state is set to, or the calls of a hook, which it handles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListenerInfo {
+    pub plugin_id: u32,
+    pub plugin_name: String,
+    pub service: String,
+    pub member: String,
+}
+
 /// Snapshot of a single source row passed to [`State::for_each_source`].
 pub struct StateSource<'a> {
     pub plugin_id: u32,
@@ -1431,6 +1440,16 @@ impl State {
             StateKind::Ref { .. } => Vec::new(),
         }
     }
+
+    /// Those that hear what it is set to. None for a ref: they are with what it leads to.
+    pub(crate) fn subscribers(&self) -> Vec<Arc<Plugin>> {
+        match &self.kind {
+            StateKind::Owned { inner, .. } => {
+                inner.lock().unwrap().subs.iter().map(|s| s.plugin.clone()).collect()
+            }
+            StateKind::Ref { .. } => Vec::new(),
+        }
+    }
 }
 
 /// Calls `f` for every live mirror, outside of the lock, without allocating for up to four.
@@ -2043,6 +2062,30 @@ impl Interface {
                 Member::Hook(hook) => hook.owners(),
             };
             all.extend(owners.into_iter().map(|p| (format!("{}.{name}", self.name), p)));
+        }
+        all
+    }
+
+    /// Who hears which member of this service, each once.
+    pub(crate) fn listeners(&self) -> Vec<ListenerInfo> {
+        let members = self.members.lock().unwrap().clone();
+        let mut all: Vec<ListenerInfo> = Vec::new();
+        for (name, entry) in members {
+            let plugins = match entry.member {
+                Member::State(state) => state.subscribers(),
+                Member::Hook(hook) => hook.owners(),
+            };
+            for plugin in plugins.iter().filter(|p| p.alive()) {
+                let one = ListenerInfo {
+                    plugin_id: plugin.id as u32,
+                    plugin_name: plugin.name.clone(),
+                    service: self.name.clone(),
+                    member: name.clone(),
+                };
+                if !all.contains(&one) {
+                    all.push(one);
+                }
+            }
         }
         all
     }

@@ -266,6 +266,10 @@ typedef void (*srs_member_enum_fn)(
 typedef void (*srs_connection_enum_fn)(
         void *user_data, uint64_t id, uint32_t plugin_id, const char *plugin_name,
         const char *via_service, const char *via_member, const char *label);
+/* A plugin that hears a member: a subscriber of a state, or a handler of a hook. */
+typedef void (*srs_listener_enum_fn)(
+        void *user_data, uint32_t plugin_id, const char *plugin_name, const char *service,
+        const char *member);
 typedef int32_t (*srs_command_fn)(void *user_data, srs_command *cmd);
 typedef int32_t (*srs_hook_fn)(void *user_data, const uint8_t *input, size_t input_len, srs_write_bytes_fn write_out, void *write_data);
 
@@ -421,6 +425,8 @@ struct srs_api {
 
     HRESULT (*describe_settings)(srs_ctx *, const srs_setting *settings, size_t count,
                                  const srs_setting_text *texts, size_t text_count);
+
+    void (*enum_listeners)(srs_ctx *, srs_listener_enum_fn, void *user_data);
 };
 
 /* ---- Basics ---- */
@@ -631,6 +637,13 @@ static inline void srs_enum_connections(
         srs_ctx *ctx, srs_connection_enum_fn callback, void *user_data)
 {
     ctx->api->enum_connections(ctx, callback, user_data);
+}
+
+/* Who hears what: the subscribers of states and the handlers of hooks. Those that set states are
+   in `srs_enum_connections`. */
+static inline void srs_enum_listeners(srs_ctx *ctx, srs_listener_enum_fn callback, void *user_data)
+{
+    ctx->api->enum_listeners(ctx, callback, user_data);
 }
 
 /* Describes settings that the plugin only knows of while it runs, such as one for each thing that

@@ -23,8 +23,8 @@ pub use device::{Claimed, Device, MirrorSink, RawDevice, Transport};
 pub use ignore::Ignore;
 pub use interface::{
     ChangeWatch, Connection, ConnectionInfo, Forward, Hook, HookBuf, HookFlow, HookFn, HookOutcome,
-    Interface, Member, MemberInfo, MemberKind, MergeMode, RefTransform, ServiceInfo, State,
-    StateSource, StateUpdate, StateUpdateFn, Subscription,
+    Interface, ListenerInfo, Member, MemberInfo, MemberKind, MergeMode, RefTransform, ServiceInfo,
+    State, StateSource, StateUpdate, StateUpdateFn, Subscription,
 };
 pub use mirror::{
     ChecksumKind, CopyPatch, EscapeMode, FramingMode, MalformedFrame, MirrorEvent, MirrorKind,
@@ -463,6 +463,14 @@ impl Bus {
     /// Lists all active writer connections on the bus.
     pub fn connections(&self) -> Vec<ConnectionInfo> {
         self.connections.read().unwrap().iter().filter(|c| c.is_alive()).map(|c| c.info()).collect()
+    }
+
+    /// Lists who hears what on the bus: the subscribers of states and the handlers of hooks. With
+    /// [`Self::connections`], which are those that set states, that is all a plugin can have to do
+    /// with a member.
+    pub fn listeners(&self) -> Vec<ListenerInfo> {
+        let services = self.services.read().unwrap();
+        services.values().filter(|s| s.owner.alive()).flat_map(|s| s.listeners()).collect()
     }
 
     /// What plugins say on the bus now: by service, every state value, ref, active connection,
@@ -1386,6 +1394,12 @@ mod tests {
         bus.device(&a, "dev").unwrap().claim(&a, Arc::new(DummyRaw));
         bus.provide_service(&a, "own").unwrap();
         assert_eq!(bus.registrations().iter().filter(|(_, p)| p.name == "a").count(), 4);
+        let heard: Vec<String> = bus
+            .listeners()
+            .iter()
+            .map(|l| format!("{} {}.{}", l.plugin_name, l.service, l.member))
+            .collect();
+        assert_eq!(heard, ["a svc.hook", "a svc.state"]);
 
         let order = Arc::new(Mutex::new(Vec::new()));
         for i in 0..2 {
@@ -1404,6 +1418,7 @@ mod tests {
         assert_eq!(hook.run(&[]).0.stopped_by, None);
         assert_eq!(*order.lock().unwrap(), [1, 0]);
         assert!(bus.registrations().iter().all(|(_, p)| p.name == "base"));
+        assert!(bus.listeners().is_empty());
         assert!(bus.find_device("dev").is_none());
         assert_eq!(Arc::strong_count(&sentinel), 1);
 

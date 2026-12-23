@@ -62,6 +62,15 @@ pub struct ConnectionInfo {
     pub label: String,
 }
 
+/// A plugin that hears a member: a subscriber of a state, or a handler of a hook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListenerInfo {
+    pub plugin_id: u32,
+    pub plugin_name: String,
+    pub service: String,
+    pub member: String,
+}
+
 /// Read-only view of the live bus graph obtained via [`Ctx::graph`].
 #[derive(Clone, Copy)]
 pub struct Graph(pub(crate) H);
@@ -164,6 +173,36 @@ impl Graph {
                 self.0 .0,
                 Some(collect),
                 (&mut out as *mut Vec<ConnectionInfo>).cast(),
+            )
+        };
+        out
+    }
+
+    /// Who hears what: the subscribers of states and the handlers of hooks. With
+    /// [`Self::connections`], those that set states, that is all a plugin can have to do with a
+    /// member.
+    pub fn listeners(&self) -> Vec<ListenerInfo> {
+        unsafe extern "C" fn collect(
+            user_data: *mut c_void,
+            plugin_id: u32,
+            plugin_name: abi::Str,
+            service: abi::Str,
+            member: abi::Str,
+        ) {
+            let out = &mut *(user_data as *mut Vec<ListenerInfo>);
+            out.push(ListenerInfo {
+                plugin_id,
+                plugin_name: CStr::from_ptr(plugin_name).to_string_lossy().into_owned(),
+                service: CStr::from_ptr(service).to_string_lossy().into_owned(),
+                member: CStr::from_ptr(member).to_string_lossy().into_owned(),
+            });
+        }
+        let mut out = Vec::new();
+        unsafe {
+            (self.0.api().enum_listeners)(
+                self.0 .0,
+                Some(collect),
+                (&mut out as *mut Vec<ListenerInfo>).cast(),
             )
         };
         out

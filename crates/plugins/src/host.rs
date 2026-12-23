@@ -1,5 +1,6 @@
 //! Host side of the plugin interface: turns C calls into bus calls.
 
+use std::any::TypeId;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -16,12 +17,12 @@ use bus::{
 };
 use srs_plugin::abi::{
     Api, CBitMap, CMirrorEvent, CMirrorSpec, CRawDevice, CSetting, CSettingText, CTransform,
-    CWireFraming, ConnectionEnumFn, DropFn, Handle, HookFn, InitFn, LoaderFn, MemberEnumFn,
-    ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION,
-    CHECKSUM_NEG_SUM, CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR, ESCAPE_ADD, ESCAPE_NONE,
-    ESCAPE_SUB, ESCAPE_XOR, FRAMING_DELIMITED, FRAMING_RAW, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
-    HOOK_STOP, MIRROR_EVENT_FLAG_WRITE_BEHIND, MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE,
-    MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM, MIRROR_WRITE_BEHIND, NOBODY,
+    CWireFraming, ConnectionEnumFn, DropFn, Handle, HookFn, InitFn, ListenerEnumFn, LoaderFn,
+    MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn, WriteBytesFn,
+    ABI_VERSION, CHECKSUM_NEG_SUM, CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR, ESCAPE_ADD,
+    ESCAPE_NONE, ESCAPE_SUB, ESCAPE_XOR, FRAMING_DELIMITED, FRAMING_RAW, HOOK_OUT_MODIFIED,
+    HOOK_OUT_STOPPED, HOOK_STOP, MIRROR_EVENT_FLAG_WRITE_BEHIND, MIRROR_HID_READ, MIRROR_IOCTL,
+    MIRROR_NONE, MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM, MIRROR_WRITE_BEHIND, NOBODY,
     TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
     TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_SERIAL,
     TRANSPORT_VIRTUAL,
@@ -212,6 +213,7 @@ static API: Api = Api {
     enum_connections,
     topology_wait_changed,
     describe_settings,
+    enum_listeners,
 };
 
 /// A handle together with what it stands for and whose it is.
@@ -234,7 +236,16 @@ unsafe impl<T: Send + Sync> Sync for Object<T> {}
 #[repr(C)]
 struct Owner {
     handle: Handle,
+    /// What the handle stands for, so that one that is given where another kind belongs is not
+    /// taken for it.
+    kind: TypeId,
     plugin: Arc<Plugin>,
+}
+
+/// The object that `handle` is, if it is one of `T`.
+unsafe fn object<T: 'static>(handle: *mut Handle) -> Option<&'static Object<T>> {
+    let owner = handle.cast::<Owner>().as_ref()?;
+    (owner.kind == TypeId::of::<T>()).then(|| &*handle.cast::<Object<T>>())
 }
 
 /// A handle in use. It is a copy, so that no lock is held while calling other plugins.
@@ -245,7 +256,11 @@ struct InUse<T> {
 
 fn make<T: Send + Sync + 'static>(plugin: &Arc<Plugin>, inner: T) -> *mut Handle {
     let object: &'static Object<T> = Box::leak(Box::new(Object {
-        owner: Owner { handle: Handle { api: &API }, plugin: plugin.clone() },
+        owner: Owner {
+            handle: Handle { api: &API },
+            kind: TypeId::of::<T>(),
+            plugin: plugin.clone(),
+        },
         inner: RwLock::new(Some(inner)),
         token: Mutex::new(None),
     }));
@@ -261,7 +276,7 @@ unsafe fn take_closable<T: 'static>(
     handle: *mut Handle,
     is_closable: impl FnOnce(&T) -> bool,
 ) -> Option<T> {
-    let object = handle.cast::<Object<T>>().as_ref()?;
+    let object = object::<T>(handle)?;
     if object.inner.read().unwrap().as_ref().is_none_or(|inner| !is_closable(inner)) {
         return None;
     }
@@ -293,7 +308,7 @@ fn make_once<T: Send + Sync + 'static>(
 }
 
 unsafe fn get<T: Clone + 'static>(handle: *mut Handle) -> Option<InUse<T>> {
-    let object: &'static Object<T> = handle.cast::<Object<T>>().as_ref()?;
+    let object = object::<T>(handle)?;
     let inner = object.inner.read().unwrap().clone()?;
     Some(InUse { plugin: &object.owner.plugin, inner })
 }
@@ -1428,6 +1443,23 @@ unsafe extern "C" fn enum_connections(
     }
 }
 
+unsafe extern "C" fn enum_listeners(
+    ctx: *mut Handle,
+    cb: Option<ListenerEnumFn>,
+    user_data: *mut c_void,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    let ctx = live!(CtxObject, ctx);
+    for one in ctx.inner.context.bus.listeners() {
+        let plugin = CString::new(one.plugin_name).unwrap_or_default();
+        let service = CString::new(one.service).unwrap_or_default();
+        let member = CString::new(one.member).unwrap_or_default();
+        cb(user_data, one.plugin_id, plugin.as_ptr(), service.as_ptr(), member.as_ptr());
+    }
+}
+
 unsafe extern "C" fn topology_wait_changed(ctx: *mut Handle, seen: u64, timeout_ms: u32) -> u64 {
     let ctx = live!(CtxObject, ctx);
     if timeout_ms == 0 || !ctx.plugin.alive() {
@@ -1637,6 +1669,21 @@ mod tests {
     use super::*;
     use srs_plugin::command::{serve_mux, CommandRecord, Commands, Dispatcher, Handlers, Request};
     use srs_plugin::{Flow as SdkFlow, HookOutcome as SdkOutcome};
+
+    #[test]
+    fn a_handle_is_not_taken_for_another_kind() {
+        let bus = bus::Bus::default();
+        let plugin = bus.add_plugin("p", "p").unwrap();
+        let handle = make(&plugin, 5u32);
+        unsafe {
+            assert_eq!(get::<u32>(handle).map(|h| h.inner), Some(5));
+            assert!(get::<u64>(handle).is_none());
+            assert!(take_closable::<u64>(handle, |_| true).is_none());
+            // Nor for a device: nothing happens, where it used to be read as one.
+            release_device(handle);
+            assert_eq!(take_closable::<u32>(handle, |_| true), Some(5));
+        }
+    }
 
     #[test]
     fn plugins_offer_services_to_each_other() {

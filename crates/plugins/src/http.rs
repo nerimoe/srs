@@ -36,38 +36,38 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 config! {
     #[name(en = "HTTP API", zh = "HTTP 接口", ja = "HTTP API")]
     #[doc(
-        en = "Exposes a local HTTP and WebSocket API for inspecting the bus and driving described controls.",
-        zh = "提供本地 HTTP 与 WebSocket 接口，用于查看总线拓扑并向已描述控件发送输入。",
-        ja = "バスの確認と定義済みコントロールへの入力用のローカル HTTP / WebSocket API を公開します。",
+        en = "The HTTP and WebSocket API of this PC, for the web pages and for other programs.",
+        zh = "本机的 HTTP 与 WebSocket 接口，供网页界面和其他程序使用。",
+        ja = "この PC の HTTP / WebSocket API。Web 画面やほかのプログラムが使います。",
     )]
     pub struct Settings {
         #[name(en = "On", zh = "启用", ja = "有効")]
         #[doc(
-            en = "Start the HTTP API server.",
-            zh = "启动 HTTP API 服务。",
-            ja = "HTTP API サーバーを起動します。",
+            en = "",
+            zh = "",
+            ja = "",
         )]
         enable: bool = true,
         #[name(en = "Listen address", zh = "监听地址", ja = "待ち受けアドレス")]
         #[doc(
-            en = "TCP socket address to bind. Use port 0 for an ephemeral port.",
-            zh = "绑定的 TCP 地址和端口；端口设为 0 可由系统自动分配。",
-            ja = "バインドする TCP アドレスとポート。0 を指定すると自動割り当てになります。",
+            en = "The address and port to listen on. With port 0, the system picks one.",
+            zh = "监听的地址和端口。端口为 0 时由系统分配。",
+            ja = "待ち受けるアドレスとポート。ポートが 0 の場合はシステムが割り当てます。",
         )]
         listen: String = "127.0.0.1:48080",
-        #[name(en = "Allow non-loopback bind", zh = "允许非回环地址", ja = "ループバック外へのバインド許可")]
+        #[name(en = "Let other devices in", zh = "允许其他设备访问", ja = "ほかの機器からのアクセスを許可")]
         #[doc(
-            en = "Explicitly allow binding a non-loopback IP address such as 0.0.0.0.",
-            zh = "允许绑定非回环 IP（例如 0.0.0.0）时必须显式开启。",
-            ja = "0.0.0.0 などのループバック以外のアドレスにバインドする場合に明示的に有効化します。",
+            en = "Needed to listen on an address other than a loopback one, such as 0.0.0.0.",
+            zh = "监听地址不是本机回环地址（例如 0.0.0.0）时须开启。",
+            ja = "0.0.0.0 などループバック以外のアドレスで待ち受ける場合に必要です。",
         )]
         #[advanced]
         allow_remote: bool = false,
         #[name(en = "Names of this PC", zh = "本机名称", ja = "この PC の名前")]
         #[doc(
-            en = "Names that other hosts reach this PC by, such as cabinet.lan. Requests must be addressed to this PC: by one of these names, localhost or an address (any address with allow_remote, a loopback address without). Other web pages cannot reach the API by pointing a name of theirs at this PC.",
-            zh = "其他主机访问本机时用的名称，例如 cabinet.lan。请求必须是发给本机的：用这里的名称、localhost 或地址（开启 allow_remote 时任意地址，否则仅回环地址）。别的网页因此无法把它们的域名指向本机来访问接口。",
-            ja = "他のホストがこの PC にアクセスするときの名前（cabinet.lan など）。リクエストはこの PC 宛てである必要があります：ここにある名前、localhost、またはアドレス（allow_remote が有効なら任意のアドレス、無効ならループバックのみ）。ほかの Web ページが自分のドメインをこの PC に向けて API にアクセスすることはできません。",
+            en = "Names that other devices reach this PC by, such as cabinet.lan. Requests under a name that is not listed are refused.",
+            zh = "其他设备访问本机时使用的主机名，例如 cabinet.lan。用未列出的主机名发来的请求会被拒绝。",
+            ja = "ほかの機器がこの PC にアクセスするときの名前（cabinet.lan など）。ここにない名前宛てのリクエストは拒否されます。",
         )]
         #[advanced]
         names: Vec<String> = [] as [&str; 0],
@@ -1866,11 +1866,24 @@ fn graph_json(graph: &Graph) -> Value {
             })
         })
         .collect();
+    let listeners: Vec<Value> = graph
+        .listeners()
+        .into_iter()
+        .map(|l| {
+            json!({
+                "plugin_id": l.plugin_id,
+                "plugin_name": l.plugin_name,
+                "service": l.service,
+                "member": l.member,
+            })
+        })
+        .collect();
     json!({
         "seq": graph.topology_seq(),
         "services": services,
         "members": members,
         "connections": connections,
+        "listeners": listeners,
     })
 }
 
