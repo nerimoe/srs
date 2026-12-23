@@ -22,9 +22,9 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, GetLastError, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED,
@@ -41,13 +41,13 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcess, GetExitCodeProcess, ResumeThread, TerminateProcess,
-    WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateEventW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, ResetEvent, ResumeThread,
+    SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject, CREATE_NEW_CONSOLE,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 use srs_plugin::srs::Srs;
-use srs_plugin::{config, Ctx, MergeMode, Plugin, Result, State, Stop, Update};
+use srs_plugin::{config, Ctx, MergeMode, Plugin, Result, State, Update};
 use winhook::dprintf;
 use winhook::inject::{inject_dll, run_to_entry, Arch};
 use winhook::log::OWN_CONSOLE;
@@ -104,6 +104,45 @@ config! {
         #[advanced]
         daemon_dlls: Vec<String> = [] as [&str; 0],
     }
+}
+
+/// Something to wait for, which whoever knows of it sets: an event of Windows, so that it can be
+/// waited for together with a process.
+struct Signal(HANDLE);
+
+// A handle of an event may be used from any thread.
+unsafe impl Send for Signal {}
+unsafe impl Sync for Signal {}
+
+impl Signal {
+    /// Not set, and set until it is reset.
+    fn new() -> Self {
+        Self(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) })
+    }
+
+    fn set(&self) {
+        unsafe { SetEvent(self.0) };
+    }
+
+    fn reset(&self) {
+        unsafe { ResetEvent(self.0) };
+    }
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Waits until one of `handles` is set, or a process among them has ended, for up to `timeout`:
+/// which one it is, the first of them if several are. `None` if none is in that time.
+fn wait_any(handles: &[HANDLE], timeout: Duration) -> Option<usize> {
+    let millis = u32::try_from(timeout.as_millis()).unwrap_or(INFINITE);
+    let which =
+        unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, millis) };
+    let index = which.wrapping_sub(WAIT_OBJECT_0) as usize;
+    (index < handles.len()).then_some(index)
 }
 
 /// What to start.
@@ -204,8 +243,13 @@ impl Plugin for Launch {
         if srs.describing()? || srs.setting_up()? {
             return Ok(Self { _job: Some(job) });
         }
-        let (ready_tx, ready) = mpsc::channel();
-        srs.on_hook_ready(move || _ = ready_tx.send(()))?;
+        // What the thread below waits for, next to the processes themselves: nothing is asked
+        // again and again.
+        let (ready, stopping) = (Arc::new(Signal::new()), Arc::new(Signal::new()));
+        let told = ready.clone();
+        srs.on_hook_ready(move || told.set())?;
+        let told = stopping.clone();
+        ctx.on_stop(move || told.set());
         ctx.spawn("processes", move |stop| {
             // The game should find everything in place.
             ctx.wait_for_changes(Duration::from_secs(30));
@@ -231,7 +275,7 @@ impl Plugin for Launch {
                 dprintf!("Launch: nothing to start, set 'game' in [launch]\n");
                 return;
             };
-            let code = processes.run(&plan, &stop, &ready, &states);
+            let code = processes.run(&plan, &stopping, &ready, &states);
             if let Some(code) = code {
                 let _ = srs.exit(code);
             }
@@ -318,8 +362,8 @@ impl Processes {
     fn run(
         &self,
         plan: &Plan,
-        stop: &Stop,
-        ready: &mpsc::Receiver<()>,
+        stopping: &Signal,
+        ready: &Signal,
         (started, exited): &(State, State),
     ) -> Option<u32> {
         let tell = |state: &State, role: &str, what: &str| {
@@ -333,32 +377,27 @@ impl Processes {
                     return Some(1);
                 };
                 tell(started, "single", &format!("{}\t{command}", child.pid));
-                let code = child.wait(stop)?;
+                let code = child.wait(stopping)?;
                 tell(exited, "single", &code.to_string());
                 Some(code)
             }
             Plan::Pair { daemon, game, game_hook, delay, new_console } => {
+                ready.reset();
                 let Some(mut daemon_process) =
                     self.spawn(daemon, &Hooked::All, Role::Daemon, false)
                 else {
                     return Some(1);
                 };
                 tell(started, "daemon", &format!("{}\t{daemon}", daemon_process.pid));
-                // Let the daemon connect and finish starting the hook before the game comes.
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while Instant::now() < deadline && !daemon_process.has_exited() {
-                    if stop.is_set() {
-                        return None;
-                    }
-                    if ready.recv_timeout(Duration::from_millis(10)).is_ok() {
-                        break;
-                    }
+                // Let the daemon connect and finish starting the hook before the game comes, and
+                // then as long as the settings say. Not if it has ended by then.
+                let (daemon_ended, stop) = (daemon_process.hproc, stopping.0);
+                let mut waited = wait_any(&[stop, daemon_ended, ready.0], Duration::from_secs(10));
+                if waited == Some(2) {
+                    waited = wait_any(&[stop, daemon_ended], *delay);
                 }
-                let until = Instant::now() + *delay;
-                while Instant::now() < until && !daemon_process.has_exited() {
-                    if !stop.sleep(Duration::from_millis(50)) {
-                        return None;
-                    }
+                if waited == Some(0) {
+                    return None;
                 }
                 let Some(game_process) = self.spawn(game, game_hook, Role::Game, *new_console)
                 else {
@@ -366,7 +405,7 @@ impl Processes {
                     return Some(1);
                 };
                 tell(started, "game", &format!("{}\t{game}", game_process.pid));
-                let code = game_process.wait(stop)?;
+                let code = game_process.wait(stopping)?;
                 tell(exited, "game", &code.to_string());
                 daemon_process.terminate();
                 tell(exited, "daemon", "0");
@@ -605,16 +644,10 @@ impl Child {
         }
     }
 
-    fn has_exited(&self) -> bool {
-        unsafe { WaitForSingleObject(self.hproc, 0) == WAIT_OBJECT_0 }
-    }
-
     /// The exit code, or `None` if the plugin has to stop first.
-    fn wait(mut self, stop: &Stop) -> Option<u32> {
-        while unsafe { WaitForSingleObject(self.hproc, 50) } != WAIT_OBJECT_0 {
-            if stop.is_set() {
-                return None;
-            }
+    fn wait(mut self, stopping: &Signal) -> Option<u32> {
+        if wait_any(&[stopping.0, self.hproc], Duration::MAX) != Some(1) {
+            return None;
         }
         if let Some(t) = self.debug_thread.take() {
             let _ = t.join();
