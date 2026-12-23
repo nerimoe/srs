@@ -154,11 +154,11 @@ impl Keychip {
 }
 
 config! {
-    #[name(en = "Keychip", zh = "Keychip", ja = "キーチップ")]
+    #[name(en = "Keychip (emulated)", zh = "Keychip（模拟）", ja = "キーチップ（エミュレート）")]
     #[doc(
-        en = "Emulates the keychip according to [keychip]. The settings below are for billing.",
-        zh = "按 [keychip] 的设置模拟 keychip。以下各项用于计费。",
-        ja = "[keychip] の設定に従ってキーチップをエミュレートします。以下の項目は課金用です。",
+        en = "The keychip that the game talks to, emulated by srs according to [keychip]. The settings below are for billing.",
+        zh = "游戏所连接的 keychip，由 srs 按 [keychip] 的设置模拟。以下各项用于计费。",
+        ja = "ゲームが接続するキーチップ。srs が [keychip] の設定に従ってエミュレートします。以下の項目は課金用です。",
     )]
     pub struct Settings {
         #[name(en = "Billing certificate", zh = "计费证书", ja = "課金の証明書")]

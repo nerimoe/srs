@@ -324,17 +324,17 @@ impl Reader {
 }
 
 config! {
-    #[name(en = "Card reader", zh = "读卡器", ja = "カードリーダー")]
+    #[name(en = "Card reader (emulated)", zh = "读卡器（模拟）", ja = "カードリーダー（エミュレート）")]
     #[doc(
-        en = "Emulates the card reader. Cards come from the scan key and the card files,
+        en = "The card reader that the game talks to, emulated by srs. Cards come from the scan key and the card files,
               from phones, or from card reader plugins in the srs_plugins folder, aimeio DLLs included.
               Keep it on when using card reader plugins as well.
               When turned off, the game reports a card reader error unless another plugin answers.",
-        zh = "模拟读卡器。卡片来自刷卡键与卡号文件、手机，
+        zh = "游戏所连接的读卡器，由 srs 模拟。卡片来自刷卡键与卡号文件、手机，
               或 srs_plugins 文件夹中的读卡器插件（含 aimeio DLL）。
               使用读卡器插件时也需保持开启。
               关闭时游戏会报读卡器错误，除非有其他插件应答。",
-        ja = "カードリーダーをエミュレートします。カードは、スキャンキーとカードファイル、スマートフォン、
+        ja = "ゲームが接続するカードリーダー。srs がエミュレートします。カードは、スキャンキーとカードファイル、スマートフォン、
               srs_plugins フォルダーのカードリーダープラグイン（aimeio DLL を含む）から来ます。
               カードリーダープラグインを使う場合もオンのままにします。
               オフにすると、代わりに応答するプラグインがない限りカードリーダーのエラーになります。",

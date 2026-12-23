@@ -2,7 +2,7 @@
 
 use srs_plugin::command::Handlers;
 use srs_plugin::control::Control;
-use srs_plugin::{Ctx, Export, Flow, MergeMode, Result, State};
+use srs_plugin::{config, Ctx, Export, Flow, MergeMode, Result, State};
 use srs_sega::{self as builtin, SLIDER_CELLS, SLIDER_COLUMNS};
 
 use super::Emulator;
@@ -12,14 +12,24 @@ const BOARD_INFO: &[u8; 16] = b"15330   \xA006712\xFF\x90";
 
 pub struct Slider;
 
+config! {
+    #[name(en = "Slider (emulated)", zh = "滑条（模拟）", ja = "スライダー（エミュレート）")]
+    #[doc(
+        en = "The touch slider of CHUNITHM that the game talks to, emulated by srs. Inputs from the keyboard and other plugins reach the game through it.",
+        zh = "游戏所连接的中二节奏触摸滑条，由 srs 模拟。键盘等插件的输入经由它送给游戏。",
+        ja = "ゲームが接続する CHUNITHM のタッチスライダー。srs がエミュレートします。キーボードなどのプラグインの入力は、これを経由してゲームに届きます。",
+    )]
+    pub struct Settings {}
+}
+
 impl Emulator for Slider {
     const NAME: &'static str = "slider";
     const CATEGORY: srs_plugin::Category = srs_sega::category::INPUT;
     const PLUGIN: &'static str = "emulate.slider";
     type Device = builtin::Slider;
-    type Config = ();
+    type Config = Settings;
 
-    fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
+    fn init(_ctx: Ctx, commands: Handlers, svc: Export, _: Settings) -> Result<()> {
         let touch = svc.state("touch", MergeMode::Max)?;
         // The upper and the lower cell of each column.
         let mut columns = Vec::with_capacity(SLIDER_COLUMNS);
@@ -229,7 +239,8 @@ mod tests {
         .unwrap();
         let (_ep, emu_ctx) = t.plugin_with("emulate.slider", &["slider"], &["mux.slider"]);
         let cmds = emu_ctx.service_as::<Mux<builtin::Slider>>().unwrap();
-        Slider::init(emu_ctx, (*cmds).clone(), emu_ctx.provide("slider").unwrap(), ()).unwrap();
+        Slider::init(emu_ctx, (*cmds).clone(), emu_ctx.provide("slider").unwrap(), Settings {})
+            .unwrap();
 
         let (_, test_ctx) = t.plugin_with("tester", &[], &["slider"]);
         let touch = test_ctx.service_as::<Touch>().unwrap().touch().unwrap();

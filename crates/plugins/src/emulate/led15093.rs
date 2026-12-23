@@ -131,11 +131,11 @@ impl Boards {
 }
 
 config! {
-    #[name(en = "Light boards (15093)", zh = "灯光板（15093）", ja = "ライトボード（15093）")]
+    #[name(en = "Light boards 15093 (emulated)", zh = "灯光板 15093（模拟）", ja = "ライトボード 15093（エミュレート）")]
     #[doc(
-        en = "Emulates light boards of model 15093, such as the CHUNITHM billboard and air towers, and provides the light data to light plugins.",
-        zh = "模拟 15093 型号的灯光板（例如中二节奏的看板和 AIR 塔），并把灯光数据提供给灯光插件。",
-        ja = "15093 型のライトボード（CHUNITHM の看板やエアータワーなど）をエミュレートし、ライトのデータをライトのプラグインに提供します。",
+        en = "The light boards of model 15093 that the game talks to, such as the CHUNITHM billboard and air towers, emulated by srs. Light plugins get the light data from them.",
+        zh = "游戏所连接的 15093 型号灯光板（例如中二节奏的看板和 AIR 塔），由 srs 模拟，并把灯光数据提供给灯光插件。",
+        ja = "ゲームが接続する 15093 型のライトボード（CHUNITHM の看板やエアータワーなど）。srs がエミュレートし、ライトのデータをライトのプラグインに提供します。",
     )]
     pub struct Settings {
         #[name(en = "Board number", zh = "板号", ja = "ボード番号")]

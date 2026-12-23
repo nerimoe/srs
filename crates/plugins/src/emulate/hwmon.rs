@@ -1,5 +1,5 @@
 use srs_plugin::command::Handlers;
-use srs_plugin::{Ctx, Export, Flow, MergeMode, Result};
+use srs_plugin::{config, Ctx, Export, Flow, MergeMode, Result};
 use srs_sega as builtin;
 
 use super::Emulator;
@@ -9,14 +9,24 @@ const DEFAULT_CPU_TEMP: [u8; 4] = 52u32.to_le_bytes();
 
 pub struct Hwmon;
 
+config! {
+    #[name(en = "Temperatures (emulated)", zh = "温度监控（模拟）", ja = "温度（エミュレート）")]
+    #[doc(
+        en = "Reports the temperature of the board to the game, in place of the driver of SEGA.",
+        zh = "向游戏报告主板温度，代替 SEGA 的驱动。",
+        ja = "SEGA のドライバーの代わりに、基板の温度をゲームに通知します。",
+    )]
+    pub struct Settings {}
+}
+
 impl Emulator for Hwmon {
     const NAME: &'static str = "hwmon";
     const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
     const PLUGIN: &'static str = "emulate.hwmon";
     type Device = builtin::Hwmon;
-    type Config = ();
+    type Config = Settings;
 
-    fn init(_ctx: Ctx, commands: Handlers, svc: Export, (): ()) -> Result<()> {
+    fn init(_ctx: Ctx, commands: Handlers, svc: Export, _: Settings) -> Result<()> {
         let cpu_temp = svc.state("cpu_temp", MergeMode::Highest)?;
         commands.refresh_on(&cpu_temp)?;
         let snapshots = commands.snapshot_publisher();
@@ -83,7 +93,8 @@ mod tests {
         .unwrap();
         let (_ep, emu_ctx) = t.plugin_with("emulate.hwmon", &["hwmon"], &["mux.hwmon"]);
         let cmds = emu_ctx.service_as::<Mux<builtin::Hwmon>>().unwrap();
-        Hwmon::init(emu_ctx, (*cmds).clone(), emu_ctx.provide("hwmon").unwrap(), ()).unwrap();
+        Hwmon::init(emu_ctx, (*cmds).clone(), emu_ctx.provide("hwmon").unwrap(), Settings {})
+            .unwrap();
 
         let (_, test_ctx) = t.plugin_with("tester", &[], &["hwmon"]);
         let temp_state = test_ctx.service("hwmon").unwrap().state("cpu_temp").unwrap();

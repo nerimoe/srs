@@ -167,11 +167,11 @@ impl Boards {
 }
 
 config! {
-    #[name(en = "Light boards (15070)", zh = "灯光板（15070）", ja = "ライトボード（15070）")]
+    #[name(en = "Light boards 15070 (emulated)", zh = "灯光板 15070（模拟）", ja = "ライトボード 15070（エミュレート）")]
     #[doc(
-        en = "Emulates light boards of model 15070 and provides the light data to light plugins.",
-        zh = "模拟 15070 型号的灯光板，并把灯光数据提供给灯光插件。",
-        ja = "15070 型のライトボードをエミュレートし、ライトのデータをライトのプラグインに提供します。",
+        en = "The light boards of model 15070 that the game talks to, emulated by srs. Light plugins get the light data from them.",
+        zh = "游戏所连接的 15070 型号灯光板，由 srs 模拟，并把灯光数据提供给灯光插件。",
+        ja = "ゲームが接続する 15070 型のライトボード。srs がエミュレートし、ライトのデータをライトのプラグインに提供します。",
     )]
     pub struct Settings {
         #[name(en = "Board number", zh = "板号", ja = "ボード番号")]

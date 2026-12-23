@@ -1,5 +1,5 @@
 use srs_plugin::command::{Handlers, Request, OP_OPEN};
-use srs_plugin::{Ctx, Export, Flow, MergeMode, Result, State};
+use srs_plugin::{config, Ctx, Export, Flow, MergeMode, Result, State};
 use srs_sega::{self as builtin, VfdState};
 
 use super::{handle_state, Emulator};
@@ -102,14 +102,24 @@ impl Display {
 
 pub struct Vfd;
 
+config! {
+    #[name(en = "Small display (emulated)", zh = "小显示屏（模拟）", ja = "小型ディスプレイ（エミュレート）")]
+    #[doc(
+        en = "The small display above the screen that the game talks to, emulated by srs. Plugins get what it shows.",
+        zh = "游戏所连接的屏幕上方小显示屏，由 srs 模拟，并把显示内容提供给插件。",
+        ja = "ゲームが接続する画面上の小型ディスプレイ。srs がエミュレートし、表示内容をプラグインに提供します。",
+    )]
+    pub struct Settings {}
+}
+
 impl Emulator for Vfd {
     const NAME: &'static str = "vfd";
     const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
     const PLUGIN: &'static str = "emulate.vfd";
     type Device = builtin::Vfd;
-    type Config = ();
+    type Config = Settings;
 
-    fn init(_ctx: Ctx, commands: Handlers, iface: Export, (): ()) -> Result<()> {
+    fn init(_ctx: Ctx, commands: Handlers, iface: Export, _: Settings) -> Result<()> {
         handle_state(
             commands,
             Display {
