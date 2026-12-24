@@ -187,7 +187,7 @@ config! {
         fw_ver: u8 = 0x90,
         #[name(en = "Firmware checksum", zh = "固件校验和", ja = "ファームウェアのチェックサム")]
         #[advanced]
-        fw_sum: u16 = 0xADF7,
+        fw_sum: u16 = 0x0000,
     }
 }
 

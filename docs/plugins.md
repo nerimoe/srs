@@ -331,9 +331,9 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 | Service | Key States & Hooks | Notification States |
 |---|---|---|
 | `io4` | `State`: `switch.<group>.<bit>`, `test`, `service`, `active_low`, `adc.0..7`, `spinner.0..3`, `unique`, `refresh`; `Hook`: `frame` | `coin`, `io4.button.changed`, `io4.coin.inserted`, `io4.gpio.changed`, `io4.pwm.changed`, `io4.unique.changed` |
-| `nfc` | `State`: `card`, `scan` (`Control::button` Normal); `Hook`: `emulate` | `nfc.polling.changed`, `nfc.card.detected`, `nfc.card.read`, `nfc.card.removed`, `nfc.led.changed`, `nfc.led.thinca`, `nfc.mode.normal` |
+| `nfc` | `State`: `card`, `scan` (`Control::button` Normal), `model` (the reader of the cabinet, `1` to `3`, said by the plugin of the game); `Hook`: `emulate` | `nfc.polling.changed`, `nfc.card.detected`, `nfc.card.read`, `nfc.card.removed`, `nfc.led.changed`, `nfc.led.thinca`, `nfc.mode.normal` |
 | `led15070` | — | `led15070.fet.updated`, `led15070.dc.updated`, `led15070.gs.updated` |
-| `led15093` | — *(the light boards of CHUNITHM)* | `led15093.updated` |
+| `led15093` | `State`: `board` (what the board says it is, said by the plugin of the game: `<board>\t<chip>\t<chip in boot mode>\t<firmware version>\t<firmware checksum>`) | `led15093.updated` |
 | `slider` | `State`: `touch`, `column.1..16.up`, `column.1..16.down` (`Control::pressure` Advanced) *(the slider of CHUNITHM)* | `slider.lights` |
 | `vfd` | — | `vfd.state.changed`, `vfd.text.written`, `vfd.image.drawn` |
 | `nusec` | — | `nusec.play_count.added` |

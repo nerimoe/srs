@@ -25,7 +25,10 @@ const STATUS_NEW_READER3: u8 = 0x20;
 /// The reader, with a virtual card on it that consists of what the state `card` or the files say.
 struct Reader {
     ctx: Ctx,
+    /// As set, 0 for the one that the plugin of the game says its cabinet has.
     gen: u8,
+    /// What the plugin of the game says: `1`, `2` or `3`.
+    model: State,
     mobile_felica: bool,
     proxy_flag: u8,
     authdata_path: String,
@@ -56,6 +59,15 @@ struct Reader {
 }
 
 impl Reader {
+    /// The model of the reader, which games do not all take: 3 where nobody says another.
+    fn gen(&self) -> u8 {
+        let said = |text: Option<&[u8]>| std::str::from_utf8(text?).ok()?.trim().parse().ok();
+        match self.gen {
+            0 => self.model.value(said).unwrap_or(3),
+            gen => gen,
+        }
+    }
+
     fn handle(&mut self, cmd: &mut Request) -> Flow {
         match cmd.addr {
             0 => self.reader(cmd),
@@ -79,7 +91,7 @@ impl Reader {
                     self.led_changed.set(rgb);
                 }
             }
-            0xF0 => cmd.reply(match self.gen {
+            0xF0 => cmd.reply(match self.gen() {
                 1 => b"15084\xFF\x10\x00\x12",
                 _ => b"000-00000\xFF\x11\x40",
             }),
@@ -93,11 +105,11 @@ impl Reader {
 
     fn reader(&mut self, cmd: &mut Request) -> Flow {
         match cmd.opcode {
-            0x030 => cmd.reply(match self.gen {
+            0x030 => cmd.reply(match self.gen() {
                 1 => b"TN32MSEC003S F/W Ver1.2",
                 _ => b"\x94",
             }),
-            0x032 => cmd.reply(match self.gen {
+            0x032 => cmd.reply(match self.gen() {
                 1 => b"TN32MSEC003S H/W Ver3.0",
                 2 => b"837-15286",
                 _ => b"837-15396",
@@ -342,12 +354,12 @@ config! {
     pub struct Settings {
         #[name(en = "Reader model", zh = "读卡器型号", ja = "リーダーの型")]
         #[doc(
-            en = "The reader model reported to the game: 1 is the oldest, 3 the current one. It must match the game, or the game reports a card reader error.",
-            zh = "向游戏报告的读卡器型号：1 为最早的型号，3 为现行型号。须与游戏相符，否则游戏会报读卡器错误。",
-            ja = "ゲームに通知するリーダーの型：1 が最も古い型、3 が現行の型。ゲームと一致しないとカードリーダーのエラーになります。",
+            en = "The reader model reported to the game: 1 is the oldest, 3 the current one. 0: the one of the game's cabinet. A model the game does not expect makes it report a card reader error.",
+            zh = "向游戏报告的读卡器型号：1 为最早的型号，3 为现行型号。0 表示按游戏的机台来定。型号与游戏不符时游戏会报读卡器错误。",
+            ja = "ゲームに通知するリーダーの型：1 が最も古い型、3 が現行の型。0 はゲームの筐体に合わせます。ゲームと一致しないとカードリーダーのエラーになります。",
         )]
         #[advanced]
-        gen: u8 = 3,
+        gen: u8 = 0,
         #[name(en = "FeliCa as a phone", zh = "FeliCa 视为手机", ja = "FeliCa を携帯として")]
         #[doc(
             en = "Reports FeliCa cards to the game as phones (Osaifu-Keitai).",
@@ -415,6 +427,7 @@ impl Emulator for NfcReader {
             ctx,
             card_file: CardFile::new(ctx, card_file.0),
             gen,
+            model: svc.state("model", MergeMode::Highest)?,
             mobile_felica,
             proxy_flag,
             authdata_path,
@@ -603,6 +616,23 @@ mod tests {
         run(&rig, 0, 0x40, &[]);
         run(&rig, 0, 0x42, &[]);
         assert!(all());
+    }
+
+    #[test]
+    fn the_reader_is_the_model_that_the_game_says_unless_one_is_set() {
+        let (rig, _) = rig();
+        let version = |rig: &NfcRig| run(rig, 0, 0x32, &[]).unwrap().1;
+        assert_eq!(version(&rig), b"837-15396");
+        let said = rig.service("nfc").state("model").unwrap();
+        said.set(b"2");
+        assert_eq!(version(&rig), b"837-15286");
+        said.set(b"1");
+        assert_eq!(version(&rig), b"TN32MSEC003S H/W Ver3.0");
+
+        let config = "[emulate.nfc]\ngen = 3\n[emulate.nfc.card_file]\nenable = false";
+        let rig: NfcRig = Rig::new("nfc", config, "SDEZ", crate::frame::Reader::new);
+        rig.service("nfc").state("model").unwrap().set(b"1");
+        assert_eq!(version(&rig), b"837-15396");
     }
 
     #[test]

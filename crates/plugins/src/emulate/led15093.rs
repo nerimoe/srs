@@ -27,12 +27,38 @@ impl Default for Board {
 struct Boards {
     /// By unit.
     boards: BTreeMap<u32, Board>,
+    /// What the plugin of the game says its board is, see [`Identity`].
+    said: State,
+    updated: State,
+}
+
+/// What a board says it is. Games do not take every board: ONGEKI calls the firmware of the
+/// board of CHUNITHM out of date. The plugin of a game says which one its cabinet has, in the
+/// state `board` of `led15093`: `<board>\t<chip>\t<chip in boot mode>\t<firmware version>\t
+/// <firmware checksum>`, the last two in hex.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Identity {
     board_number: [u8; 8],
     chip_number: [u8; 5],
     boot_chip_number: [u8; 5],
     fw_ver: u8,
     fw_sum: u16,
-    updated: State,
+}
+
+impl Identity {
+    /// The one of CHUNITHM, where no game says another.
+    const USUAL: &'static str = "15093-06\t6710 \t6709 \t90\tADF7";
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.split('\t');
+        Some(Self {
+            board_number: padded(fields.next()?),
+            chip_number: padded(fields.next()?),
+            boot_chip_number: padded(fields.next()?),
+            fw_ver: u8::from_str_radix(fields.next()?, 16).ok()?,
+            fw_sum: u16::from_str_radix(fields.next()?, 16).ok()?,
+        })
+    }
 }
 
 /// `text` as `N` bytes, filled up with spaces.
@@ -45,6 +71,12 @@ fn padded<const N: usize>(text: &str) -> [u8; N] {
 }
 
 impl Boards {
+    fn identity(&self) -> Identity {
+        let said =
+            self.said.value(|text| text.and_then(|t| Identity::parse(&String::from_utf8_lossy(t))));
+        said.or_else(|| Identity::parse(Identity::USUAL)).expect("the usual board is one")
+    }
+
     fn board(&mut self, cmd: &Request) -> &mut Board {
         self.boards.entry(cmd.unit).or_default()
     }
@@ -98,15 +130,16 @@ impl Boards {
                 cmd.reply(&[count, 0]);
             }
             0xF0 => {
+                let is = self.identity();
                 let chip = match self.board(cmd).bootloader {
-                    true => self.boot_chip_number,
-                    false => self.chip_number,
+                    true => is.boot_chip_number,
+                    false => is.chip_number,
                 };
-                cmd.reply(&self.board_number);
+                cmd.reply(&is.board_number);
                 cmd.reply(&[0x0A]);
                 cmd.reply(&chip);
                 // Then how much it takes in at once, always 204.
-                cmd.reply(&[0xFF, self.fw_ver, 204, 0]);
+                cmd.reply(&[0xFF, is.fw_ver, 204, 0]);
             }
             0xF1 => {
                 // Board, UART and command errors, then the DIP switch, which is on.
@@ -114,7 +147,7 @@ impl Boards {
                     if self.board(cmd).bootloader { &[0; 3] } else { &[0, 0, 0, 1] };
                 cmd.reply(status);
             }
-            0xF2 => cmd.reply(&self.fw_sum.to_be_bytes()),
+            0xF2 => cmd.reply(&self.identity().fw_sum.to_be_bytes()),
             0xF3 => {
                 let bootloader = self.board(cmd).bootloader;
                 cmd.reply(if bootloader { &[0, 1, 1] } else { &[1, 1, 4] });
@@ -137,28 +170,7 @@ config! {
         zh = "游戏所连接的 15093 型号灯光板（例如中二节奏的看板和 AIR 塔），由 srs 模拟，并把灯光数据提供给灯光插件。",
         ja = "ゲームが接続する 15093 型のライトボード（CHUNITHM の看板やエアータワーなど）。srs がエミュレートし、ライトのデータをライトのプラグインに提供します。",
     )]
-    pub struct Settings {
-        #[name(en = "Board number", zh = "板号", ja = "ボード番号")]
-        #[doc(
-            en = "The board number reported to the game. It must match what the game expects.",
-            zh = "向游戏报告的板号，须与游戏期望的一致。",
-            ja = "ゲームに通知するボード番号。ゲームが期待する値と一致する必要があります。",
-        )]
-        #[advanced]
-        board_number: String = "15093-06",
-        #[name(en = "Chip number", zh = "芯片编号", ja = "チップ番号")]
-        #[advanced]
-        chip_number: String = "6710 ",
-        #[name(en = "Chip number in boot mode", zh = "引导模式的芯片编号", ja = "ブートモードのチップ番号")]
-        #[advanced]
-        boot_chip_number: String = "6709 ",
-        #[name(en = "Firmware version", zh = "固件版本", ja = "ファームウェアのバージョン")]
-        #[advanced]
-        fw_ver: u8 = 0x90,
-        #[name(en = "Firmware checksum", zh = "固件校验和", ja = "ファームウェアのチェックサム")]
-        #[advanced]
-        fw_sum: u16 = 0xADF7,
-    }
+    pub struct Settings {}
 }
 
 pub struct Led15093;
@@ -170,17 +182,13 @@ impl Emulator for Led15093 {
     type Device = builtin::Led15093;
     type Config = Settings;
 
-    fn init(_ctx: Ctx, commands: Handlers, iface: Export, config: Settings) -> Result<()> {
+    fn init(_ctx: Ctx, commands: Handlers, iface: Export, _: Settings) -> Result<()> {
         let snapshots = commands.snapshot_publisher();
         handle_state(
             commands,
             Boards {
                 boards: BTreeMap::new(),
-                board_number: padded(&config.board_number),
-                chip_number: padded(&config.chip_number),
-                boot_chip_number: padded(&config.boot_chip_number),
-                fw_ver: config.fw_ver,
-                fw_sum: config.fw_sum,
+                said: iface.state("board", MergeMode::Highest)?,
                 updated: iface.state("led15093.updated", MergeMode::Latest)?,
             },
             Boards::handle,
@@ -207,6 +215,21 @@ mod tests {
         assert_eq!(reply[7..9], [0xAD, 0xF7]);
         let reply = answer(&mut rig.device.process(&mut request(2, 0x11, &[0x34, 0x12])));
         assert_eq!(reply[7..9], [0x12, 0x34]);
+    }
+
+    #[test]
+    fn the_board_is_the_one_that_the_game_says_its_cabinet_has() {
+        let rig = Rig::new("led15093", "", "SDDT", |ch| Board::new(ch, 0));
+        let said = rig.service("led15093").state("board").unwrap();
+        said.set(b"15093-06\t6710A\t6709 \tA0\tAA53");
+        let reply = answer(&mut rig.device.process(&mut request(2, 0xF0, &[])));
+        assert_eq!(&reply[7..], b"15093-06\n6710A\xFF\xA0\xCC\x00");
+        let reply = answer(&mut rig.device.process(&mut request(2, 0xF2, &[])));
+        assert_eq!(reply[7..9], [0xAA, 0x53]);
+        // What is no board is not taken for one.
+        said.set(b"15093-06");
+        let reply = answer(&mut rig.device.process(&mut request(2, 0xF2, &[])));
+        assert_eq!(reply[7..9], [0xAD, 0xF7]);
     }
 
     #[test]

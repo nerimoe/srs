@@ -48,6 +48,12 @@ struct Cabinet {
     /// The devices that the game opens itself, where it leaves all else to amdaemon: it gets
     /// these of srs and nothing more. `None` for a game that needs all of srs, as amdaemon does.
     game_devices: Option<&'static [&'static str]>,
+    /// What its boards of model 15093 say they are, where the game does not take the usual
+    /// one: see the state `board` of `led15093`.
+    led15093: Option<&'static str>,
+    /// The model of its card reader, where it is not the current one: see the state `model` of
+    /// `nfc`.
+    reader: Option<u8>,
     shows: Shows,
 }
 
@@ -199,6 +205,8 @@ game!(
             changes: &[],
             // The game drives the lights of the buttons and of the cabinet itself.
             game_devices: Some(&["led15070.0", "led15070.1"]),
+            led15093: None,
+            reader: None,
             shows: Shows::Unity(2160, 1920),
         }
     }
@@ -225,11 +233,14 @@ game!(
     panels::mu3,
     |()| {
         Cabinet {
-            // The board of the billboard and the towers, which the game drives itself.
+            // The board of the lights of the side buttons, which the game drives itself.
             devices: vec![("led15093.0", serial(3))],
             dipsw: &[],
             changes: &[],
             game_devices: Some(&["led15093.0"]),
+            // The game calls the firmware of any other out of date.
+            led15093: Some("15093-06\t6710A\t6709 \tA0\tAA53"),
+            reader: None,
             shows: Shows::Unity(1080, 1920),
         }
     },
@@ -277,6 +288,9 @@ game!(
             dipsw: &[],
             changes: &[],
             game_devices: None,
+            led15093: None,
+            // The first model.
+            reader: Some(1),
             shows: Shows::D3d9,
         }
     }
@@ -328,7 +342,16 @@ impl ChusanSettings {
         }
         let dipsw: &[(u8, bool)] =
             if cvt { &[(2, true), (3, true)] } else { &[(2, false), (3, false)] };
-        Cabinet { devices, dipsw, changes: CHUSAN_CHANGES, game_devices: None, shows: Shows::D3d9 }
+        Cabinet {
+            devices,
+            dipsw,
+            changes: CHUSAN_CHANGES,
+            game_devices: None,
+            led15093: None,
+            // The CVT cabinet has the model before the current one.
+            reader: cvt.then_some(2),
+            shows: Shows::D3d9,
+        }
     }
 }
 
@@ -451,6 +474,20 @@ fn describe(ctx: Ctx, cabinet: Cabinet) -> Result<()> {
         ctx.when_service("launch", move |_, launch| {
             let state = launch.state("game_devices")?;
             state.set(devices.join("\n").as_bytes());
+            Ok(state)
+        })?;
+    }
+    if let Some(board) = cabinet.led15093 {
+        ctx.when_service("led15093", move |_, boards| {
+            let state = boards.state("board")?;
+            state.set(board.as_bytes());
+            Ok(state)
+        })?;
+    }
+    if let Some(model) = cabinet.reader {
+        ctx.when_service("nfc", move |_, reader| {
+            let state = reader.state("model")?;
+            state.set(model.to_string().as_bytes());
             Ok(state)
         })?;
     }

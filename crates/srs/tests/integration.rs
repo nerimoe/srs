@@ -1551,7 +1551,11 @@ fn two_processes_at_once_via_launch_and_unused_warnings_once() {
          typo_launch = 1\n\
          \n\
          [srs.openssl]\n\
-         typo_openssl = 'oops'\n"
+         typo_openssl = 'oops'\n\
+         \n\
+         # The processes below look for the current reader, not the first one of this cabinet.\n\
+         [emulate.nfc]\n\
+         gen = 3\n"
     ));
 
     let out = Command::new(srs_exe())
