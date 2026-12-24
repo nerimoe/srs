@@ -302,6 +302,9 @@ pub type StopFn = unsafe extern "C" fn(user_data: *mut c_void) -> HResult;
 /// The settings have changed. `S_OK` if the plugin has applied them, `S_FALSE` to start it again.
 pub type UpdateFn = unsafe extern "C" fn(user_data: *mut c_void) -> HResult;
 
+/// The topology has changed, see `Api::on_topology`.
+pub type TopologyFn = unsafe extern "C" fn(user_data: *mut c_void, seq: u64);
+
 /// Optional destructor called once when a subscription ends (`state_unsubscribe` or plugin stop).
 pub type DropFn = unsafe extern "C" fn(user_data: *mut c_void);
 
@@ -452,9 +455,6 @@ pub struct Api {
         unsafe extern "C" fn(ctx: H, cb: Option<UpdateFn>, user_data: *mut c_void) -> HResult,
     /// If plugins are starting or stopping, waits until that is done and returns 1.
     pub wait_for_changes: unsafe extern "C" fn(ctx: H, timeout_ms: u32) -> i32,
-    /// Waits up to `timeout_ms` until the service's change counter differs from `seen`, returning
-    /// the current sequence (`timeout_ms == 0` reads the current sequence without waiting).
-    pub export_wait_changed: unsafe extern "C" fn(export: H, seen: u64, timeout_ms: u32) -> u64,
 
     pub enum_services:
         unsafe extern "C" fn(ctx: H, cb: Option<ServiceEnumFn>, user_data: *mut c_void),
@@ -466,7 +466,11 @@ pub struct Api {
     ),
     pub enum_connections:
         unsafe extern "C" fn(ctx: H, cb: Option<ConnectionEnumFn>, user_data: *mut c_void),
-    pub topology_wait_changed: unsafe extern "C" fn(ctx: H, seen: u64, timeout_ms: u32) -> u64,
+    /// Calls `cb` whenever what `enum_services`, `enum_members`, `enum_connections` and
+    /// `enum_listeners` give has changed, with a sequence number that grows. Several changes at
+    /// once may be told as one. Nothing has to wait for a change.
+    pub on_topology:
+        unsafe extern "C" fn(ctx: H, cb: Option<TopologyFn>, user_data: *mut c_void) -> HResult,
 
     /// Describes settings that the plugin only knows of while it runs, such as one for each thing
     /// that it finds. Users read of them in the config as of those of `add_setting`, with their
@@ -647,6 +651,6 @@ mod tests {
             size_of::<super::CSetting>(),
             size_of::<super::CSettingText>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [432, 88, 80, 128, 32, 56, 40]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 80, 128, 32, 56, 40]));
     }
 }

@@ -1,7 +1,6 @@
 //! Read-only view of the services, members, refs, connections, and topology on the bus.
 
 use std::ffi::{c_void, CStr};
-use std::time::Duration;
 
 use crate::control::Control;
 use crate::{abi, c_str, slice, Ctx, MergeMode, RefTransform, H};
@@ -249,19 +248,6 @@ impl Graph {
             }
         }
         None
-    }
-
-    pub fn topology_seq(&self) -> u64 {
-        unsafe { (self.0.api().topology_wait_changed)(self.0 .0, 0, 0) }
-    }
-
-    /// Waits up to `timeout` until the bus topology changes from `seen`, returning the current seq.
-    pub fn wait_changed(&self, seen: u64, timeout: Duration) -> u64 {
-        if timeout.is_zero() {
-            return self.topology_seq();
-        }
-        let ms = timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
-        unsafe { (self.0.api().topology_wait_changed)(self.0 .0, seen, ms) }
     }
 }
 

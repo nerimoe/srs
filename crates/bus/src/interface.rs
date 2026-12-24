@@ -2001,7 +2001,8 @@ impl Interface {
             }
             Member::Hook(hook) => {
                 hook.set_label(format!("{}.{name}", self.name));
-                hook.attach_watch(self.changes.clone());
+                // Who handles a hook is part of the topology, as who listens to a state is.
+                hook.attach_watch(self.topology.clone().unwrap_or_else(|| self.changes.clone()));
                 if let Some(claims) = self.claims.get() {
                     hook.attach_claims(claims.clone());
                 }

@@ -309,6 +309,8 @@ typedef struct srs_setting_text {
 
 /* The settings have changed. S_OK if the plugin has applied them, S_FALSE to start it again. */
 typedef HRESULT (*srs_update_fn)(void *user_data);
+/* The topology has changed, see srs_on_topology. */
+typedef void (*srs_topology_fn)(void *user_data, uint64_t seq);
 
 /* Optional destructor called once when a subscription ends (`srs_state_unsubscribe` or plugin stop). */
 typedef void (*srs_drop_fn)(void *user_data);
@@ -418,12 +420,11 @@ struct srs_api {
     void (*setting_keys)(srs_ctx *, srs_write_bytes_fn write_out, void *write_data);
     HRESULT (*on_update)(srs_ctx *, srs_update_fn, void *user_data);
     int32_t (*wait_for_changes)(srs_ctx *, uint32_t timeout_ms);
-    uint64_t (*export_wait_changed)(srs_exported *, uint64_t seen, uint32_t timeout_ms);
 
     void (*enum_services)(srs_ctx *, srs_service_enum_fn, void *user_data);
     void (*enum_members)(srs_ctx *, const char *service, srs_member_enum_fn, void *user_data);
     void (*enum_connections)(srs_ctx *, srs_connection_enum_fn, void *user_data);
-    uint64_t (*topology_wait_changed)(srs_ctx *, uint64_t seen, uint32_t timeout_ms);
+    HRESULT (*on_topology)(srs_ctx *, srs_topology_fn, void *user_data);
 
     HRESULT (*describe_settings)(srs_ctx *, const srs_setting *settings, size_t count,
                                  const srs_setting_text *texts, size_t text_count);
@@ -659,14 +660,12 @@ static inline HRESULT srs_describe_settings(srs_ctx *ctx, const srs_setting *set
     return ctx->api->describe_settings(ctx, settings, count, texts, text_count);
 }
 
-static inline uint64_t srs_topology_seq(srs_ctx *ctx)
+/* Runs `callback` whenever what srs_enum_services, srs_enum_members, srs_enum_connections and
+   srs_enum_listeners give has changed, with a sequence number that grows. Several changes at once
+   may be told as one. */
+static inline HRESULT srs_on_topology(srs_ctx *ctx, srs_topology_fn callback, void *user_data)
 {
-    return ctx->api->topology_wait_changed(ctx, 0, 0);
-}
-
-static inline uint64_t srs_topology_wait_changed(srs_ctx *ctx, uint64_t seen, uint32_t timeout_ms)
-{
-    return ctx->api->topology_wait_changed(ctx, seen, timeout_ms);
+    return ctx->api->on_topology(ctx, callback, user_data);
 }
 
 /* Teaches srs to load another kind of plugin, such as scripts. The callback is asked about every
@@ -979,15 +978,8 @@ static inline srs_exported *srs_open_service(srs_ctx *ctx, const char *name)
     return ctx->api->open_service(ctx, name);
 }
 
-static inline uint64_t srs_export_change_seq(srs_exported *exported)
-{
-    return exported->api->export_wait_changed(exported, 0, 0);
 }
 
-static inline uint64_t srs_export_wait_changed(
-        srs_exported *exported, uint64_t seen, uint32_t timeout_ms)
-{
-    return exported->api->export_wait_changed(exported, seen, timeout_ms);
 }
 
 static inline srs_interface *srs_resolve_service(srs_ctx *ctx, const char *name)

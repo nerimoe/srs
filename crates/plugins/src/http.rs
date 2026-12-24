@@ -140,8 +140,13 @@ impl Plugin for Http {
         engine.sync_topology();
 
         let topo_engine = Arc::clone(&engine);
-        let topo_ctx = ctx;
-        ctx.spawn("http-topology", move |stop| run_topology_loop(topo_ctx, stop, topo_engine))?;
+        ctx.on_topology(move |seq| {
+            if !topo_engine.stopping.load(Ordering::Acquire) {
+                topo_engine.topology_seq.store(seq, Ordering::Release);
+                topo_engine.sync_topology();
+                topo_engine.broadcast_topology(seq);
+            }
+        })?;
 
         let accept_engine = Arc::clone(&engine);
         ctx.spawn("http-accept", move |stop| run_accept_loop(stop, accept_engine, listener))?;
@@ -256,6 +261,8 @@ struct Engine {
     hosts: Hosts,
     request_hook: Hook,
     stopping: AtomicBool,
+    /// Of the topology, as it was last told.
+    topology_seq: AtomicU64,
     next_id: AtomicU64,
     service_gen: AtomicU64,
     ping_interval: Duration,
@@ -275,6 +282,7 @@ impl Engine {
             hosts,
             request_hook,
             stopping: AtomicBool::new(false),
+            topology_seq: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             service_gen: AtomicU64::new(1),
             ping_interval: DEFAULT_PING_INTERVAL,
@@ -945,18 +953,6 @@ fn subscribe_state(engine: &Arc<Engine>, info: &MemberInfo, state: &State) -> Op
         .ok()
 }
 
-fn run_topology_loop(ctx: Ctx, stop: Stop, engine: Arc<Engine>) {
-    let mut seen = ctx.graph().topology_seq();
-    while !stop.is_set() && !engine.stopping.load(Ordering::Acquire) {
-        let next = ctx.graph().wait_changed(seen, Duration::from_millis(250));
-        if next != seen && !stop.is_set() && !engine.stopping.load(Ordering::Acquire) {
-            seen = next;
-            engine.sync_topology();
-            engine.broadcast_topology(seen);
-        }
-    }
-}
-
 fn run_accept_loop(stop: Stop, engine: Arc<Engine>, listener: TcpListener) {
     for incoming in listener.incoming() {
         if stop.is_set() || engine.stopping.load(Ordering::Acquire) {
@@ -1012,7 +1008,7 @@ fn handle_connection(engine: Arc<Engine>, mut stream: TcpStream) {
 
     if req.path == "/api/graph" && req.method == "GET" {
         engine.sync_topology();
-        let json = graph_json(&engine.ctx.graph());
+        let json = graph_json(&engine.ctx.graph(), engine.topology_seq.load(Ordering::Acquire));
         write_json(&mut stream, 200, &json);
         return;
     }
@@ -1130,7 +1126,7 @@ fn serve_ws(
     }
 
     engine.sync_topology();
-    let seq = engine.ctx.graph().topology_seq();
+    let seq = engine.topology_seq.load(Ordering::Acquire);
     let Ok(mut write_stream) = stream.try_clone() else { return };
     let Ok(stored_stream) = stream.try_clone() else { return };
     let (tx, rx) = mpsc::sync_channel::<WsOut>(WS_CLIENT_QUEUE);
@@ -1840,7 +1836,7 @@ fn member_json_with_state(
     })
 }
 
-fn graph_json(graph: &Graph) -> Value {
+fn graph_json(graph: &Graph, seq: u64) -> Value {
     let services: Vec<Value> = graph
         .services()
         .into_iter()
@@ -1880,7 +1876,7 @@ fn graph_json(graph: &Graph) -> Value {
         })
         .collect();
     json!({
-        "seq": graph.topology_seq(),
+        "seq": seq,
         "services": services,
         "members": members,
         "connections": connections,
@@ -2675,7 +2671,7 @@ mod tests {
 
         let topo = ws.read_until(|v| v["type"] == "topology");
         let seq = topo["seq"].as_u64().unwrap();
-        // Settle the `when_service("late")` scope queued by `run_topology_loop`.
+        // Settle the `when_service("late")` scope queued when the topology changed.
         context.instances.settle(context);
         let (code, graph) = http_request(addr, "GET", "/api/graph", None);
         assert_eq!(code, 200);

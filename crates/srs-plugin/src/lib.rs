@@ -629,6 +629,23 @@ impl Ctx {
         }
     }
 
+    /// Runs `f` whenever the topology has changed, which [`Self::graph`] gives: services,
+    /// members, references, connections and listeners. `f` gets a sequence number that grows;
+    /// several changes at once may be told as one.
+    pub fn on_topology(&self, f: impl Fn(u64) + Send + Sync + 'static) -> Result<()> {
+        unsafe extern "C" fn call<F: Fn(u64)>(user_data: *mut c_void, seq: u64) {
+            guard(user_data, (), |f: &F| f(seq))
+        }
+        fn thunk<F: Fn(u64)>(_: &F) -> abi::TopologyFn {
+            call::<F>
+        }
+        let cb = thunk(&f);
+        match unsafe { (self.0.api().on_topology)(self.0 .0, Some(cb), leak(self.0, f)) } {
+            hr if hr < 0 => err("cannot listen to the topology"),
+            _ => Ok(()),
+        }
+    }
+
     /// Runs `f` when the settings have changed. Without this, the plugin starts again.
     pub fn on_update(&self, f: impl Fn() -> Result<Update> + Send + Sync + 'static) -> Result<()> {
         unsafe extern "C" fn call<F: Fn() -> Result<Update>>(user_data: *mut c_void) -> HResult {
@@ -1402,21 +1419,6 @@ impl Export {
     }
 
     /// Current change counter for this exported service (bumped on state and hook mutations).
-    pub fn change_seq(&self) -> u64 {
-        unsafe { (self.0.api().export_wait_changed)(self.0 .0, 0, 0) }
-    }
-
-    /// Waits up to `timeout` until this exported service's change counter differs from `seen`,
-    /// returning the current sequence.
-    pub fn wait_changed(&self, seen: u64, timeout: Duration) -> u64 {
-        if timeout.is_zero() {
-            return self.change_seq();
-        }
-        let ms = timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
-        unsafe { (self.0.api().export_wait_changed)(self.0 .0, seen, ms) }
-    }
-
-    /// True once the owning plugin has started stopping.
     pub fn is_stopping(&self) -> bool {
         unsafe { (self.0.api().is_stopping)(self.0 .0) != 0 }
     }

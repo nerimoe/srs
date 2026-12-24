@@ -17,13 +17,13 @@ use bus::{
 use srs_plugin::abi::{
     Api, CBitMap, CMirrorEvent, CMirrorSpec, CRawDevice, CSetting, CSettingText, CTransform,
     CWireFraming, ConnectionEnumFn, DropFn, Handle, HookFn, InitFn, ListenerEnumFn, LoaderFn,
-    MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, UpdateFn, ValueFn, WriteBytesFn,
-    ABI_VERSION, CHECKSUM_NEG_SUM, CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR, ESCAPE_ADD,
-    ESCAPE_NONE, ESCAPE_SUB, ESCAPE_XOR, FRAMING_DELIMITED, FRAMING_RAW, HOOK_OUT_MODIFIED,
-    HOOK_OUT_STOPPED, HOOK_STOP, MIRROR_EVENT_FLAG_WRITE_BEHIND, MIRROR_HID_READ, MIRROR_IOCTL,
-    MIRROR_NONE, MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM, MIRROR_WRITE_BEHIND, NOBODY,
-    TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT, TRANSPORT_HID, TRANSPORT_IOCTL,
-    TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
+    MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, TopologyFn, UpdateFn, ValueFn,
+    WriteBytesFn, ABI_VERSION, CHECKSUM_NEG_SUM, CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR,
+    ESCAPE_ADD, ESCAPE_NONE, ESCAPE_SUB, ESCAPE_XOR, FRAMING_DELIMITED, FRAMING_RAW,
+    HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP, MIRROR_EVENT_FLAG_WRITE_BEHIND,
+    MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE, MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM,
+    MIRROR_WRITE_BEHIND, NOBODY, TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
+    TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -205,11 +205,10 @@ static API: Api = Api {
     setting_keys,
     on_update,
     wait_for_changes,
-    export_wait_changed,
     enum_services,
     enum_members,
     enum_connections,
-    topology_wait_changed,
+    on_topology,
     describe_settings,
     enum_listeners,
 };
@@ -1294,17 +1293,6 @@ unsafe extern "C" fn wait_for_changes(ctx: *mut Handle, timeout_ms: u32) -> i32 
     ctx.inner.context.bus.wait_for_changes(ctx.plugin, timeout) as i32
 }
 
-unsafe extern "C" fn export_wait_changed(export: *mut Handle, seen: u64, timeout_ms: u32) -> u64 {
-    let export = live!(InterfaceObject, export);
-    let watch = export.inner.watch();
-    if timeout_ms == 0 || !export.plugin.alive() {
-        return watch.seq();
-    }
-    watch.wait_changed_while(seen, Duration::from_millis(timeout_ms as u64), || {
-        export.plugin.alive()
-    })
-}
-
 unsafe extern "C" fn enum_services(
     ctx: *mut Handle,
     cb: Option<ServiceEnumFn>,
@@ -1441,16 +1429,21 @@ unsafe extern "C" fn enum_listeners(
     }
 }
 
-unsafe extern "C" fn topology_wait_changed(ctx: *mut Handle, seen: u64, timeout_ms: u32) -> u64 {
-    let ctx = live!(CtxObject, ctx);
-    if timeout_ms == 0 || !ctx.plugin.alive() {
-        return ctx.inner.context.bus.topology_seq();
-    }
-    ctx.inner.context.bus.wait_topology_changed(
-        ctx.plugin,
-        seen,
-        Duration::from_millis(timeout_ms as u64),
-    )
+unsafe extern "C" fn on_topology(
+    ctx: *mut Handle,
+    cb: Option<TopologyFn>,
+    user_data: *mut c_void,
+) -> HRESULT {
+    let ctx = live!(CtxObject, ctx, E_HANDLE);
+    let Some(cb) = cb else { return E_INVALIDARG };
+    let user_data = UserData(user_data);
+    let told = move |seq| {
+        // The whole of it, which may go to another thread, and not the pointer in it.
+        let user_data = &user_data;
+        unsafe { cb(user_data.0, seq) }
+    };
+    ctx.inner.context.bus.on_topology(ctx.plugin, told);
+    S_OK
 }
 
 unsafe extern "C" fn hook_detach_stuck(hook: *mut Handle, min_age_ms: u32) -> u32 {

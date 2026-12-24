@@ -760,28 +760,11 @@ impl Keyboard {
         Coordinator::log_invalid(ctx, &config.invalid);
         let coord = Arc::new(Coordinator::new(ctx, config, rebuilds));
         let stopped = Arc::new(AtomicBool::new(false));
-        // Taken before the first rebuild, so that no change after it goes unnoticed while the
-        // watcher thread starts.
-        let first_seen = ctx.graph().topology_seq();
-        coord.rebuild();
-
-        // Topology watcher: wakes coordinator only when services, members, refs, or connections change.
+        // Before the first rebuild, so that no change after it goes unnoticed: the coordinator
+        // is woken when services, members, refs, or connections change.
         let topo_coord = Arc::clone(&coord);
-        let topo_stop = Arc::clone(&stopped);
-        ctx.spawn("topology", move |stop| {
-            let graph = ctx.graph();
-            let mut seen = first_seen;
-            while !stop.is_set() {
-                let next = graph.wait_changed(seen, Duration::from_secs(60));
-                if stop.is_set() || topo_stop.load(Ordering::Acquire) {
-                    break;
-                }
-                if next != seen {
-                    seen = next;
-                    topo_coord.signal_rebuild();
-                }
-            }
-        })?;
+        ctx.on_topology(move |_| topo_coord.signal_rebuild())?;
+        coord.rebuild();
 
         // Coordinator thread: rebuilds only when signalled, and warns once after changes settle.
         let run_coord = Arc::clone(&coord);

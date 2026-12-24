@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use crate::abi::{CCommand, NOBODY};
 use crate::command::{raw_command, run, CommandRecord, Commands, Wait, OP_CLOSE, OP_OPEN};
 use crate::{
-    panic_message, raise_thread_priority, slice, Ctx, Export, Flow, Forward, Hook, MergeMode,
-    Result, State, THREAD_TIMEOUT,
+    panic_message, raise_thread_priority, slice, Ctx, Flow, Forward, Hook, MergeMode, Result,
+    State, THREAD_TIMEOUT,
 };
 
 /// How long a command may take. Games give up on a device that does not answer for 2 seconds, often for
@@ -49,7 +49,6 @@ pub fn serve_mux_waiting(
     let refresh = svc.state("refresh", MergeMode::Latest)?;
     let mux = Arc::new(Multiplexer {
         ctx,
-        svc,
         commands,
         wait,
         command: svc.hook("command")?,
@@ -60,24 +59,22 @@ pub fn serve_mux_waiting(
         refresh,
         refreshing: Mutex::new(None),
         holders: Mutex::default(),
-        holders_rev: AtomicU64::new(0),
         kept: Mutex::default(),
         snapshot_requested: AtomicBool::new(false),
         snapshot_sent: Mutex::new(None),
-        active: Mutex::new(ActiveWorker {
-            closed: false,
-            worker: worker.clone(),
-            handle: None,
-            snapshot_watcher: None,
-        }),
+        active: Mutex::new(ActiveWorker { closed: false, worker: worker.clone(), handle: None }),
+        watching: Mutex::new(None),
     });
+    // Whoever answers commands may come and go at any time.
+    let watching = mux.clone();
+    ctx.on_topology(move |_| watching.handlers_changed())?;
     let snap_mux = mux.clone();
     svc.state("snapshot", MergeMode::Latest)?.subscribe(true, move |u| {
         let Some(data) = u.data else { return };
         let want = data.first().copied().unwrap_or(0) != 0;
         snap_mux.snapshot_requested.store(want, Ordering::Release);
         if want {
-            snap_mux.ensure_snapshot_watcher();
+            snap_mux.watch_handlers();
         }
         snap_mux.sync_snapshot(want);
     })?;
@@ -107,10 +104,10 @@ pub fn serve_mux_waiting(
     }
     let stopped = mux.clone();
     ctx.on_stop_checked(move || {
-        let (worker, handle, snap_handle) = {
+        let (worker, handle) = {
             let mut active = stopped.active.lock().unwrap();
             active.closed = true;
-            (active.worker.clone(), active.handle.take(), active.snapshot_watcher.take())
+            (active.worker.clone(), active.handle.take())
         };
         worker.close();
         let deadline = Instant::now() + THREAD_TIMEOUT;
@@ -128,9 +125,6 @@ pub fn serve_mux_waiting(
         if let Some(handle) = handle {
             clean &= join_before("commands", handle);
         }
-        if let Some(snap_handle) = snap_handle {
-            clean &= join_before("snapshot", snap_handle);
-        }
         clean
     });
     commands.claim(move |cmd| {
@@ -141,7 +135,6 @@ pub fn serve_mux_waiting(
 
 struct Multiplexer {
     ctx: Ctx,
-    svc: Export,
     commands: Commands,
     wait: Option<Wait>,
     command: Hook,
@@ -155,19 +148,20 @@ struct Multiplexer {
     refreshing: Mutex<Option<Forward>>,
     /// By unit and address: holding the card reader does not hold its LED board.
     holders: Mutex<BTreeMap<(u32, u32), u32>>,
-    holders_rev: AtomicU64,
     /// By unit, address and opcode
     kept: Mutex<BTreeMap<(u32, u32, u32), Kept>>,
     snapshot_requested: AtomicBool,
     snapshot_sent: Mutex<Option<bool>>,
     active: Mutex<ActiveWorker>,
+    /// The handlers as they were when the answers were last made, once snapshots were asked
+    /// for: see [`Self::handlers_changed`].
+    watching: Mutex<Option<(u64, u64)>>,
 }
 
 struct ActiveWorker {
     closed: bool,
     worker: Arc<Worker>,
     handle: Option<JoinHandle<()>>,
-    snapshot_watcher: Option<JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -274,24 +268,9 @@ impl Multiplexer {
         }
     }
 
-    fn ensure_snapshot_watcher(self: &Arc<Self>) {
-        let mut active = self.active.lock().unwrap();
-        if active.closed || active.snapshot_watcher.is_some() {
-            return;
-        }
-        let mux = self.clone();
-        // Before the thread is there: a handler that comes until it runs would go unseen.
-        let seen = self.handlers_rev();
-        let label = format!("{}-snapshot", self.ctx.name());
-        match std::thread::Builder::new().name(label).spawn(move || {
-            let ctx = mux.ctx;
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| mux.watch_snapshots(seen))) {
-                ctx.log(format!("a thread panicked: {}", panic_message(&*panic)));
-            }
-        }) {
-            Ok(handle) => active.snapshot_watcher = Some(handle),
-            Err(err) => self.ctx.log(format!("cannot start snapshot watcher: {err}")),
-        }
+    /// From now on the answers are made again when whoever has a say in them changes.
+    fn watch_handlers(&self) {
+        self.watching.lock().unwrap().get_or_insert_with(|| self.handlers_rev());
     }
 
     fn is_closed(&self) -> bool {
@@ -299,22 +278,23 @@ impl Multiplexer {
     }
 
     /// Changes with whoever has a say in the answers.
-    fn handlers_rev(&self) -> (u64, u64, u64) {
-        (self.command.rev(), self.reply.rev(), self.holders_rev.load(Ordering::Acquire))
+    fn handlers_rev(&self) -> (u64, u64) {
+        (self.command.rev(), self.reply.rev())
     }
 
-    /// Rebuilds the answers when [`Self::handlers_rev`] is not what was `seen` any more.
-    fn watch_snapshots(&self, mut seen: (u64, u64, u64)) {
-        while !self.is_closed() && !self.svc.is_stopping() {
-            let seq = self.svc.change_seq();
-            let now = self.handlers_rev();
-            if std::mem::replace(&mut seen, now) != now {
-                self.sync_snapshot(true);
-            }
-            if self.is_closed() || self.svc.is_stopping() {
-                break;
-            }
-            let _ = self.svc.wait_changed(seq, Duration::from_secs(60));
+    /// The topology has changed: makes the answers again if the handlers are not those that
+    /// they were made with. Who holds a device does so itself, as it changes.
+    fn handlers_changed(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let now = self.handlers_rev();
+        let changed = match &mut *self.watching.lock().unwrap() {
+            Some(seen) => std::mem::replace(seen, now) != now,
+            None => false,
+        };
+        if changed {
+            self.sync_snapshot(true);
         }
     }
 
@@ -465,7 +445,6 @@ impl Multiplexer {
                 holders.len() != before
             };
             if changed {
-                self.holders_rev.fetch_add(1, Ordering::Release);
                 self.sync_snapshot(true);
             }
             {
@@ -584,7 +563,6 @@ impl Multiplexer {
             }
         };
         if changed {
-            self.holders_rev.fetch_add(1, Ordering::Release);
             self.sync_snapshot(true);
         }
     }

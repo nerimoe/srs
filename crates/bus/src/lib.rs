@@ -13,7 +13,7 @@ mod mirror;
 mod plugin;
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,9 @@ pub struct Bus {
     connections: Arc<RwLock<Vec<Arc<Connection>>>>,
     next_connection: AtomicU64,
     topology: Arc<ChangeWatch>,
+    /// Those that are told when the topology has changed, see [`Self::on_topology`].
+    topology_heard: Arc<Mutex<Vec<TopologyHeard>>>,
+    topology_told: AtomicBool,
     /// Changes whenever [`Self::displaced`] may say something else: a device is claimed or given
     /// back, or a hook that only one plugin can have gets or loses one.
     claims: Arc<ChangeWatch>,
@@ -51,6 +54,8 @@ pub struct Bus {
     /// The sources that states do not hear.
     ignores: Arc<ignore::Ignores>,
 }
+
+type TopologyHeard = (Arc<Plugin>, Arc<dyn Fn(u64) + Send + Sync>);
 
 /// A plugin that has got nothing of what it has claimed for itself, as others take precedence.
 pub struct Displaced {
@@ -415,17 +420,36 @@ impl Bus {
         self.topology.seq()
     }
 
-    /// Waits up to `timeout` until the bus topology changes from `seen`, or `plugin` starts
-    /// stopping. Returns the current topology sequence.
-    pub fn wait_topology_changed(&self, plugin: &Plugin, seen: u64, timeout: Duration) -> u64 {
-        if timeout.is_zero() || !plugin.alive() {
-            return self.topology.seq();
+    /// Runs `f` on the queue of `plugin` whenever the topology has changed, with its sequence:
+    /// services, members, references, connections and listeners. Several changes at once may be
+    /// told as one. It ends when the plugin stops.
+    pub fn on_topology(&self, plugin: &Arc<Plugin>, f: impl Fn(u64) + Send + Sync + 'static) {
+        self.topology_heard.lock().unwrap().push((plugin.clone(), Arc::new(f)));
+        if self.topology_told.swap(true, Ordering::AcqRel) {
+            return;
         }
-        if !plugin.topo_wakeup.swap(true, Ordering::AcqRel) {
-            let topo = self.topology.clone();
-            plugin.own(move || topo.notify());
-        }
-        self.topology.wait_changed_while(seen, timeout, || plugin.alive())
+        // One thread tells them all. It goes when the bus is gone, the next time it wakes.
+        let (watch, heard) = (self.topology.clone(), Arc::downgrade(&self.topology_heard));
+        // As it is now: a change until the thread runs is told as well.
+        let mut seen = watch.seq();
+        let teller = std::thread::Builder::new().name("srs-topology".into());
+        let _ = teller.spawn(move || loop {
+            let now = watch.wait_changed(seen, Duration::from_secs(3600));
+            let Some(heard) = heard.upgrade() else { return };
+            if std::mem::replace(&mut seen, now) == now {
+                continue;
+            }
+            let mut heard = heard.lock().unwrap();
+            heard.retain(|(plugin, _)| plugin.alive());
+            for (plugin, f) in heard.iter() {
+                let (entered, f) = (plugin.clone(), f.clone());
+                plugin.post(move || {
+                    if let Some(_inside) = entered.enter() {
+                        f(now);
+                    }
+                });
+            }
+        });
     }
 
     /// Lists all live services on the bus.
@@ -1249,7 +1273,7 @@ mod tests {
     }
 
     #[test]
-    fn topology_watch_notifies_and_unblocks_on_stop() {
+    fn topology_changes_are_told_to_those_that_listen() {
         let bus = Bus::default();
         let [owner, watcher] = ["owner", "watcher"].map(|n| bus.add_plugin(n, n).unwrap());
         let seq0 = bus.topology_seq();
@@ -1257,19 +1281,18 @@ mod tests {
         let seq1 = bus.topology_seq();
         assert!(seq1 > seq0);
 
+        let (told, heard) = std::sync::mpsc::channel();
+        bus.on_topology(&watcher, move |seq| told.send(seq).unwrap_or(()));
         svc.add_described("btn", Member::State(Arc::default()), Some(b"desc"));
         let seq2 = bus.topology_seq();
         assert!(seq2 > seq1);
         assert_eq!(&*bus.members(Some("svc"))[0].descriptor, b"desc");
+        assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(seq2));
 
-        std::thread::scope(|s| {
-            let b = &bus;
-            let w = &watcher;
-            let t = s.spawn(move || b.wait_topology_changed(w, seq2, Duration::from_secs(5)));
-            std::thread::sleep(Duration::from_millis(20));
-            bus.remove_plugin(&watcher);
-            t.join().unwrap();
-        });
+        // One that has stopped hears nothing more.
+        bus.remove_plugin(&watcher);
+        svc.add_described("more", Member::State(Arc::default()), None);
+        assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
     }
 
     #[test]

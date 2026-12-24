@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
@@ -293,20 +293,12 @@ impl Emulator for Io4Board {
         }
         let watch_hook = frame_hook;
         let watch_cmds = commands.clone();
-        // Before the thread is there: a handler that comes until it runs would go unseen.
-        let mut seen_hook = watch_hook.rev();
-        ctx.spawn("frame-watch", move |stop| {
-            while !stop.is_set() && !iface.is_stopping() {
-                let seq = iface.change_seq();
-                let hook_rev = watch_hook.rev();
-                if hook_rev != seen_hook {
-                    seen_hook = hook_rev;
-                    let _ = watch_cmds.refresh();
-                }
-                if stop.is_set() || iface.is_stopping() {
-                    break;
-                }
-                let _ = iface.wait_changed(seq, std::time::Duration::from_secs(60));
+        // Whoever handles frames may come and go at any time: the answers are made again then.
+        let seen_hook = AtomicU64::new(watch_hook.rev());
+        ctx.on_topology(move |_| {
+            let now = watch_hook.rev();
+            if seen_hook.swap(now, Ordering::AcqRel) != now {
+                let _ = watch_cmds.refresh();
             }
         })?;
 
