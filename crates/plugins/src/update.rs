@@ -164,14 +164,21 @@ impl Plugin for Updater {
                 return;
             }
             let mut board = board;
+            // Which to check: all, or those that failed, after a wait that grows.
+            let (mut only, mut wait): (Option<Vec<String>>, Duration) = (None, FIRST_RETRY);
+            // What was said of each failure, so that it is said once.
+            let mut said: BTreeMap<String, String> = BTreeMap::new();
             loop {
                 let exe = std::env::current_exe().ok().map(|path| (exe.clone(), path));
                 let plugins = srs.updatable().unwrap_or_default();
                 let all = targets(exe.clone(), plugins.clone(), &[], &urls);
                 let wanted = targets(exe, plugins, &skip, &urls);
-                board.list(&all, &wanted);
+                if only.is_none() {
+                    board.list(&all, &wanted);
+                }
                 for target in wanted {
-                    if board.is(&target.name, "ready") {
+                    let skipped = only.as_ref().is_some_and(|only| !only.contains(&target.name));
+                    if skipped || board.is(&target.name, "ready") {
                         continue;
                     }
                     board.set(&target.name, "checking", "");
@@ -180,22 +187,44 @@ impl Plugin for Updater {
                             dprintf!("Update: {}\n", staged_message(&target.name, &version, lang));
                             board.set(&target.name, "ready", &version);
                         }
-                        Ok(None) => board.set(&target.name, "latest", ""),
+                        // Said too: no line at all could also mean that nothing looked.
+                        Ok(None) => {
+                            let said = latest_message(&target.name, &target.version, lang);
+                            dprintf!("Update: {said}\n");
+                            board.set(&target.name, "latest", "");
+                        }
                         Err(_) if stop.is_set() || worker_cancel.is_aborted() => return,
                         Err(err) => {
-                            dprintf!("Update: {}: {err}\n", target.name);
-                            board.set(&target.name, "failed", &err);
+                            let why = failure_message(&err, mirror.is_empty(), lang);
+                            if said.get(&target.name) != Some(&why) {
+                                dprintf!("Update: {}: {why}\n", target.name);
+                            }
+                            board.set(&target.name, "failed", &why);
+                            said.insert(target.name.clone(), why);
                         }
                     }
                 }
-                // Until somebody asks again. What was asked meanwhile is done with this.
-                let mut next = woken.recv();
-                while let (Ok(Wake::Check), Ok(more)) = (&next, woken.try_recv()) {
-                    next = Ok(more);
+                // Until somebody asks again, or it is time to try again what failed. What was
+                // asked meanwhile is done with this.
+                let failed = board.names("failed");
+                said.retain(|name, _| failed.contains(name));
+                let mut next = match failed.is_empty() {
+                    true => woken.recv().ok(),
+                    false => match woken.recv_timeout(wait) {
+                        Ok(wake) => Some(wake),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    },
+                };
+                while let (Some(Wake::Check), Ok(more)) = (&next, woken.try_recv()) {
+                    next = Some(more);
                 }
-                if !matches!(next, Ok(Wake::Check)) || stop.is_set() {
-                    return;
-                }
+                (only, wait) = match next {
+                    _ if stop.is_set() => return,
+                    Some(Wake::Check) => (None, FIRST_RETRY),
+                    Some(Wake::Stop) => return,
+                    None => (Some(failed), later(wait)),
+                };
             }
         })?;
         // Register after ctx.spawn so LIFO stop runs abort() first and unblocks active WinHTTP I/O.
@@ -246,6 +275,11 @@ impl Board {
         self.tell();
     }
 
+    /// The names of those in `state`.
+    fn names(&self, state: &str) -> Vec<String> {
+        self.items.iter().filter(|item| item[2] == state).map(|item| item[0].clone()).collect()
+    }
+
     fn is(&self, name: &str, state: &str) -> bool {
         self.items.iter().any(|item| item[0] == name && item[2] == state)
     }
@@ -281,6 +315,14 @@ fn staged_message(name: &str, version: &str, lang: &str) -> String {
         "zh" => format!("已下载新版 {name} {version}，将在下次启动时生效"),
         "ja" => format!("新しい {name} {version} を準備しました。次回起動時から有効になります"),
         _ => format!("{name} {version} is ready and will apply on the next launch"),
+    }
+}
+
+fn latest_message(name: &str, version: &str, lang: &str) -> String {
+    match lang {
+        "zh" => format!("{name} {version} 已是最新版"),
+        "ja" => format!("{name} {version} は最新版です"),
+        _ => format!("{name} {version} is the latest version"),
     }
 }
 
@@ -657,6 +699,48 @@ fn to_wide(s: &str) -> Vec<u16> {
 fn winhttp_error(op: &str) -> String {
     let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     format!("{op} failed (win32 error {err})")
+}
+
+/// How long after a check in which something failed it is tried again, the first time.
+const FIRST_RETRY: Duration = Duration::from_secs(60);
+/// And at most: each time it takes twice as long as the last.
+const LAST_RETRY: Duration = Duration::from_secs(60 * 60);
+
+/// The wait after `wait`.
+fn later(wait: Duration) -> Duration {
+    (wait * 2).min(LAST_RETRY)
+}
+
+/// What users read when an update fails with `err`: what the network did in their words, with
+/// `err` after it, and how to get around a GitHub that cannot be reached if `no_mirror` is set.
+fn failure_message(err: &str, no_mirror: bool, lang: &str) -> String {
+    // As `winhttp_error` writes it.
+    let code = err
+        .rsplit_once("(win32 error ")
+        .and_then(|(_, code)| code.strip_suffix(')'))
+        .and_then(|code| code.parse::<u32>().ok());
+    let what = match (code, lang) {
+        (Some(12002), "zh") => "连接更新服务器超时",
+        (Some(12002), "ja") => "更新サーバーへの接続がタイムアウトしました",
+        (Some(12002), _) => "The update server did not answer in time",
+        (Some(12007), "zh") => "找不到更新服务器的地址",
+        (Some(12007), "ja") => "更新サーバーのアドレスが見つかりません",
+        (Some(12007), _) => "The address of the update server was not found",
+        (Some(12029 | 12030), "zh") => "连不上更新服务器",
+        (Some(12029 | 12030), "ja") => "更新サーバーに接続できません",
+        (Some(12029 | 12030), _) => "The update server cannot be reached",
+        (Some(12175), "zh") => "与更新服务器的安全连接失败",
+        (Some(12175), "ja") => "更新サーバーとの安全な接続に失敗しました",
+        (Some(12175), _) => "The secure connection to the update server failed",
+        _ => return err.to_string(),
+    };
+    let hint = match (no_mirror, lang) {
+        (false, _) => "",
+        (true, "zh") => "。访问不了 GitHub 时，可在 [update] 的“镜像”中填写代理地址",
+        (true, "ja") => "。GitHub に接続できない場合は、[update] の「ミラー」にプロキシのアドレスを設定してください",
+        (true, _) => ". If GitHub cannot be reached, set a proxy address as the mirror in [update]",
+    };
+    format!("{what}{hint} ({err})")
 }
 
 fn is_stopped(cancel: &Cancel, stop: Option<&Stop>) -> bool {
@@ -1532,6 +1616,33 @@ mod tests {
         assert!(!crate::loader::deferred(&dll, after));
         assert_eq!(std::fs::read(&dll).unwrap(), b"new-dll");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failures_of_the_network_are_said_in_words_and_tried_again_later_and_later() {
+        let timeout = "WinHttpReceiveResponse failed (win32 error 12002)";
+        assert_eq!(
+            failure_message(timeout, true, "zh"),
+            format!("连接更新服务器超时。访问不了 GitHub 时，可在 [update] 的“镜像”中填写代理地址 ({timeout})")
+        );
+        assert_eq!(
+            failure_message(timeout, false, "en"),
+            format!("The update server did not answer in time ({timeout})")
+        );
+        // What is no failure of the network is said as it is.
+        let other = "update SHA-256 checksum mismatch";
+        assert_eq!(failure_message(other, true, "zh"), other);
+        assert_eq!(
+            failure_message("x failed (win32 error 5)", true, "zh"),
+            "x failed (win32 error 5)"
+        );
+
+        let mut waits = vec![FIRST_RETRY];
+        for _ in 0..7 {
+            waits.push(later(*waits.last().unwrap()));
+        }
+        let minutes: Vec<u64> = waits.iter().map(|wait| wait.as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60]);
     }
 
     #[test]
