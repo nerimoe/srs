@@ -90,9 +90,6 @@ pub const SETTING_ADVANCED: u32 = 1 << 1;
 /// nobody is told what it is set to.
 pub const SETTING_SECRET: u32 = 1 << 2;
 
-/// Flags for `register_transport`.
-pub const TRANSPORT_FLAG_THROTTLE_ASYNC_READ: u32 = 1 << 0;
-
 /// Everything srs hands out (ctx, interface, export, state, hook, device) starts
 /// like this. They stay valid for the life of the process and may be used from any thread.
 #[repr(C)]
@@ -410,15 +407,8 @@ pub struct Api {
     pub hook_detach_stuck: unsafe extern "C" fn(hook: H, min_age_ms: u32) -> u32,
 
     /// `Serial`: `param0 = port`, `param1 = baud`; `Hid`: `param0 = report_len`, `param1 = period_us`.
-    pub register_transport: unsafe extern "C" fn(
-        ctx: H,
-        id: Str,
-        kind: u32,
-        path: Str,
-        param0: u32,
-        param1: u32,
-        flags: u32,
-    ) -> H,
+    pub register_transport:
+        unsafe extern "C" fn(ctx: H, id: Str, kind: u32, path: Str, param0: u32, param1: u32) -> H,
     /// `devices` is the interface of the `devices` service. Looks up the device `name`, after the
     /// `Hook` of `devices` called `resolver` (if not empty) has run on it, which may change it.
     pub get_device: unsafe extern "C" fn(devices: H, resolver: Str, name: Str) -> H,

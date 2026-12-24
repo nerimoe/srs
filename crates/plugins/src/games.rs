@@ -92,7 +92,7 @@ impl Import for Launch {
 
 /// Where lights and the like are.
 fn serial(port: u32) -> Option<Transport> {
-    Some(Transport::Serial { port, baud_rate: 115200, throttle_async_read: true })
+    Some(Transport::Serial { port, baud_rate: 115200 })
 }
 
 /// The devices whose controls a game has.

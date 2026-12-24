@@ -22,9 +22,8 @@ use srs_plugin::abi::{
     ESCAPE_NONE, ESCAPE_SUB, ESCAPE_XOR, FRAMING_DELIMITED, FRAMING_RAW, HOOK_OUT_MODIFIED,
     HOOK_OUT_STOPPED, HOOK_STOP, MIRROR_EVENT_FLAG_WRITE_BEHIND, MIRROR_HID_READ, MIRROR_IOCTL,
     MIRROR_NONE, MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM, MIRROR_WRITE_BEHIND, NOBODY,
-    TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
-    TRANSPORT_FLAG_THROTTLE_ASYNC_READ, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_SERIAL,
-    TRANSPORT_VIRTUAL,
+    TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT, TRANSPORT_HID, TRANSPORT_IOCTL,
+    TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -1013,7 +1012,6 @@ unsafe extern "C" fn register_transport(
     path: *const c_char,
     param0: u32,
     param1: u32,
-    flags: u32,
 ) -> *mut Handle {
     let ctx = live!(CtxObject, ctx);
     let id = text(id);
@@ -1022,11 +1020,7 @@ unsafe extern "C" fn register_transport(
     }
     let transport = match kind {
         TRANSPORT_VIRTUAL => Transport::Virtual,
-        TRANSPORT_SERIAL => Transport::Serial {
-            port: param0,
-            baud_rate: param1,
-            throttle_async_read: flags & TRANSPORT_FLAG_THROTTLE_ASYNC_READ != 0,
-        },
+        TRANSPORT_SERIAL => Transport::Serial { port: param0, baud_rate: param1 },
         TRANSPORT_HID => {
             Transport::Hid { path: text(path).to_string(), report_len: param0, period_us: param1 }
         }

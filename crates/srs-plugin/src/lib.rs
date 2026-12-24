@@ -670,31 +670,19 @@ impl Ctx {
     /// Registers a raw OS transport under logical `id` (e.g. `nfc`, `io4`, `led15070.0`, `com7`).
     pub fn register_transport(&self, id: &str, transport: &Transport) -> Result<Device> {
         let c_id = c_str(id);
-        let (kind, path, port, baud, flags) = match transport {
-            Transport::Virtual => (abi::TRANSPORT_VIRTUAL, None, 0, 0, 0),
-            Transport::Serial { port, baud_rate, throttle_async_read } => (
-                abi::TRANSPORT_SERIAL,
-                None,
-                *port,
-                *baud_rate,
-                if *throttle_async_read { abi::TRANSPORT_FLAG_THROTTLE_ASYNC_READ } else { 0 },
-            ),
-            Transport::Hid { path, report_len, period_us } => {
-                (abi::TRANSPORT_HID, Some(c_str(path)), *report_len, *period_us, 0)
+        let (kind, path, port, baud) = match transport {
+            Transport::Virtual => (abi::TRANSPORT_VIRTUAL, None, 0, 0),
+            Transport::Serial { port, baud_rate } => {
+                (abi::TRANSPORT_SERIAL, None, *port, *baud_rate)
             }
-            Transport::Ioctl { path } => (abi::TRANSPORT_IOCTL, Some(c_str(path)), 0, 0, 0),
+            Transport::Hid { path, report_len, period_us } => {
+                (abi::TRANSPORT_HID, Some(c_str(path)), *report_len, *period_us)
+            }
+            Transport::Ioctl { path } => (abi::TRANSPORT_IOCTL, Some(c_str(path)), 0, 0),
         };
         let path_ptr = path.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
         let handle = unsafe {
-            (self.0.api().register_transport)(
-                self.0 .0,
-                c_id.as_ptr(),
-                kind,
-                path_ptr,
-                port,
-                baud,
-                flags,
-            )
+            (self.0.api().register_transport)(self.0 .0, c_id.as_ptr(), kind, path_ptr, port, baud)
         };
         H::check(handle, format!("transport '{id}'")).map(Device)
     }

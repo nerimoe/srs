@@ -83,7 +83,6 @@
 #define SRS_TRANSPORT_SERIAL  1
 #define SRS_TRANSPORT_HID     2
 #define SRS_TRANSPORT_IOCTL   3
-#define SRS_TRANSPORT_FLAG_THROTTLE_ASYNC_READ (1u << 0)
 
 /* Mirror request/response modes (srs_mirror_spec::kind) */
 #define SRS_MIRROR_NONE             0
@@ -401,7 +400,7 @@ struct srs_api {
     /* Serial: param0 = port, param1 = baud. Hid: param0 = report_len, param1 = period_us. */
     srs_device *(*register_transport)(
             srs_ctx *, const char *id, uint32_t kind, const char *path,
-            uint32_t param0, uint32_t param1, uint32_t flags);
+            uint32_t param0, uint32_t param1);
     srs_device *(*get_device)(srs_interface *, const char *resolver, const char *name);
     HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
     void (*release_device)(srs_device *);
@@ -689,9 +688,9 @@ static inline srs_device *srs_get_device(srs_interface *devices, const char *nam
 
 static inline srs_device *srs_register_transport(
         srs_ctx *ctx, const char *id, uint32_t kind, const char *path,
-        uint32_t param0, uint32_t param1, uint32_t flags)
+        uint32_t param0, uint32_t param1)
 {
-    return ctx->api->register_transport(ctx, id, kind, path, param0, param1, flags);
+    return ctx->api->register_transport(ctx, id, kind, path, param0, param1);
 }
 
 /* ---- Commands ----

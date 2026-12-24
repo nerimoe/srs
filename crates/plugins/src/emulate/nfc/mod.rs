@@ -686,11 +686,7 @@ mod tests {
         let dev = frame_ctx
             .register_transport(
                 "nfc",
-                &srs_plugin::device::Transport::Serial {
-                    port: 1,
-                    baud_rate: 115200,
-                    throttle_async_read: false,
-                },
+                &srs_plugin::device::Transport::Serial { port: 1, baud_rate: 115200 },
             )
             .unwrap();
         let sink = Arc::new(Sink::default());

@@ -989,11 +989,10 @@ fn encode_hello(bus: &Bus) -> Vec<u8> {
         out.extend_from_slice(bytes);
         match &dev.transport {
             Transport::Virtual => out.push(0),
-            Transport::Serial { port, baud_rate, throttle_async_read } => {
+            Transport::Serial { port, baud_rate } => {
                 out.push(1);
                 out.extend_from_slice(&port.to_le_bytes());
                 out.extend_from_slice(&baud_rate.to_le_bytes());
-                out.push(u8::from(*throttle_async_read));
             }
             Transport::Hid { path, report_len, period_us } => {
                 out.push(2);
@@ -1581,9 +1580,8 @@ fn decode_hello(mut data: &[u8]) -> Option<Vec<DeviceSummary>> {
             1 => {
                 let port = le_u32(data, 0)?;
                 let baud_rate = le_u32(data, 4)?;
-                let throttle_async_read = *data.get(8)? != 0;
-                data = &data[9..];
-                Transport::Serial { port, baud_rate, throttle_async_read }
+                data = data.get(8..)?;
+                Transport::Serial { port, baud_rate }
             }
             2 => {
                 let plen = le_u16(data, 0)? as usize;

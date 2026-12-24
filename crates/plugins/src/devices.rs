@@ -138,7 +138,7 @@ impl Config for Disabled {
 
 /// What every cabinet has.
 fn common() -> Vec<(&'static str, Option<Transport>)> {
-    let serial = |port| Transport::Serial { port, baud_rate: 115200, throttle_async_read: false };
+    let serial = |port| Transport::Serial { port, baud_rate: 115200 };
     vec![
         (
             "io4",
@@ -233,8 +233,7 @@ impl Table {
         match taken {
             true => dprintf!("Devices: COM{port} belongs to a declared device, use its name\n"),
             false => {
-                let serial =
-                    Transport::Serial { port, baud_rate: 115200, throttle_async_read: false };
+                let serial = Transport::Serial { port, baud_rate: 115200 };
                 self.register(name, serial);
             }
         }

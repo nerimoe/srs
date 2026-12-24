@@ -210,7 +210,7 @@ fn reader(settings: &Json) -> Option<Transport> {
     let port = settings.pointer("/aime/unit/0/port")?.as_u64()?;
     let high = settings.pointer("/aime/high_baudrate").and_then(Json::as_bool).unwrap_or(true);
     let baud_rate = if high { 115200 } else { 38400 };
-    Some(Transport::Serial { port: port as u32, baud_rate, throttle_async_read: false })
+    Some(Transport::Serial { port: port as u32, baud_rate })
 }
 
 /// The DIP switches of the cabinet as the hook gets them, switch 1 in bit 0.
@@ -323,10 +323,7 @@ mod tests {
             serde_json::json!({"aime": {"high_baudrate": false, "unit": [{"port": 4}]}}),
         );
         assert_eq!(all["aime"]["enable"], true);
-        assert_eq!(
-            reader(&all),
-            Some(Transport::Serial { port: 4, baud_rate: 38400, throttle_async_read: false })
-        );
+        assert_eq!(reader(&all), Some(Transport::Serial { port: 4, baud_rate: 38400 }));
     }
 
     #[test]

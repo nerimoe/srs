@@ -9,7 +9,7 @@
 //!
 //! # The tables are services, the keys their states.
 //! [devices]
-//! declare = ["led15093.0 serial 22 115200 throttled"]
+//! declare = ["led15093.0 serial 22 115200"]
 //!
 //! [srs]
 //! dipsw.1 = false

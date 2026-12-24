@@ -27,6 +27,8 @@ pub const IOCTL_SERIAL_SET_HANDFLOW: u32 = serial_ctl(25);
 pub const IOCTL_SERIAL_GET_MODEMSTATUS: u32 = serial_ctl(26);
 pub const IOCTL_SERIAL_GET_COMMSTATUS: u32 = serial_ctl(27);
 
+use std::time::Duration;
+
 use crate::iobuf::hr_from_win32;
 use crate::iohook::{iohook_open_nul_fd, Irp, IrpOp, SerialStatus};
 
@@ -78,6 +80,26 @@ impl VirtualUart {
             return false;
         };
         prefix.eq_ignore_ascii_case("COM") && number.parse() == Ok(port_no)
+    }
+
+    /// How long a read of `len` bytes waits for the first byte when there is none, as the game
+    /// set it with `SetCommTimeouts`. `None`: nothing says when it ends.
+    pub fn read_wait(&self, len: usize) -> Option<Duration> {
+        let t = &self.timeouts;
+        let (interval, per_byte, fixed) =
+            (t.ReadIntervalTimeout, t.ReadTotalTimeoutMultiplier, t.ReadTotalTimeoutConstant);
+        let ms = match (interval, per_byte, fixed) {
+            // What is there, at once.
+            (u32::MAX, 0, 0) => 0,
+            // What is there at once, or the first byte that comes in this time.
+            (u32::MAX, u32::MAX, _) if fixed != 0 && fixed != u32::MAX => u64::from(fixed),
+            _ => u64::from(per_byte) * len as u64 + u64::from(fixed),
+        };
+        match (interval, ms) {
+            (u32::MAX, 0) => Some(Duration::ZERO),
+            (_, 0) => None,
+            (_, ms) => Some(Duration::from_millis(ms)),
+        }
     }
 
     pub fn handle_irp(&mut self, irp: &mut Irp) -> HRESULT {
@@ -207,6 +229,24 @@ impl VirtualUart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_waits_as_long_as_the_game_set_it() {
+        let mut uart = VirtualUart::new(1).unwrap();
+        let mut set = |interval, per_byte, fixed, len| {
+            uart.timeouts.ReadIntervalTimeout = interval;
+            uart.timeouts.ReadTotalTimeoutMultiplier = per_byte;
+            uart.timeouts.ReadTotalTimeoutConstant = fixed;
+            uart.read_wait(len)
+        };
+        let ms = |ms| Some(Duration::from_millis(ms));
+        assert_eq!(set(0, 0, 0, 64), None);
+        assert_eq!(set(u32::MAX, 0, 0, 64), ms(0));
+        // As Mono sets it for a game made with Unity.
+        assert_eq!(set(u32::MAX, u32::MAX, 1, 1024), ms(1));
+        assert_eq!(set(0, 2, 100, 8), ms(116));
+        assert_eq!(set(50, 0, 0, 8), None);
+    }
 
     #[test]
     fn com_port_matching() {

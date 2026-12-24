@@ -91,7 +91,7 @@ pub enum Transport {
     /// Bus-only device (no Win32 hook in the game process).
     Virtual,
     /// Virtual COM port (`COM<port>`).
-    Serial { port: u32, baud_rate: u32, throttle_async_read: bool },
+    Serial { port: u32, baud_rate: u32 },
     /// Virtual HID device registered via SetupAPI under `HID_GUID`.
     Hid { path: String, report_len: u32, period_us: u32 },
     /// Virtual Win32 IOCTL driver path (e.g. `\??\FddDriver`, `\\.\sghwmonitor`).

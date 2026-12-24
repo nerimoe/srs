@@ -37,6 +37,14 @@ mod wait_timer {
             resume: i32,
         ) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn WaitForMultipleObjects(n: u32, handles: *const *mut c_void, all: i32, ms: u32) -> u32;
+        fn CreateEventW(
+            attrs: *const c_void,
+            manual: i32,
+            set: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn SetEvent(event: *mut c_void) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetCurrentThread() -> *mut c_void;
         fn GetThreadPriority(thread: *mut c_void) -> i32;
@@ -70,6 +78,42 @@ mod wait_timer {
                 CreateWaitableTimerExW(ptr::null(), ptr::null(), 0, TIMER_ALL_ACCESS)
             }
         });
+    }
+
+    /// Something to wait for that another thread says has come: see [`Signal::wait`].
+    pub struct Signal(TimerHandle);
+
+    unsafe impl Send for Signal {}
+    unsafe impl Sync for Signal {}
+
+    impl Signal {
+        pub fn new() -> Self {
+            Self(TimerHandle(unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) }))
+        }
+
+        pub fn set(&self) {
+            unsafe { SetEvent(self.0 .0) };
+        }
+
+        /// Sleeps until it is set or `duration` is over, whichever is first, as a thread that
+        /// waits for a device does: on no CPU, and at its own priority.
+        pub fn wait(&self, duration: Duration) -> bool {
+            let ticks = duration.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64;
+            let due_time = -ticks;
+            let woke = TIMER.try_with(|t| unsafe {
+                let both = [self.0 .0, t.0];
+                let timed = !both.contains(&ptr::null_mut())
+                    && SetWaitableTimer(t.0, &due_time, 0, ptr::null(), ptr::null(), 0) != 0;
+                timed.then(|| WaitForMultipleObjects(2, both.as_ptr(), 0, INFINITE))
+            });
+            match woke {
+                Ok(Some(woke)) => woke == WAIT_OBJECT_0,
+                _ => {
+                    std::thread::sleep(duration);
+                    false
+                }
+            }
+        }
     }
 
     pub fn high_res_sleep(duration: Duration) {
@@ -231,34 +275,31 @@ fn raw_ioctl(raw: &dyn RawDevice, irp: &mut Irp) -> Option<HRESULT> {
     }
 }
 
-const SERIAL_THROTTLE_PERIOD: Duration = Duration::from_millis(1);
+/// How long a read waits at a time before it looks for bytes again: srs.exe does not say when
+/// it has some. As long as a read waits in all where the game does not wait for it to end (an
+/// overlapped one) or has not set how long (it goes on to read by itself).
+const SERIAL_WAIT: Duration = Duration::from_millis(1);
 
 struct SerialProxy {
     port_no: u32,
-    throttle_async_read: bool,
     fd: usize,
     raw: Arc<dyn RawDevice>,
     uart: Mutex<VirtualUart>,
-    next_read: Mutex<Option<Instant>>,
+    /// Set when the game has written: an answer may be there.
+    written: wait_timer::Signal,
     stream_due: Mutex<Option<Instant>>,
 }
 
 impl SerialProxy {
-    fn new(
-        port_no: u32,
-        baud_rate: u32,
-        throttle_async_read: bool,
-        raw: Arc<dyn RawDevice>,
-    ) -> Result<Self, HRESULT> {
+    fn new(port_no: u32, baud_rate: u32, raw: Arc<dyn RawDevice>) -> Result<Self, HRESULT> {
         let mut uart = VirtualUart::new(port_no)?;
         uart.baud_rate = baud_rate;
         Ok(Self {
             port_no,
-            throttle_async_read,
             fd: uart.fd as usize,
             raw,
             uart: Mutex::new(uart),
-            next_read: Mutex::new(None),
+            written: wait_timer::Signal::new(),
             stream_due: Mutex::new(None),
         })
     }
@@ -270,7 +311,7 @@ impl SerialProxy {
         }
     }
 
-    fn fill_readable(&self, irp_op: IrpOp, is_overlapped: bool) -> HRESULT {
+    fn fill_readable(&self, irp_op: IrpOp, len: usize, is_overlapped: bool) -> HRESULT {
         if let Some(period_us) = self.raw.serial_stream_period_us(STALE) {
             let period = Duration::from_micros(period_us.max(1) as u64);
             let mut buf = [0; 512];
@@ -323,26 +364,36 @@ impl SerialProxy {
             *self.stream_due.lock().unwrap() = None;
         }
 
-        if self.throttle_async_read && irp_op == IrpOp::Read && is_overlapped {
-            let wait_until = *self.next_read.lock().unwrap();
-            if let Some(due) = wait_until {
-                wait_timer::sleep_until(due);
+        // A read with nothing to read waits as on a real port: as long as the game set it, and
+        // not on a CPU. It ends early when the game writes, as an answer comes after that.
+        let wait = match irp_op {
+            IrpOp::Read => {
+                let set = self.uart.lock().unwrap().read_wait(len);
+                let most = if is_overlapped { SERIAL_WAIT } else { Duration::MAX };
+                set.unwrap_or(SERIAL_WAIT).min(most)
             }
-            let after = Instant::now();
-            let mut next = self.next_read.lock().unwrap();
-            *next = Some(match *next {
-                Some(due) if due + SERIAL_THROTTLE_PERIOD > after => due + SERIAL_THROTTLE_PERIOD,
-                _ => after + SERIAL_THROTTLE_PERIOD,
-            });
-        }
-
+            _ => Duration::ZERO,
+        };
+        let until = Instant::now() + wait;
         let mut buf = [0; 512];
-        match self.raw.on_read(&mut buf) {
-            Ok(n) => {
-                self.uart.lock().unwrap().readable.extend(&buf[..n]);
-                S_OK
+        loop {
+            match self.raw.on_read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    self.uart.lock().unwrap().readable.extend(&buf[..n]);
+                    return S_OK;
+                }
+                Err(hr) => return hr,
             }
-            Err(hr) => hr,
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return S_OK;
+            }
+            // When the time is over and the game has written nothing, the next read looks again.
+            let written = self.written.wait(left.min(SERIAL_WAIT));
+            if !self.uart.lock().unwrap().readable.is_empty() || !written && left <= SERIAL_WAIT {
+                return S_OK;
+            }
         }
     }
 
@@ -356,6 +407,7 @@ impl SerialProxy {
                     if ack_len > 0 {
                         self.uart.lock().unwrap().readable.extend(&reply_buf[..ack_len]);
                     }
+                    self.written.set();
                     return S_OK;
                 }
                 if let Some(rep_len) = self.raw.read_mirror(
@@ -368,18 +420,19 @@ impl SerialProxy {
                     if rep_len > 0 {
                         self.uart.lock().unwrap().readable.extend(&reply_buf[..rep_len]);
                     }
+                    self.written.set();
                     return S_OK;
                 }
             }
             let data = data.to_vec();
             irp.write_pos = irp.write_len;
-            *self.next_read.lock().unwrap() = None;
             *self.stream_due.lock().unwrap() = None;
-            return self.raw.on_write(&data);
+            let hr = self.raw.on_write(&data);
+            self.written.set();
+            return hr;
         }
         match irp.op {
             IrpOp::Open => {
-                *self.next_read.lock().unwrap() = None;
                 *self.stream_due.lock().unwrap() = None;
                 let hr = self.raw.on_open();
                 if failed(hr) {
@@ -387,7 +440,6 @@ impl SerialProxy {
                 }
             }
             IrpOp::Close => {
-                *self.next_read.lock().unwrap() = None;
                 *self.stream_due.lock().unwrap() = None;
                 self.raw.on_close();
             }
@@ -401,7 +453,7 @@ impl SerialProxy {
         let wants_data = irp.op == IrpOp::Read
             || irp.op == IrpOp::Ioctl && irp.ioctl == IOCTL_SERIAL_GET_COMMSTATUS;
         if wants_data && self.uart.lock().unwrap().readable.is_empty() {
-            let hr = self.fill_readable(irp.op, !irp.ovl.is_null());
+            let hr = self.fill_readable(irp.op, irp.read_len, !irp.ovl.is_null());
             if failed(hr) {
                 return hr;
             }
@@ -908,8 +960,8 @@ pub fn init(client: &Client, only: Option<&[&str]>) -> Result<(), HRESULT> {
         };
         match &dev.transport {
             Transport::Virtual => {}
-            Transport::Serial { port, baud_rate, throttle_async_read } => {
-                serials.push(SerialProxy::new(*port, *baud_rate, *throttle_async_read, endpoint)?);
+            Transport::Serial { port, baud_rate } => {
+                serials.push(SerialProxy::new(*port, *baud_rate, endpoint)?);
                 dprintf!("Transport: hooked COM{port} for '{}'\n", dev.id);
             }
             Transport::Hid { path, report_len, period_us } => {
@@ -1238,7 +1290,7 @@ mod tests {
             }
         }
 
-        let proxy = SerialProxy::new(1, 115200, true, Arc::new(StreamMockRaw)).unwrap();
+        let proxy = SerialProxy::new(1, 115200, Arc::new(StreamMockRaw)).unwrap();
         let mut ovl: OVERLAPPED = unsafe { std::mem::zeroed() };
         let mut read_buf = [0u8; 64];
 
@@ -1271,5 +1323,88 @@ mod tests {
             start.elapsed() < Duration::from_micros(500)
         });
         assert!(immediate, "overdue stream reads waited {waited:?}");
+    }
+
+    #[test]
+    fn a_read_with_nothing_to_read_waits_as_the_game_set_it_and_ends_when_the_game_writes() {
+        /// Answers every write with one byte, and has nothing otherwise.
+        struct Answering(Mutex<Vec<u8>>);
+        impl RawDevice for Answering {
+            fn on_write(&self, data: &[u8]) -> HRESULT {
+                self.0.lock().unwrap().push(data[0]);
+                S_OK
+            }
+            fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+                let mut answers = self.0.lock().unwrap();
+                let n = answers.len().min(out.len());
+                out[..n].copy_from_slice(&answers[..n]);
+                answers.clear();
+                Ok(n)
+            }
+        }
+
+        let proxy =
+            Arc::new(SerialProxy::new(1, 115200, Arc::new(Answering(Mutex::default()))).unwrap());
+        let read = |proxy: &SerialProxy| {
+            let mut buf = [0u8; 64];
+            let mut irp = Irp::new(IrpOp::Read);
+            irp.fd = proxy.fd as HANDLE;
+            irp.read_ptr = buf.as_mut_ptr();
+            irp.read_len = buf.len();
+            assert_eq!(proxy.handle_irp(&mut irp), S_OK);
+            irp.read_pos
+        };
+        let set = |interval, per_byte, fixed| {
+            let mut uart = proxy.uart.lock().unwrap();
+            uart.timeouts.ReadIntervalTimeout = interval;
+            uart.timeouts.ReadTotalTimeoutMultiplier = per_byte;
+            uart.timeouts.ReadTotalTimeoutConstant = fixed;
+        };
+
+        // What is there at once: no waiting.
+        set(u32::MAX, 0, 0);
+        assert_takes("100 reads that do not wait", 0..20, || {
+            for _ in 0..100 {
+                assert_eq!(read(&proxy), 0);
+            }
+        });
+        // As Mono sets it: a millisecond each, and the thread is on no CPU meanwhile.
+        set(u32::MAX, u32::MAX, 1);
+        let on_cpu = thread_cpu();
+        assert_takes("50 reads that wait 1 ms", 45..150, || {
+            for _ in 0..50 {
+                assert_eq!(read(&proxy), 0);
+            }
+        });
+        let on_cpu = thread_cpu() - on_cpu;
+        assert!(on_cpu < Duration::from_millis(20), "waiting took {on_cpu:?} of CPU");
+        // A long wait ends when the game writes on another thread and the answer is there.
+        set(0, 0, 2000);
+        let writer = proxy.clone();
+        let writing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let mut irp = Irp::new(IrpOp::Write);
+            irp.fd = writer.fd as HANDLE;
+            let byte = [7u8];
+            irp.write_ptr = byte.as_ptr();
+            irp.write_len = 1;
+            assert_eq!(writer.handle_irp(&mut irp), S_OK);
+        });
+        let began = Instant::now();
+        assert_eq!(read(&proxy), 1);
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(500), "the answer ended the read after {took:?}");
+        writing.join().unwrap();
+    }
+
+    /// How long the calling thread has been on a CPU.
+    fn thread_cpu() -> Duration {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let mut times: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+        let [made, ended, kernel, user] = &mut times;
+        unsafe { GetThreadTimes(GetCurrentThread(), made, ended, kernel, user) };
+        let ticks = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
     }
 }

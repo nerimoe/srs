@@ -145,7 +145,7 @@ impl Devices {
 }
 
 /// What plugins say about devices, see [`Devices::declare`]: one line for each,
-/// `<id> serial <port> <baud> [throttled]`, `<id> hid <path> <report_len> <period_us>`, `<id> ioctl <path>`, or
+/// `<id> serial <port> <baud>`, `<id> hid <path> <report_len> <period_us>`, `<id> ioctl <path>`, or
 /// `<id> off`.
 pub struct Declared;
 
@@ -153,9 +153,8 @@ impl Declared {
     pub fn line(id: &str, transport: Option<&Transport>) -> String {
         match transport {
             None | Some(Transport::Virtual) => format!("{id} off"),
-            Some(Transport::Serial { port, baud_rate, throttle_async_read }) => {
-                let throttled = if *throttle_async_read { " throttled" } else { "" };
-                format!("{id} serial {port} {baud_rate}{throttled}")
+            Some(Transport::Serial { port, baud_rate }) => {
+                format!("{id} serial {port} {baud_rate}")
             }
             Some(Transport::Hid { path, report_len, period_us }) => {
                 format!("{id} hid {path} {report_len} {period_us}")
@@ -175,8 +174,7 @@ impl Declared {
                 let mut words = args.split_whitespace();
                 let port = words.next()?.parse().ok()?;
                 let baud_rate = words.next().map_or(Some(115200), |b| b.parse().ok())?;
-                let throttle_async_read = words.next() == Some("throttled");
-                Some(Transport::Serial { port, baud_rate, throttle_async_read })
+                Some(Transport::Serial { port, baud_rate })
             }
             "hid" if !args.is_empty() => {
                 let mut words = args.split_whitespace();
@@ -196,7 +194,7 @@ impl Declared {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport {
     Virtual,
-    Serial { port: u32, baud_rate: u32, throttle_async_read: bool },
+    Serial { port: u32, baud_rate: u32 },
     Hid { path: String, report_len: u32, period_us: u32 },
     Ioctl { path: String },
 }
