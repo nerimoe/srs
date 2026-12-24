@@ -141,9 +141,13 @@ impl Reader {
             }
             0x060 | 0x063 | 0x070 => {}
             0x061 => {
-                // Tells the updater that the 3rd-gen reader already has this firmware.
+                // Tells the updater that the reader already has this firmware, as its model says it:
+                // the first one calls the command invalid.
                 if cmd.data.len() == 0x2B {
-                    cmd.set_status(STATUS_NEW_READER3);
+                    cmd.set_status(match self.gen() {
+                        1 => STATUS_INVALID_COMMAND,
+                        _ => STATUS_NEW_READER3,
+                    });
                 }
             }
             0x062 => {
@@ -626,8 +630,10 @@ mod tests {
         let said = rig.service("nfc").state("model").unwrap();
         said.set(b"2");
         assert_eq!(version(&rig), b"837-15286");
+        assert_eq!(run(&rig, 0, 0x61, &[0; 0x2B]), Some((STATUS_NEW_READER3, vec![])));
         said.set(b"1");
         assert_eq!(version(&rig), b"TN32MSEC003S H/W Ver3.0");
+        assert_eq!(run(&rig, 0, 0x61, &[0; 0x2B]), Some((STATUS_INVALID_COMMAND, vec![])));
 
         let config = "[emulate.nfc]\ngen = 3\n[emulate.nfc.card_file]\nenable = false";
         let rig: NfcRig = Rig::new("nfc", config, "SDEZ", crate::frame::Reader::new);
