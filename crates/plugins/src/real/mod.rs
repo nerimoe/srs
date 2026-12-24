@@ -5,5 +5,7 @@ use srs_plugin::Registrar;
 
 mod hid;
 mod io4;
+mod led;
 
-pub const ALL: [fn(&mut Registrar<'_>); 1] = [io4::register];
+pub const ALL: [fn(&mut Registrar<'_>); 3] =
+    [io4::register, led::register_15070, led::register_15093];

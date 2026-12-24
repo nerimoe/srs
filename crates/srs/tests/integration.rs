@@ -590,6 +590,17 @@ fn fake_game_late_dll() {
     assert_eq!(unsafe { talks(com7.as_ptr()) }, 0b11);
 }
 
+/// Sets the lights of the first 15070 board, as maimai does.
+#[test]
+#[ignore]
+fn fake_game_lights() {
+    let board = open_device(r"\\.\COM21");
+    // To the board from the host: three bytes for command 0x39, and their sum.
+    write_bytes(&board, &[0xE0, 0x11, 0x01, 0x04, 0x39, 1, 2, 3, 0x55]);
+    // The plugins hear of it afterwards.
+    std::thread::sleep(Duration::from_millis(500));
+}
+
 /// A game whose process srs stays out of: no device of srs is there.
 #[test]
 #[ignore]
@@ -1375,6 +1386,19 @@ fn a_dll_that_the_game_loads_later_gets_what_the_game_gets() {
     let log = dir.run_with(&[]);
     // srs.exe ends as the game does: it would have failed with it.
     assert!(log.contains("srs hook startup (only com7)"), "{log}");
+}
+
+#[test]
+fn real_light_boards_are_looked_for_where_told_when_the_game_sets_its_lights() {
+    let dir = TestDir::new("real_led");
+    let launch = TestDir::launch_of("fake_game_lights");
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[amdaemon]\nenable = false\n{launch}\
+         [real.led15070]\nenable = true\nports = [250]\n"
+    ));
+    let log = dir.run_with(&[]);
+    assert!(log.contains("real.led15070: led15070.0 is not there: COM250: "), "{log}");
+    assert!(!log.contains("led15070.1 is"), "{log}");
 }
 
 #[test]

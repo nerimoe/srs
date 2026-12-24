@@ -295,8 +295,7 @@ impl RawDevice for Board {
     }
 }
 
-/// A request as the game sends it, for tests.
-#[cfg(test)]
+/// A request as the game sends it.
 pub fn request(opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut body = vec![FRAME_SYNC, BOARD_ADDR, HOST_ADDR, payload.len() as u8 + 1, opcode];
     body.extend(payload);

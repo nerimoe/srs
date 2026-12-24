@@ -19,7 +19,7 @@ use super::mirror::{follow, Mirrored, Mirrors};
 const STATUS_OK: u8 = 0x01;
 const REPORT_OK: u8 = 0x01;
 /// Where a board is until the game gives it another address.
-const BOARD_ADDR: u8 = 0x02;
+pub const BOARD_ADDR: u8 = 0x02;
 /// The length byte also counts status, opcode and report.
 const MAX_REPLY: usize = 252;
 
@@ -300,8 +300,7 @@ impl RawDevice for Board {
     }
 }
 
-/// A request as the game sends it, for tests.
-#[cfg(test)]
+/// A request as the game sends it.
 pub fn request(dest: u8, opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut body = vec![FRAME_SYNC, dest, 0x01, payload.len() as u8 + 1, opcode];
     body.extend(payload);
