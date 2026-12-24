@@ -64,11 +64,10 @@ enum As {
     Flag,
     /// A virtual-key code, which srs writes as `0x..`.
     Key,
-    /// `0` means that the real device is used: the device of srs is off.
-    RealDevice,
 }
 
-/// `[section] key` of segatools, and where it goes in `srs.toml`.
+/// `[section] key` of segatools, and where it goes in `srs.toml`. Where segatools has a device
+/// off, the real one is used: that is `devices.<id>.enable` of srs.
 const MAP: &[(&str, &str, &str, As)] = &[
     ("vfs", "enable", "vfs.enable", As::Flag),
     ("vfs", "amfs", "vfs.amfs", As::Text),
@@ -84,7 +83,7 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("netenv", "addrsuffix", "netenv.addr_suffix", As::Number),
     ("netenv", "routersuffix", "netenv.router_suffix", As::Number),
     ("netenv", "macaddr", "netenv.mac_addr", As::Text),
-    ("keychip", "enable", "devices.nusec.enable", As::RealDevice),
+    ("keychip", "enable", "devices.nusec.enable", As::Flag),
     ("keychip", "id", "keychip.id", As::Text),
     ("keychip", "subnet", "keychip.subnet", As::Text),
     ("keychip", "gameid", "keychip.game_id", As::Text),
@@ -107,15 +106,15 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("gfx", "framed", "display.framed", As::Flag),
     ("gfx", "monitor", "display.monitor", As::Number),
     ("gfx", "dpiaware", "display.dpi_aware", As::Flag),
-    ("hwmon", "enable", "devices.hwmon.enable", As::RealDevice),
-    ("aime", "enable", "devices.nfc.enable", As::RealDevice),
+    ("hwmon", "enable", "devices.hwmon.enable", As::Flag),
+    ("aime", "enable", "devices.nfc.enable", As::Flag),
     ("aime", "gen", "emulate.nfc.gen", As::Number),
     ("aime", "aimepath", "emulate.nfc.card_file.aime_path", As::Text),
     ("aime", "aimegen", "emulate.nfc.card_file.aime_gen", As::Flag),
     ("aime", "felicapath", "emulate.nfc.card_file.felica_path", As::Text),
     ("aime", "scan", "keyboard.nfc.scan", As::Key),
-    ("vfd", "enable", "devices.vfd.enable", As::RealDevice),
-    ("io4", "enable", "devices.io4.enable", As::RealDevice),
+    ("vfd", "enable", "devices.vfd.enable", As::Flag),
+    ("io4", "enable", "devices.io4.enable", As::Flag),
     // Mapped under `keyboard.<service>.*` for the detected game service.
     ("io4", "test", "keyboard.{service}.test", As::Key),
     ("io4", "service", "keyboard.{service}.service", As::Key),
@@ -147,7 +146,6 @@ pub fn import(path: &Path, service: &str) -> Option<Import> {
                     As::Number => number(&value).map(TomlValue::Int),
                     As::Flag => flag(&value).map(TomlValue::Bool),
                     As::Key => number(&value).map(|code| TomlValue::Str(format!("0x{code:02X}"))),
-                    As::RealDevice => flag(&value).map(TomlValue::Bool),
                 };
                 let to = to.replace("{service}", service);
                 value.map(|value| vec![(to, value)])
