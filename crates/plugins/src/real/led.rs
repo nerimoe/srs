@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use srs_plugin::command::{HasCommands, Mux};
 use srs_plugin::device::{Declared, Devices, Transport};
-use srs_plugin::{config, Ctx, Plugin, Registrar, Result};
+use srs_plugin::settings::{Config, Setting, Settings};
+use srs_plugin::{Ctx, Plugin, Registrar, Result};
 use srs_sega::{Led15070, Led15093};
 use windows_sys::Win32::Devices::Communication::{
     SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB,
@@ -57,64 +58,79 @@ fn passed_on(opcode: u32) -> bool {
     opcode < u32::from(OP_FIRMWARE)
 }
 
-config! {
-    #[name(en = "Real light boards 15070", zh = "实体灯光板 15070", ja = "実機ライトボード 15070")]
-    #[doc(
-        en = "Sends the game's lights to 15070 light boards connected to this PC, while srs keeps emulating the boards for the game, so that pages and light plugins have the lights too.
-              The boards are expected on the serial ports where the game looks for them. [devices.led15070.*] must stay on.",
-        zh = "把游戏的灯光同时发给连接本机的 15070 灯光板。游戏仍然和 srs 模拟的灯光板通信，所以网页和灯光插件也能拿到灯光。
-              灯光板应接在游戏使用的串口上，[devices.led15070.*] 须保持开启。",
-        ja = "ゲームのライトを、この PC に接続した 15070 ライトボードにも送ります。ゲームは srs がエミュレートしたボードと通信し続けるので、ページやライトのプラグインもライトを受け取れます。
-              ボードはゲームが使うシリアルポートにある前提です。[devices.led15070.*] は有効のままにします。",
-    )]
-    pub struct Settings15070 {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[doc(en = "", zh = "", ja = "")]
-        enable: bool = false,
-        #[name(en = "Serial ports", zh = "串口号", ja = "シリアルポート")]
-        #[doc(
-            en = "The COM port numbers of the boards, in the order of the boards. Empty or 0: the port where the game looks for the board.",
-            zh = "各灯光板所在的 COM 口号，按灯光板的顺序填写。留空或填 0 表示使用游戏所用的串口。",
-            ja = "各ボードの COM ポート番号。ボードの順に指定します。空欄または 0 なら、ゲームが使うポートです。",
-        )]
-        ports: Vec<u32> = [] as [u32; 0],
+/// The serial port that the user has set for a board, by the name of the board, such as `led_1p`.
+struct Ports<B>(BTreeMap<String, u32>, PhantomData<fn() -> B>);
+
+/// What the setting of the board `id` is called and what it does, in each language.
+fn port(id: &str) -> [(&'static str, String, &'static str); 3] {
+    [
+        (
+            "en",
+            format!("Serial port of {id}"),
+            "The COM port number of this board. 0: the port where the game looks for it.",
+        ),
+        ("zh", format!("{id} 的串口号"), "这块灯光板所在的 COM 口号。0 表示使用游戏所用的串口。"),
+        (
+            "ja",
+            format!("{id} のシリアルポート"),
+            "このボードの COM ポート番号。0 なら、ゲームが使うポートです。",
+        ),
+    ]
+}
+
+impl<B: Boards> Config for Ports<B> {
+    fn describe() -> Vec<Setting> {
+        let mut section = Setting::section("");
+        for (lang, name, doc) in B::about() {
+            section = section.text(lang, name, doc);
+        }
+        let on = Setting::new("enable", Some(false))
+            .text("en", "On", "")
+            .text("zh", "启用", "")
+            .text("ja", "有効", "");
+        // One for each board, under the name of the board: see `describe`.
+        vec![section, on, Setting::new::<u32>("*", None).hidden()]
+    }
+
+    fn read(settings: &Settings) -> Self {
+        let ports = settings.keys().into_iter().filter_map(|key| {
+            let port = (key != "enable").then(|| settings.get::<u32>(&key))??;
+            Some((key, port))
+        });
+        Self(ports.collect(), PhantomData)
     }
 }
 
-config! {
-    #[name(en = "Real light boards 15093", zh = "实体灯光板 15093", ja = "実機ライトボード 15093")]
-    #[doc(
-        en = "Sends the game's lights to 15093 light boards connected to this PC, while srs keeps emulating the boards for the game, so that pages and light plugins have the lights too.
-              The boards are expected on the serial ports where the game looks for them. [devices.led15093.*] must stay on.",
-        zh = "把游戏的灯光同时发给连接本机的 15093 灯光板。游戏仍然和 srs 模拟的灯光板通信，所以网页和灯光插件也能拿到灯光。
-              灯光板应接在游戏使用的串口上，[devices.led15093.*] 须保持开启。",
-        ja = "ゲームのライトを、この PC に接続した 15093 ライトボードにも送ります。ゲームは srs がエミュレートしたボードと通信し続けるので、ページやライトのプラグインもライトを受け取れます。
-              ボードはゲームが使うシリアルポートにある前提です。[devices.led15093.*] は有効のままにします。",
-    )]
-    pub struct Settings15093 {
-        #[name(en = "On", zh = "启用", ja = "有効")]
-        #[doc(en = "", zh = "", ja = "")]
-        enable: bool = false,
-        #[name(en = "Serial ports", zh = "串口号", ja = "シリアルポート")]
-        #[doc(
-            en = "The COM port numbers of the boards, in the order of the boards. Empty or 0: the port where the game looks for the board.",
-            zh = "各灯光板所在的 COM 口号，按灯光板的顺序填写。留空或填 0 表示使用游戏所用的串口。",
-            ja = "各ボードの COM ポート番号。ボードの順に指定します。空欄または 0 なら、ゲームが使うポートです。",
-        )]
-        ports: Vec<u32> = [] as [u32; 0],
-    }
+/// The boards of this model that the cabinet has, as the plugin of the game has declared them,
+/// each with its number.
+fn boards<B: Boards>(devices: &Devices) -> Vec<(u32, Declared)> {
+    let ours = |board: Declared| match &board.kind {
+        Some((kind, unit)) if kind == B::ID => Some((*unit, board)),
+        _ => None,
+    };
+    devices.declared().into_iter().filter_map(ours).collect()
+}
+
+/// Tells the user, in the config, of the port of each board that the cabinet has.
+fn describe<B: Boards>(ctx: Ctx, devices: &Devices) {
+    let settings = boards::<B>(devices).into_iter().map(|(_, board)| {
+        let texts = port(&board.id);
+        let setting = Setting::new(board.id, Some(0u32));
+        texts.iter().fold(setting, |setting, (lang, name, doc)| setting.text(lang, name, doc))
+    });
+    let _ = ctx.describe_settings(&settings.collect::<Vec<_>>());
 }
 
 /// A model of light boards.
 trait Boards: 'static {
     const NAME: &'static str;
-    /// As `devices` calls them, before the number of the board.
+    /// The kind that the boards are declared as.
     const ID: &'static str;
     /// How its number begins in what it says it is.
     const MODEL: &'static [u8];
     type Device: HasCommands;
-    type Config: srs_plugin::settings::Config;
-    fn ports(settings: &Self::Config) -> Vec<u32>;
+    /// What the plugin is called and what it does, in each language.
+    fn about() -> [(&'static str, &'static str, &'static str); 3];
     /// A command as the game writes it.
     fn request(opcode: u8, payload: &[u8]) -> Vec<u8>;
 }
@@ -126,9 +142,27 @@ impl Boards for Boards15070 {
     const ID: &'static str = "led15070";
     const MODEL: &'static [u8] = b"15070";
     type Device = Led15070;
-    type Config = Settings15070;
-    fn ports(settings: &Settings15070) -> Vec<u32> {
-        settings.ports.clone()
+    fn about() -> [(&'static str, &'static str, &'static str); 3] {
+        [
+            (
+                "en",
+                "Real light boards 15070",
+                "Sends the game's lights to 15070 light boards connected to this PC, while srs keeps emulating the boards for the game, so that pages and light plugins have the lights too. Used by maimai DX, which has two.
+                 The boards are expected on the serial ports where the game looks for them. Their sections in [devices] must stay on.",
+            ),
+            (
+                "zh",
+                "实体灯光板 15070",
+                "把游戏的灯光同时发给连接本机的 15070 灯光板。游戏仍然和 srs 模拟的灯光板通信，所以网页和灯光插件也能拿到灯光。舞萌 DX 使用，共两块。
+                 灯光板应接在游戏使用的串口上，[devices] 里它们的小节须保持开启。",
+            ),
+            (
+                "ja",
+                "実機ライトボード 15070",
+                "ゲームのライトを、この PC に接続した 15070 ライトボードにも送ります。ゲームは srs がエミュレートしたボードと通信し続けるので、ページやライトのプラグインもライトを受け取れます。maimai でらっくすが使います（2 枚）。
+                 ボードはゲームが使うシリアルポートにある前提です。[devices] のそれぞれのセクションは有効のままにします。",
+            ),
+        ]
     }
     fn request(opcode: u8, payload: &[u8]) -> Vec<u8> {
         led15070::request(opcode, payload)
@@ -142,9 +176,27 @@ impl Boards for Boards15093 {
     const ID: &'static str = "led15093";
     const MODEL: &'static [u8] = b"15093";
     type Device = Led15093;
-    type Config = Settings15093;
-    fn ports(settings: &Settings15093) -> Vec<u32> {
-        settings.ports.clone()
+    fn about() -> [(&'static str, &'static str, &'static str); 3] {
+        [
+            (
+                "en",
+                "Real light boards 15093",
+                "Sends the game's lights to 15093 light boards connected to this PC, while srs keeps emulating the boards for the game, so that pages and light plugins have the lights too. Used by CHUNITHM, which has two, and ONGEKI, which has one.
+                 The boards are expected on the serial ports where the game looks for them. Their sections in [devices] must stay on.",
+            ),
+            (
+                "zh",
+                "实体灯光板 15093",
+                "把游戏的灯光同时发给连接本机的 15093 灯光板。游戏仍然和 srs 模拟的灯光板通信，所以网页和灯光插件也能拿到灯光。中二节奏（两块）和音击（一块）使用。
+                 灯光板应接在游戏使用的串口上，[devices] 里它们的小节须保持开启。",
+            ),
+            (
+                "ja",
+                "実機ライトボード 15093",
+                "ゲームのライトを、この PC に接続した 15093 ライトボードにも送ります。ゲームは srs がエミュレートしたボードと通信し続けるので、ページやライトのプラグインもライトを受け取れます。CHUNITHM（2 枚）とオンゲキ（1 枚）が使います。
+                 ボードはゲームが使うシリアルポートにある前提です。[devices] のそれぞれのセクションは有効のままにします。",
+            ),
+        ]
     }
     fn request(opcode: u8, payload: &[u8]) -> Vec<u8> {
         led15093::request(led15093::BOARD_ADDR, opcode, payload)
@@ -251,6 +303,8 @@ struct Real<B> {
     /// comes later gets them all, as it would have from the start.
     sent: BTreeMap<u32, Vec<(u8, Vec<u8>)>>,
     open: Open,
+    /// What the user knows the board by.
+    name: Box<dyn Fn(u32) -> String + Send>,
     log: Box<dyn Fn(String) + Send>,
     kind: PhantomData<fn() -> B>,
 }
@@ -287,7 +341,7 @@ impl<B: Boards> Real<B> {
             });
             *found = match opened {
                 Ok((mut line, true)) => {
-                    (self.log)(format!("{}.{unit} is there", B::ID));
+                    (self.log)(format!("{} is there", (self.name)(unit)));
                     // What the game has set so far.
                     let sent = self.sent.get(&unit).map(Vec::as_slice).unwrap_or_default();
                     match sent.iter().all(|(_, wire)| line.write(wire)) {
@@ -297,14 +351,14 @@ impl<B: Boards> Real<B> {
                 }
                 Ok((_, false)) => {
                     (self.log)(format!(
-                        "what is on the port of {}.{unit} does not say that it is such a board: nothing is sent there",
-                        B::ID
+                        "what is on the port of {} does not say that it is such a board: nothing is sent there",
+                        (self.name)(unit)
                     ));
                     Found::Other
                 }
                 Err(why) => {
                     if when.is_none() {
-                        (self.log)(format!("{}.{unit} is not there: {why}", B::ID));
+                        (self.log)(format!("{} is not there: {why}", (self.name)(unit)));
                     }
                     Found::NotBefore(Some(Instant::now() + AGAIN))
                 }
@@ -333,27 +387,10 @@ impl<B: Boards> Real<B> {
         // What the board answers is of no use to anybody: the game has its answer.
         line.read();
         if !line.write(&wire) {
-            (self.log)(format!("{}.{unit} is gone", B::ID));
+            (self.log)(format!("{} is gone", (self.name)(unit)));
             self.boards.insert(unit, Found::NotBefore(Some(Instant::now() + AGAIN)));
         }
     }
-}
-
-/// Where `devices` says the board `id` is, as the plugin of the game has declared it.
-fn declared(devices: &Devices, id: &str) -> Option<(u32, u32)> {
-    let mut found = None;
-    let state = devices.interface().state("declare").ok()?;
-    state.sources(|source| {
-        for line in String::from_utf8_lossy(source.data).lines() {
-            if let Some((name, Some(Transport::Serial { port, baud_rate }))) = Declared::parse(line)
-            {
-                if name == id {
-                    found = Some((port, baud_rate));
-                }
-            }
-        }
-    });
-    found
 }
 
 /// What the worker is woken with.
@@ -367,11 +404,18 @@ struct RealLed<B>(PhantomData<fn() -> B>);
 impl<B: Boards> Plugin for RealLed<B> {
     const NAME: &'static str = B::NAME;
     const CATEGORY: srs_plugin::Category = srs_sega::category::LIGHTS;
-    type Config = B::Config;
+    type Config = Ports<B>;
     type Uses = (Mux<B::Device>, Devices);
 
-    fn start(ctx: Ctx, settings: B::Config, (commands, devices): Self::Uses) -> Result<Self> {
-        let ports = B::ports(&settings);
+    fn start(ctx: Ctx, settings: Ports<B>, (commands, devices): Self::Uses) -> Result<Self> {
+        let ports = settings.0;
+        // The plugin of the game may say what the boards are called at any time.
+        let named = devices;
+        devices
+            .interface()
+            .state("declare")?
+            .subscribe(false, move |_| describe::<B>(ctx, &named))?;
+        describe::<B>(ctx, &devices);
         let (wake, woken) = mpsc::channel();
         let heard = wake.clone();
         commands.on_done(move |done| {
@@ -380,10 +424,18 @@ impl<B: Boards> Plugin for RealLed<B> {
                 let _ = heard.send(Wake::Command(done.unit, opcode, done.request.to_vec()));
             }
         })?;
+        let board = move |unit: u32| {
+            boards::<B>(&devices).into_iter().find(|(n, _)| *n == unit).map(|(_, board)| board)
+        };
+        let name = move |unit: u32| board(unit).map_or(format!("board {unit}"), |board| board.id);
         let open = move |unit: u32| {
-            let id = format!("{}.{unit}", B::ID);
-            let set = ports.get(unit as usize).copied().filter(|&port| port != 0);
-            let (port, baud_rate) = match (set, declared(&devices, &id)) {
+            let board = board(unit).ok_or("no plugin says that the cabinet has it")?;
+            let there = match board.transport {
+                Some(Transport::Serial { port, baud_rate }) => Some((port, baud_rate)),
+                _ => None,
+            };
+            let set = ports.get(&board.id).copied().filter(|&port| port != 0);
+            let (port, baud_rate) = match (set, there) {
                 (Some(port), there) => (port, there.map_or(115200, |(_, baud_rate)| baud_rate)),
                 (None, Some(there)) => there,
                 (None, None) => return Err("no plugin says where it is".to_string()),
@@ -397,6 +449,7 @@ impl<B: Boards> Plugin for RealLed<B> {
                 boards: BTreeMap::new(),
                 sent: BTreeMap::new(),
                 open: Box::new(open),
+                name: Box::new(name),
                 log: Box::new(move |line| ctx.log(line)),
                 kind: PhantomData,
             };
@@ -451,6 +504,7 @@ mod tests {
                 Some(wire) => Ok(Box::new(wire.clone()) as Box<dyn Line>),
                 None => Err("no such port".into()),
             }),
+            name: Box::new(|unit| format!("board {unit}")),
             log: Box::new(move |line| log.lock().unwrap().push(line)),
             kind: PhantomData,
         };
@@ -471,7 +525,7 @@ mod tests {
         // Asked what it is, then what was sent so far, which is the first command, then the next.
         let all = [info, lights(&[1, 2, 3]), lights(&[4, 5, 6])].concat();
         assert_eq!(*wire.got.lock().unwrap(), all);
-        assert_eq!(*said.lock().unwrap(), ["led15070.0 is there"]);
+        assert_eq!(*said.lock().unwrap(), ["board 0 is there"]);
     }
 
     #[test]
@@ -489,7 +543,7 @@ mod tests {
         let (mut real, said) = real(None);
         real.command(0, 0x39, &[1, 2, 3]);
         real.command(0, 0x39, &[4, 5, 6]);
-        assert_eq!(*said.lock().unwrap(), ["led15070.0 is not there: no such port"]);
+        assert_eq!(*said.lock().unwrap(), ["board 0 is not there: no such port"]);
         // It gets the last of each command when it comes.
         assert_eq!(real.sent[&0], [(0x39, Boards15070::request(0x39, &[4, 5, 6]))]);
     }

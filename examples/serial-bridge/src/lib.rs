@@ -12,7 +12,7 @@
 //!
 //! [left_leds]            # another one
 //! use = "serial_bridge"
-//! device = "led15070.0"
+//! device = "led_1p"
 //! port = "COM6"
 //! ```
 
@@ -40,9 +40,9 @@ config! {
     struct Settings {
         #[name(en = "Device", zh = "设备", ja = "デバイス")]
         #[doc(
-            en = "nfc, vfd, led15070.0, or any other serial device in [devices].",
-            zh = "nfc、vfd、led15070.0，或 [devices] 里其他串口设备。",
-            ja = "nfc、vfd、led15070.0、または [devices] にある他のシリアルデバイス。",
+            en = "nfc, vfd, led_1p, or any other serial device in [devices].",
+            zh = "nfc、vfd、led_1p，或 [devices] 里其他串口设备。",
+            ja = "nfc、vfd、led_1p、または [devices] にある他のシリアルデバイス。",
         )]
         device: String = "nfc",
         #[name(en = "Where it is", zh = "所在位置", ja = "場所")]

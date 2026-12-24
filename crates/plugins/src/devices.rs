@@ -34,19 +34,14 @@ fn section(key: &str, texts: Texts) -> Setting {
     about(Setting::section(key), texts)
 }
 
-/// The light boards that some games have, which `auto` writes down.
-const LIGHTS: [Texts; 2] = [
-    [
-        ("en", "Light board 1", "Lights of the cabinet, such as those of the buttons.\nWhen turned off, light plugins receive no light data, and some games report an error without a real board."),
-        ("zh", "灯光板 1", "机台的灯光，例如按键灯。\n关闭时灯光插件收不到灯光数据；没有真实灯光板时部分游戏会报错。"),
-        ("ja", "ライトボード 1", "ボタンなど筐体のライト。\nオフにするとライトのプラグインはライトのデータを受け取れません。本物のボードがなければエラーになるゲームもあります。"),
-    ],
-    [
-        ("en", "Light board 2", "Lights of the cabinet, such as those of the buttons.\nWhen turned off, light plugins receive no light data, and some games report an error without a real board."),
-        ("zh", "灯光板 2", "机台的灯光，例如按键灯。\n关闭时灯光插件收不到灯光数据；没有真实灯光板时部分游戏会报错。"),
-        ("ja", "ライトボード 2", "ボタンなど筐体のライト。\nオフにするとライトのプラグインはライトのデータを受け取れません。本物のボードがなければエラーになるゲームもあります。"),
-    ],
-];
+/// A light board that some games have, which `auto` writes down, under the name that the plugin
+/// of the game gives it.
+fn lights(key: &str, en: &str, zh: &str, ja: &str) -> Setting {
+    Setting::section(key)
+        .text("en", en, "Lights of the cabinet, such as those of the buttons.\nWhen turned off, light plugins receive no light data, and some games report an error without a real board.")
+        .text("zh", zh, "机台的灯光，例如按键灯。\n关闭时灯光插件收不到灯光数据；没有真实灯光板时部分游戏会报错。")
+        .text("ja", ja, "ボタンなど筐体のライト。\nオフにするとライトのプラグインはライトのデータを受け取れません。本物のボードがなければエラーになるゲームもあります。")
+}
 
 impl Config for Disabled {
     fn describe() -> Vec<Setting> {
@@ -108,10 +103,11 @@ impl Config for Disabled {
                 ("ja", "温度", "基板の温度。
                     オフにすると SEGA のドライバーが必要になり、なければエラーになります。"),
             ]),
-            section("led15070.0", LIGHTS[0]),
-            section("led15070.1", LIGHTS[1]),
-            section("led15093.0", LIGHTS[0]),
-            section("led15093.1", LIGHTS[1]),
+            lights("led_1p", "Light board of player 1 (maimai DX)", "1P 灯光板（舞萌 DX）", "1P のライトボード（maimai でらっくす）"),
+            lights("led_2p", "Light board of player 2 (maimai DX)", "2P 灯光板（舞萌 DX）", "2P のライトボード（maimai でらっくす）"),
+            lights("led_left", "Left light board (CHUNITHM)", "左侧灯光板（中二节奏）", "左のライトボード（CHUNITHM）"),
+            lights("led_right", "Right light board (CHUNITHM)", "右侧灯光板（中二节奏）", "右のライトボード（CHUNITHM）"),
+            lights("led", "Light board (ONGEKI)", "灯光板（音击）", "ライトボード（オンゲキ）"),
             section("slider", [
                 ("en", "Slider", "The CHUNITHM touch slider and its lights.
                     Turn it off only if a real or compatible slider is connected to this port. The keyboard and slider plugins then stop working."),
@@ -170,8 +166,8 @@ impl Table {
             let Some(data) = data else { return };
             for line in String::from_utf8_lossy(data).lines() {
                 match Declared::parse(line) {
-                    Some((id, transport)) => {
-                        all.insert(id.to_string(), transport);
+                    Some(device) => {
+                        all.insert(device.id, device.transport);
                     }
                     None if !line.trim().is_empty() => dprintf!("Devices: what is '{line}'?\n"),
                     None => {}
@@ -208,7 +204,7 @@ impl Table {
             // Those the game does not see are many, and of no interest.
             let seen = transport != Transport::Virtual || self.registered.contains_key(id);
             if seen {
-                dprintf!("Devices: {}\n", Declared::line(id, Some(&transport)));
+                dprintf!("Devices: {}\n", Declared::new(id, Some(transport.clone())).line());
             }
             self.registered.insert(id.to_string(), transport);
         }
@@ -257,7 +253,7 @@ impl Plugin for DeviceTable {
             Table { ctx, declare: declare.clone(), disabled: config.0, registered, declared };
         let table = Arc::new(Mutex::new(table));
         // As any plugin would, see `Devices::declare`.
-        let common = common().into_iter().map(|(id, t)| Declared::line(id, t.as_ref()));
+        let common = common().into_iter().map(|(id, t)| Declared::new(id, t).line());
         declare.set(common.collect::<Vec<_>>().join("\n").as_bytes());
         table.lock().unwrap().sync();
         let by_name = table.clone();

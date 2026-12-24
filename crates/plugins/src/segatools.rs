@@ -159,9 +159,13 @@ pub fn import(path: &Path, service: &str) -> Option<Import> {
                     vec![("amdaemon.delivery".into(), TomlValue::Str(delivery.into()))]
                 }),
                 (board @ ("led15070" | "led15093"), "enable") => flag(&value).map(|on| {
-                    (0..2)
-                        .map(|i| (format!("devices.{board}.{i}.enable"), TomlValue::Bool(on)))
-                        .collect()
+                    // As the plugins of the games call the boards of that model.
+                    let boards: &[&str] = match board {
+                        "led15070" => &["led_1p", "led_2p"],
+                        _ => &["led_left", "led_right", "led"],
+                    };
+                    let key = |id: &&str| (format!("devices.{id}.enable"), TomlValue::Bool(on));
+                    boards.iter().map(key).collect()
                 }),
                 ("slider", "enable") => flag(&value)
                     .map(|on| vec![("devices.slider.enable".into(), TomlValue::Bool(on))]),
@@ -421,7 +425,7 @@ mod tests {
         assert_eq!(get("display.monitor"), Some(TomlValue::Int(1)));
         assert_eq!(get("display.dpi_aware"), Some(TomlValue::Bool(false)));
         assert_eq!(get("amdaemon.delivery"), Some(TomlValue::Str("client".into())));
-        assert_eq!(get("devices.led15070.1.enable"), Some(TomlValue::Bool(true)));
+        assert_eq!(get("devices.led_2p.enable"), Some(TomlValue::Bool(true)));
         assert_eq!(get("keyboard.mai2.test"), Some(TomlValue::Str("0x70".into())));
         assert_eq!(import.dlls, ["hinata.dll"]);
         assert_eq!(import.theirs, ["[aimeio] serverurl"]);

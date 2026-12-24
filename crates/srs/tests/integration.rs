@@ -1404,11 +1404,14 @@ fn real_light_boards_are_looked_for_where_told_when_the_game_sets_its_lights() {
     let launch = TestDir::launch_of("fake_game_lights");
     dir.write_config(&format!(
         "{BASE_CONFIG}\n[amdaemon]\nenable = false\n{launch}\
-         [real.led15070]\nenable = true\nports = [250]\n"
+         [real.led15070]\nenable = true\nled_1p = 250\n"
     ));
     let log = dir.run_with(&[]);
-    assert!(log.contains("real.led15070: led15070.0 is not there: COM250: "), "{log}");
-    assert!(!log.contains("led15070.1 is"), "{log}");
+    assert!(log.contains("real.led15070: led_1p is not there: COM250: "), "{log}");
+    assert!(!log.contains("led_2p is"), "{log}");
+    // The config has a port for each board, under the name that the game gives the board.
+    let toml = std::fs::read_to_string(dir.0.join("srs.toml")).unwrap();
+    assert!(toml.contains("led_1p = 250") && toml.contains("led_2p = 0"), "{toml}");
 }
 
 #[test]

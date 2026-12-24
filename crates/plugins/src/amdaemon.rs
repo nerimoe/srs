@@ -20,7 +20,7 @@ use serde_json::{Map, Value as Json};
 
 use std::sync::{Arc, Mutex};
 
-use srs_plugin::device::{Devices, Transport};
+use srs_plugin::device::{Declared, Devices, Transport};
 use srs_plugin::srs::{DipSwitch, Srs};
 use srs_plugin::{config, Ctx, Flow, MergeMode, Plugin, Result, State, Update, When};
 use winhook::dprintf;
@@ -266,7 +266,7 @@ impl Plugin for Amdaemon {
                 }
                 let settings = effective(&path, dipsw(&srs), &changes(&h_change));
                 if let Some(reader) = reader(&settings) {
-                    if let Ok(state) = devices.declare(&[("nfc", Some(reader))]) {
+                    if let Ok(state) = devices.declare(&[Declared::new("nfc", Some(reader))]) {
                         *declared.lock().unwrap() = Some(state);
                     }
                 }

@@ -131,44 +131,93 @@ impl Devices {
         &self.iface
     }
 
-    /// Says which devices the cabinet has and how the game reaches them: `None` for one it does not
-    /// have. Each plugin says it in its own name, and of what several say about one device, that of
-    /// the plugin loaded last counts; when it stops, the others count again. The game learns them
-    /// when it starts.
-    pub fn declare(&self, devices: &[(&str, Option<Transport>)]) -> Result<State> {
-        let lines: Vec<String> =
-            devices.iter().map(|(id, t)| Declared::line(id, t.as_ref())).collect();
+    /// Says which devices the cabinet has and how the game reaches them. Each plugin says it in
+    /// its own name, and of what several say about one device, that of the plugin loaded last
+    /// counts; when it stops, the others count again. The game learns them when it starts.
+    ///
+    /// Of several devices of a kind, see [`Declared::kind`], the first here is number 0 to those
+    /// that speak with them, the next number 1, and so on.
+    pub fn declare(&self, devices: &[Declared]) -> Result<State> {
+        let mut numbered: Vec<Declared> = Vec::new();
+        for device in devices {
+            let mut device = device.clone();
+            if let Some((kind, unit)) = &mut device.kind {
+                let before = numbered.iter().filter_map(|d| d.kind.as_ref());
+                *unit = before.filter(|(k, _)| k == kind).count() as u32;
+            }
+            numbered.push(device);
+        }
+        let lines: Vec<String> = numbered.iter().map(Declared::line).collect();
         let state = self.iface.state("declare")?;
         state.set(lines.join("\n").as_bytes());
         Ok(state)
     }
+
+    /// The devices that the cabinet has now, as plugins have declared them.
+    pub fn declared(&self) -> Vec<Declared> {
+        let Ok(state) = self.iface.state("declare") else { return Vec::new() };
+        state.value(|data| {
+            let text = String::from_utf8_lossy(data.unwrap_or_default());
+            text.lines().filter_map(Declared::parse).collect()
+        })
+    }
 }
 
-/// What plugins say about devices, see [`Devices::declare`]: one line for each,
+/// What a plugin says about a device, see [`Devices::declare`]: one line for each,
 /// `<id> serial <port> <baud>`, `<id> hid <path> <report_len> <period_us>`, `<id> ioctl <path>`, or
-/// `<id> off`.
-pub struct Declared;
+/// `<id> off`. A cabinet may have several of a kind, such as two light boards: each has a name of
+/// its own that the user knows it by, and `<kind>.<number>` after the name says what it is,
+/// `led_1p led15070.0 serial 21 115200`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declared {
+    pub id: String,
+    /// What it is and which of them, where its name does not say it: `("led15070", 0)`.
+    pub kind: Option<(String, u32)>,
+    /// How the game reaches it, `None` for one that the cabinet does not have.
+    pub transport: Option<Transport>,
+}
 
 impl Declared {
-    pub fn line(id: &str, transport: Option<&Transport>) -> String {
-        match transport {
-            None | Some(Transport::Virtual) => format!("{id} off"),
-            Some(Transport::Serial { port, baud_rate }) => {
-                format!("{id} serial {port} {baud_rate}")
-            }
+    pub fn new(id: &str, transport: Option<Transport>) -> Self {
+        Self { id: id.to_string(), kind: None, transport }
+    }
+
+    /// One of several of `kind`, such as `led15070`: whoever speaks with devices of that kind
+    /// takes it, under the number that [`Devices::declare`] gives it.
+    pub fn kind(mut self, kind: &str) -> Self {
+        self.kind = Some((kind.to_string(), 0));
+        self
+    }
+
+    pub fn line(&self) -> String {
+        let how = match &self.transport {
+            None | Some(Transport::Virtual) => "off".to_string(),
+            Some(Transport::Serial { port, baud_rate }) => format!("serial {port} {baud_rate}"),
             Some(Transport::Hid { path, report_len, period_us }) => {
-                format!("{id} hid {path} {report_len} {period_us}")
+                format!("hid {path} {report_len} {period_us}")
             }
-            Some(Transport::Ioctl { path }) => format!("{id} ioctl {path}"),
+            Some(Transport::Ioctl { path }) => format!("ioctl {path}"),
+        };
+        match &self.kind {
+            Some((kind, unit)) => format!("{} {kind}.{unit} {how}", self.id),
+            None => format!("{} {how}", self.id),
         }
     }
 
-    /// The device and how it is reached, `None` for one that is off. Nothing for what is no such line.
-    pub fn parse(line: &str) -> Option<(&str, Option<Transport>)> {
-        let (id, rest) = line.trim().split_once(' ')?;
-        let (kind, args) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+    /// Nothing for what is no such line.
+    pub fn parse(line: &str) -> Option<Self> {
+        const HOW: [&str; 4] = ["off", "serial", "hid", "ioctl"];
+        let (id, mut rest) = line.trim().split_once(' ')?;
+        let mut kind = None;
+        let first = rest.split_whitespace().next()?;
+        if !HOW.contains(&first) {
+            let (name, unit) = first.rsplit_once('.')?;
+            kind = Some((name.to_string(), unit.parse().ok()?));
+            rest = rest.trim_start().strip_prefix(first)?;
+        }
+        let (how, args) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
         let args = args.trim();
-        let transport = match kind {
+        let transport = match how {
             "off" => None,
             "serial" => {
                 let mut words = args.split_whitespace();
@@ -186,7 +235,7 @@ impl Declared {
             "ioctl" if !args.is_empty() => Some(Transport::Ioctl { path: args.to_string() }),
             _ => return None,
         };
-        Some((id, transport))
+        Some(Self { id: id.to_string(), kind, transport })
     }
 }
 

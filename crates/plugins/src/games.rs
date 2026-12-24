@@ -13,7 +13,7 @@
 
 use crate::panels;
 use srs_plugin::control::Control;
-use srs_plugin::device::{Devices, Transport};
+use srs_plugin::device::{Declared, Devices, Transport};
 use srs_plugin::game_files::{GameFiles, Place};
 use srs_plugin::plugin::register;
 use srs_plugin::srs::{DipSwitch, Display, Srs};
@@ -41,7 +41,7 @@ trait Game {
 #[derive(Clone)]
 struct Cabinet {
     /// Beyond those of every cabinet.
-    devices: Vec<(&'static str, Option<Transport>)>,
+    devices: Vec<Declared>,
     dipsw: &'static [(u8, bool)],
     /// For amdaemon, `key = <JSON>`.
     changes: &'static [&'static str],
@@ -99,6 +99,12 @@ impl Import for Launch {
 /// Where lights and the like are.
 fn serial(port: u32) -> Option<Transport> {
     Some(Transport::Serial { port, baud_rate: 115200 })
+}
+
+/// A light board of the cabinet, under the name that the user knows it by. Of several of a
+/// `kind`, the first is number 0 to those that take its lights.
+fn lights(id: &str, kind: &str, port: u32) -> Declared {
+    Declared::new(id, serial(port)).kind(kind)
 }
 
 /// The devices whose controls a game has.
@@ -200,11 +206,11 @@ game!(
     panels::mai2,
     |()| {
         Cabinet {
-            devices: vec![("led15070.0", serial(21)), ("led15070.1", serial(23))],
+            devices: vec![lights("led_1p", "led15070", 21), lights("led_2p", "led15070", 23)],
             dipsw: &[],
             changes: &[],
             // The game drives the lights of the buttons and of the cabinet itself.
-            game_devices: Some(&["led15070.0", "led15070.1"]),
+            game_devices: Some(&["led_1p", "led_2p"]),
             led15093: None,
             reader: None,
             shows: Shows::Unity(2160, 1920),
@@ -234,10 +240,10 @@ game!(
     |()| {
         Cabinet {
             // The board of the lights of the side buttons, which the game drives itself.
-            devices: vec![("led15093.0", serial(3))],
+            devices: vec![lights("led", "led15093", 3)],
             dipsw: &[],
             changes: &[],
-            game_devices: Some(&["led15093.0"]),
+            game_devices: Some(&["led"]),
             // The game calls the firmware of any other out of date.
             led15093: Some("15093-06\t6710A\t6709 \tA0\tAA53"),
             reader: None,
@@ -331,14 +337,15 @@ const CHUSAN_CHANGES: &[&str] = &[
 impl ChusanSettings {
     fn cabinet(&self) -> Cabinet {
         let cvt = self.cabinet.trim().eq_ignore_ascii_case("cvt");
-        let lights = if cvt { [2, 3] } else { [20, 21] };
+        let ports = if cvt { [2, 3] } else { [20, 21] };
+        // The left one has the left half of the billboard and the left air tower.
         let mut devices = vec![
-            ("led15093.0", serial(lights[0])),
-            ("led15093.1", serial(lights[1])),
-            ("slider", serial(1)),
+            lights("led_left", "led15093", ports[0]),
+            lights("led_right", "led15093", ports[1]),
+            Declared::new("slider", serial(1)),
         ];
         if cvt {
-            devices.push(("vfd", None));
+            devices.push(Declared::new("vfd", None));
         }
         let dipsw: &[(u8, bool)] =
             if cvt { &[(2, true), (3, true)] } else { &[(2, false), (3, false)] };

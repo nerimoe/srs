@@ -149,7 +149,13 @@ pub(super) trait Mirrored: RawDevice {
 /// Makes `device` follow whether the game side may use its mirrors.
 pub(super) fn follow<D: Mirrored>(commands: &Dispatcher, device: &Arc<D>) -> Result<()> {
     let answers: Vec<&State> = device.mirrors().answers.iter().map(|(_, state)| state).collect();
-    let _ = device.mirrors().said.set(commands.snapshot()?);
+    let said = commands.snapshot()?;
+    let _ = device.mirrors().said.set(said.clone());
+    // A device that comes after the mux has spoken hears nothing of what it said.
+    if said.value(|said| said.is_some_and(|said| said.first().is_some_and(|&may| may != 0))) {
+        device.mirrors().allow(true);
+        device.sync_mirrors();
+    }
     let device = Arc::downgrade(device);
     commands.on_snapshot(&answers, move |enabled| {
         if let Some(device) = device.upgrade() {

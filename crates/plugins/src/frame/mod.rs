@@ -11,8 +11,9 @@ pub(crate) mod sg;
 pub mod slider;
 mod vfd;
 
+use std::collections::BTreeSet;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use srs_plugin::command::Dispatcher;
 use srs_plugin::device::{
@@ -59,7 +60,8 @@ pub trait Parser: 'static {
     /// Name of the plugin, and of its service
     const PLUGIN: &'static str;
     const COMMANDS: &'static [(u32, &'static str)];
-    /// Whether there may be several, called `<DEVICE>.0` and so on.
+    /// Whether there may be several: those that plugins declare as of the kind `DEVICE`, under
+    /// names of their own.
     const UNITS: bool = false;
     type Raw: RawDevice;
 
@@ -76,15 +78,36 @@ impl<P: Parser> Plugin for FrameParser<P> {
 
     fn start(ctx: Ctx, (): (), devices: Devices) -> Result<Self> {
         let commands = Dispatcher::provide(ctx, P::PLUGIN, P::COMMANDS)?;
-        let names = match P::UNITS {
-            true => (0..8).map(|unit| format!("{}.{unit}", P::DEVICE)).collect(),
-            false => vec![P::DEVICE.to_string()],
-        };
-        for (unit, name) in names.iter().enumerate() {
-            if let Ok(device) = devices.get(name) {
-                device.claim(P::raw(commands.clone(), device, unit as u32)?)?;
-            }
+        if !P::UNITS {
+            let device = devices.get(P::DEVICE)?;
+            device.claim(P::raw(commands, device, 0)?)?;
+            return Ok(Self(PhantomData));
         }
+        // The mux says here whether answers may be kept, before there is a device to keep them.
+        let _ = commands.snapshot()?;
+        // Those of this kind that the cabinet has, which the plugin of the game may say at any
+        // time: each is taken once.
+        let taken = Mutex::new(BTreeSet::new());
+        let take = move || {
+            let mut taken = taken.lock().unwrap();
+            for declared in devices.declared() {
+                let Some((_, unit)) = declared.kind.filter(|(kind, _)| kind == P::DEVICE) else {
+                    continue;
+                };
+                if taken.contains(&declared.id) {
+                    continue;
+                }
+                let raw = devices
+                    .get(&declared.id)
+                    .and_then(|device| device.claim(P::raw(commands.clone(), device, unit)?));
+                match raw {
+                    Ok(()) => drop(taken.insert(declared.id)),
+                    Err(why) => ctx.log(format!("{}: {why}", declared.id)),
+                }
+            }
+        };
+        take();
+        devices.interface().state("declare")?.subscribe(false, move |_| take())?;
         Ok(Self(PhantomData))
     }
 }
