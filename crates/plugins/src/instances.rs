@@ -859,11 +859,20 @@ impl Instances {
         Some(self.values(context, &spec))
     }
 
-    /// What running plugins say about their settings, for the config: those with defaults and the
-    /// sections, with what users read about them in `lang`. Built-in plugins come first.
+    /// What plugins say about their settings, for the config: those with defaults and the
+    /// sections, with what users read about them in `lang`. Built-in plugins come first. Those of
+    /// running plugins, and of those that are turned off: a plugin that is off until it is turned
+    /// on would be nowhere in the file otherwise, and nobody would know that it is there.
     pub fn declared(&self, lang: &str) -> Vec<Declared> {
         let units = self.units.lock().unwrap();
-        let mut running: Vec<&Unit> = units.iter().filter(|u| u.state == State::Running).collect();
+        let listed = |u: &&Unit| match &u.state {
+            State::Running => true,
+            State::Off(why) => {
+                why == loader::DISABLED && !matches!(u.parent, Some(Parent::Scope(_)))
+            }
+            _ => false,
+        };
+        let mut running: Vec<&Unit> = units.iter().filter(listed).collect();
         running.sort_by_key(|u| u.spec.order.external);
         let mut all = Vec::new();
         for unit in running {
@@ -1208,7 +1217,7 @@ mod tests {
             if !on {
                 self.stop_tree(context, id);
             }
-            let state = if on { State::Waiting } else { State::Off("it is disabled".into()) };
+            let state = if on { State::Waiting } else { State::Off(loader::DISABLED.into()) };
             self.with(id, |u| u.state = state);
             self.settle_locked(context);
         }

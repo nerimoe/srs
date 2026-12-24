@@ -503,6 +503,9 @@ pub fn enabled(plugin: &Spec, doc: &TomlDoc) -> bool {
     wanted
 }
 
+/// Why a plugin is off that the user has turned off, or that is off until it is turned on.
+pub(crate) const DISABLED: &str = "it is disabled";
+
 pub(crate) fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Option<String> {
     let valid = !plugin.name.is_empty()
         && !plugin.name.contains(' ')
@@ -515,7 +518,7 @@ pub(crate) fn objection_by(plugin: &Spec, doc: &TomlDoc, game_id: &str) -> Optio
         return Some(format!("the name '{}' belongs to srs itself", plugin.name));
     }
     if !enabled(plugin, doc) {
-        return Some("it is disabled".into());
+        return Some(DISABLED.into());
     }
     let own_games = doc.get_string_list(&format!("{}.games", plugin.name));
     let games = if own_games.is_empty() { &plugin.games } else { &own_games };

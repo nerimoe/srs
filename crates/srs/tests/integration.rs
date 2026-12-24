@@ -601,6 +601,16 @@ fn fake_game_lights() {
     std::thread::sleep(Duration::from_millis(500));
 }
 
+/// Writes a file over a longer one, as programs do that go by what Windows says of a file that
+/// was there already: nothing of the old one is left.
+#[test]
+#[ignore]
+fn fake_game_overwrites() {
+    std::fs::write("some.txt", "a long text that was there").unwrap();
+    std::fs::write("some.txt", "short").unwrap();
+    assert_eq!(std::fs::read_to_string("some.txt").unwrap(), "short");
+}
+
 /// A game whose process srs stays out of: no device of srs is there.
 #[test]
 #[ignore]
@@ -1399,6 +1409,46 @@ fn real_light_boards_are_looked_for_where_told_when_the_game_sets_its_lights() {
     let log = dir.run_with(&[]);
     assert!(log.contains("real.led15070: led15070.0 is not there: COM250: "), "{log}");
     assert!(!log.contains("led15070.1 is"), "{log}");
+}
+
+#[test]
+fn a_file_that_the_game_writes_anew_has_nothing_of_the_old_one() {
+    let dir = TestDir::new("overwrites");
+    dir.write_config(BASE_CONFIG);
+    dir.run("fake_game_overwrites");
+}
+
+/// Some games are 32-bit programs, such as CHUNITHM: they get the 32-bit hook, which nothing else
+/// here runs. Any 32-bit program will do for the game, such as the command line of Windows.
+#[test]
+fn the_hook_goes_into_a_32_bit_game_too() {
+    let dir = TestDir::new("x86");
+    let system = std::env::var("SystemRoot").unwrap();
+    // The game of CHUNITHM gets all of srs, as amdaemon does.
+    let base = BASE_CONFIG.replace("SDEZ", "SDHD");
+    dir.write_config(&format!(
+        "{base}\n[amdaemon]\nenable = false\n\
+         [launch]\ngame = '{system}\\SysWOW64\\cmd.exe /c exit 0'\ngame_new_console = false\n"
+    ));
+    let log = dir.run_with(&[]);
+    assert!(!log.contains("LoadLibraryW"), "{log}");
+    assert!(log.contains("End  srs hook startup (game=SDHD"), "{log}");
+    assert!(log.contains("Transport: hooked HID"), "{log}");
+}
+
+/// The folder of the game has DLLs that are named like those of Windows, which loaders of mods
+/// put there for the game: srs.exe is in that folder too, and must not take them for its own.
+#[test]
+fn srs_takes_the_dlls_of_windows_from_windows() {
+    let dir = TestDir::new("own_dlls");
+    let system = std::env::var("SystemRoot").unwrap();
+    let srs = dir.0.join("srs.exe");
+    std::fs::copy(srs_exe(), &srs).unwrap();
+    // Any DLL that is no winhttp.dll: srs.exe could not even start with it.
+    std::fs::copy(format!(r"{system}\System32\version.dll"), dir.0.join("winhttp.dll")).unwrap();
+    let out = Command::new(&srs).arg("--version").output().unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("srs "));
 }
 
 #[test]
