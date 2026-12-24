@@ -15,13 +15,14 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use srs_plugin::settings::Table;
 use srs_plugin::srs::{Srs, Updatable};
-use srs_plugin::{config, Ctx, Plugin, Result, Stop, Update as PluginUpdate};
+use srs_plugin::web::{Http, Page, Response, WebUi};
+use srs_plugin::{config, Ctx, MergeMode, Plugin, Result, State, Stop, Update as PluginUpdate};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
@@ -120,7 +121,7 @@ impl Plugin for Updater {
     type Uses = Srs;
 
     fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
-        ctx.provide("update")?;
+        let svc = ctx.provide("update")?;
         let key = settings.key();
         if srs.describing()? || !allowed("UPDATE") {
             return Ok(Self { settings: key });
@@ -134,27 +135,73 @@ impl Plugin for Updater {
         let cancel = Arc::new(Cancel::new());
         let worker_cancel = Arc::clone(&cancel);
         let (mirror, skip, urls) = (key.1.clone(), key.2.clone(), key.3.clone());
+        let board =
+            Board { items: Vec::new(), state: Some(svc.state("items", MergeMode::Latest)?) };
+        let (wake, woken) = mpsc::channel();
+
+        // Where there are pages, one of them says what is up to date, and has it checked again.
+        let asked = wake.clone();
+        ctx.when(move |_, (http, webui): (Http, WebUi)| {
+            let asked = asked.clone();
+            http.on_request(move |request| {
+                let check = request.method == "POST" && request.path == "/pages/update/check";
+                check.then(|| {
+                    let _ = asked.send(Wake::Check);
+                    Response::json("{}")
+                })
+            })?;
+            let page = Page::new("update")
+                .order(900)
+                .icon("M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z")
+                .text("en", "Updates")
+                .text("zh", "更新")
+                .text("ja", "更新");
+            webui.page(&http, &page, include_str!("update.html"))
+        })?;
 
         ctx.spawn("update", move |stop| {
             if !stop.sleep(STARTUP_DELAY) {
                 return;
             }
-            let exe = std::env::current_exe().ok().map(|path| (exe, path));
-            let plugins = srs.updatable().unwrap_or_default();
-            for target in targets(exe, plugins, &skip, &urls) {
-                match apply_update(&target, &mirror, &worker_cancel, Some(&stop)) {
-                    Ok(Some(version)) => {
-                        dprintf!("Update: {}\n", staged_message(&target.name, &version, lang));
+            let mut board = board;
+            loop {
+                let exe = std::env::current_exe().ok().map(|path| (exe.clone(), path));
+                let plugins = srs.updatable().unwrap_or_default();
+                let all = targets(exe.clone(), plugins.clone(), &[], &urls);
+                let wanted = targets(exe, plugins, &skip, &urls);
+                board.list(&all, &wanted);
+                for target in wanted {
+                    if board.is(&target.name, "ready") {
+                        continue;
                     }
-                    Ok(None) => {}
-                    Err(_) if stop.is_set() || worker_cancel.is_aborted() => return,
-                    Err(err) => dprintf!("Update: {}: {err}\n", target.name),
+                    board.set(&target.name, "checking", "");
+                    match apply_update(&target, &mirror, &worker_cancel, Some(&stop)) {
+                        Ok(Some(version)) => {
+                            dprintf!("Update: {}\n", staged_message(&target.name, &version, lang));
+                            board.set(&target.name, "ready", &version);
+                        }
+                        Ok(None) => board.set(&target.name, "latest", ""),
+                        Err(_) if stop.is_set() || worker_cancel.is_aborted() => return,
+                        Err(err) => {
+                            dprintf!("Update: {}: {err}\n", target.name);
+                            board.set(&target.name, "failed", &err);
+                        }
+                    }
+                }
+                // Until somebody asks again. What was asked meanwhile is done with this.
+                let mut next = woken.recv();
+                while let (Ok(Wake::Check), Ok(more)) = (&next, woken.try_recv()) {
+                    next = Ok(more);
+                }
+                if !matches!(next, Ok(Wake::Check)) || stop.is_set() {
+                    return;
                 }
             }
         })?;
         // Register after ctx.spawn so LIFO stop runs abort() first and unblocks active WinHTTP I/O.
         ctx.on_stop(move || {
             cancel.abort();
+            let _ = wake.send(Wake::Stop);
         });
         Ok(Self { settings: key })
     }
@@ -164,6 +211,62 @@ impl Plugin for Updater {
             return Ok(PluginUpdate::Restart);
         }
         Ok(PluginUpdate::Applied)
+    }
+}
+
+/// What ends the wait of the worker.
+enum Wake {
+    Check,
+    Stop,
+}
+
+/// What the page shows, as the state `items`: a line `<name>\t<version>\t<state>\t<note>` for
+/// each thing that could be updated. The state is `waiting`, `checking`, `latest`, `ready` (the
+/// note is the new version, there from the next start), `failed` (the note says why) or `off`.
+struct Board {
+    items: Vec<[String; 4]>,
+    /// Not there in tests.
+    state: Option<State>,
+}
+
+impl Board {
+    /// `all` are listed, those not in `wanted` as off. What is ready stays so.
+    fn list(&mut self, all: &[Target], wanted: &[Target]) {
+        let was = std::mem::take(&mut self.items);
+        self.items = all
+            .iter()
+            .map(|target| {
+                let ready = was.iter().find(|item| item[0] == target.name && item[2] == "ready");
+                let state = if wanted.contains(target) { "waiting" } else { "off" };
+                ready.cloned().unwrap_or_else(|| {
+                    [target.name.clone(), target.version.clone(), state.into(), String::new()]
+                })
+            })
+            .collect();
+        self.tell();
+    }
+
+    fn is(&self, name: &str, state: &str) -> bool {
+        self.items.iter().any(|item| item[0] == name && item[2] == state)
+    }
+
+    fn set(&mut self, name: &str, state: &str, note: &str) {
+        for item in self.items.iter_mut().filter(|item| item[0] == name) {
+            item[2] = state.into();
+            item[3] = note.replace(['\t', '\n'], " ");
+        }
+        self.tell();
+    }
+
+    fn text(&self) -> String {
+        let lines: Vec<String> = self.items.iter().map(|item| item.join("\t")).collect();
+        lines.join("\n")
+    }
+
+    fn tell(&self) {
+        if let Some(state) = &self.state {
+            state.set(self.text().as_bytes());
+        }
     }
 }
 
@@ -182,6 +285,7 @@ fn staged_message(name: &str, version: &str, lang: &str) -> String {
 }
 
 /// What srs knows of itself for an update.
+#[derive(Clone)]
 struct Exe {
     /// Empty if srs.exe is not to be updated.
     manifest: String,
@@ -1428,6 +1532,26 @@ mod tests {
         assert!(!crate::loader::deferred(&dll, after));
         assert_eq!(std::fs::read(&dll).unwrap(), b"new-dll");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_page_is_told_of_each_thing_and_what_is_ready_stays_so() {
+        let dir = temp_dir("board");
+        let target = |name: &str| Target {
+            name: name.into(),
+            ..plugin_target(&dir, String::new(), "1.0.0")
+        };
+        let (all, wanted) = ([target("a"), target("b")], [target("a")]);
+        let mut board = Board { items: Vec::new(), state: None };
+        board.list(&all, &wanted);
+        assert_eq!(board.text(), "a\t1.0.0\twaiting\t\nb\t1.0.0\toff\t");
+        board.set("a", "failed", "no\tsuch\nhost");
+        assert_eq!(board.text(), "a\t1.0.0\tfailed\tno such host\nb\t1.0.0\toff\t");
+        board.set("a", "ready", "1.1.0");
+        // Asked again: it is not checked again, as the file is the new one already.
+        board.list(&all, &wanted);
+        assert!(board.is("a", "ready"));
+        assert_eq!(board.text(), "a\t1.0.0\tready\t1.1.0\nb\t1.0.0\toff\t");
     }
 
     #[test]

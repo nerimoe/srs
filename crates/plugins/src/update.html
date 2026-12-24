@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>srs</title>
+<link rel="stylesheet" href="/ui/srs.css">
+<style>
+  main { display: grid; gap: 14px; max-width: 960px; }
+  header { display: flex; align-items: center; gap: 16px; }
+  header h1 { margin: 0; flex: 1; }
+  p { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+  .wide { overflow-x: auto; margin-block-start: 14px; }
+  table { border-collapse: collapse; inline-size: 100%; font-size: 13px; }
+  th { text-align: start; color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+  th, td { padding: 10px 12px 10px 0; border-block-end: 1px solid var(--line-soft); vertical-align: top; }
+  tbody tr:last-child td { border-block-end: 0; }
+  td.note { color: var(--muted); overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<main>
+  <section class="panel">
+    <header><h1 id="title"></h1><button class="primary" id="check"></button></header>
+    <p id="hint"></p>
+    <div class="wide"><table><thead><tr id="head"></tr></thead><tbody id="rows"></tbody></table></div>
+  </section>
+</main>
+<script type="module">
+import { bus, el, onLang, words } from "/ui/srs.js";
+
+const t = words({
+  title: ["Updates", "更新", "更新"],
+  check: ["Check now", "检查更新", "今すぐ確認"],
+  hint: ["A new version is downloaded in the background and takes effect when srs starts again.",
+    "新版本在后台下载，下次启动 srs 时生效。",
+    "新しいバージョンはバックグラウンドでダウンロードされ、次回 srs を起動したときに有効になります。"],
+  name: ["Name", "名称", "名前"],
+  version: ["Version", "版本", "バージョン"],
+  state: ["State", "状态", "状態"],
+  waiting: ["Waiting", "等待检查", "確認待ち"],
+  checking: ["Checking", "检查中", "確認中"],
+  latest: ["Up to date", "已是最新", "最新"],
+  ready: ["Downloaded", "已下载", "ダウンロード済み"],
+  failed: ["Failed", "失败", "失敗"],
+  off: ["Not updated", "不更新", "更新しない"],
+  none: ["Nothing here is updated.", "没有可更新的项目。", "更新するものはありません。"],
+});
+const $ = (id) => document.getElementById(id);
+const KINDS = { latest: "ok", ready: "warn", failed: "bad" };
+
+function draw() {
+  const text = bus.state("update.items").value?.text ?? "";
+  const items = text.split("\n").filter(Boolean).map((line) => line.split("\t"));
+  $("title").textContent = t("title");
+  $("check").textContent = t("check");
+  $("check").disabled = !items.length || items.some(([, , state]) => state === "waiting" || state === "checking");
+  $("hint").textContent = items.length ? t("hint") : t("none");
+  $("head").replaceChildren(...["name", "version", "state", ""].map((what) => el("th", { scope: "col" }, what && t(what))));
+  $("rows").replaceChildren(...items.map(([name, version, state, note]) => el("tr", {},
+    el("td", { class: "mono" }, name),
+    el("td", {}, version || "–"),
+    el("td", {}, el("span", { class: `badge ${KINDS[state] ?? ""}` }, t(state))),
+    el("td", { class: "note" }, note ?? ""))));
+}
+
+$("check").addEventListener("click", () => fetch("/pages/update/check", { method: "POST" }));
+bus.watch("update.items", draw);
+onLang(draw);
+draw();
+</script>
+</body>
+</html>

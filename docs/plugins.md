@@ -354,7 +354,7 @@ All state- and notification-bearing members are `State`s (with an explicit `Merg
 
 ## Pages
 
-The built-in `webui` shows pages in a browser, each in a tab, and any plugin can have one. The dashboard (`page.dashboard`), the plugins with their settings (`page.settings`) and "About" (`page.about`) are plugins that do so like any other: turn one off with `enable = false` in its section, or put your own next to them.
+The built-in `webui` shows pages in a browser, each in a tab, and any plugin can have one. The dashboard (`page.dashboard`), the plugins with their settings (`page.settings`) and "About" (`page.about`) are plugins that do so like any other, and `update` has its own page for what it updates: turn one off with `enable = false` in its section, or put your own next to them.
 
 A page is an HTML document of its own that the plugin serves, so it may be made with anything. `webui` shows it in a frame, and it goes when its tab is left: whatever it had pressed is let go of then.
 
