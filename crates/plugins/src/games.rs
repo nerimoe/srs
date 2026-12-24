@@ -17,7 +17,9 @@ use srs_plugin::device::{Declared, Devices, Transport};
 use srs_plugin::game_files::{GameFiles, Place};
 use srs_plugin::plugin::register;
 use srs_plugin::srs::{DipSwitch, Display, Srs};
-use srs_plugin::{config, Ctx, Import, Interface, Plugin, RefTransform, Registrar, Result, State};
+use srs_plugin::{
+    config, Ctx, Import, Interface, Plugin, RefTransform, Registrar, Result, State, When,
+};
 use srs_sega::{Adc, Io4, Slider, SLIDER_COLUMNS};
 
 pub const ALL: [fn(&mut Registrar<'_>); 4] =
@@ -32,6 +34,10 @@ trait Game {
     /// Ordering offset after the game's own controls (`cabinet` group follows).
     const CABINET_ORDER: u16;
     type Config;
+    /// The devices whose controls the game has. Its service is there while they are: the plugin
+    /// of the game says itself which devices the cabinet has, and the user may leave one to the
+    /// game.
+    type Controls: Controls;
     fn cabinet(config: &Self::Config) -> Cabinet;
     /// The cabinet as pages show it, see [`panels`].
     fn panel() -> String;
@@ -136,12 +142,7 @@ macro_rules! game {
         $cabinet_order:expr, $uses:ty, $config:ty, $files:expr, $panel:path, $cabinet:expr
         $(, $flag:ident)?
     ) => {
-        struct $game {
-            #[allow(dead_code)]
-            active_low: State,
-            #[allow(dead_code)]
-            lever_default: Option<Adc>,
-        }
+        struct $game(#[allow(dead_code)] When<Handles>);
 
         impl Game for $game {
             const SERVICE: &'static str = $service;
@@ -149,6 +150,7 @@ macro_rules! game {
             const CABINET_ORDER: u16 = $cabinet_order;
             $(const $flag: bool = true;)?
             type Config = $config;
+            type Controls = $uses;
             fn cabinet(config: &$config) -> Cabinet {
                 let cabinet: fn(&$config) -> Cabinet = $cabinet;
                 cabinet(config)
@@ -165,10 +167,12 @@ macro_rules! game {
             const PROVIDES: &'static [&'static str] = &[$service];
             const GAME_FILES: &'static [GameFiles] = &[$files];
             type Config = $config;
-            type Uses = $uses;
+            // The controls need the devices that they are of, see `Game::Controls`: saying
+            // what the cabinet has needs none, and comes first.
+            type Uses = ();
 
-            fn start(ctx: Ctx, config: $config, devices: $uses) -> Result<Self> {
-                start::<Self>(ctx, Self::cabinet(&config), devices)
+            fn start(ctx: Ctx, config: $config, (): ()) -> Result<Self> {
+                Ok(Self(start::<Self>(ctx, Self::cabinet(&config))?))
             }
         }
     };
@@ -524,17 +528,26 @@ fn describe(ctx: Ctx, cabinet: Cabinet) -> Result<()> {
     Ok(())
 }
 
-fn start<G: Game + FromGameHandles>(
-    ctx: Ctx,
-    cabinet: Cabinet,
-    devices: impl Controls,
-) -> Result<G> {
+/// What a game keeps of its controls while they are there.
+struct Handles {
+    #[allow(dead_code)]
+    active_low: State,
+    #[allow(dead_code)]
+    lever_default: Option<Adc>,
+}
+
+fn start<G: Game>(ctx: Ctx, cabinet: Cabinet) -> Result<When<Handles>> {
     describe(ctx, cabinet)?;
     ctx.when_service("webui", |_, webui| {
         let state = webui.state("panels")?;
         state.set(G::panel().as_bytes());
         Ok(state)
     })?;
+    ctx.when(|ctx, devices: G::Controls| controls::<G>(ctx, devices))
+}
+
+/// The service of the game, with its controls on the devices that they are of.
+fn controls<G: Game>(ctx: Ctx, devices: impl Controls) -> Result<Handles> {
     let io4 = devices.io4();
     let svc = ctx.provide(G::SERVICE)?;
     let active_low = io4.set_active_low(active_low_mask(G::BUTTONS))?;
@@ -636,32 +649,7 @@ fn start<G: Game + FromGameHandles>(
             }
         }
     }
-    Ok(G::from_handles(active_low, lever_default))
-}
-
-trait FromGameHandles: Game {
-    fn from_handles(active_low: State, lever_default: Option<Adc>) -> Self;
-}
-
-impl FromGameHandles for Mai2Game {
-    fn from_handles(active_low: State, lever_default: Option<Adc>) -> Self {
-        Self { active_low, lever_default }
-    }
-}
-impl FromGameHandles for Mu3Game {
-    fn from_handles(active_low: State, lever_default: Option<Adc>) -> Self {
-        Self { active_low, lever_default }
-    }
-}
-impl FromGameHandles for ChusanGame {
-    fn from_handles(active_low: State, lever_default: Option<Adc>) -> Self {
-        Self { active_low, lever_default }
-    }
-}
-impl FromGameHandles for ChuniGame {
-    fn from_handles(active_low: State, lever_default: Option<Adc>) -> Self {
-        Self { active_low, lever_default }
-    }
+    Ok(Handles { active_low, lever_default })
 }
 
 fn lever_to_adc(position: i16) -> u16 {
@@ -687,18 +675,17 @@ mod tests {
         [0, 2].map(|i| u16::from_le_bytes([report[at + i], report[at + i + 1]]))
     }
 
-    fn setup<G: Plugin>(game_id: &str) -> (TestBus, crate::frame::Io4Board, G) {
+    fn setup<G: Plugin + Game>(game_id: &str) -> (TestBus, crate::frame::Io4Board, Handles) {
         let t = TestBus::new(game_id, "");
         let ch = crate::emulate::test::init_io4_for_test(&t);
         let board = crate::frame::Io4Board::new(ch);
-        let uses = <G::Uses as srs_plugin::Uses>::names();
+        let uses = <G::Controls as srs_plugin::Uses>::names();
         if uses.contains(&"slider") {
             crate::emulate::test::init_slider_for_test(&t);
         }
         let (_, ctx) = t.plugin_with(G::NAME, G::PROVIDES, &uses);
-        let devices = <G::Uses as srs_plugin::Uses>::get(ctx).unwrap();
-        let config = <G::Config as srs_plugin::settings::Config>::read(&ctx.settings());
-        let game = G::start(ctx, config, devices).unwrap();
+        let devices = <G::Controls as srs_plugin::Uses>::get(ctx).unwrap();
+        let game = controls::<G>(ctx, devices).unwrap();
         (t, board, game)
     }
 
@@ -869,8 +856,7 @@ mod tests {
         let slider = Frame::new(crate::emulate::test::init_slider_for_test(&t));
         let (_, ctx) = t.plugin_with("game.chusan", &["chusan"], &["io4", "slider"]);
         let devices = ctx.service_as::<Io4>().unwrap();
-        let cabinet = super::ChusanSettings { cabinet: "sp".into() }.cabinet();
-        let _g = start::<ChusanGame>(ctx, cabinet, (devices, ctx.service_as().unwrap())).unwrap();
+        let _g = controls::<ChusanGame>(ctx, (devices, ctx.service_as().unwrap())).unwrap();
 
         let (_, user) = t.plugin_with("user", &[], &["chusan"]);
         let chusan = user.service_as::<Chusan>().unwrap();

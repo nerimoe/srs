@@ -10,7 +10,10 @@ use std::ffi::{c_void, CStr};
 use crate::abi::{
     self, CMirrorEvent, CMirrorPatch, CMirrorSpec, CRawDevice, CWireFraming, HResult,
 };
-use crate::{c_str, err, guard, leak, slice, Flow, HookCtx, Import, Interface, Result, State, H};
+use crate::{
+    c_str, err, guard, leak, slice, Flow, HookCtx, Import, Interface, Result, State, Subscription,
+    H,
+};
 
 /// One locally-answered mirror read or write-behind event drained from game shared memory.
 #[derive(Clone, Copy, Debug)]
@@ -245,6 +248,56 @@ impl Declared {
             _ => return None,
         };
         Some(Self { id: id.to_string(), kind, transport })
+    }
+}
+
+/// Handle to the `real` service: the devices of the cabinet of which a real one is plugged into
+/// this PC, as the user says in `[real]`, by the name of each device.
+///
+/// A plugin that speaks with real devices of a kind says so ([`Self::speaks`]), and gets those of
+/// that kind that the user has ([`Self::attached`]). It has no setting of its own for which of
+/// them, and where.
+#[derive(Clone, Copy)]
+pub struct Real {
+    iface: Interface,
+}
+
+impl Import for Real {
+    const INTERFACE: &'static str = "real";
+
+    fn new(iface: Interface) -> Result<Self> {
+        Ok(Self { iface })
+    }
+}
+
+impl Real {
+    /// Says which kinds of devices the plugin speaks with when they are real, such as
+    /// `led15070`: the user can then say of each such device of the cabinet where its real one
+    /// is.
+    pub fn speaks(&self, kinds: &[&str]) -> Result<State> {
+        let state = self.iface.state("kinds")?;
+        state.set(kinds.join("\n").as_bytes());
+        Ok(state)
+    }
+
+    /// The devices of `kind` of which the user has a real one, each with its number among those
+    /// of its kind, and with where the real one is in place of where the game looks for it.
+    pub fn attached(&self, kind: &str) -> Vec<(u32, Declared)> {
+        let Ok(state) = self.iface.state("attached") else { return Vec::new() };
+        let all: Vec<Declared> = state.value(|data| {
+            let text = String::from_utf8_lossy(data.unwrap_or_default());
+            text.lines().filter_map(Declared::parse).collect()
+        });
+        let ours = |device: Declared| match device.of() {
+            (of, unit) if of == kind => Some((unit, device)),
+            _ => None,
+        };
+        all.into_iter().filter_map(ours).collect()
+    }
+
+    /// Runs `f` whenever [`Self::attached`] may give something else.
+    pub fn on_attached(&self, f: impl Fn() + Send + Sync + 'static) -> Result<Subscription> {
+        self.iface.state("attached")?.subscribe(false, move |_| f())
     }
 }
 

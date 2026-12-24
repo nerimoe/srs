@@ -666,6 +666,8 @@ impl Host {
 
     /// Lets plugins tell a process with the hook what it needs to know, before it asks.
     pub fn handshake(&self) {
+        // The game learns its devices now, and for good: what plugins are about to say counts.
+        self.context.instances.quiesce(self.context);
         self.bridge.handshake();
     }
 

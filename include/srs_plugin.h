@@ -360,6 +360,7 @@ struct srs_api {
     uint32_t (*plugin_id)(srs_ctx *);
 
     srs_exported *(*open_service)(srs_ctx *, const char *name);
+    HRESULT (*close_service)(srs_exported *);
     srs_interface *(*resolve_service)(srs_ctx *, const char *name);
     size_t (*service_provider)(srs_ctx *, const char *name, char *out, size_t cap);
     int32_t (*has_member)(srs_interface *, const char *name);
@@ -973,9 +974,19 @@ static inline void srs_reg_category(
     reg->add_category(reg->opaque, order, lang, name);
 }
 
+/* Opens a service that the plugin has declared with srs_reg_provide_service. One declared with a
+   name that ends in ".*", such as "raw.*", stands for any service of that beginning: the plugin
+   opens those that it has while it runs, at any time. */
 static inline srs_exported *srs_open_service(srs_ctx *ctx, const char *name)
 {
     return ctx->api->open_service(ctx, name);
+}
+
+/* Takes back a service that was opened under a name declared with ".*", while the plugin goes on.
+   Whoever uses it stops, as when the plugin that provides a service stops. */
+static inline HRESULT srs_close_service(srs_exported *exported)
+{
+    return exported->api->close_service(exported);
 }
 
 static inline srs_interface *srs_resolve_service(srs_ctx *ctx, const char *name)

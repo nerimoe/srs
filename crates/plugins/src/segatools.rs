@@ -85,7 +85,7 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("netenv", "addrsuffix", "netenv.addr_suffix", As::Number),
     ("netenv", "routersuffix", "netenv.router_suffix", As::Number),
     ("netenv", "macaddr", "netenv.mac_addr", As::Text),
-    ("keychip", "enable", "devices.nusec.enable", As::Flag),
+    ("keychip", "enable", "devices.nusec", As::Flag),
     ("keychip", "id", "keychip.id", As::Text),
     ("keychip", "subnet", "keychip.subnet", As::Text),
     ("keychip", "gameid", "keychip.game_id", As::Text),
@@ -108,15 +108,15 @@ const MAP: &[(&str, &str, &str, As)] = &[
     ("gfx", "framed", "display.framed", As::Flag),
     ("gfx", "monitor", "display.monitor", As::Number),
     ("gfx", "dpiaware", "display.dpi_aware", As::Flag),
-    ("hwmon", "enable", "devices.hwmon.enable", As::Flag),
-    ("aime", "enable", "devices.nfc.enable", As::Flag),
+    ("hwmon", "enable", "devices.hwmon", As::Flag),
+    ("aime", "enable", "devices.nfc", As::Flag),
     ("aime", "gen", "emulate.nfc.gen", As::Number),
     ("aime", "aimepath", "emulate.nfc.card_file.aime_path", As::Text),
     ("aime", "aimegen", "emulate.nfc.card_file.aime_gen", As::Flag),
     ("aime", "felicapath", "emulate.nfc.card_file.felica_path", As::Text),
     ("aime", "scan", "keyboard.nfc.scan", As::Key),
-    ("vfd", "enable", "devices.vfd.enable", As::Flag),
-    ("io4", "enable", "devices.io4.enable", As::Flag),
+    ("vfd", "enable", "devices.vfd", As::Flag),
+    ("io4", "enable", "devices.io4", As::Flag),
     // Mapped under `keyboard.<service>.*` for the detected game service.
     ("io4", "test", "keyboard.{service}.test", As::Key),
     ("io4", "service", "keyboard.{service}.service", As::Key),
@@ -164,11 +164,12 @@ pub fn import(path: &Path, service: &str) -> Option<Import> {
                         "led15070" => &["led_1p", "led_2p"],
                         _ => &["led_left", "led_right", "led"],
                     };
-                    let key = |id: &&str| (format!("devices.{id}.enable"), TomlValue::Bool(on));
+                    let key = |id: &&str| (format!("devices.{id}"), TomlValue::Bool(on));
                     boards.iter().map(key).collect()
                 }),
-                ("slider", "enable") => flag(&value)
-                    .map(|on| vec![("devices.slider.enable".into(), TomlValue::Bool(on))]),
+                ("slider", "enable") => {
+                    flag(&value).map(|on| vec![("devices.slider".into(), TomlValue::Bool(on))])
+                }
                 (_, key) if section.ends_with("io") && is_path(key) => {
                     if !import.dlls.contains(&value) {
                         import.dlls.push(value.clone());
@@ -415,7 +416,7 @@ mod tests {
             |key: &str| import.settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(get("vfs.amfs"), Some(TomlValue::Str("amfs".into())));
         assert_eq!(get("vfs.option"), None);
-        assert_eq!(get("devices.nfc.enable"), Some(TomlValue::Bool(false)));
+        assert_eq!(get("devices.nfc"), Some(TomlValue::Bool(false)));
         assert_eq!(get("keyboard.nfc.scan"), Some(TomlValue::Str("0x0D".into())));
         assert_eq!(get("devices.nfc.baud"), None);
         assert_eq!(get("keychip.id"), Some(TomlValue::Str("A69E-01A12345678".into())));
@@ -425,7 +426,7 @@ mod tests {
         assert_eq!(get("display.monitor"), Some(TomlValue::Int(1)));
         assert_eq!(get("display.dpi_aware"), Some(TomlValue::Bool(false)));
         assert_eq!(get("amdaemon.delivery"), Some(TomlValue::Str("client".into())));
-        assert_eq!(get("devices.led_2p.enable"), Some(TomlValue::Bool(true)));
+        assert_eq!(get("devices.led_2p"), Some(TomlValue::Bool(true)));
         assert_eq!(get("keyboard.mai2.test"), Some(TomlValue::Str("0x70".into())));
         assert_eq!(import.dlls, ["hinata.dll"]);
         assert_eq!(import.theirs, ["[aimeio] serverurl"]);

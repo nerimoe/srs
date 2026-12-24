@@ -3,9 +3,10 @@
 
 use srs_plugin::Registrar;
 
+mod attach;
 mod hid;
 mod io4;
 mod led;
 
-pub const ALL: [fn(&mut Registrar<'_>); 3] =
-    [io4::register, led::register_15070, led::register_15093];
+pub const ALL: [fn(&mut Registrar<'_>); 4] =
+    [attach::register, io4::register, led::register_15070, led::register_15093];

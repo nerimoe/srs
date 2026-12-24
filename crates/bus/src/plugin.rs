@@ -443,6 +443,12 @@ impl Plugin {
         }
     }
 
+    /// [`Self::flush`], but for no longer than `limit`. False if that was not enough.
+    pub fn flush_within(self: &Arc<Self>, limit: std::time::Duration) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.post(move || _ = tx.send(())) && rx.recv_timeout(limit).is_ok()
+    }
+
     /// Waits until everything posted so far was delivered.
     pub fn flush(self: &Arc<Self>) {
         let (tx, rx) = std::sync::mpsc::channel();

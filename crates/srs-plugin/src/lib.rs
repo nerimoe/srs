@@ -557,7 +557,10 @@ impl Ctx {
         id.to_str().unwrap_or_default()
     }
 
-    /// Opens a service that the plugin has declared to provide.
+    /// Opens a service that the plugin has declared to provide. One that it has declared with a
+    /// name that ends in `.*`, such as `raw.*`, stands for any service of that beginning: the
+    /// plugin opens those that it has while it runs, at any time, and takes them back with
+    /// [`Export::withdraw`].
     pub fn provide(&self, name: &str) -> Result<Export> {
         let c_name = c_str(name);
         let raw = unsafe { (self.0.api().open_service)(self.0 .0, c_name.as_ptr()) };
@@ -1311,6 +1314,15 @@ impl Interface {
 pub struct Export(H);
 
 impl Export {
+    /// Takes back a service that was opened under a name declared with `.*`, while the plugin
+    /// goes on. Whoever uses it stops, as when the plugin that provides a service stops.
+    pub fn withdraw(self) -> Result<()> {
+        match unsafe { (self.0.api().close_service)(self.0 .0) } {
+            hr if hr < 0 => err("the service cannot be taken back"),
+            _ => Ok(()),
+        }
+    }
+
     /// Views this exported service as a readable/subscribable [`Interface`].
     pub fn as_interface(&self) -> Interface {
         Interface(self.0)

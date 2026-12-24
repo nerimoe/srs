@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -138,12 +139,22 @@ enum Step {
     Stop(usize, usize),
 }
 
+/// Whether a plugin that has declared to provide `declared` may provide `service`: it is that
+/// service, or `declared` ends in `.*` and stands for all of that beginning, which the plugin
+/// opens while it runs.
+pub(crate) fn offers(declared: &str, service: &str) -> bool {
+    let of_those = |start: &str| {
+        start.ends_with('.') && service.len() > start.len() && service.starts_with(start)
+    };
+    declared == service || declared.strip_suffix('*').is_some_and(of_those)
+}
+
 /// `units` as far as it matters for what to do next.
 struct Plan<'a>(&'a [Unit]);
 
 impl Plan<'_> {
     fn provider(&self, service: &str) -> Option<&Unit> {
-        self.0.iter().find(|u| u.state == State::Running && u.provides(service))
+        self.0.iter().find(|u| u.state == State::Running && u.has(service))
     }
 
     fn parent_runs(&self, unit: &Unit) -> bool {
@@ -243,10 +254,15 @@ impl Plan<'_> {
             State::Waiting => {
                 let missing = unit.spec.uses.iter().find(|s| self.provider(s).is_none());
                 if let Some(service) = missing {
-                    let anyone = self.0.iter().any(|u| u.provides(service));
+                    let anyone = self.0.iter().find(|u| u.may_provide(service));
                     return Some(match anyone {
-                        true => format!("it needs service '{service}', which is not running"),
-                        false => format!("it needs service '{service}', which no plugin provides"),
+                        // It runs, and has no such service now.
+                        Some(other) if other.state == State::Running => format!(
+                            "it needs service '{service}', which '{}' does not have now",
+                            other.spec.name
+                        ),
+                        Some(_) => format!("it needs service '{service}', which is not running"),
+                        None => format!("it needs service '{service}', which no plugin provides"),
                     });
                 }
                 let rival = unit.spec.provides.iter().find_map(|s| Some((s, self.provider(s)?)));
@@ -262,8 +278,19 @@ impl Unit {
         matches!(self.state, State::Displaced(_)) && self.displaced_by.iter().any(gone)
     }
 
+    /// Whether it has declared to provide `service`, by that name.
     fn provides(&self, service: &str) -> bool {
         self.spec.provides.iter().any(|s| s == service)
+    }
+
+    /// Whether `service` is there, of this plugin: it has declared it and has it open now. A
+    /// plugin may open a service later than it starts, or only for a time.
+    fn has(&self, service: &str) -> bool {
+        self.may_provide(service) && self.live.as_ref().is_some_and(|l| l.offers(service))
+    }
+
+    fn may_provide(&self, service: &str) -> bool {
+        self.spec.provides.iter().any(|declared| offers(declared, service))
     }
 }
 
@@ -282,6 +309,8 @@ pub struct Instances {
     busy: Mutex<()>,
     /// Told when there is something to settle, once [`watch`] runs.
     wake: OnceLock<Arc<bus::ChangeWatch>>,
+    /// A plugin has opened or taken back a service while it runs, see [`offers`].
+    offered: AtomicBool,
 }
 
 impl Instances {
@@ -327,12 +356,47 @@ impl Instances {
         }
     }
 
+    /// A plugin has opened or taken back a service while it runs: those that use it start or stop.
+    pub(crate) fn offers_changed(&self) {
+        self.offered.store(true, Ordering::Release);
+        if let Some(wake) = self.wake.get() {
+            wake.notify();
+        }
+    }
+
+    /// Takes note that `plugin` has taken back `service`. False if it had not opened it while it
+    /// ran.
+    pub(crate) fn withdraw(&self, plugin: &Arc<Plugin>, service: &str) -> bool {
+        let units = self.units.lock().unwrap();
+        let unit =
+            units.iter().find(|u| u.run.as_ref().is_some_and(|run| Arc::ptr_eq(run, plugin)));
+        unit.and_then(|u| u.live.as_ref()).is_some_and(|live| live.withdraw(service))
+    }
+
+    /// Waits until plugins have heard all that was said so far and those that had to start or
+    /// stop for it have done so, as far as that takes no longer than a moment: a game that asks
+    /// for its devices gets them as the plugins have them, and not as they were on the way.
+    pub fn quiesce(&self, context: &'static Context) {
+        for _ in 0..8 {
+            let running: Vec<Arc<Plugin>> =
+                self.units.lock().unwrap().iter().filter_map(|u| u.run.clone()).collect();
+            for plugin in running {
+                plugin.flush_within(Duration::from_secs(1));
+            }
+            if !self.needs_to_settle(context) {
+                return;
+            }
+            self.settle(context);
+        }
+    }
+
     /// Plugins may call `when` or claim something at any time.
     fn needs_to_settle(&self, context: &Context) -> bool {
         let displaced = |d: &bus::Displaced| {
             self.running_as(&d.plugin).is_some_and(|id| !self.with(id, |u| u.spec.resident))
         };
-        !self.scopes.lock().unwrap().is_empty()
+        self.offered.load(Ordering::Acquire)
+            || !self.scopes.lock().unwrap().is_empty()
             || context.bus.displaced().iter().any(displaced)
             || self.units.lock().unwrap().iter().any(|u| u.gets_something_back(context))
     }
@@ -385,9 +449,25 @@ impl Instances {
 
     fn settle_locked(&self, context: &'static Context) {
         // Commands of the game can wait for this.
-        let _changing = context.bus.changing();
+        let changing = context.bus.changing();
+        self.offered.store(false, Ordering::Release);
         loop {
             self.take_scopes();
+            // A service that a plugin had while it ran may be gone: whoever uses it stops, as
+            // when the plugin had stopped.
+            let left_alone = {
+                let units = self.units.lock().unwrap();
+                let plan = Plan(&units);
+                let alone = |u: &&Unit| {
+                    u.state == State::Running
+                        && u.spec.uses.iter().any(|service| plan.provider(service).is_none())
+                };
+                units.iter().find(alone).map(|u| u.id)
+            };
+            if let Some(id) = left_alone {
+                self.stop_tree(context, id);
+                continue;
+            }
             for unit in self.units.lock().unwrap().iter_mut() {
                 if unit.gets_something_back(context) {
                     unit.state = State::Waiting;
@@ -407,6 +487,9 @@ impl Instances {
                 None => break,
             }
         }
+        // Before the others are told: what a plugin describes from here on, it tells itself, see
+        // `describe_settings`.
+        drop(changing);
         self.report(context);
         context.notify_settled();
     }
@@ -489,7 +572,11 @@ impl Instances {
                 None => return self.with(id, |u| u.state = State::Failed),
             },
         };
-        let ctx = make_ctx(&plugin, context, live.clone(), &spec);
+        let provides = match parent {
+            Some(Parent::Scope(parent)) => self.with(parent, |u| u.spec.provides.clone()),
+            _ => spec.provides.clone(),
+        };
+        let ctx = make_ctx(&plugin, context, live.clone(), &spec, &provides);
         let hr = unsafe { (spec.init)(spec.init_data.get(), ctx) };
         let ok = if hr < 0 || hr == S_FALSE {
             match scope {
@@ -504,15 +591,8 @@ impl Instances {
             }
             false
         } else {
-            let broken = spec.provides.iter().find(|svc| {
-                context.bus.service_provider(svc).as_deref() != Some(spec.name.as_str())
-            });
-            if let Some(svc) = broken {
-                dprintf!(
-                    "Plugins: {file} declared provides '{svc}' but never opened it during init\n"
-                );
-            }
-            broken.is_none()
+            // What it has declared to provide counts once it has opened it, see `Unit::has`.
+            true
         };
         if !ok {
             context.bus.remove_plugin(&plugin);
@@ -575,7 +655,9 @@ impl Instances {
                     .find(|u| {
                         u.state == State::Running
                             && (matches!(u.parent, Some(Parent::Loader(p) | Parent::Scope(p)) if p == id)
-                                || u.spec.uses.iter().any(|s| ours.provides.contains(s)))
+                                || u.spec.uses.iter().any(|s| {
+                                    ours.provides.iter().any(|declared| offers(declared, s))
+                                }))
                     })
                     .map(|u| u.id)
             };
@@ -1496,7 +1578,7 @@ mod tests {
         add_simple(c, "nfc", None, "nfc", "");
         add_simple(c, "reader", None, "reader", "nfc");
         add_simple(c, "loop", Some(0), "nfc", "reader");
-        // Breaks its promise, and fails.
+        // Does not open what it has declared: it may do so later, and until then another has it.
         add(c, Some(1), |reg| {
             reg.name("liar");
             reg.provides("reader");
@@ -1522,13 +1604,13 @@ mod tests {
         });
         c.instances.settle(c);
         c.instances.settle(c);
-        assert_eq!(c.instances.running(), ["nfc", "reader", "vfd"]);
+        assert_eq!(c.instances.running(), ["liar", "nfc", "reader", "vfd"]);
         assert_eq!(tries.load(Ordering::Relaxed), 1);
         // What it uses has changed, so it is worth another try.
         c.instances.switch(c, "reader", false);
         c.instances.switch(c, "reader", true);
         assert_eq!(tries.load(Ordering::Relaxed), 2);
-        assert_eq!(c.instances.running(), ["nfc", "reader", "vfd"]);
+        assert_eq!(c.instances.running(), ["liar", "nfc", "reader", "vfd"]);
         c.instances.stop_all(c);
         assert_eq!(registrations(c), []);
     }

@@ -118,14 +118,30 @@ pub struct Live {
     update: Mutex<Option<(UpdateFn, UserData)>>,
     /// The settings that it has described while it runs, see `describe_settings`.
     described: Mutex<Arc<[Setting]>>,
+    /// The services that it has opened while it runs, under a name declared with `.*`.
+    offered: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Live {
+    pub(crate) fn offer(&self, service: &str) {
+        self.offered.lock().unwrap().insert(service.to_string());
+    }
+
+    /// False if it has not opened that service while it runs.
+    pub(crate) fn withdraw(&self, service: &str) -> bool {
+        self.offered.lock().unwrap().remove(service)
+    }
+
+    pub(crate) fn offers(&self, service: &str) -> bool {
+        self.offered.lock().unwrap().contains(service)
+    }
+
     pub fn new(values: Values) -> Self {
         Self {
             values: RwLock::new(Arc::new(values)),
             update: Mutex::default(),
             described: Mutex::new(Arc::new([])),
+            offered: Mutex::default(),
         }
     }
 
@@ -165,6 +181,7 @@ static API: Api = Api {
     plugin_name,
     plugin_id,
     open_service,
+    close_service,
     resolve_service,
     service_provider,
     has_member,
@@ -345,11 +362,14 @@ pub fn make_ctx(
     context: &'static Context,
     live: Arc<Live>,
     spec: &Spec,
+    // What it may open: a part of a plugin that runs while services are there (`when`) opens
+    // what the plugin has declared.
+    provides: &[String],
 ) -> *mut Handle {
     let state = CtxState {
         context,
         live,
-        provides: spec.provides.clone().into(),
+        provides: provides.to_vec().into(),
         imports: spec.uses.clone().into(),
         copy_of: spec.copy_of.as_deref().map(Arc::from),
     };
@@ -575,16 +595,39 @@ unsafe extern "C" fn open_service(ctx: *mut Handle, name: *const c_char) -> *mut
     if ctx.inner.copy_of.as_deref() == Some(name) {
         name = &ctx.plugin.name;
     }
-    if !ctx.inner.provides.iter().any(|s| s == name) {
+    if !ctx.inner.provides.iter().any(|s| crate::instances::offers(s, name)) {
         dprintf!("Plugins: {} has not declared to provide '{name}'\n", ctx.plugin.file);
         return std::ptr::null_mut();
+    };
+    let Some(interface) = ctx.inner.context.bus.provide_service(ctx.plugin, name) else {
+        return std::ptr::null_mut();
+    };
+    // A service is there while it is open, whenever the plugin opens it: as it starts, in a
+    // part of it that only runs while other services are there, or while it runs. It is gone
+    // with whoever has opened it.
+    ctx.inner.live.offer(name);
+    let (live, context, gone) = (ctx.inner.live.clone(), ctx.inner.context, name.to_string());
+    ctx.plugin.own(move || {
+        if live.withdraw(&gone) {
+            context.instances.offers_changed();
+        }
+    });
+    context.instances.offers_changed();
+    make_once(ctx.plugin, Arc::as_ptr(&interface).cast(), || InterfaceState {
+        interface,
+        context: ctx.inner.context,
+    })
+}
+
+unsafe extern "C" fn close_service(export: *mut Handle) -> HRESULT {
+    let export = live!(InterfaceObject, export, E_HANDLE);
+    let (context, name) = (export.inner.context, &export.inner.interface.name);
+    if !context.instances.withdraw(export.plugin, name) {
+        return E_INVALIDARG;
     }
-    match ctx.inner.context.bus.provide_service(ctx.plugin, name) {
-        Some(interface) => make_once(ctx.plugin, Arc::as_ptr(&interface).cast(), || {
-            InterfaceState { interface, context: ctx.inner.context }
-        }),
-        None => std::ptr::null_mut(),
-    }
+    context.bus.withdraw_service(export.plugin, name);
+    context.instances.offers_changed();
+    S_OK
 }
 
 unsafe extern "C" fn resolve_service(ctx: *mut Handle, name: *const c_char) -> *mut Handle {
@@ -1268,8 +1311,11 @@ unsafe extern "C" fn describe_settings(
         crate::loader::add_text(&mut described, text.key, text.lang, text.name, text.doc);
     }
     *ctx.inner.live.described.lock().unwrap() = described.into();
-    // Whoever writes the config hears of them as of a plugin that has started.
-    ctx.inner.context.notify_settled();
+    // Whoever writes the config hears of them as of a plugin that has started. While plugins
+    // start, they are told when that is done, with all that was described until then.
+    if !ctx.inner.context.bus.is_changing() {
+        ctx.inner.context.notify_settled();
+    }
     S_OK
 }
 
@@ -1630,7 +1676,8 @@ pub mod test {
                 let mut spec = crate::loader::builtin_spec(|reg| reg.on_init(|_| Ok(())));
                 spec.provides = provides.iter().map(|s| s.to_string()).collect();
                 spec.uses = imports.iter().map(|s| s.to_string()).collect();
-                Ctx::from_raw(make_ctx(&plugin, self.context, Arc::new(Live::new(values)), &spec))
+                let live = Arc::new(Live::new(values));
+                Ctx::from_raw(make_ctx(&plugin, self.context, live, &spec, &spec.provides))
             };
             (plugin, ctx)
         }

@@ -6,21 +6,23 @@
 //! done ([`Handlers::on_done`], which has those that were answered ahead too) and writes it to
 //! the real board as the game wrote it.
 //!
-//! The board is where the game looks for it: on the port that the plugin of the game says, see
-//! `devices`. No port is searched. It is opened when the first command comes, so nothing is
-//! opened while the game talks to the board itself (`[devices.<board>] enable = false`), and
-//! before anything else goes there the board has to say that it is one: on that port of a PC that
-//! is no cabinet there may be anything.
+//! Which boards there are and on which ports is what `real` says, as the user has it in `[real]`
+//! under the name of each board: this plugin has no setting of its own, and no port is searched.
+//! A port is opened when the first command for its board comes, so nothing is opened while the
+//! game talks to the board itself (`<board> = false` in `[devices]`), and before anything else
+//! goes there the board has to say that it is one: on a port of a PC that is no cabinet there may
+//! be anything.
 //!
 //! Commands that put a board into its boot loader or write its firmware are never passed on.
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use srs_plugin::command::{HasCommands, Mux};
-use srs_plugin::device::{Declared, Devices, Transport};
+use srs_plugin::device::{Real, Transport};
 use srs_plugin::settings::{Config, Setting, Settings};
 use srs_plugin::{Ctx, Plugin, Registrar, Result};
 use srs_sega::{Led15070, Led15093};
@@ -58,67 +60,18 @@ fn passed_on(opcode: u32) -> bool {
     opcode < u32::from(OP_FIRMWARE)
 }
 
-/// The serial port that the user has set for a board, by the name of the board, such as `led_1p`.
-struct Ports<B>(BTreeMap<String, u32>, PhantomData<fn() -> B>);
+/// What the plugin is called and what it does: it has no settings.
+struct About<B>(PhantomData<fn() -> B>);
 
-/// What the setting of the board `id` is called and what it does, in each language.
-fn port(id: &str) -> [(&'static str, String, &'static str); 3] {
-    [
-        (
-            "en",
-            format!("Serial port of {id}"),
-            "The COM port number of this board. 0: the port where the game looks for it.",
-        ),
-        ("zh", format!("{id} 的串口号"), "这块灯光板所在的 COM 口号。0 表示使用游戏所用的串口。"),
-        (
-            "ja",
-            format!("{id} のシリアルポート"),
-            "このボードの COM ポート番号。0 なら、ゲームが使うポートです。",
-        ),
-    ]
-}
-
-impl<B: Boards> Config for Ports<B> {
+impl<B: Boards> Config for About<B> {
     fn describe() -> Vec<Setting> {
-        let mut section = Setting::section("");
-        for (lang, name, doc) in B::about() {
-            section = section.text(lang, name, doc);
-        }
-        let on = Setting::new("enable", Some(false))
-            .text("en", "On", "")
-            .text("zh", "启用", "")
-            .text("ja", "有効", "");
-        // One for each board, under the name of the board: see `describe`.
-        vec![section, on, Setting::new::<u32>("*", None).hidden()]
+        let about = B::about().into_iter();
+        vec![about.fold(Setting::section(""), |s, (lang, name, doc)| s.text(lang, name, doc))]
     }
 
-    fn read(settings: &Settings) -> Self {
-        let ports = settings.keys().into_iter().filter_map(|key| {
-            let port = (key != "enable").then(|| settings.get::<u32>(&key))??;
-            Some((key, port))
-        });
-        Self(ports.collect(), PhantomData)
+    fn read(_: &Settings) -> Self {
+        Self(PhantomData)
     }
-}
-
-/// The boards of this model that the cabinet has, as the plugin of the game has declared them,
-/// each with its number.
-fn boards<B: Boards>(devices: &Devices) -> Vec<(u32, Declared)> {
-    let ours = |board: Declared| match board.of() {
-        (kind, unit) if kind == B::ID => Some((unit, board)),
-        _ => None,
-    };
-    devices.declared().into_iter().filter_map(ours).collect()
-}
-
-/// Tells the user, in the config, of the port of each board that the cabinet has.
-fn describe<B: Boards>(ctx: Ctx, devices: &Devices) {
-    let settings = boards::<B>(devices).into_iter().map(|(_, board)| {
-        let texts = port(&board.id);
-        let setting = Setting::new(board.id, Some(0u32));
-        texts.iter().fold(setting, |setting, (lang, name, doc)| setting.text(lang, name, doc))
-    });
-    let _ = ctx.describe_settings(&settings.collect::<Vec<_>>());
 }
 
 /// A model of light boards.
@@ -147,20 +100,17 @@ impl Boards for Boards15070 {
             (
                 "en",
                 "Real light boards 15070",
-                "Sends the game's lights to 15070 light boards connected to this PC, while srs keeps emulating the boards for the game, so that pages and light plugins have the lights too. Used by maimai DX, which has two.
-                 The boards are expected on the serial ports where the game looks for them. Their sections in [devices] must stay on.",
+                "Sends the game's lights to the 15070 light boards that [real] says are connected to this PC. Used by maimai DX.",
             ),
             (
                 "zh",
                 "实体灯光板 15070",
-                "把游戏的灯光同时发给连接本机的 15070 灯光板。游戏仍然和 srs 模拟的灯光板通信，所以网页和灯光插件也能拿到灯光。舞萌 DX 使用，共两块。
-                 灯光板应接在游戏使用的串口上，[devices] 里它们的小节须保持开启。",
+                "把游戏的灯光同时发给 [real] 中填写了串口的 15070 灯光板。舞萌 DX 使用。",
             ),
             (
                 "ja",
                 "実機ライトボード 15070",
-                "ゲームのライトを、この PC に接続した 15070 ライトボードにも送ります。ゲームは srs がエミュレートしたボードと通信し続けるので、ページやライトのプラグインもライトを受け取れます。maimai でらっくすが使います（2 枚）。
-                 ボードはゲームが使うシリアルポートにある前提です。[devices] のそれぞれのセクションは有効のままにします。",
+                "ゲームのライトを、[real] でポートを指定した 15070 ライトボードにも送ります。maimai でらっくすが使います。",
             ),
         ]
     }
@@ -181,20 +131,17 @@ impl Boards for Boards15093 {
             (
                 "en",
                 "Real light boards 15093",
-                "Sends the game's lights to 15093 light boards connected to this PC, while srs keeps emulating the boards for the game, so that pages and light plugins have the lights too. Used by CHUNITHM, which has two, and ONGEKI, which has one.
-                 The boards are expected on the serial ports where the game looks for them. Their sections in [devices] must stay on.",
+                "Sends the game's lights to the 15093 light boards that [real] says are connected to this PC. Used by CHUNITHM and ONGEKI.",
             ),
             (
                 "zh",
                 "实体灯光板 15093",
-                "把游戏的灯光同时发给连接本机的 15093 灯光板。游戏仍然和 srs 模拟的灯光板通信，所以网页和灯光插件也能拿到灯光。中二节奏（两块）和音击（一块）使用。
-                 灯光板应接在游戏使用的串口上，[devices] 里它们的小节须保持开启。",
+                "把游戏的灯光同时发给 [real] 中填写了串口的 15093 灯光板。中二节奏和音击使用。",
             ),
             (
                 "ja",
                 "実機ライトボード 15093",
-                "ゲームのライトを、この PC に接続した 15093 ライトボードにも送ります。ゲームは srs がエミュレートしたボードと通信し続けるので、ページやライトのプラグインもライトを受け取れます。CHUNITHM（2 枚）とオンゲキ（1 枚）が使います。
-                 ボードはゲームが使うシリアルポートにある前提です。[devices] のそれぞれのセクションは有効のままにします。",
+                "ゲームのライトを、[real] でポートを指定した 15093 ライトボードにも送ります。CHUNITHM とオンゲキが使います。",
             ),
         ]
     }
@@ -297,7 +244,7 @@ enum Found {
 }
 
 /// The real boards, each by its number, and what the game has sent to each so far.
-struct Real<B> {
+struct Wires<B> {
     boards: BTreeMap<u32, Found>,
     /// The last command of each kind, in the order in which the first of them came: a board that
     /// comes later gets them all, as it would have from the start.
@@ -309,7 +256,7 @@ struct Real<B> {
     kind: PhantomData<fn() -> B>,
 }
 
-impl<B: Boards> Real<B> {
+impl<B: Boards> Wires<B> {
     /// Whether what is on `line` says that it is a board of this model.
     fn is_board(line: &mut dyn Line) -> bool {
         // Whatever it said before is not the answer.
@@ -396,6 +343,8 @@ impl<B: Boards> Real<B> {
 /// What the worker is woken with.
 enum Wake {
     Command(u32, u8, Vec<u8>),
+    /// Which boards there are, or where, may be something else now.
+    Again,
     Stop,
 }
 
@@ -404,48 +353,44 @@ struct RealLed<B>(PhantomData<fn() -> B>);
 impl<B: Boards> Plugin for RealLed<B> {
     const NAME: &'static str = B::NAME;
     const CATEGORY: srs_plugin::Category = srs_sega::category::LIGHTS;
-    type Config = Ports<B>;
-    type Uses = (Mux<B::Device>, Devices);
+    type Config = About<B>;
+    type Uses = (Mux<B::Device>, Real);
 
-    fn start(ctx: Ctx, settings: Ports<B>, (commands, devices): Self::Uses) -> Result<Self> {
-        let ports = settings.0;
-        // The plugin of the game may say what the boards are called at any time.
-        let named = devices;
-        devices
-            .interface()
-            .state("declare")?
-            .subscribe(false, move |_| describe::<B>(ctx, &named))?;
-        describe::<B>(ctx, &devices);
+    fn start(ctx: Ctx, _: About<B>, (commands, real): Self::Uses) -> Result<Self> {
+        let _ = real.speaks(&[B::ID])?;
         let (wake, woken) = mpsc::channel();
+        // The boards that the user has, by their numbers: nothing is done for the others.
+        let there = Arc::new(AtomicU32::new(0));
+        let (known, changed) = (there.clone(), wake.clone());
+        let learn = move || {
+            let units = real.attached(B::ID).into_iter().filter(|(unit, _)| *unit < 32);
+            known.store(units.fold(0, |all, (unit, _)| all | 1 << unit), Ordering::Release);
+            let _ = changed.send(Wake::Again);
+        };
+        learn();
+        real.on_attached(learn)?;
         let heard = wake.clone();
         commands.on_done(move |done| {
+            if done.unit >= 32 || there.load(Ordering::Acquire) & 1 << done.unit == 0 {
+                return;
+            }
             let opcode = u8::try_from(done.opcode).ok().filter(|_| passed_on(done.opcode));
             if let Some(opcode) = opcode.filter(|&opcode| opcode != OP_BOOT) {
                 let _ = heard.send(Wake::Command(done.unit, opcode, done.request.to_vec()));
             }
         })?;
         let board = move |unit: u32| {
-            boards::<B>(&devices).into_iter().find(|(n, _)| *n == unit).map(|(_, board)| board)
+            real.attached(B::ID).into_iter().find(|(n, _)| *n == unit).map(|(_, board)| board)
         };
         let name = move |unit: u32| board(unit).map_or(format!("board {unit}"), |board| board.id);
-        let open = move |unit: u32| {
-            let board = board(unit).ok_or("no plugin says that the cabinet has it")?;
-            let there = match board.transport {
-                Some(Transport::Serial { port, baud_rate }) => Some((port, baud_rate)),
-                _ => None,
-            };
-            let set = ports.get(&board.id).copied().filter(|&port| port != 0);
-            let (port, baud_rate) = match (set, there) {
-                (Some(port), there) => (port, there.map_or(115200, |(_, baud_rate)| baud_rate)),
-                (None, Some(there)) => there,
-                (None, None) => return Err("no plugin says where it is".to_string()),
-            };
-            Port::open(port, baud_rate)
+        let open = move |unit: u32| match board(unit).and_then(|board| board.transport) {
+            Some(Transport::Serial { port, baud_rate }) => Port::open(port, baud_rate)
                 .map(|port| Box::new(port) as Box<dyn Line>)
-                .map_err(|why| format!("COM{port}: {why}"))
+                .map_err(|why| format!("COM{port}: {why}")),
+            _ => Err("[real] has no port for it".to_string()),
         };
         ctx.spawn("boards", move |_| {
-            let mut real = Real::<B> {
+            let mut real = Wires::<B> {
                 boards: BTreeMap::new(),
                 sent: BTreeMap::new(),
                 open: Box::new(open),
@@ -453,8 +398,15 @@ impl<B: Boards> Plugin for RealLed<B> {
                 log: Box::new(move |line| ctx.log(line)),
                 kind: PhantomData,
             };
-            while let Ok(Wake::Command(unit, opcode, payload)) = woken.recv() {
-                real.command(unit, opcode, &payload);
+            loop {
+                match woken.recv() {
+                    Ok(Wake::Command(unit, opcode, payload)) => {
+                        real.command(unit, opcode, &payload)
+                    }
+                    // Whatever is open is closed, and looked for again where it is now.
+                    Ok(Wake::Again) => real.boards.clear(),
+                    Ok(Wake::Stop) | Err(_) => break,
+                }
             }
         })?;
         ctx.on_stop(move || {
@@ -494,10 +446,10 @@ mod tests {
         }
     }
 
-    fn real(wire: Option<Wire>) -> (Real<Boards15070>, Arc<Mutex<Vec<String>>>) {
+    fn real(wire: Option<Wire>) -> (Wires<Boards15070>, Arc<Mutex<Vec<String>>>) {
         let said: Arc<Mutex<Vec<String>>> = Arc::default();
         let log = said.clone();
-        let real = Real {
+        let real = Wires {
             boards: BTreeMap::new(),
             sent: BTreeMap::new(),
             open: Box::new(move |_| match &wire {

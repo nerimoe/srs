@@ -709,7 +709,7 @@ fn fake_game_live_config() {
     wait_for(b"\x94");
     // A device that the game already knows changes the next time it starts. Meanwhile the reader
     // must keep answering, while the new config is read.
-    edit("[devices.vfd]\nenable = true", "[devices.vfd]\nenable = false");
+    edit("\nvfd = true", "\nvfd = false");
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_millis(700) {
         assert_eq!(version(), b"\x94");
@@ -1187,8 +1187,8 @@ platform_id = "ACA1"
 [vfs]
 enable = false
 
-[devices.vfd]
-enable = true
+[devices]
+vfd = true
 
 [keyboard]
 enable = false
@@ -1261,7 +1261,7 @@ fn plugins_hear_about_missing_services_and_bad_settings() {
     ));
     let log = dir.run("fake_game_plain_nfc");
     assert!(
-        log.contains("game.mai2 is not used: it needs service 'io4', which is not running"),
+        log.contains("real.io4 is not used: it needs service 'io4', which is not running"),
         "{log}"
     );
     assert!(log.contains("'emulate.nfc.gen' should be a number"), "{log}");
@@ -1404,14 +1404,17 @@ fn real_light_boards_are_looked_for_where_told_when_the_game_sets_its_lights() {
     let launch = TestDir::launch_of("fake_game_lights");
     dir.write_config(&format!(
         "{BASE_CONFIG}\n[amdaemon]\nenable = false\n{launch}\
-         [real.led15070]\nenable = true\nled_1p = 250\n"
+         [real]\nled_1p = 250\n"
     ));
     let log = dir.run_with(&[]);
     assert!(log.contains("real.led15070: led_1p is not there: COM250: "), "{log}");
     assert!(!log.contains("led_2p is"), "{log}");
     // The config has a port for each board, under the name that the game gives the board.
     let toml = std::fs::read_to_string(dir.0.join("srs.toml")).unwrap();
-    assert!(toml.contains("led_1p = 250") && toml.contains("led_2p = 0"), "{toml}");
+    assert!(
+        toml.contains("[real]") && toml.contains("led_1p = 250") && toml.contains("# led_2p = 0"),
+        "{toml}"
+    );
 }
 
 #[test]
@@ -1864,8 +1867,8 @@ fn other_device_mirrors_and_write_behind_work_end_to_end() {
     assert!(sdez.contains("[mirror]"), "{sdez}");
 
     let sdhd_cfg = format!(
-        "{}\n[devices.nfc]\nenable = false\n",
-        BASE_CONFIG.replace(
+        "{}\n",
+        BASE_CONFIG.replace("[devices]\nvfd = true", "[devices]\nvfd = true\nnfc = false").replace(
             "game_id = \"SDEZ\"\nplatform_id = \"ACA1\"",
             "game_id = \"SDHD\"\nplatform_id = \"ACA2\"",
         )

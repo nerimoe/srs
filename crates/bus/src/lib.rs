@@ -291,6 +291,11 @@ impl Bus {
         Changing(self)
     }
 
+    /// Whether plugins are starting or stopping right now.
+    pub fn is_changing(&self) -> bool {
+        *self.changing.0.lock().unwrap() > 0
+    }
+
     /// If plugins are starting or stopping, waits until that is done, and returns true. Returns
     /// false if there is nothing to wait for, if it takes too long, or if `plugin`, which is calling
     /// this, has to stop itself.
@@ -340,6 +345,20 @@ impl Bus {
             topo.notify();
         });
         Some(iface)
+    }
+
+    /// Takes back a service that `plugin` provides, while the plugin goes on: it is as if nobody
+    /// had provided it. False if the plugin does not provide it.
+    pub fn withdraw_service(&self, plugin: &Arc<Plugin>, name: &str) -> bool {
+        let mut services = self.services.write().unwrap();
+        let ours = services.get(name).is_some_and(|iface| Arc::ptr_eq(&iface.owner, plugin));
+        let gone = ours.then(|| services.remove(name)).flatten();
+        drop(services);
+        if let Some(gone) = &gone {
+            gone.watch().notify();
+            self.topology.notify();
+        }
+        gone.is_some()
     }
 
     pub fn service(&self, name: &str) -> Option<Arc<Interface>> {

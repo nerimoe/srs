@@ -559,8 +559,8 @@ Common cases
 - Playing with the keyboard: nothing to change. To change keys, write full control IDs under [keyboard], e.g. mai2.test = 'F1', chusan.slider.1.up = 'S', nfc.scan = 'Enter'. `srs.exe --describe` lists all controls.
 - Scanning a card: while nfc.scan (Enter by default) is held, the card from the card files is on the reader, see [emulate.nfc.card_file].
 - A card reader with a plugin for srs or an aimeio DLL: put it into the srs_plugins folder and change nothing else.
-- A card reader that talks to the game directly (an original or compatible one): turn [devices.nfc] off.
-- A real IO4 or a compatible one: nothing to change, [real.io4] picks it up. Turn [devices.io4] off only if the game must talk to it directly.
+- A card reader that talks to the game directly (an original or compatible one): turn nfc off in [devices].
+- A real IO4 or a compatible one: nothing to change, [real] picks it up. Turn io4 off in [devices] only if the game must talk to it directly.
 - Going online: put the server address into default of [dns], and the serial number the server gave you, if any, into id of [keychip].
 - Starting the game manually: turn [launch] off.", zh = "由 srs 的 auto 插件生成。
 
@@ -573,8 +573,8 @@ Common cases
 - 键盘游玩：无需修改。更改按键时，在 [keyboard] 中填写完整的操作 ID，例如 mai2.test = 'F1'、chusan.slider.1.up = 'S'、nfc.scan = 'Enter'。运行 `srs.exe --describe` 可列出全部操作。
 - 刷卡：按住 nfc.scan（默认 Enter）时，卡号文件中的卡视为放在读卡器上，见 [emulate.nfc.card_file]。
 - 读卡器带有 srs 插件或 aimeio DLL：将其放入 srs_plugins 文件夹，其余保持默认。
-- 读卡器可直接与游戏通信（官方或兼容产品）：关闭 [devices.nfc]。
-- 使用真实 IO4 或兼容板：无需修改，[real.io4] 会自动接入。仅在需要游戏直接与它通信时关闭 [devices.io4]。
+- 读卡器可直接与游戏通信（官方或兼容产品）：在 [devices] 中关闭 nfc。
+- 使用真实 IO4 或兼容板：无需修改，[real] 会自动接入。仅在需要游戏直接与它通信时在 [devices] 中关闭 io4。
 - 连接服务器：在 [dns] 的 default 中填写服务器地址；服务器提供了序列号时，填入 [keychip] 的 id。
 - 手动启动游戏：关闭 [launch]。", ja = "srs の auto プラグインが生成しました。
 
@@ -586,8 +586,8 @@ Common cases
 - キーボードで遊ぶ：そのままで大丈夫です。変更する場合は [keyboard] に完全 ID（mai2.test = 'F1'、chusan.slider.1.up = 'S'、nfc.scan = 'Enter' など）を書きます。一覧は `srs.exe --describe` で確認できます。
 - カードをかざす：nfc.scan（初期設定は Enter）を押している間、カードファイルのカードがリーダーに置かれます。[emulate.nfc.card_file] を参照。
 - カードリーダーに srs のプラグインか aimeio DLL がある：srs_plugins フォルダーに入れ、ほかはそのままにします。
-- カードリーダーがそれ自体でゲームと通信できる（純正品か互換品）：[devices.nfc] をオフにします。
-- 本物の IO4 か互換ボードを使う：変更は不要で、[real.io4] が自動で接続します。ゲームに直接通信させる場合のみ [devices.io4] をオフにします。
+- カードリーダーがそれ自体でゲームと通信できる（純正品か互換品）：[devices] の nfc をオフにします。
+- 本物の IO4 か互換ボードを使う：変更は不要で、[real] が自動で接続します。ゲームに直接通信させる場合のみ [devices] の io4 をオフにします。
 - サーバーにつなぐ：[dns] の default にサーバーのアドレスを書きます。シリアル番号をもらった場合は [keychip] の id に書きます。
 - srs にゲームを起動させない：[launch] をオフにします。");
     text.lines().map(|line| format!("# {line}").trim_end().to_string() + "\n").collect()

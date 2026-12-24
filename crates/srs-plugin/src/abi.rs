@@ -333,8 +333,14 @@ pub struct Api {
     pub plugin_name: unsafe extern "C" fn(ctx: H) -> Str,
     pub plugin_id: unsafe extern "C" fn(ctx: H) -> u32,
 
-    /// Opens a service declared via `CRegistrar::provide_service`.
+    /// Opens a service declared via `CRegistrar::provide_service`. One that was declared with a
+    /// name that ends in `.*`, such as `raw.*`, stands for any service of that beginning: the
+    /// plugin opens those that it has while it runs, at any time, and others count them as
+    /// provided from then on.
     pub open_service: unsafe extern "C" fn(ctx: H, name: Str) -> H,
+    /// Takes back a service that was opened under a name declared with `.*`, while the plugin
+    /// goes on. Whoever uses it stops, as when the plugin that provides a service stops.
+    pub close_service: unsafe extern "C" fn(export: H) -> HResult,
     /// Resolves a service declared via `CRegistrar::use_service` or given to `when`.
     pub resolve_service: unsafe extern "C" fn(ctx: H, name: Str) -> H,
     pub service_provider:
@@ -651,6 +657,6 @@ mod tests {
             size_of::<super::CSetting>(),
             size_of::<super::CSettingText>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 80, 128, 32, 56, 40]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [432, 88, 80, 128, 32, 56, 40]));
     }
 }

@@ -10,12 +10,14 @@
 //! The board may come and go while srs runs. It is a source only while it is there, so what it
 //! pressed is let go of when it goes.
 //!
-//! Not to be mixed up with `[devices.io4] enable = false`, which has the game talk to the real
+//! Not to be mixed up with `io4 = false` in `[devices]`, which has the game talk to the real
 //! board itself, without srs in between.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use srs_plugin::device::Real;
 use srs_plugin::{config, Ctx, Plugin, Registrar, Result, State};
 use srs_sega::{Adc, Button, Io4};
 
@@ -46,11 +48,11 @@ config! {
     #[name(en = "Input from a real IO4", zh = "实体 IO4 输入", ja = "実機 IO4 の入力")]
     #[doc(
         en = "Reads an IO4, or a compatible one, connected to this PC and passes its inputs to the emulated IO4, where they are merged with those of the keyboard and other plugins. The game's lights are output to the real board. Hot-plugging is supported.
-              No settings are needed. [devices.io4] must stay on.",
+              It is used unless [real] says otherwise. io4 must stay on in [devices].",
         zh = "读取连接本机的 IO4 或兼容板，把它的输入交给模拟的 IO4，与键盘等插件的输入合并后送给游戏；游戏的灯光同时输出到实体板。支持热插拔。
-              无需任何设置，[devices.io4] 须保持开启。",
+              默认使用，可在 [real] 中关闭。[devices] 中的 io4 须保持开启。",
         ja = "この PC に接続した IO4 または互換ボードを読み取り、その入力をエミュレートした IO4 に渡します。入力はキーボードなどのプラグインの入力と統合されてゲームに届き、ゲームのライトは実機ボードに出力されます。ホットプラグに対応しています。
-              設定は不要です。[devices.io4] は有効のままにします。",
+              既定で使います。[real] でオフにできます。[devices] の io4 は有効のままにします。",
     )]
     pub struct Settings {}
 }
@@ -228,9 +230,17 @@ impl Plugin for RealIo4 {
     const NAME: &'static str = "real.io4";
     const CATEGORY: srs_plugin::Category = srs_sega::category::INPUT;
     type Config = Settings;
-    type Uses = Io4;
+    type Uses = (Io4, Real);
 
-    fn start(ctx: Ctx, _: Settings, io4: Io4) -> Result<Self> {
+    fn start(ctx: Ctx, _: Settings, (io4, real): Self::Uses) -> Result<Self> {
+        // Whether the user has the board of the cabinet as a real one, see `[real]`.
+        let _ = real.speaks(&["io4"])?;
+        let wanted = Arc::new(AtomicBool::new(false));
+        let known = wanted.clone();
+        let learn = move || known.store(!real.attached("io4").is_empty(), Ordering::Release);
+        learn();
+        real.on_attached(learn)?;
+
         let inputs: Arc<Mutex<Option<Inputs>>> = Arc::default();
         let turned = inputs.clone();
         io4.interface.state("active_low")?.subscribe(false, move |_| {
@@ -254,7 +264,14 @@ impl Plugin for RealIo4 {
             let mut failed = String::new();
             while !stop.is_set() {
                 let board = match hid::find(VID, PID, REPORT_LEN) {
-                    Ok(Some(board)) => Arc::new(board),
+                    Ok(Some(board)) if wanted.load(Ordering::Acquire) => Arc::new(board),
+                    // Not looked at while the user does not want it.
+                    Ok(_) if !wanted.load(Ordering::Acquire) => {
+                        if !stop.sleep(LOOK) {
+                            break;
+                        }
+                        continue;
+                    }
                     found => {
                         let why = found.err().map(|e| e.to_string()).unwrap_or_default();
                         if !why.is_empty() && why != failed {
@@ -278,7 +295,7 @@ impl Plugin for RealIo4 {
                 ctx.log(format!("the board is there: {}", board.path));
                 outputs.came(&board);
                 let ended = board.reader().and_then(|mut reader| loop {
-                    if stop.is_set() {
+                    if stop.is_set() || !wanted.load(Ordering::Acquire) {
                         break Ok(());
                     }
                     if let Some(report) = reader.next(READ_MS)?.and_then(Report::parse) {
