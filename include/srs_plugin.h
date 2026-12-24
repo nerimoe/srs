@@ -978,10 +978,6 @@ static inline srs_exported *srs_open_service(srs_ctx *ctx, const char *name)
     return ctx->api->open_service(ctx, name);
 }
 
-}
-
-}
-
 static inline srs_interface *srs_resolve_service(srs_ctx *ctx, const char *name)
 {
     return ctx->api->resolve_service(ctx, name);
