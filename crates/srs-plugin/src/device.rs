@@ -189,6 +189,15 @@ impl Declared {
         self
     }
 
+    /// What it is and which of them: as declared, or else the first of what its name says, as
+    /// `nfc` is the card reader.
+    pub fn of(&self) -> (&str, u32) {
+        match &self.kind {
+            Some((kind, unit)) => (kind, *unit),
+            None => (&self.id, 0),
+        }
+    }
+
     pub fn line(&self) -> String {
         let how = match &self.transport {
             None | Some(Transport::Virtual) => "off".to_string(),

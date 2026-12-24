@@ -56,13 +56,12 @@ pub(crate) use {io4::Board as Io4Board, nfc::Reader, vfd::Display};
 
 /// How to speak to a device. Becomes a plugin as [`FrameParser`].
 pub trait Parser: 'static {
+    /// The kind of device: it takes all that plugins declare as of this kind, see
+    /// `Declared::of`. A cabinet mostly has one, under the name of the kind.
     const DEVICE: &'static str;
     /// Name of the plugin, and of its service
     const PLUGIN: &'static str;
     const COMMANDS: &'static [(u32, &'static str)];
-    /// Whether there may be several: those that plugins declare as of the kind `DEVICE`, under
-    /// names of their own.
-    const UNITS: bool = false;
     type Raw: RawDevice;
 
     fn raw(commands: Dispatcher, device: Device, unit: u32) -> Result<Self::Raw>;
@@ -78,11 +77,6 @@ impl<P: Parser> Plugin for FrameParser<P> {
 
     fn start(ctx: Ctx, (): (), devices: Devices) -> Result<Self> {
         let commands = Dispatcher::provide(ctx, P::PLUGIN, P::COMMANDS)?;
-        if !P::UNITS {
-            let device = devices.get(P::DEVICE)?;
-            device.claim(P::raw(commands, device, 0)?)?;
-            return Ok(Self(PhantomData));
-        }
         // The mux says here whether answers may be kept, before there is a device to keep them.
         let _ = commands.snapshot()?;
         // Those of this kind that the cabinet has, which the plugin of the game may say at any
@@ -91,10 +85,8 @@ impl<P: Parser> Plugin for FrameParser<P> {
         let take = move || {
             let mut taken = taken.lock().unwrap();
             for declared in devices.declared() {
-                let Some((_, unit)) = declared.kind.filter(|(kind, _)| kind == P::DEVICE) else {
-                    continue;
-                };
-                if taken.contains(&declared.id) {
+                let (kind, unit) = declared.of();
+                if kind != P::DEVICE || taken.contains(&declared.id) {
                     continue;
                 }
                 let raw = devices
@@ -113,14 +105,13 @@ impl<P: Parser> Plugin for FrameParser<P> {
 }
 
 macro_rules! parsers {
-    ($($parser:ident: $device:literal, $commands:path, $raw:ty, $make:expr $(, units: $units:literal)?;)+) => {
+    ($($parser:ident: $device:literal, $commands:path, $raw:ty, $make:expr;)+) => {
         $(
             struct $parser;
             impl Parser for $parser {
                 const DEVICE: &'static str = $device;
                 const PLUGIN: &'static str = concat!("frame.", $device);
                 const COMMANDS: &'static [(u32, &'static str)] = $commands;
-                $(const UNITS: bool = $units;)?
                 type Raw = $raw;
                 fn raw(commands: Dispatcher, device: Device, unit: u32) -> Result<$raw> {
                     let make: fn(Dispatcher, Device, u32) -> Result<$raw> = $make;
@@ -135,8 +126,8 @@ macro_rules! parsers {
 parsers! {
     Hwmon: "hwmon", ioctl::HWMON, Arc<ioctl::Ioctls>, |c, d, _| ioctl::Ioctls::hwmon(c, d);
     Io4: "io4", io4::COMMANDS, Arc<io4::Board>, |c, d, _| io4::Board::attach(c, d);
-    Led15070: "led15070", led15070::COMMANDS, Arc<led15070::Board>, |c, d, u| led15070::Board::attach(c, d, u), units: true;
-    Led15093: "led15093", led15093::COMMANDS, Arc<led15093::Board>, |c, d, u| led15093::Board::attach(c, d, u), units: true;
+    Led15070: "led15070", led15070::COMMANDS, Arc<led15070::Board>, |c, d, u| led15070::Board::attach(c, d, u);
+    Led15093: "led15093", led15093::COMMANDS, Arc<led15093::Board>, |c, d, u| led15093::Board::attach(c, d, u);
     Nfc: "nfc", nfc::COMMANDS, Arc<nfc::Reader>, |c, d, _| nfc::Reader::attach(c.waits(srs_sega::Nfc::WAIT_FOR_CARD), d);
     Nusec: "nusec", ioctl::NUSEC, Arc<ioctl::Ioctls>, |c, _, _| Ok(Arc::new(ioctl::Ioctls::new(c)));
     Slider: "slider", slider::COMMANDS, Arc<slider::Slider>, |c, d, _| slider::Slider::attach(c, d);

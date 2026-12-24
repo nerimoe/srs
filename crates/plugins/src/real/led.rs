@@ -104,8 +104,8 @@ impl<B: Boards> Config for Ports<B> {
 /// The boards of this model that the cabinet has, as the plugin of the game has declared them,
 /// each with its number.
 fn boards<B: Boards>(devices: &Devices) -> Vec<(u32, Declared)> {
-    let ours = |board: Declared| match &board.kind {
-        Some((kind, unit)) if kind == B::ID => Some((*unit, board)),
+    let ours = |board: Declared| match board.of() {
+        (kind, unit) if kind == B::ID => Some((unit, board)),
         _ => None,
     };
     devices.declared().into_iter().filter_map(ours).collect()
