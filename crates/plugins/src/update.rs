@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,8 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpSetTimeouts, HTTP_STATUS_OK, HTTP_STATUS_PARTIAL_CONTENT,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 use winhook::dprintf;
 
@@ -170,7 +171,7 @@ impl Plugin for Updater {
             // Which to check: all, or those that failed, after a wait that grows.
             let (mut only, mut wait): (Option<Vec<String>>, Duration) = (None, FIRST_RETRY);
             // What was said of each failure, so that it is said once.
-            let mut said: BTreeMap<String, String> = BTreeMap::new();
+            let said: Mutex<BTreeMap<String, String>> = Mutex::default();
             loop {
                 let exe = std::env::current_exe().ok().map(|path| (exe.clone(), path));
                 let plugins = srs.updatable().unwrap_or_default();
@@ -179,11 +180,8 @@ impl Plugin for Updater {
                 if only.is_none() {
                     board.list(&all, &wanted);
                 }
-                for target in wanted {
-                    let skipped = only.as_ref().is_some_and(|only| !only.contains(&target.name));
-                    if skipped || board.is(&target.name, "ready") {
-                        continue;
-                    }
+                // All at once: one that takes long keeps no other waiting.
+                let check = |target: &Target| {
                     board.set(&target.name, "checking", "");
                     let told = |progress: Progress| match progress {
                         Progress::Found(version) => {
@@ -205,7 +203,7 @@ impl Plugin for Updater {
                             board.set(&target.name, "checking", &format!("{} KB", got / 1024));
                         }
                     };
-                    match apply_update(&target, &mirror, &worker_cancel, Some(&stop), &told) {
+                    match apply_update(target, &mirror, &worker_cancel, Some(&stop), &told) {
                         Ok(Some(version)) => {
                             dprintf!("Update: {}\n", staged_message(&target.name, &version, &lang));
                             board.set(&target.name, "ready", &version);
@@ -216,9 +214,10 @@ impl Plugin for Updater {
                             dprintf!("Update: {said}\n");
                             board.set(&target.name, "latest", "");
                         }
-                        Err(_) if stop.is_set() || worker_cancel.is_aborted() => return,
+                        Err(_) if stop.is_set() || worker_cancel.is_aborted() => {}
                         Err(err) => {
                             let why = failure_message(&err, mirror.is_empty(), &lang);
+                            let mut said = said.lock().unwrap();
                             if said.get(&target.name) != Some(&why) {
                                 dprintf!("Update: {}: {why}\n", target.name);
                             }
@@ -226,11 +225,23 @@ impl Plugin for Updater {
                             said.insert(target.name.clone(), why);
                         }
                     }
+                };
+                let due = |target: &&Target| {
+                    let skipped = only.as_ref().is_some_and(|only| !only.contains(&target.name));
+                    !skipped && !board.is(&target.name, "ready")
+                };
+                std::thread::scope(|scope| {
+                    for target in wanted.iter().filter(due) {
+                        scope.spawn(|| check(target));
+                    }
+                });
+                if stop.is_set() || worker_cancel.is_aborted() {
+                    return;
                 }
                 // Until somebody asks again, or it is time to try again what failed. What was
                 // asked meanwhile is done with this.
                 let failed = board.names("failed");
-                said.retain(|name, _| failed.contains(name));
+                said.lock().unwrap().retain(|name, _| failed.contains(name));
                 let mut next = match failed.is_empty() {
                     true => woken.recv().ok(),
                     false => match woken.recv_timeout(wait) {
@@ -450,7 +461,8 @@ fn mirrored(mirror: &str, url: &str) -> String {
 
 struct CancelState {
     aborted: bool,
-    request: Option<usize>,
+    /// Those that are under way: several at once when a file comes in pieces.
+    requests: Vec<usize>,
 }
 
 struct Cancel {
@@ -459,7 +471,7 @@ struct Cancel {
 
 impl Cancel {
     fn new() -> Self {
-        Self { state: Mutex::new(CancelState { aborted: false, request: None }) }
+        Self { state: Mutex::new(CancelState { aborted: false, requests: Vec::new() }) }
     }
 
     fn is_aborted(&self) -> bool {
@@ -471,21 +483,24 @@ impl Cancel {
         if state.aborted {
             return Err(());
         }
-        state.request = Some(handle as usize);
+        state.requests.push(handle as usize);
         Ok(())
     }
 
-    fn take_request(&self) -> Option<*mut c_void> {
-        self.state.lock().unwrap().request.take().map(|h| h as *mut c_void)
+    /// The request is over. `false` if it has been closed already, as [`Self::abort`] does.
+    fn take_request(&self, handle: *mut c_void) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let at = state.requests.iter().position(|&h| h == handle as usize);
+        at.map(|at| state.requests.swap_remove(at)).is_some()
     }
 
     fn abort(&self) {
-        let handle = {
+        let handles = {
             let mut state = self.state.lock().unwrap();
             state.aborted = true;
-            state.request.take()
+            std::mem::take(&mut state.requests)
         };
-        if let Some(h) = handle {
+        for h in handles {
             unsafe { WinHttpCloseHandle(h as *mut c_void) };
         }
     }
@@ -810,18 +825,49 @@ fn is_stopped(cancel: &Cancel, stop: Option<&Stop>) -> bool {
     cancel.is_aborted() || stop.is_some_and(Stop::is_set)
 }
 
-/// What is read of a file, and what is there of it already from an earlier try.
+/// What is read of a file or of a piece of it, and what is there of it already from an earlier
+/// try.
 struct Download<'a> {
     /// What is there so far. When a try fails, it keeps what it got.
     bytes: Vec<u8>,
     /// Where that is kept as well, to go on after srs has started again.
     file: Option<PathBuf>,
-    /// Hears how many bytes there are, of how many if the server says.
-    told: &'a dyn Fn(usize, Option<usize>),
+    /// Where in the file the piece begins, and its last byte: `(0, None)` for the whole file.
+    piece: (usize, Option<usize>),
+    /// How big the whole file is, once the server has said.
+    whole: Option<usize>,
+    /// Hears of each lot of bytes that comes: how many, and how big the whole file is if known.
+    told: &'a (dyn Fn(usize, Option<usize>) + Sync),
 }
 
-impl Download<'_> {
-    /// What the server sends is the whole file after all.
+impl<'a> Download<'a> {
+    /// A whole file, with nothing there yet and nobody to tell.
+    fn new() -> Self {
+        Self { bytes: Vec::new(), file: None, piece: (0, None), whole: None, told: &|_, _| {} }
+    }
+
+    /// The piece from `from` to `to` of a file, with what `file` has of it.
+    fn piece(
+        from: usize,
+        to: usize,
+        file: PathBuf,
+        told: &'a (dyn Fn(usize, Option<usize>) + Sync),
+    ) -> Self {
+        let mut bytes = std::fs::read(&file).unwrap_or_default();
+        // More than the piece is of something else.
+        if bytes.len() > to + 1 - from {
+            bytes.clear();
+            let _ = std::fs::remove_file(&file);
+        }
+        Self { bytes, file: Some(file), piece: (from, Some(to)), whole: None, told }
+    }
+
+    /// Whether all of the piece is there, if it is one with an end.
+    fn complete(&self) -> bool {
+        self.piece.1.is_some_and(|to| self.piece.0 + self.bytes.len() > to)
+    }
+
+    /// What is there is of no use: what comes is all of it.
     fn restart(&mut self) {
         self.bytes.clear();
         if let Some(file) = &self.file {
@@ -829,14 +875,14 @@ impl Download<'_> {
         }
     }
 
-    fn take(&mut self, chunk: &[u8], of: Option<usize>) {
+    fn take(&mut self, chunk: &[u8]) {
         use std::io::Write as _;
         self.bytes.extend_from_slice(chunk);
         if let Some(file) = &self.file {
             let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
             let _ = opened.and_then(|mut file| file.write_all(chunk));
         }
-        (self.told)(self.bytes.len(), of);
+        (self.told)(chunk.len(), self.whole);
     }
 }
 
@@ -851,9 +897,89 @@ fn http_get(
     cancel: &Cancel,
     stop: Option<&Stop>,
 ) -> std::result::Result<Vec<u8>, String> {
-    let mut download = Download { bytes: Vec::new(), file: None, told: &|_, _| {} };
+    let mut download = Download::new();
     http_fetch(url, max_bytes, cancel, stop, &mut download)?;
     Ok(download.bytes)
+}
+
+/// A file of at least this much comes in [`PIECES`] pieces at once, if the server gives pieces:
+/// some servers and mirrors give each connection only so much.
+const PIECES_FROM: usize = 1024 * 1024;
+const PIECES: usize = 8;
+
+/// The file of the piece `n` of the download kept at `part`.
+fn piece_path(part: &Path, n: usize) -> PathBuf {
+    let name = part.to_string_lossy();
+    let name = name.strip_suffix(".part").unwrap_or(&name);
+    PathBuf::from(format!("{name}.{n}.part"))
+}
+
+/// Gets the file at `url`, with what is there of it at `part` from an earlier try: what comes is
+/// kept there too, until all of it is there. `told` hears how many bytes are there, of how many.
+fn fetch_file(
+    url: &str,
+    max_bytes: usize,
+    cancel: &Cancel,
+    stop: Option<&Stop>,
+    part: &Path,
+    told: &(dyn Fn(usize, Option<usize>) + Sync),
+) -> std::result::Result<Vec<u8>, String> {
+    // How big it is, and whether the server gives pieces: asked with its first byte.
+    let nobody = |_: usize, _: Option<usize>| {};
+    let mut first =
+        Download { bytes: Vec::new(), file: None, piece: (0, Some(0)), whole: None, told: &nobody };
+    let whole = http_fetch(url, max_bytes, cancel, stop, &mut first).ok().and(first.whole);
+    let got = AtomicUsize::new(0);
+    let hears = |added: usize, of: Option<usize>| {
+        told(got.fetch_add(added, Ordering::Relaxed) + added, of);
+    };
+    let Some(whole) = whole.filter(|&whole| (PIECES_FROM..=max_bytes).contains(&whole)) else {
+        // In one go, from where it is.
+        let bytes = std::fs::read(part).unwrap_or_default();
+        got.store(bytes.len(), Ordering::Relaxed);
+        let mut download = Download {
+            bytes,
+            file: Some(part.into()),
+            piece: (0, None),
+            whole: None,
+            told: &hears,
+        };
+        http_fetch(url, max_bytes, cancel, stop, &mut download)?;
+        let _ = std::fs::remove_file(part);
+        return Ok(download.bytes);
+    };
+    let mut pieces: Vec<Download> = (0..PIECES)
+        .map(|n| {
+            let (from, to) = (n * whole / PIECES, (n + 1) * whole / PIECES - 1);
+            let mut piece = Download::piece(from, to, piece_path(part, n), &hears);
+            piece.whole = Some(whole);
+            piece
+        })
+        .collect();
+    got.store(pieces.iter().map(|piece| piece.bytes.len()).sum(), Ordering::Relaxed);
+    let failed = std::thread::scope(|scope| {
+        let running: Vec<_> = pieces
+            .iter_mut()
+            .map(|piece| scope.spawn(move || http_fetch(url, max_bytes, cancel, stop, piece)))
+            .collect();
+        let ended = running.into_iter().map(|piece| piece.join());
+        // The first that went wrong says why. What the others got stays for the next try.
+        let failed: Vec<String> = ended
+            .filter_map(|ended| ended.unwrap_or_else(|_| Err("a download panicked".into())).err())
+            .collect();
+        failed.into_iter().next()
+    });
+    if let Some(why) = failed {
+        return Err(why);
+    }
+    let bytes: Vec<u8> = pieces.iter().flat_map(|piece| piece.bytes.iter().copied()).collect();
+    for n in 0..PIECES {
+        let _ = std::fs::remove_file(piece_path(part, n));
+    }
+    match bytes.len() == whole {
+        true => Ok(bytes),
+        false => Err(format!("got {} bytes of {whole}", bytes.len())),
+    }
 }
 
 /// Gets what `url` has into `download`, from where that is.
@@ -864,6 +990,9 @@ fn http_fetch(
     stop: Option<&Stop>,
     download: &mut Download,
 ) -> std::result::Result<(), String> {
+    if download.complete() {
+        return Ok(());
+    }
     if is_stopped(cancel, stop) {
         return Err("update cancelled".to_string());
     }
@@ -933,8 +1062,8 @@ fn http_fetch(
     }
 
     let result = read_winhttp_response(req_raw, max_bytes, cancel, stop, download);
-    if let Some(h) = cancel.take_request() {
-        unsafe { WinHttpCloseHandle(h) };
+    if cancel.take_request(req_raw) {
+        unsafe { WinHttpCloseHandle(req_raw) };
     }
     result
 }
@@ -965,10 +1094,13 @@ fn read_winhttp_response(
     stop: Option<&Stop>,
     download: &mut Download,
 ) -> std::result::Result<(), String> {
-    // From where it is, if there is something already.
-    let range = match download.bytes.len() {
-        0 => Vec::new(),
-        have => to_wide(&format!("Range: bytes={have}-\r\n")),
+    // From where it is, if there is something already, and to the end of the piece.
+    let have = download.bytes.len();
+    let (from, to) = download.piece;
+    let range = match (from + have, to) {
+        (0, None) => Vec::new(),
+        (start, None) => to_wide(&format!("Range: bytes={start}-\r\n")),
+        (start, Some(to)) => to_wide(&format!("Range: bytes={start}-{to}\r\n")),
     };
     let (headers, len) = match range.is_empty() {
         true => (std::ptr::null(), 0),
@@ -986,11 +1118,19 @@ fn read_winhttp_response(
     let Some(status) = header_number(req, WINHTTP_QUERY_STATUS_CODE) else {
         return Err(winhttp_error("WinHttpQueryHeaders"));
     };
+    let rest = header_number(req, WINHTTP_QUERY_CONTENT_LENGTH).map(|rest| rest as usize);
     match status {
-        // The rest, as asked.
-        HTTP_STATUS_PARTIAL_CONTENT => {}
+        // The rest, as asked: the server says of how much.
+        HTTP_STATUS_PARTIAL_CONTENT => {
+            download.whole = content_range_whole(req).or(download.whole);
+        }
+        // All of it, where a piece was asked for: this server gives no pieces.
+        HTTP_STATUS_OK if (from, to) != (0, None) => return Err(NO_PIECES.to_string()),
         // All of it: the server does not go on from somewhere.
-        HTTP_STATUS_OK => download.restart(),
+        HTTP_STATUS_OK => {
+            download.restart();
+            download.whole = rest;
+        }
         // There is no such rest: what is there is of another file, or more than there is.
         HTTP_STATUS_RANGE_NOT_SATISFIABLE => {
             download.restart();
@@ -998,8 +1138,6 @@ fn read_winhttp_response(
         }
         _ => return Err(format!("HTTP status {status}")),
     }
-    let rest = header_number(req, WINHTTP_QUERY_CONTENT_LENGTH).map(|rest| rest as usize);
-    let of = rest.map(|rest| download.bytes.len() + rest);
 
     let mut buf = [0u8; 16 * 1024];
     let (mut since, mut got) = (Instant::now(), 0usize);
@@ -1020,7 +1158,7 @@ fn read_winhttp_response(
             download.restart();
             return Err(format!("response exceeds {max_bytes} byte limit"));
         }
-        download.take(&buf[..read as usize], of);
+        download.take(&buf[..read as usize]);
         got += read as usize;
         if since.elapsed() >= SLOW_FOR {
             if got < SLOW_BYTES {
@@ -1030,6 +1168,31 @@ fn read_winhttp_response(
         }
     }
     Ok(())
+}
+
+/// What a piece fails with when the server gives the whole file instead.
+const NO_PIECES: &str = "the server gives no pieces of the file";
+
+/// How big the whole file is, as the answer to a request for a piece of it says
+/// (`Content-Range: bytes 0-0/4741120`).
+fn content_range_whole(req: *mut c_void) -> Option<usize> {
+    let mut text = [0u16; 128];
+    let mut len = std::mem::size_of_val(&text) as u32;
+    let queried = unsafe {
+        WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_CONTENT_RANGE,
+            std::ptr::null(),
+            text.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+        )
+    };
+    if queried == 0 {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&text[..len as usize / 2]);
+    text.rsplit_once('/')?.1.trim().parse().ok()
 }
 
 /// What a download that is given up for being slow fails with.
@@ -1328,7 +1491,7 @@ fn apply_update(
     mirror: &str,
     cancel: &Cancel,
     stop: Option<&Stop>,
-    told: &dyn Fn(Progress),
+    told: &(dyn Fn(Progress) + Sync),
 ) -> std::result::Result<Option<String>, String> {
     let current_ver = SemVer::parse(&target.version)?;
     let raw_manifest =
@@ -1346,25 +1509,20 @@ fn apply_update(
         let _ = std::fs::create_dir_all(dir);
     }
     // What is left of a download of another version is of no use any more.
-    let staged = staging_path(target);
-    let ours = |name: &str| {
-        let staged = staged.file_name().map(|n| n.to_string_lossy().into_owned())?;
-        name.strip_prefix(staged.as_str())?.strip_suffix(".part").map(|_| ())
-    };
+    let kept = part.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let (kept, staged) = (kept.strip_suffix("part").unwrap_or(&kept), staging_path(target));
+    let staged = staged.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     for entry in part.parent().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten() {
         let Ok(entry) = entry else { continue };
-        if entry.path() != part && ours(&entry.file_name().to_string_lossy()).is_some() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&staged) && name.ends_with(".part") && !name.starts_with(kept) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    let mut download = Download {
-        bytes: std::fs::read(&part).unwrap_or_default(),
-        file: Some(part.clone()),
-        told: &|got, of| told(Progress::Got(got, of)),
-    };
     // What is there stays when this fails: the next try goes on from it.
-    http_fetch(&mirrored(mirror, &bin_url), MAX_BINARY_BYTES, cancel, stop, &mut download)?;
-    let bytes = download.bytes;
+    let hears = |got: usize, of: Option<usize>| told(Progress::Got(got, of));
+    let url = mirrored(mirror, &bin_url);
+    let bytes = fetch_file(&url, MAX_BINARY_BYTES, cancel, stop, &part, &hears)?;
     // The folder it was in goes with it if nothing else is there, as with what is staged.
     unstage(&part, target.kind);
     if sha256_hex(&bytes) != manifest.sha256 {
@@ -1440,33 +1598,34 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let path =
                     req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
-                let head = |status: &str, len: usize| {
+                let head = |status: &str, len: usize, more: &str| {
                     format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 {status}\r\nContent-Length: {len}\r\n{more}Connection: close\r\n\r\n"
                     )
                 };
-                let from = req.lines().find_map(|l| {
-                    l.to_ascii_lowercase()
-                        .strip_prefix("range: bytes=")?
-                        .strip_suffix('-')?
-                        .parse()
-                        .ok()
+                // `bytes=<from>-` or `bytes=<from>-<to>`.
+                let range = req.lines().find_map(|l| {
+                    let l = l.to_ascii_lowercase();
+                    let (from, to) = l.strip_prefix("range: bytes=")?.trim().split_once('-')?;
+                    Some((from.parse::<usize>().ok()?, to.parse::<usize>().ok()))
                 });
-                match (files.iter().find(|(p, _)| *p == path), from) {
-                    (Some((_, body)), Some(from)) if from >= body.len() => {
-                        let _: usize = from;
-                        _ = sock.write_all(head("416 Range Not Satisfiable", 0).as_bytes());
+                match (files.iter().find(|(p, _)| *p == path), range) {
+                    (Some((_, body)), Some((from, _))) if from >= body.len() => {
+                        _ = sock.write_all(head("416 Range Not Satisfiable", 0, "").as_bytes());
                     }
-                    (Some((_, body)), Some(from)) => {
-                        let rest = &body[from..];
-                        let _ = sock.write_all(head("206 Partial Content", rest.len()).as_bytes());
+                    (Some((_, body)), Some((from, to))) => {
+                        let to = to.unwrap_or(body.len() - 1).min(body.len() - 1);
+                        let rest = &body[from..=to];
+                        let said = format!("Content-Range: bytes {from}-{to}/{}\r\n", body.len());
+                        let head = head("206 Partial Content", rest.len(), &said);
+                        let _ = sock.write_all(head.as_bytes());
                         let _ = sock.write_all(rest);
                     }
                     (Some((_, body)), None) => {
-                        let _ = sock.write_all(head("200 OK", body.len()).as_bytes());
+                        let _ = sock.write_all(head("200 OK", body.len(), "").as_bytes());
                         let _ = sock.write_all(body);
                     }
-                    (None, _) => _ = sock.write_all(head("404 Not Found", 0).as_bytes()),
+                    (None, _) => _ = sock.write_all(head("404 Not Found", 0, "").as_bytes()),
                 }
             }
         });
@@ -1676,7 +1835,8 @@ mod tests {
                 ("/x64.dll", x64.clone()),
                 ("/x86.dll", x86.clone()),
             ],
-            5,
+            // Each file is asked for twice: how big it is, then for itself.
+            7,
         );
         let cancel = Cancel::new();
         let run = |manifest: &str| {
@@ -1710,7 +1870,7 @@ mod tests {
                 ("/https://example.invalid/ext.json", manifest),
                 ("/https://example.invalid/ext.dll", x86),
             ],
-            2,
+            3,
         );
         let dir = temp_dir("upd-mirror");
         std::fs::write(dir.join("ext.dll"), b"old-dll").unwrap();
@@ -1803,24 +1963,67 @@ mod tests {
         let cancel = Cancel::new();
         let dir = temp_dir("resume");
         let file = dir.join("file.part");
-        let heard = std::cell::RefCell::new(Vec::new());
-        let told = |got, of| heard.borrow_mut().push((got, of));
+        let heard = Mutex::new(Vec::new());
+        let told = |added: usize, of: Option<usize>| heard.lock().unwrap().push((added, of));
 
         // The rest of it: the server is asked for it from where it is.
         std::fs::write(&file, &whole[..20_000]).unwrap();
-        let mut download =
-            Download { bytes: whole[..20_000].to_vec(), file: Some(file.clone()), told: &told };
+        let mut download = Download {
+            bytes: whole[..20_000].to_vec(),
+            file: Some(file.clone()),
+            told: &told,
+            ..Download::new()
+        };
         http_fetch(&url, MAX_BINARY_BYTES, &cancel, None, &mut download).unwrap();
         assert_eq!(download.bytes, whole);
         assert_eq!(std::fs::read(&file).unwrap(), whole, "what is kept is what is there");
-        assert_eq!(heard.borrow().last(), Some(&(50_000, Some(50_000))));
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.iter().map(|(added, _)| added).sum::<usize>(), 30_000);
+        assert!(heard.iter().all(|(_, of)| *of == Some(50_000)), "{heard:?}");
 
         // What is there is of something else, and more than there is: all of it anew next time.
-        let mut download = Download { bytes: vec![0; 60_000], file: None, told: &|_, _| {} };
+        let mut download = Download { bytes: vec![0; 60_000], ..Download::new() };
         let err = http_fetch(&url, MAX_BINARY_BYTES, &cancel, None, &mut download).unwrap_err();
         assert_eq!((err.as_str(), download.bytes.len()), ("HTTP status 416", 0));
         http_fetch(&url, MAX_BINARY_BYTES, &cancel, None, &mut download).unwrap();
         assert_eq!(download.bytes, whole);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_big_file_comes_in_pieces_at_once_and_each_goes_on_from_where_it_was() {
+        let whole: Vec<u8> = (0..PIECES_FROM as u32 + 12_345).map(|n| (n % 251) as u8).collect();
+        let small = whole[..5_000].to_vec();
+        let base = serve(vec![("/big", whole.clone()), ("/small", small.clone())], 40);
+        let cancel = Cancel::new();
+        let dir = temp_dir("pieces");
+        let part = dir.join("file.0123.part");
+        let last = Mutex::new((0, None));
+        let told = |got: usize, of: Option<usize>| *last.lock().unwrap() = (got, of);
+        let fetch = |path: &str| {
+            let url = format!("{base}{path}");
+            fetch_file(&url, MAX_BINARY_BYTES, &cancel, None, &part, &told)
+        };
+        let left = || std::fs::read_dir(&dir).unwrap().count();
+
+        assert_eq!(fetch("/big").unwrap(), whole);
+        assert_eq!(*last.lock().unwrap(), (whole.len(), Some(whole.len())));
+        assert_eq!(left(), 0, "nothing of it is left behind");
+
+        // Two of the pieces are there from an earlier try, one whole and one half: only the rest
+        // is asked for, and what is told counts from what was there.
+        let bounds = |n: usize| (n * whole.len() / PIECES, (n + 1) * whole.len() / PIECES);
+        let (from, to) = bounds(2);
+        std::fs::write(piece_path(&part, 2), &whole[from..to]).unwrap();
+        let (from, to) = bounds(5);
+        std::fs::write(piece_path(&part, 5), &whole[from..from + (to - from) / 2]).unwrap();
+        assert_eq!(fetch("/big").unwrap(), whole);
+        assert_eq!(*last.lock().unwrap(), (whole.len(), Some(whole.len())));
+        assert_eq!(left(), 0);
+
+        // A small one comes in one go.
+        assert_eq!(fetch("/small").unwrap(), small);
+        assert_eq!(left(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
