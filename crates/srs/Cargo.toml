@@ -18,6 +18,11 @@ name = "test_game"
 path = "examples/test_game.rs"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "late_dll"
+path = "examples/late_dll.rs"
+crate-type = ["cdylib"]
+
 [dependencies]
 windows-sys.workspace = true
 winhook.workspace = true

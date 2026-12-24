@@ -577,6 +577,19 @@ fn fake_game_only_devices() {
     assert_eq!(name.to_lowercase(), std::env::var("COMPUTERNAME").unwrap().to_lowercase());
 }
 
+/// A game that opens its device from a DLL that it loads when it already runs, as a game made
+/// with Unity does: what is there for the game is there for that DLL too.
+#[test]
+#[ignore]
+fn fake_game_late_dll() {
+    let dll = unsafe { LoadLibraryA(c".\\late_dll.dll".as_ptr().cast()) };
+    assert!(!dll.is_null());
+    let talks = function(dll, c"talks".as_ptr()).unwrap();
+    let com7 = to_wide(r"\\.\COM7");
+    let talks: unsafe extern "system" fn(*const u16) -> u32 = unsafe { std::mem::transmute(talks) };
+    assert_eq!(unsafe { talks(com7.as_ptr()) }, 0b11);
+}
+
 /// Writes to a file in a folder that a plugin watches, and to one next to it.
 #[test]
 #[ignore]
@@ -1337,6 +1350,20 @@ fn a_game_that_opens_some_devices_itself_gets_those_and_nothing_more() {
     let log = dir.run_with(&[]);
     assert!(log.contains("srs hook startup (only com7)"), "{log}");
     assert!(log.contains("Transport: hooked COM7") && !log.contains("for 'io4'"), "{log}");
+}
+
+#[test]
+fn a_dll_that_the_game_loads_later_gets_what_the_game_gets() {
+    let dir = TestDir::new("late_dll");
+    dir.install_test_plugin();
+    std::fs::copy(example_dll("late_dll"), dir.0.join("late_dll.dll")).unwrap();
+    let launch = TestDir::launch_of("fake_game_late_dll");
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[amdaemon]\nenable = false\n{launch}[test_plugin]\ngame_devices = 'com7'\n"
+    ));
+    let log = dir.run_with(&[]);
+    // srs.exe ends as the game does: it would have failed with it.
+    assert!(log.contains("srs hook startup (only com7)"), "{log}");
 }
 
 #[test]

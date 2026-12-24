@@ -1,5 +1,6 @@
 use std::ffi::{c_void, CStr};
 use std::ptr;
+use std::sync::{Mutex, Once};
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{GetLastError, E_FAIL, HANDLE, HMODULE, S_OK};
@@ -27,6 +28,7 @@ pub type NtHeaders = windows_sys::Win32::System::Diagnostics::Debug::IMAGE_NT_HE
 pub type NtHeaders = windows_sys::Win32::System::Diagnostics::Debug::IMAGE_NT_HEADERS32;
 
 /// Descriptor for a single IAT hook symbol.
+#[derive(Clone, Copy)]
 pub struct HookSymbol {
     pub name: &'static str,
     pub ordinal: u16,
@@ -138,14 +140,153 @@ fn import_matches(import_name: &str, dll_name: &str, is_kernel32: bool) -> bool 
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(API_SET))
 }
 
-/// Patches the imports from `dll_name` in `target`, or in every module loaded so far if null.
+/// The hooks that are for every module, for the modules that come later.
+static FOR_ALL: Mutex<Vec<(String, Vec<HookSymbol>)>> = Mutex::new(Vec::new());
+
+/// What the loader tells of a DLL, to those who asked with `LdrRegisterDllNotification`.
+#[repr(C)]
+struct DllNotification {
+    flags: u32,
+    full_name: *const c_void,
+    base_name: *const c_void,
+    base: HMODULE,
+    size: u32,
+}
+
+const DLL_LOADED: u32 = 1;
+
+// ntdll exports it under its plain name, also for x86.
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+extern "system" {
+    fn LdrRegisterDllNotification(
+        flags: u32,
+        told: unsafe extern "system" fn(u32, *const DllNotification, *const c_void),
+        context: *const c_void,
+        cookie: *mut *mut c_void,
+    ) -> i32;
+}
+
+/// The loader calls this for each DLL when its imports are resolved and before any of its code
+/// runs, so the DLL never calls past the hooks.
+unsafe extern "system" fn dll_loaded(reason: u32, dll: *const DllNotification, _: *const c_void) {
+    if reason != DLL_LOADED {
+        return;
+    }
+    let tables = FOR_ALL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    apply_all((*dll).base, &tables);
+}
+
+/// Patches the imports from `dll_name` in `target`, or in every module if null: those loaded so
+/// far, and each that is loaded later, e.g. the DLLs of a game made with Unity.
 /// Games reach many functions through other DLLs, e.g. `DeviceIoControl` through hid.dll.
 pub unsafe fn hook_table_apply(target: HMODULE, dll_name: &str, syms: &[HookSymbol]) -> usize {
     if target.is_null() {
+        // Kept before the modules are listed: one that is loaded meanwhile gets them either way.
+        {
+            let mut tables = FOR_ALL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let same = |a: &HookSymbol, b: &HookSymbol| a.name == b.name && a.patch == b.patch;
+            let kept = tables.iter().any(|(name, kept)| {
+                name == dll_name
+                    && kept.len() == syms.len()
+                    && kept.iter().zip(syms).all(|(a, b)| same(a, b))
+            });
+            if !kept {
+                tables.push((dll_name.to_string(), syms.to_vec()));
+            }
+        }
+        static ASKED: Once = Once::new();
+        ASKED.call_once(|| {
+            let mut cookie = ptr::null_mut();
+            LdrRegisterDllNotification(0, dll_loaded, ptr::null(), &mut cookie);
+        });
         let modules = other_modules();
         return modules.iter().map(|m| apply_to_module(*m, dll_name, syms)).sum();
     }
     apply_to_module(target, dll_name, syms)
+}
+
+/// Patches the imports of `target` with all of `tables` at once, to the same end as
+/// [`apply_to_module`] with one after the other, but with few calls of the system: some games
+/// load and unload a DLL many times a second (CHUNITHM does it 90 times with d3dcompiler_43.dll).
+unsafe fn apply_all(target: HMODULE, tables: &[(String, Vec<HookSymbol>)]) {
+    let Some((base, nt)) = get_nt_headers(target) else {
+        return;
+    };
+    let import_dir = (*nt).OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT as usize];
+    if import_dir.VirtualAddress == 0 || import_dir.Size == 0 {
+        return;
+    }
+    let is_kernel32 = target == GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+
+    // Where to write what.
+    let mut patches: Vec<(*mut usize, usize)> = Vec::new();
+    let mut desc = base.add(import_dir.VirtualAddress as usize) as *const IMAGE_IMPORT_DESCRIPTOR;
+    while (*desc).Name != 0 {
+        let import = &*desc;
+        desc = desc.add(1);
+        let names = import.Anonymous.OriginalFirstThunk;
+        if names == 0 || import.FirstThunk == 0 {
+            continue;
+        }
+        let import_name = CStr::from_ptr(base.add(import.Name as usize).cast()).to_string_lossy();
+        let wanted: Vec<&[HookSymbol]> = tables
+            .iter()
+            .filter(|(dll_name, _)| import_matches(&import_name, dll_name, is_kernel32))
+            .map(|(_, syms)| syms.as_slice())
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        let mut ilt = base.add(names as usize) as *const usize;
+        let mut iat = base.add(import.FirstThunk as usize) as *mut usize;
+        while *ilt != 0 {
+            let entry = *ilt;
+            let is_ordinal = entry & (1 << (usize::BITS - 1)) != 0;
+            let name = (!is_ordinal).then(|| {
+                let by_name = base.add(entry) as *const IMAGE_IMPORT_BY_NAME;
+                CStr::from_ptr(ptr::addr_of!((*by_name).Name).cast()).to_bytes()
+            });
+            // Each table after the other, so that a later hook goes on to an earlier one.
+            let mut value = *iat;
+            for sym in wanted.iter().flat_map(|syms| syms.iter()) {
+                let matched = match name {
+                    Some(name) => name == sym.name.as_bytes(),
+                    None => sym.ordinal != 0 && sym.ordinal == entry as u16,
+                };
+                if matched && value != sym.patch as usize {
+                    if let Some(link) = sym.link.filter(|link| (**link).is_null()) {
+                        *link = value as *const c_void;
+                    }
+                    value = sym.patch as usize;
+                }
+            }
+            if value != *iat {
+                patches.push((iat, value));
+            }
+            ilt = ilt.add(1);
+            iat = iat.add(1);
+        }
+    }
+
+    // Written in one go: the entries of a module lie together.
+    let (Some(first), Some(last)) =
+        (patches.iter().map(|p| p.0).min(), patches.iter().map(|p| p.0).max())
+    else {
+        return;
+    };
+    let len = last as usize - first as usize + std::mem::size_of::<usize>();
+    let mut old_protect = 0;
+    if VirtualProtect(first.cast(), len, PAGE_EXECUTE_READWRITE, &mut old_protect) == 0 {
+        return;
+    }
+    for (iat, value) in patches {
+        *iat = value;
+    }
+    VirtualProtect(first.cast(), len, old_protect, &mut old_protect);
 }
 
 unsafe fn apply_to_module(target: HMODULE, dll_name: &str, syms: &[HookSymbol]) -> usize {
