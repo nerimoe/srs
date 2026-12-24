@@ -92,6 +92,16 @@ config! {
             ja = "ゲームの出力を別のコンソールウィンドウに表示します。",
         )]
         game_new_console: bool = true,
+        #[name(en = "srs in the game's process", zh = "srs 进入游戏本体", ja = "ゲーム本体にも srs を入れる")]
+        #[doc(
+            en = "Whether srs also goes into the process of the game itself, next to amdaemon. There it serves the devices that the game opens itself, such as the light boards of maimai and ONGEKI.
+                  When turned off, the game's process is left as it is and those devices are the real ones. A game whose process opens every device, such as CHUNITHM, does not run then.",
+            zh = "srs 是否也进入游戏本体的进程（amdaemon 之外）。游戏本体自己打开的设备由此接管，例如舞萌和音击的灯板。
+                  关闭时游戏本体的进程保持原样，这些设备访问的是真实硬件。所有设备都由游戏本体打开的游戏（例如中二节奏）此时无法运行。",
+            ja = "amdaemon に加えて、ゲーム本体のプロセスにも srs を入れるかどうか。ゲーム本体が自分で開くデバイス（maimai やオンゲキの LED ボードなど）をここで扱います。
+                  オフにするとゲーム本体のプロセスはそのままで、それらのデバイスは実機になります。すべてのデバイスをゲーム本体が開くゲーム（CHUNITHM など）は動きません。",
+        )]
+        hook_game: bool = true,
         #[name(en = "DLLs for the game", zh = "注入游戏的 DLL", ja = "ゲームに読み込む DLL")]
         #[doc(
             en = "Additional DLLs injected into the game, such as mods. Plugins can add more. Only DLLs matching the game's architecture (x64 or x86) are injected.",
@@ -173,6 +183,10 @@ impl Plan {
         if !command.is_empty() {
             return Some(Plan::Single { command, hook: Hooked::All, role: Role::Game });
         }
+        let game_hook = match settings.hook_game {
+            true => said.game_hook,
+            false => Hooked::Devices(Vec::new()),
+        };
         let daemon = match settings.daemon.trim() {
             "" => said.daemon.trim().to_string(),
             daemon => daemon.to_string(),
@@ -189,7 +203,7 @@ impl Plan {
             (false, false) => Some(Plan::Pair {
                 daemon,
                 game,
-                game_hook: said.game_hook,
+                game_hook,
                 delay: Duration::from_millis(settings.game_delay_ms.into()),
                 new_console: settings.game_new_console,
             }),
@@ -197,7 +211,7 @@ impl Plan {
                 Some(Plan::Single { command: daemon, hook: Hooked::All, role: Role::Daemon })
             }
             (true, false) => {
-                Some(Plan::Single { command: game, hook: said.game_hook, role: Role::Game })
+                Some(Plan::Single { command: game, hook: game_hook, role: Role::Game })
             }
             (true, true) => None,
         }

@@ -590,6 +590,17 @@ fn fake_game_late_dll() {
     assert_eq!(unsafe { talks(com7.as_ptr()) }, 0b11);
 }
 
+/// A game whose process srs stays out of: no device of srs is there.
+#[test]
+#[ignore]
+fn fake_game_left_alone() {
+    let io4 = to_wide(r"$io4\vid_0ca3");
+    let none = unsafe {
+        CreateFileW(io4.as_ptr(), GENERIC_READ, 0, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut())
+    };
+    assert_eq!(none, INVALID_HANDLE_VALUE);
+}
+
 /// Writes to a file in a folder that a plugin watches, and to one next to it.
 #[test]
 #[ignore]
@@ -1364,6 +1375,17 @@ fn a_dll_that_the_game_loads_later_gets_what_the_game_gets() {
     let log = dir.run_with(&[]);
     // srs.exe ends as the game does: it would have failed with it.
     assert!(log.contains("srs hook startup (only com7)"), "{log}");
+}
+
+#[test]
+fn srs_stays_out_of_the_game_itself_when_told_so() {
+    let dir = TestDir::new("left_alone");
+    let launch = TestDir::launch_of("fake_game_left_alone");
+    dir.write_config(&format!(
+        "{BASE_CONFIG}\n[amdaemon]\nenable = false\n{launch}hook_game = false\n"
+    ));
+    let log = dir.run_with(&[]);
+    assert!(!log.contains("srs hook startup"), "{log}");
 }
 
 #[test]
