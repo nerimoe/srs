@@ -12,7 +12,7 @@
 //! the real ones. Its state `devices` lists them, one per line as in `declare`.
 //!
 //! The game learns its devices when it starts (`srs`'s hook `handshake`), so changes apply the
-//! next time it does. Plugins may claim a device before anybody has declared it.
+//! next time it does. A device that nobody has declared is no device.
 //!
 //! The `Hook("resolve")` of the service runs when a plugin looks up a device: plugins may alias or
 //! redirect names, and `devices` makes unused `com<N>` serial ports on demand.
@@ -245,7 +245,7 @@ impl Table {
         for id in ids {
             let transport = match declared.get(&id) {
                 Some(Some(transport)) => transport.clone(),
-                // Plugins may still claim it, but the game does not see it.
+                // It was there, and the game must not reach it through srs any more.
                 _ if self.registered.contains_key(&id) => Transport::Virtual,
                 _ => continue,
             };
@@ -259,27 +259,20 @@ impl Table {
             return;
         }
         if self.ctx.register_transport(id, &transport).is_ok() {
-            // Those the game does not see are many, and of no interest.
-            let seen = transport != Transport::Virtual || self.registered.contains_key(id);
-            if seen {
-                dprintf!("Devices: {}\n", Declared::new(id, Some(transport.clone())).line());
-            }
+            dprintf!("Devices: {}\n", Declared::new(id, Some(transport.clone())).line());
             self.registered.insert(id.to_string(), transport);
         }
     }
 
-    /// Makes `name` a device if it may be one: one that is declared, or that a plugin may claim
-    /// before it is, or an unused `com<N>`.
+    /// Makes `name` a device if it is one: one that is declared, or an unused `com<N>`.
     fn resolve(&mut self, name: &str) {
         self.sync();
         if self.registered.contains_key(name) {
             return;
         }
         let port = name.strip_prefix("com").and_then(|n| n.parse::<u32>().ok()).filter(|&n| n > 0);
-        let Some(port) = port else {
-            self.register(name, Transport::Virtual);
-            return;
-        };
+        // Nobody has declared it: there is no such device.
+        let Some(port) = port else { return };
         let taken = self
             .registered
             .values()
