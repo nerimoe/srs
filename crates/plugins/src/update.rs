@@ -139,6 +139,9 @@ impl Plugin for Updater {
         let (mirror, skip, urls) = (key.1.clone(), key.2.clone(), key.3.clone());
         let board =
             Board { items: Vec::new(), state: Some(svc.state("items", MergeMode::Latest)?) };
+        // Said from the start, if with nothing in it yet: what a plugin sets is there when it
+        // runs, not some seconds later.
+        board.tell();
         let (wake, woken) = mpsc::channel();
 
         // Where there are pages, one of them says what is up to date, and has it checked again.

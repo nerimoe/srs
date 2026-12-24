@@ -775,7 +775,9 @@ mod tests {
             bus.remove_plugin(&b);
             assert!(!bus.wait_for_changes(&b, long), "it has to stop");
             let waiting = s.spawn(|| bus.wait_for_changes(&a, long));
-            std::thread::sleep(short);
+            // Long enough for the thread to be waiting on any machine: if the change were over
+            // before it looks, there would be nothing to wait for.
+            std::thread::sleep(Duration::from_millis(500));
             drop(changing);
             assert!(waiting.join().unwrap());
         });
