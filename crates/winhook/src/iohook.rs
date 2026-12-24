@@ -65,6 +65,9 @@ pub struct Irp {
     pub open_template: HANDLE,
     pub open_creation: u32,
     pub open_flags: u32,
+    /// What `GetLastError` says after a file was opened: Windows says there whether a file that
+    /// was to be made was there already, and programs go by it.
+    pub open_last_error: u32,
     pub ovl: *mut OVERLAPPED,
     pub ioctl: u32,
     pub read_ptr: *mut u8,
@@ -92,6 +95,7 @@ impl Irp {
             open_template: ptr::null_mut(),
             open_creation: 0,
             open_flags: 0,
+            open_last_error: ERROR_SUCCESS,
             ovl: ptr::null_mut(),
             ioctl: 0,
             read_ptr: ptr::null_mut(),
@@ -281,6 +285,7 @@ fn dispatch_real_irp(irp: &mut Irp) -> HRESULT {
                 if fd == INVALID_HANDLE_VALUE {
                     hr_from_win32(GetLastError())
                 } else {
+                    irp.open_last_error = GetLastError();
                     crate::watch::opened(path, irp.open_access, fd);
                     irp.fd = fd;
                     S_OK
@@ -479,7 +484,7 @@ unsafe extern "system" fn hook_create_file_w(
 
     let hr = dispatch_irp(&mut irp);
     if succeeded(hr) {
-        SetLastError(ERROR_SUCCESS);
+        SetLastError(irp.open_last_error);
         irp.fd
     } else {
         SetLastError(hr_to_win32(hr));
