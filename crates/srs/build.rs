@@ -33,6 +33,11 @@ fn main() {
         })
         .unwrap_or_default();
     println!("cargo:rustc-env=SRS_GIT_SHA={sha}");
+    // srs.exe takes the DLLs of Windows from Windows, not from the folder it is in. That is the
+    // folder of the game, where loaders of mods put DLLs under such names for the game to load:
+    // the one of BepInEx is called winhttp.dll, would be loaded into srs.exe too, and tells
+    // every program that srs.exe starts from then on, the game included, to leave it out.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 
     // A target directory of its own: ours is locked while this runs.
     let target_dir = PathBuf::from(env::var("OUT_DIR").unwrap()).join("hook");
