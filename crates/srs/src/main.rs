@@ -278,7 +278,13 @@ fn main() {
         cleanup_old_exe();
     }
 
-    dprintf!("--- Begin srs startup ---\n");
+    // Which srs this is comes first: it is what is asked first about any log.
+    match env!("SRS_GIT_SHA").get(..7) {
+        Some(commit) => {
+            dprintf!("--- Begin srs startup: srs {} ({commit}) ---\n", env!("CARGO_PKG_VERSION"))
+        }
+        None => dprintf!("--- Begin srs startup: srs {} ---\n", env!("CARGO_PKG_VERSION")),
+    }
     let bus: &'static Bus = Box::leak(Box::default());
     let (exit_tx, exit) = mpsc::channel::<u32>();
     let host = Host::new(
