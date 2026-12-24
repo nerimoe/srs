@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use srs_plugin::srs::{Answer, RegValue, Srs};
-use srs_plugin::{config, Ctx, Error, Plugin, Result, Update};
+use srs_plugin::{config, text, Ctx, Error, Plugin, Result, Update};
 
 use crate::icf::{self, IcfStatus, Time};
 
@@ -98,31 +98,25 @@ impl Settings {
 /// What to say in `lang` when `amfs_dir` has no readable `ICF1` / `ICF2`, and srs has made none.
 fn icf_hint(amfs_dir: &Path, status: IcfStatus, lang: &str) -> Option<String> {
     let dir = amfs_dir.display();
-    match (status, lang) {
-        (IcfStatus::Ok, _) => None,
-        (IcfStatus::Missing, "zh") => Some(format!(
-            "⚠ 在 {dir} 中未找到 ICF1 / ICF2，游戏启动时可能会报 4105 错误。\
-             请将游戏原本的 ICF1 放入该目录，或在 [vfs] 的 amfs 中指向包含 ICF1 的文件夹。"
+    match status {
+        IcfStatus::Ok => None,
+        IcfStatus::Missing => Some(text!(
+            lang,
+            en = "⚠ No ICF1 / ICF2 found in {dir}; the game may fail to start with error 4105. \
+                  Put the game's ICF1 into this folder, or point amfs in [vfs] to the folder that has it.",
+            zh = "⚠ 在 {dir} 中未找到 ICF1 / ICF2，游戏启动时可能会报 4105 错误。\
+                  请将游戏原本的 ICF1 放入该目录，或在 [vfs] 的 amfs 中指向包含 ICF1 的文件夹。",
+            ja = "⚠ {dir} に ICF1 / ICF2 が見つかりません。ゲームの起動時にエラー 4105 が出ることがあります。\
+                  ゲーム本来の ICF1 をこのフォルダーに入れるか、[vfs] の amfs で ICF1 のあるフォルダーを指定してください。",
         )),
-        (IcfStatus::Missing, "ja") => Some(format!(
-            "⚠ {dir} に ICF1 / ICF2 が見つかりません。ゲームの起動時にエラー 4105 が出ることがあります。\
-             ゲーム本来の ICF1 をこのフォルダーに入れるか、[vfs] の amfs で ICF1 のあるフォルダーを指定してください。"
-        )),
-        (IcfStatus::Missing, _) => Some(format!(
-            "⚠ No ICF1 / ICF2 found in {dir}; the game may fail to start with error 4105. \
-             Put the game's ICF1 into this folder, or point amfs in [vfs] to the folder that has it."
-        )),
-        (IcfStatus::Invalid, "zh") => Some(format!(
-            "⚠ {dir} 中的 ICF1 / ICF2 无法读取或已损坏，游戏启动时可能会报 4105 错误。\
-             请检查该文件是否完整（需为加密的原生 ICF 文件）。"
-        )),
-        (IcfStatus::Invalid, "ja") => Some(format!(
-            "⚠ {dir} の ICF1 / ICF2 を読み込めないか破損しています。ゲームの起動時にエラー 4105 が出ることがあります。\
-             ファイルが壊れていないか（暗号化された本来の ICF か）確認してください。"
-        )),
-        (IcfStatus::Invalid, _) => Some(format!(
-            "⚠ ICF1 / ICF2 in {dir} could not be read or is corrupted; the game may fail to start with error 4105. \
-             Check that the file is intact and in the original encrypted ICF format."
+        IcfStatus::Invalid => Some(text!(
+            lang,
+            en = "⚠ ICF1 / ICF2 in {dir} could not be read or is corrupted; the game may fail to start with error 4105. \
+                  Check that the file is intact and in the original encrypted ICF format.",
+            zh = "⚠ {dir} 中的 ICF1 / ICF2 无法读取或已损坏，游戏启动时可能会报 4105 错误。\
+                  请检查该文件是否完整（需为加密的原生 ICF 文件）。",
+            ja = "⚠ {dir} の ICF1 / ICF2 を読み込めないか破損しています。ゲームの起動時にエラー 4105 が出ることがあります。\
+                  ファイルが壊れていないか（暗号化された本来の ICF か）確認してください。",
         )),
     }
 }
@@ -206,8 +200,8 @@ impl Shared {
         if status == IcfStatus::Missing && self.write_icf(&amfs.join("ICF1")) {
             return;
         }
-        let lang = crate::config::language(&self.srs.language().unwrap_or_default());
-        if let Some(hint) = icf_hint(amfs, status, lang) {
+        let lang = self.srs.language().unwrap_or_default();
+        if let Some(hint) = icf_hint(amfs, status, &lang) {
             if !self.warned.swap(true, Ordering::Relaxed) {
                 self.ctx.log(hint);
             }

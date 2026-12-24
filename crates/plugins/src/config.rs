@@ -85,19 +85,16 @@ pub fn comment(texts: &[Text], level: Level, lang: &str) -> String {
     };
     let mut lines: Vec<&str> = pick(|t| &t.name).into_iter().collect();
     lines.extend(pick(|t| &t.doc).into_iter().flat_map(str::lines));
+    let warning = warning(lang);
     if level == Level::Advanced {
-        lines.push(warning(lang));
+        lines.push(&warning);
     }
     lines.join("\n")
 }
 
 /// For advanced settings.
-fn warning(lang: &str) -> &'static str {
-    match lang {
-        "zh" => "⚠ 进阶：不清楚用途请勿修改，改错可能导致游戏无法启动。",
-        "ja" => "⚠ 上級者向け：分からなければ変更しないでください。ゲームが起動しなくなることがあります。",
-        _ => "⚠ Advanced: change it only if you know what it does. The game may not start otherwise.",
-    }
+fn warning(lang: &str) -> String {
+    srs_plugin::text!(lang, en = "⚠ Advanced: change it only if you know what it does. The game may not start otherwise.", zh = "⚠ 进阶：不清楚用途请勿修改，改错可能导致游戏无法启动。", ja = "⚠ 上級者向け：分からなければ変更しないでください。ゲームが起動しなくなることがあります。")
 }
 
 /// The language of what srs writes to the config: `setting` if it is one srs knows, else that of

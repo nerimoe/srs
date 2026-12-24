@@ -71,7 +71,8 @@ impl Srs {
         Ok(self.text("dlls")?.lines().map(String::from).collect())
     }
 
-    /// The language of what srs writes to the config, e.g. `zh`.
+    /// The language of the user, e.g. `zh`: what srs writes to the config in, and what a plugin
+    /// says to users in, see [`text!`](crate::text!).
     pub fn language(&self) -> Result<String> {
         self.text("language")
     }

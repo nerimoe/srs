@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use srs_plugin::text;
+
 use winhook::toml::TomlValue;
 
 /// Settings of `segatools.ini` in the terms of srs, and what had no place.
@@ -339,56 +341,48 @@ impl Import {
     /// What users read about it in the config, in `lang`.
     pub fn note(&self, lang: &str) -> String {
         let file = self.file.display();
-        let mut lines = vec![match lang {
-            "zh" => format!("以下设置导入自 {file}，此后以本文件为准。"),
-            "ja" => format!(
-                "これらの設定は {file} から取り込みました。今後はこのファイルが使われます。"
-            ),
-            _ => {
-                format!("These settings were imported from {file}. From now on, this file is used.")
-            }
-        }];
+        let mut lines = vec![text!(
+            lang,
+            en = "These settings were imported from {file}. From now on, this file is used.",
+            zh = "以下设置导入自 {file}，此后以本文件为准。",
+            ja = "これらの設定は {file} から取り込みました。今後はこのファイルが使われます。"
+        )];
         if !self.placed.is_empty() {
-            lines.push(match lang {
-                "zh" => "以下 DLL 已放入 srs_plugins 文件夹：".into(),
-                "ja" => "次の DLL は srs_plugins フォルダーに入れました：".into(),
-                _ => "These DLLs are in the srs_plugins folder now:".into(),
-            });
+            lines.push(text!(
+                lang,
+                en = "These DLLs are in the srs_plugins folder now:",
+                zh = "以下 DLL 已放入 srs_plugins 文件夹：",
+                ja = "次の DLL は srs_plugins フォルダーに入れました："
+            ));
             lines.extend(self.placed.iter().map(|dll| format!("- {dll}")));
         }
         let missing: Vec<&String> =
             self.dlls.iter().filter(|dll| !self.placed.contains(dll)).collect();
         if !missing.is_empty() {
-            lines.push(match lang {
-                "zh" => "请将以下 DLL 放入 srs_plugins 文件夹：".into(),
-                "ja" => "次の DLL は srs_plugins フォルダーに入れてください：".into(),
-                _ => "Put these DLLs into the srs_plugins folder:".into(),
-            });
+            lines.push(text!(
+                lang,
+                en = "Put these DLLs into the srs_plugins folder:",
+                zh = "请将以下 DLL 放入 srs_plugins 文件夹：",
+                ja = "次の DLL は srs_plugins フォルダーに入れてください："
+            ));
             lines.extend(missing.iter().map(|dll| format!("- {dll}")));
         }
         if let Some((backup, moved)) = &self.backup {
             let backup = backup.display();
-            lines.push(match lang {
-                "zh" => format!("仅 segatools 使用的文件已移至 {backup}。恢复使用 segatools 时，将它们放回原处："),
-                "ja" => format!("segatools だけが使うファイルは {backup} に移しました。segatools に戻すときは元の場所に戻してください："),
-                _ => format!("Files used only by segatools were moved to {backup}. To return to segatools, put them back:"),
-            });
+            lines.push(text!(lang, en = "Files used only by segatools were moved to {backup}. To return to segatools, put them back:", zh = "仅 segatools 使用的文件已移至 {backup}。恢复使用 segatools 时，将它们放回原处：", ja = "segatools だけが使うファイルは {backup} に移しました。segatools に戻すときは元の場所に戻してください："));
             lines.push(moved.join(", "));
         }
         if !self.theirs.is_empty() {
-            lines.push(match lang {
-                "zh" => "上述 DLL 会自行读取 segatools.ini 中的以下设置，请保留 segatools.ini：".into(),
-                "ja" => "これらの DLL は次の設定を segatools.ini から自分で読むので、segatools.ini は残してください：".into(),
-                _ => "These DLLs read the following settings from segatools.ini themselves, so keep segatools.ini:".into(),
-            });
+            lines.push(text!(lang, en = "These DLLs read the following settings from segatools.ini themselves, so keep segatools.ini:", zh = "上述 DLL 会自行读取 segatools.ini 中的以下设置，请保留 segatools.ini：", ja = "これらの DLL は次の設定を segatools.ini から自分で読むので、segatools.ini は残してください："));
             lines.push(self.theirs.join(", "));
         }
         if !self.left.is_empty() {
-            lines.push(match lang {
-                "zh" => "以下设置在 srs 中没有对应项，未导入：".into(),
-                "ja" => "次の設定は srs に対応するものがなく、取り込んでいません：".into(),
-                _ => "These settings have no equivalent in srs and were not imported:".into(),
-            });
+            lines.push(text!(
+                lang,
+                en = "These settings have no equivalent in srs and were not imported:",
+                zh = "以下设置在 srs 中没有对应项，未导入：",
+                ja = "次の設定は srs に対応するものがなく、取り込んでいません："
+            ));
             lines.push(self.left.join(", "));
         }
         lines.join("\n")

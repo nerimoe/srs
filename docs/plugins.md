@@ -109,6 +109,15 @@ config! {
 
 `name` and `doc` take any number of languages, each written the same way; srs writes the config in the language of `[srs] language`, or of Windows, falling back to English. Write for players: what they have, what they want, and what they get to see when they change it, rather than how the plugin works. `///` comments are only for those who read the code.
 
+What a plugin says to users at run time, in the log or elsewhere, is written the same way with `text!`, which picks the text of the language of srs (`Srs::language`), else the English one, else the first:
+
+```rust
+let lang = srs.language().unwrap_or_default();
+ctx.log(text!(&lang, en = "{name} is ready", zh = "{name} 已就绪", ja = "{name} の準備ができました"));
+```
+
+Each text is a format string. Lines for those who look for a fault, such as which plugin is connected to what, stay in English, so that they are found when searched for.
+
 When the user changes a setting while the plugin runs, it starts again. Implement `update` to apply settings on the fly instead:
 
 ```rust

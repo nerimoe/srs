@@ -22,7 +22,9 @@ use serde_json::Value;
 use srs_plugin::settings::Table;
 use srs_plugin::srs::{Srs, Updatable};
 use srs_plugin::web::{Http, Page, Response, WebUi};
-use srs_plugin::{config, Ctx, MergeMode, Plugin, Result, State, Stop, Update as PluginUpdate};
+use srs_plugin::{
+    config, text, Ctx, MergeMode, Plugin, Result, State, Stop, Update as PluginUpdate,
+};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
@@ -131,7 +133,7 @@ impl Plugin for Updater {
             version: srs.version().unwrap_or_default(),
             commit: srs.commit().unwrap_or_default(),
         };
-        let lang = crate::config::language(&srs.language().unwrap_or_default());
+        let lang = srs.language().unwrap_or_default();
         let cancel = Arc::new(Cancel::new());
         let worker_cancel = Arc::clone(&cancel);
         let (mirror, skip, urls) = (key.1.clone(), key.2.clone(), key.3.clone());
@@ -184,18 +186,18 @@ impl Plugin for Updater {
                     board.set(&target.name, "checking", "");
                     match apply_update(&target, &mirror, &worker_cancel, Some(&stop)) {
                         Ok(Some(version)) => {
-                            dprintf!("Update: {}\n", staged_message(&target.name, &version, lang));
+                            dprintf!("Update: {}\n", staged_message(&target.name, &version, &lang));
                             board.set(&target.name, "ready", &version);
                         }
                         // Said too: no line at all could also mean that nothing looked.
                         Ok(None) => {
-                            let said = latest_message(&target.name, &target.version, lang);
+                            let said = latest_message(&target.name, &target.version, &lang);
                             dprintf!("Update: {said}\n");
                             board.set(&target.name, "latest", "");
                         }
                         Err(_) if stop.is_set() || worker_cancel.is_aborted() => return,
                         Err(err) => {
-                            let why = failure_message(&err, mirror.is_empty(), lang);
+                            let why = failure_message(&err, mirror.is_empty(), &lang);
                             if said.get(&target.name) != Some(&why) {
                                 dprintf!("Update: {}: {why}\n", target.name);
                             }
@@ -311,19 +313,21 @@ fn allowed(name: &str) -> bool {
 }
 
 fn staged_message(name: &str, version: &str, lang: &str) -> String {
-    match lang {
-        "zh" => format!("已下载新版 {name} {version}，将在下次启动时生效"),
-        "ja" => format!("新しい {name} {version} を準備しました。次回起動時から有効になります"),
-        _ => format!("{name} {version} is ready and will apply on the next launch"),
-    }
+    text!(
+        lang,
+        en = "{name} {version} is ready and will apply on the next launch",
+        zh = "已下载新版 {name} {version}，将在下次启动时生效",
+        ja = "新しい {name} {version} を準備しました。次回起動時から有効になります",
+    )
 }
 
 fn latest_message(name: &str, version: &str, lang: &str) -> String {
-    match lang {
-        "zh" => format!("{name} {version} 已是最新版"),
-        "ja" => format!("{name} {version} は最新版です"),
-        _ => format!("{name} {version} is the latest version"),
-    }
+    text!(
+        lang,
+        en = "{name} {version} is the latest version",
+        zh = "{name} {version} 已是最新版",
+        ja = "{name} {version} は最新版です",
+    )
 }
 
 /// What srs knows of itself for an update.
@@ -719,26 +723,41 @@ fn failure_message(err: &str, no_mirror: bool, lang: &str) -> String {
         .rsplit_once("(win32 error ")
         .and_then(|(_, code)| code.strip_suffix(')'))
         .and_then(|code| code.parse::<u32>().ok());
-    let what = match (code, lang) {
-        (Some(12002), "zh") => "连接更新服务器超时",
-        (Some(12002), "ja") => "更新サーバーへの接続がタイムアウトしました",
-        (Some(12002), _) => "The update server did not answer in time",
-        (Some(12007), "zh") => "找不到更新服务器的地址",
-        (Some(12007), "ja") => "更新サーバーのアドレスが見つかりません",
-        (Some(12007), _) => "The address of the update server was not found",
-        (Some(12029 | 12030), "zh") => "连不上更新服务器",
-        (Some(12029 | 12030), "ja") => "更新サーバーに接続できません",
-        (Some(12029 | 12030), _) => "The update server cannot be reached",
-        (Some(12175), "zh") => "与更新服务器的安全连接失败",
-        (Some(12175), "ja") => "更新サーバーとの安全な接続に失敗しました",
-        (Some(12175), _) => "The secure connection to the update server failed",
+    let what = match code {
+        Some(12002) => text!(
+            lang,
+            en = "The update server did not answer in time",
+            zh = "连接更新服务器超时",
+            ja = "更新サーバーへの接続がタイムアウトしました",
+        ),
+        Some(12007) => text!(
+            lang,
+            en = "The address of the update server was not found",
+            zh = "找不到更新服务器的地址",
+            ja = "更新サーバーのアドレスが見つかりません",
+        ),
+        Some(12029 | 12030) => text!(
+            lang,
+            en = "The update server cannot be reached",
+            zh = "连不上更新服务器",
+            ja = "更新サーバーに接続できません",
+        ),
+        Some(12175) => text!(
+            lang,
+            en = "The secure connection to the update server failed",
+            zh = "与更新服务器的安全连接失败",
+            ja = "更新サーバーとの安全な接続に失敗しました",
+        ),
         _ => return err.to_string(),
     };
-    let hint = match (no_mirror, lang) {
-        (false, _) => "",
-        (true, "zh") => "。访问不了 GitHub 时，可在 [update] 的“镜像”中填写代理地址",
-        (true, "ja") => "。GitHub に接続できない場合は、[update] の「ミラー」にプロキシのアドレスを設定してください",
-        (true, _) => ". If GitHub cannot be reached, set a proxy address as the mirror in [update]",
+    let hint = match no_mirror {
+        false => String::new(),
+        true => text!(
+            lang,
+            en = ". If GitHub cannot be reached, set a proxy address as the mirror in [update]",
+            zh = "。访问不了 GitHub 时，可在 [update] 的“镜像”中填写代理地址",
+            ja = "。GitHub に接続できない場合は、[update] の「ミラー」にプロキシのアドレスを設定してください",
+        ),
     };
     format!("{what}{hint} ({err})")
 }

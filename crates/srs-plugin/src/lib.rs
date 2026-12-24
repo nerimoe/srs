@@ -64,6 +64,7 @@ mod mux;
 pub mod plugin;
 pub mod settings;
 pub mod srs;
+pub mod text;
 pub mod web;
 
 pub use plugin::{Category, Plugin, Update};
