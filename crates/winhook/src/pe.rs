@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::{c_void, CStr};
 use std::ptr;
 use std::sync::{Mutex, Once};
@@ -8,8 +9,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     FlushInstructionCache, IMAGE_DIRECTORY_ENTRY_IMPORT,
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleA, GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleHandleA, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules;
@@ -127,6 +128,51 @@ unsafe fn other_modules() -> Vec<HMODULE> {
     modules
 }
 
+/// Every function that srs has put into import tables.
+static OURS: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+/// Whether what an import table has for a function, `value`, was put there by somebody else:
+/// it is neither the function that the DLL `import_name` has under that name (`entry` of the
+/// table of names, in the module at `base`), nor one of srs. Such an entry is left to them. They
+/// were there first, as the loader of BepInEx is in a game made with Unity, and they go on to the
+/// function by their own import table, which has the hooks of srs: so both work. Taking the entry
+/// from them would leave them out for good.
+unsafe fn theirs(import_name: *const u8, base: *const u8, entry: usize, value: usize) -> bool {
+    if OURS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&value) {
+        return false;
+    }
+    let dll = GetModuleHandleA(import_name);
+    if dll.is_null() {
+        return false;
+    }
+    let is_ordinal = entry & (1 << (usize::BITS - 1)) != 0;
+    let name = match is_ordinal {
+        true => (entry & 0xFFFF) as *const u8,
+        false => ptr::addr_of!((*(base.add(entry) as *const IMAGE_IMPORT_BY_NAME)).Name).cast(),
+    };
+    let Some(real) = GetProcAddress(dll, name) else {
+        return false;
+    };
+    if real as usize == value {
+        return false;
+    }
+    // Said once for each function of theirs.
+    static SAID: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+    if SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(value) {
+        let what = match is_ordinal {
+            true => format!("#{}", entry & 0xFFFF),
+            false => CStr::from_ptr(name.cast()).to_string_lossy().into_owned(),
+        };
+        let mut by = ptr::null_mut();
+        let flags =
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        GetModuleHandleExW(flags, value as *const u16, &mut by);
+        let by = crate::procaddr::module_basename_lower(by).unwrap_or_else(|| "a program".into());
+        crate::dprintf!("Hooks: {what} is hooked by {by} already: it goes on to srs from there\n");
+    }
+    true
+}
+
 /// Whether an import from `import_name` should get the hooks meant for `dll_name`. System DLLs
 /// import kernel32 functions through API sets. Kernel32 itself must not be patched that way, as
 /// the real functions would end up in our hooks again.
@@ -184,6 +230,9 @@ unsafe extern "system" fn dll_loaded(reason: u32, dll: *const DllNotification, _
 /// far, and each that is loaded later, e.g. the DLLs of a game made with Unity.
 /// Games reach many functions through other DLLs, e.g. `DeviceIoControl` through hid.dll.
 pub unsafe fn hook_table_apply(target: HMODULE, dll_name: &str, syms: &[HookSymbol]) -> usize {
+    OURS.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .extend(syms.iter().map(|sym| sym.patch as usize));
     if target.is_null() {
         // Kept before the modules are listed: one that is loaded meanwhile gets them either way.
         {
@@ -252,12 +301,17 @@ unsafe fn apply_all(target: HMODULE, tables: &[(String, Vec<HookSymbol>)]) {
             });
             // Each table after the other, so that a later hook goes on to an earlier one.
             let mut value = *iat;
+            let mut asked = None;
             for sym in wanted.iter().flat_map(|syms| syms.iter()) {
                 let matched = match name {
                     Some(name) => name == sym.name.as_bytes(),
                     None => sym.ordinal != 0 && sym.ordinal == entry as u16,
                 };
                 if matched && value != sym.patch as usize {
+                    let import_name = base.add(import.Name as usize);
+                    if *asked.get_or_insert_with(|| theirs(import_name, base, entry, *iat)) {
+                        break;
+                    }
                     if let Some(link) = sym.link.filter(|link| (**link).is_null()) {
                         *link = value as *const c_void;
                     }
@@ -329,7 +383,9 @@ unsafe fn apply_to_module(target: HMODULE, dll_name: &str, syms: &[HookSymbol]) 
                     name.to_bytes() == sym.name.as_bytes()
                 }
             });
-            if let Some(sym) = matched.filter(|sym| *iat != sym.patch as usize) {
+            let matched = matched.filter(|sym| *iat != sym.patch as usize);
+            let name = base.add(import.Name as usize);
+            if let Some(sym) = matched.filter(|_| !theirs(name, base, entry, *iat)) {
                 if let Some(link) = sym.link {
                     if (*link).is_null() {
                         *link = *iat as *const c_void;
@@ -408,6 +464,68 @@ impl Arch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where `module` has the function `name` in its import table.
+    unsafe fn slot(module: HMODULE, name: &str) -> Option<*mut usize> {
+        let (base, nt) = get_nt_headers(module)?;
+        let dir = (*nt).OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT as usize];
+        let mut desc = base.add(dir.VirtualAddress as usize) as *const IMAGE_IMPORT_DESCRIPTOR;
+        while (*desc).Name != 0 {
+            let import = &*desc;
+            desc = desc.add(1);
+            let mut ilt = base.add(import.Anonymous.OriginalFirstThunk as usize) as *const usize;
+            let mut iat = base.add(import.FirstThunk as usize) as *mut usize;
+            while *ilt != 0 {
+                if *ilt & (1 << (usize::BITS - 1)) == 0 {
+                    let by_name = base.add(*ilt) as *const IMAGE_IMPORT_BY_NAME;
+                    let found = CStr::from_ptr(ptr::addr_of!((*by_name).Name).cast());
+                    if found.to_bytes() == name.as_bytes() {
+                        return Some(iat);
+                    }
+                }
+                (ilt, iat) = (ilt.add(1), iat.add(1));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn an_entry_that_somebody_else_has_hooked_is_left_to_them() {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryA;
+        extern "system" fn theirs_is() {}
+        extern "system" fn first() {}
+        extern "system" fn second() {}
+        unsafe {
+            let dlls = [c"version.dll", c"winhttp.dll", c"dbghelp.dll", c"setupapi.dll"];
+            let found = dlls.iter().find_map(|dll| {
+                let module = LoadLibraryA(dll.as_ptr().cast());
+                Some((module, slot(module, "CloseHandle")?))
+            });
+            let (module, at) = found.expect("one of them closes handles");
+            let real = *at;
+            let hook = |patch: extern "system" fn()| {
+                [HookSymbol::new("CloseHandle", patch as *const c_void, None)]
+            };
+            let put = |value: usize| pe_patch(at as *mut u8, &value.to_ne_bytes());
+
+            // Somebody was there first: it stays theirs, also for every table that comes.
+            put(theirs_is as usize);
+            assert_eq!(hook_table_apply(module, "kernel32.dll", &hook(first)), 0);
+            apply_all(module, &[("kernel32.dll".to_string(), hook(first).to_vec())]);
+            assert_eq!(*at, theirs_is as usize);
+
+            // As the loader left it, it gets the hook, and a later hook of srs goes over it.
+            put(real);
+            assert_eq!(hook_table_apply(module, "kernel32.dll", &hook(first)), 1);
+            assert_eq!(*at, first as usize);
+            assert_eq!(hook_table_apply(module, "kernel32.dll", &hook(second)), 1);
+            assert_eq!(*at, second as usize);
+            put(real);
+            apply_all(module, &[("kernel32.dll".to_string(), hook(first).to_vec())]);
+            assert_eq!(*at, first as usize);
+            put(real);
+        }
+    }
 
     #[test]
     fn api_sets_count_as_kernel32_except_in_kernel32() {
