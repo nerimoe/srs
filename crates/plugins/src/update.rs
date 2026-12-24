@@ -4,8 +4,8 @@
 //! DLL that says where its updates are (`Plugin::UPDATE_URL`, `srs_reg_update_url`), all the same
 //! way: fetches the JSON update manifest, compares versions (plus commit/hash for rolling
 //! pre-release manifests), downloads the new file, verifies its SHA-256 digest and x64 PE header,
-//! checks what it is (`srs.exe --self-check`; for a plugin, the name it registers with, from a copy
-//! that is loaded but not started), and swaps it into place so the next launch uses it. For a
+//! for a plugin also the name it registers with (from a copy that is loaded but not started), and
+//! swaps it into place so the next launch uses it. For a
 //! plugin that is the DLL in the plugins folder; srs runs a copy of it, which is left alone.
 //!
 //! Any external plugin declaring `provides = ["update"]` replaces it.
@@ -28,10 +28,10 @@ use srs_plugin::{
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts, HTTP_STATUS_OK, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetTimeouts, HTTP_STATUS_OK, HTTP_STATUS_PARTIAL_CONTENT,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use winhook::dprintf;
 
@@ -137,8 +137,7 @@ impl Plugin for Updater {
         let cancel = Arc::new(Cancel::new());
         let worker_cancel = Arc::clone(&cancel);
         let (mirror, skip, urls) = (key.1.clone(), key.2.clone(), key.3.clone());
-        let board =
-            Board { items: Vec::new(), state: Some(svc.state("items", MergeMode::Latest)?) };
+        let board = Board::new(Some(svc.state("items", MergeMode::Latest)?));
         // Said from the start, if with nothing in it yet: what a plugin sets is there when it
         // runs, not some seconds later.
         board.tell();
@@ -168,7 +167,6 @@ impl Plugin for Updater {
             if !stop.sleep(STARTUP_DELAY) {
                 return;
             }
-            let mut board = board;
             // Which to check: all, or those that failed, after a wait that grows.
             let (mut only, mut wait): (Option<Vec<String>>, Duration) = (None, FIRST_RETRY);
             // What was said of each failure, so that it is said once.
@@ -187,7 +185,27 @@ impl Plugin for Updater {
                         continue;
                     }
                     board.set(&target.name, "checking", "");
-                    match apply_update(&target, &mirror, &worker_cancel, Some(&stop)) {
+                    let told = |progress: Progress| match progress {
+                        Progress::Found(version) => {
+                            let name = &target.name;
+                            let said = text!(
+                                &lang,
+                                en = "{name} {version} is there, downloading it",
+                                zh = "发现新版 {name} {version}，正在下载",
+                                ja = "新しい {name} {version} があります。ダウンロードしています",
+                            );
+                            dprintf!("Update: {said}\n");
+                        }
+                        // The page shows how far it is.
+                        Progress::Got(got, Some(of)) if of > 0 => {
+                            let percent = (got as u64 * 100 / of as u64).min(100);
+                            board.set(&target.name, "checking", &format!("{percent}%"));
+                        }
+                        Progress::Got(got, _) => {
+                            board.set(&target.name, "checking", &format!("{} KB", got / 1024));
+                        }
+                    };
+                    match apply_update(&target, &mirror, &worker_cancel, Some(&stop), &told) {
                         Ok(Some(version)) => {
                             dprintf!("Update: {}\n", staged_message(&target.name, &version, &lang));
                             board.set(&target.name, "ready", &version);
@@ -258,16 +276,21 @@ enum Wake {
 /// each thing that could be updated. The state is `waiting`, `checking`, `latest`, `ready` (the
 /// note is the new version, there from the next start), `failed` (the note says why) or `off`.
 struct Board {
-    items: Vec<[String; 4]>,
+    items: Mutex<Vec<[String; 4]>>,
     /// Not there in tests.
     state: Option<State>,
 }
 
 impl Board {
+    fn new(state: Option<State>) -> Self {
+        Self { items: Mutex::default(), state }
+    }
+
     /// `all` are listed, those not in `wanted` as off. What is ready stays so.
-    fn list(&mut self, all: &[Target], wanted: &[Target]) {
-        let was = std::mem::take(&mut self.items);
-        self.items = all
+    fn list(&self, all: &[Target], wanted: &[Target]) {
+        let mut items = self.items.lock().unwrap();
+        let was = std::mem::take(&mut *items);
+        *items = all
             .iter()
             .map(|target| {
                 let ready = was.iter().find(|item| item[0] == target.name && item[2] == "ready");
@@ -277,28 +300,38 @@ impl Board {
                 })
             })
             .collect();
+        drop(items);
         self.tell();
     }
 
     /// The names of those in `state`.
     fn names(&self, state: &str) -> Vec<String> {
-        self.items.iter().filter(|item| item[2] == state).map(|item| item[0].clone()).collect()
+        let items = self.items.lock().unwrap();
+        items.iter().filter(|item| item[2] == state).map(|item| item[0].clone()).collect()
     }
 
     fn is(&self, name: &str, state: &str) -> bool {
-        self.items.iter().any(|item| item[0] == name && item[2] == state)
+        self.items.lock().unwrap().iter().any(|item| item[0] == name && item[2] == state)
     }
 
-    fn set(&mut self, name: &str, state: &str, note: &str) {
-        for item in self.items.iter_mut().filter(|item| item[0] == name) {
+    fn set(&self, name: &str, state: &str, note: &str) {
+        let note = note.replace(['\t', '\n'], " ");
+        let mut items = self.items.lock().unwrap();
+        let mut changed = false;
+        for item in items.iter_mut().filter(|item| item[0] == name) {
+            changed |= item[2] != state || item[3] != note;
             item[2] = state.into();
-            item[3] = note.replace(['\t', '\n'], " ");
+            item[3].clone_from(&note);
         }
-        self.tell();
+        drop(items);
+        if changed {
+            self.tell();
+        }
     }
 
     fn text(&self) -> String {
-        let lines: Vec<String> = self.items.iter().map(|item| item.join("\t")).collect();
+        let items = self.items.lock().unwrap();
+        let lines: Vec<String> = items.iter().map(|item| item.join("\t")).collect();
         lines.join("\n")
     }
 
@@ -345,7 +378,7 @@ struct Exe {
 /// What an update is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    /// srs.exe, which says what it is with `--self-check`.
+    /// srs.exe.
     Exe,
     /// A plugin DLL, which says what it is when it registers.
     Plugin,
@@ -751,6 +784,14 @@ fn failure_message(err: &str, no_mirror: bool, lang: &str) -> String {
             zh = "与更新服务器的安全连接失败",
             ja = "更新サーバーとの安全な接続に失敗しました",
         ),
+        _ if err == TOO_SLOW => {
+            return text!(
+                lang,
+                en = "The download is too slow; it goes on from where it is at the next try",
+                zh = "下载速度太慢，已暂停，下次重试时从断点继续",
+                ja = "ダウンロードが遅すぎるため中断しました。次回は続きから再開します",
+            )
+        }
         _ => return err.to_string(),
     };
     let hint = match no_mirror {
@@ -769,12 +810,60 @@ fn is_stopped(cancel: &Cancel, stop: Option<&Stop>) -> bool {
     cancel.is_aborted() || stop.is_some_and(Stop::is_set)
 }
 
+/// What is read of a file, and what is there of it already from an earlier try.
+struct Download<'a> {
+    /// What is there so far. When a try fails, it keeps what it got.
+    bytes: Vec<u8>,
+    /// Where that is kept as well, to go on after srs has started again.
+    file: Option<PathBuf>,
+    /// Hears how many bytes there are, of how many if the server says.
+    told: &'a dyn Fn(usize, Option<usize>),
+}
+
+impl Download<'_> {
+    /// What the server sends is the whole file after all.
+    fn restart(&mut self) {
+        self.bytes.clear();
+        if let Some(file) = &self.file {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    fn take(&mut self, chunk: &[u8], of: Option<usize>) {
+        use std::io::Write as _;
+        self.bytes.extend_from_slice(chunk);
+        if let Some(file) = &self.file {
+            let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
+            let _ = opened.and_then(|mut file| file.write_all(chunk));
+        }
+        (self.told)(self.bytes.len(), of);
+    }
+}
+
+/// A download that brings less than this in [`SLOW_FOR`] is given up, to be tried again later
+/// from where it is: through some mirrors, bytes come so slowly that it would never end.
+const SLOW_BYTES: usize = 32 * 1024;
+const SLOW_FOR: Duration = Duration::from_secs(30);
+
 fn http_get(
     url: &str,
     max_bytes: usize,
     cancel: &Cancel,
     stop: Option<&Stop>,
 ) -> std::result::Result<Vec<u8>, String> {
+    let mut download = Download { bytes: Vec::new(), file: None, told: &|_, _| {} };
+    http_fetch(url, max_bytes, cancel, stop, &mut download)?;
+    Ok(download.bytes)
+}
+
+/// Gets what `url` has into `download`, from where that is.
+fn http_fetch(
+    url: &str,
+    max_bytes: usize,
+    cancel: &Cancel,
+    stop: Option<&Stop>,
+    download: &mut Download,
+) -> std::result::Result<(), String> {
     if is_stopped(cancel, stop) {
         return Err("update cancelled".to_string());
     }
@@ -843,11 +932,30 @@ fn http_get(
         return Err("update cancelled".to_string());
     }
 
-    let result = read_winhttp_response(req_raw, max_bytes, cancel, stop);
+    let result = read_winhttp_response(req_raw, max_bytes, cancel, stop, download);
     if let Some(h) = cancel.take_request() {
         unsafe { WinHttpCloseHandle(h) };
     }
     result
+}
+
+/// There is no such rest of the file as was asked for.
+const HTTP_STATUS_RANGE_NOT_SATISFIABLE: u32 = 416;
+
+/// A number that a header of the response says.
+fn header_number(req: *mut c_void, which: u32) -> Option<u32> {
+    let (mut number, mut len) = (0u32, std::mem::size_of::<u32>() as u32);
+    let queried = unsafe {
+        WinHttpQueryHeaders(
+            req,
+            which | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            (&raw mut number).cast::<c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+        )
+    };
+    (queried != 0).then_some(number)
 }
 
 fn read_winhttp_response(
@@ -855,8 +963,18 @@ fn read_winhttp_response(
     max_bytes: usize,
     cancel: &Cancel,
     stop: Option<&Stop>,
-) -> std::result::Result<Vec<u8>, String> {
-    let sent = unsafe { WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) };
+    download: &mut Download,
+) -> std::result::Result<(), String> {
+    // From where it is, if there is something already.
+    let range = match download.bytes.len() {
+        0 => Vec::new(),
+        have => to_wide(&format!("Range: bytes={have}-\r\n")),
+    };
+    let (headers, len) = match range.is_empty() {
+        true => (std::ptr::null(), 0),
+        false => (range.as_ptr(), u32::MAX),
+    };
+    let sent = unsafe { WinHttpSendRequest(req, headers, len, std::ptr::null(), 0, 0, 0) };
     if sent == 0 {
         return Err(winhttp_error("WinHttpSendRequest"));
     }
@@ -865,27 +983,26 @@ fn read_winhttp_response(
         return Err(winhttp_error("WinHttpReceiveResponse"));
     }
 
-    let mut status: u32 = 0;
-    let mut status_len = std::mem::size_of::<u32>() as u32;
-    let queried = unsafe {
-        WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            std::ptr::null(),
-            (&raw mut status).cast::<c_void>(),
-            &mut status_len,
-            std::ptr::null_mut(),
-        )
-    };
-    if queried == 0 {
+    let Some(status) = header_number(req, WINHTTP_QUERY_STATUS_CODE) else {
         return Err(winhttp_error("WinHttpQueryHeaders"));
+    };
+    match status {
+        // The rest, as asked.
+        HTTP_STATUS_PARTIAL_CONTENT => {}
+        // All of it: the server does not go on from somewhere.
+        HTTP_STATUS_OK => download.restart(),
+        // There is no such rest: what is there is of another file, or more than there is.
+        HTTP_STATUS_RANGE_NOT_SATISFIABLE => {
+            download.restart();
+            return Err(format!("HTTP status {status}"));
+        }
+        _ => return Err(format!("HTTP status {status}")),
     }
-    if status != HTTP_STATUS_OK {
-        return Err(format!("HTTP status {status}"));
-    }
+    let rest = header_number(req, WINHTTP_QUERY_CONTENT_LENGTH).map(|rest| rest as usize);
+    let of = rest.map(|rest| download.bytes.len() + rest);
 
-    let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
+    let (mut since, mut got) = (Instant::now(), 0usize);
     loop {
         if is_stopped(cancel, stop) {
             return Err("update cancelled".to_string());
@@ -899,14 +1016,24 @@ fn read_winhttp_response(
         if read == 0 {
             break;
         }
-        let next_len = out.len() + read as usize;
-        if next_len > max_bytes {
+        if download.bytes.len() + read as usize > max_bytes {
+            download.restart();
             return Err(format!("response exceeds {max_bytes} byte limit"));
         }
-        out.extend_from_slice(&buf[..read as usize]);
+        download.take(&buf[..read as usize], of);
+        got += read as usize;
+        if since.elapsed() >= SLOW_FOR {
+            if got < SLOW_BYTES {
+                return Err(TOO_SLOW.to_string());
+            }
+            (since, got) = (Instant::now(), 0);
+        }
     }
-    Ok(out)
+    Ok(())
 }
+
+/// What a download that is given up for being slow fails with.
+const TOO_SLOW: &str = "the download is too slow";
 
 fn sha256_hex(data: &[u8]) -> String {
     #[rustfmt::skip]
@@ -1052,16 +1179,6 @@ fn verify_registration(
     Ok(())
 }
 
-fn probe_candidate(
-    candidate: &Path,
-    expected_ver: &SemVer,
-    expected_commit: &str,
-    stop: Option<&Stop>,
-) -> std::result::Result<(), String> {
-    let text = run_check(candidate, &["--self-check".as_ref()], stop)?;
-    verify_self_check_json(&text, expected_ver, expected_commit)
-}
-
 /// Runs `program` with `args`, hidden and for at most [`SELF_CHECK_TIMEOUT`], and returns what it
 /// printed if it succeeded.
 fn run_check(
@@ -1122,44 +1239,6 @@ fn run_check(
         return Err(format!("{what} output too large"));
     }
     String::from_utf8(output).map_err(|_| format!("{what} output is not UTF-8"))
-}
-
-fn verify_self_check_json(
-    raw: &str,
-    expected_ver: &SemVer,
-    expected_commit: &str,
-) -> std::result::Result<(), String> {
-    let json: Value =
-        serde_json::from_str(raw.trim()).map_err(|e| format!("invalid --self-check JSON: {e}"))?;
-    let obj =
-        json.as_object().ok_or_else(|| "--self-check output must be a JSON object".to_string())?;
-    let get = |k: &str| obj.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
-    if get("app") != "srs" {
-        return Err(format!("unexpected --self-check app '{}'", get("app")));
-    }
-    if get("target") != CURRENT_TARGET {
-        return Err(format!("unexpected --self-check target '{}'", get("target")));
-    }
-    let actual_ver = SemVer::parse(get("version"))?;
-    if actual_ver.base() != expected_ver.base() {
-        return Err(format!(
-            "candidate version {} does not match manifest {}.{}.{}",
-            get("version"),
-            expected_ver.major,
-            expected_ver.minor,
-            expected_ver.patch,
-        ));
-    }
-    let actual_commit = get("commit");
-    if !expected_commit.is_empty()
-        && !actual_commit.is_empty()
-        && !commits_match(expected_commit, actual_commit)
-    {
-        return Err(format!(
-            "candidate commit '{actual_commit}' does not match manifest '{expected_commit}'"
-        ));
-    }
-    Ok(())
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1228,11 +1307,28 @@ fn install_plugin(dll: &Path, staged: &Path) -> std::io::Result<()> {
 
 /// Updates `target` from its manifest, downloading through `mirror`. Returns the version that has
 /// been put in place, if any.
+/// How far an update is, see [`apply_update`].
+enum Progress<'a> {
+    /// There is this new version: it is downloaded now, which may take long.
+    Found(&'a str),
+    /// So many bytes of the file are there, of so many if the server says.
+    Got(usize, Option<usize>),
+}
+
+/// Where what is there of a download is kept, so that it goes on from there when it is tried
+/// again, also after srs has started again: next to where the file is staged, under the hash that
+/// the whole file has to have.
+fn part_path(target: &Target, sha256: &str) -> PathBuf {
+    append_suffix(&staging_path(target), &format!(".{}.part", &sha256[..sha256.len().min(16)]))
+}
+
+/// `told` hears how far it is.
 fn apply_update(
     target: &Target,
     mirror: &str,
     cancel: &Cancel,
     stop: Option<&Stop>,
+    told: &dyn Fn(Progress),
 ) -> std::result::Result<Option<String>, String> {
     let current_ver = SemVer::parse(&target.version)?;
     let raw_manifest =
@@ -1242,9 +1338,35 @@ fn apply_update(
     if !should_update(&manifest, &remote_ver, &current_ver, &target.commit, Some(&target.path)) {
         return Ok(None);
     }
+    told(Progress::Found(&manifest.version));
 
     let bin_url = resolve_url(&target.manifest, &manifest.url)?;
-    let bytes = http_get(&mirrored(mirror, &bin_url), MAX_BINARY_BYTES, cancel, stop)?;
+    let part = part_path(target, &manifest.sha256);
+    if let Some(dir) = part.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // What is left of a download of another version is of no use any more.
+    let staged = staging_path(target);
+    let ours = |name: &str| {
+        let staged = staged.file_name().map(|n| n.to_string_lossy().into_owned())?;
+        name.strip_prefix(staged.as_str())?.strip_suffix(".part").map(|_| ())
+    };
+    for entry in part.parent().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten() {
+        let Ok(entry) = entry else { continue };
+        if entry.path() != part && ours(&entry.file_name().to_string_lossy()).is_some() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let mut download = Download {
+        bytes: std::fs::read(&part).unwrap_or_default(),
+        file: Some(part.clone()),
+        told: &|got, of| told(Progress::Got(got, of)),
+    };
+    // What is there stays when this fails: the next try goes on from it.
+    http_fetch(&mirrored(mirror, &bin_url), MAX_BINARY_BYTES, cancel, stop, &mut download)?;
+    let bytes = download.bytes;
+    // The folder it was in goes with it if nothing else is there, as with what is staged.
+    unstage(&part, target.kind);
     if sha256_hex(&bytes) != manifest.sha256 {
         return Err("update SHA-256 checksum mismatch".to_string());
     }
@@ -1253,11 +1375,11 @@ fn apply_update(
     let staged = staging_path(target);
     let res = stage(&staged, &bytes).map_err(|e| format!("cannot write staged update: {e}"));
     let res = res.and_then(|()| match target.kind {
-        Kind::Exe => probe_candidate(&staged, &remote_ver, &manifest.commit, stop).and_then(|()| {
-            replace_from_staged(&target.path, &staged)
-                .map(drop)
-                .map_err(|e| format!("cannot replace executable: {e}"))
-        }),
+        // The hash says that it is the file that was published: nothing more is asked of it.
+        // Running it to ask would not work wherever a PC only runs the programs it knows.
+        Kind::Exe => replace_from_staged(&target.path, &staged)
+            .map(drop)
+            .map_err(|e| format!("cannot replace executable: {e}")),
         Kind::Plugin => check_plugin(&staged, &target.name, &remote_ver, stop).and_then(|()| {
             install_plugin(&target.path, &staged).map_err(|e| format!("cannot replace DLL: {e}"))
         }),
@@ -1323,12 +1445,28 @@ mod tests {
                         "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
                     )
                 };
-                match files.iter().find(|(p, _)| *p == path) {
-                    Some((_, body)) => {
+                let from = req.lines().find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("range: bytes=")?
+                        .strip_suffix('-')?
+                        .parse()
+                        .ok()
+                });
+                match (files.iter().find(|(p, _)| *p == path), from) {
+                    (Some((_, body)), Some(from)) if from >= body.len() => {
+                        let _: usize = from;
+                        _ = sock.write_all(head("416 Range Not Satisfiable", 0).as_bytes());
+                    }
+                    (Some((_, body)), Some(from)) => {
+                        let rest = &body[from..];
+                        let _ = sock.write_all(head("206 Partial Content", rest.len()).as_bytes());
+                        let _ = sock.write_all(rest);
+                    }
+                    (Some((_, body)), None) => {
                         let _ = sock.write_all(head("200 OK", body.len()).as_bytes());
                         let _ = sock.write_all(body);
                     }
-                    None => _ = sock.write_all(head("404 Not Found", 0).as_bytes()),
+                    (None, _) => _ = sock.write_all(head("404 Not Found", 0).as_bytes()),
                 }
             }
         });
@@ -1455,17 +1593,6 @@ mod tests {
 
         let bad_target = br#"{"version":"0.2.0","url":"https://example.com/srs.exe","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","target":"i686-pc-windows-msvc"}"#;
         assert!(Manifest::parse(bad_target, Kind::Exe).is_err());
-
-        let self_ok = r#"{"app":"srs","version":"0.2.0","commit":"abcdef1234","target":"x86_64-pc-windows-msvc"}"#;
-        assert!(
-            verify_self_check_json(self_ok, &SemVer::parse("0.2.0").unwrap(), "abcdef12").is_ok()
-        );
-        assert!(
-            verify_self_check_json(self_ok, &SemVer::parse("0.3.0").unwrap(), "abcdef12").is_err()
-        );
-        assert!(
-            verify_self_check_json(self_ok, &SemVer::parse("0.2.0").unwrap(), "99999999").is_err()
-        );
     }
 
     #[test]
@@ -1554,7 +1681,7 @@ mod tests {
         let cancel = Cancel::new();
         let run = |manifest: &str| {
             let target = plugin_target(&dir, format!("{base}/{manifest}"), "1.2.4");
-            apply_update(&target, "", &cancel, None)
+            apply_update(&target, "", &cancel, None, &|_| {})
         };
         let err = run("hash.json").unwrap_err();
         assert!(err.contains("SHA-256"), "{err}");
@@ -1589,7 +1716,8 @@ mod tests {
         std::fs::write(dir.join("ext.dll"), b"old-dll").unwrap();
         let target = plugin_target(&dir, "https://example.invalid/ext.json".into(), "1.2.4");
         // It got as far as checking the DLL, which it could only have from the mirror.
-        let err = apply_update(&target, &format!("{base}/"), &Cancel::new(), None).unwrap_err();
+        let err =
+            apply_update(&target, &format!("{base}/"), &Cancel::new(), None, &|_| {}).unwrap_err();
         assert!(err.contains("architecture"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1668,6 +1796,35 @@ mod tests {
     }
 
     #[test]
+    fn a_download_goes_on_from_what_is_there_and_takes_all_when_the_server_gives_all() {
+        let whole: Vec<u8> = (0..50_000u32).map(|n| n as u8).collect();
+        let base = serve(vec![("/file", whole.clone())], 3);
+        let url = format!("{base}/file");
+        let cancel = Cancel::new();
+        let dir = temp_dir("resume");
+        let file = dir.join("file.part");
+        let heard = std::cell::RefCell::new(Vec::new());
+        let told = |got, of| heard.borrow_mut().push((got, of));
+
+        // The rest of it: the server is asked for it from where it is.
+        std::fs::write(&file, &whole[..20_000]).unwrap();
+        let mut download =
+            Download { bytes: whole[..20_000].to_vec(), file: Some(file.clone()), told: &told };
+        http_fetch(&url, MAX_BINARY_BYTES, &cancel, None, &mut download).unwrap();
+        assert_eq!(download.bytes, whole);
+        assert_eq!(std::fs::read(&file).unwrap(), whole, "what is kept is what is there");
+        assert_eq!(heard.borrow().last(), Some(&(50_000, Some(50_000))));
+
+        // What is there is of something else, and more than there is: all of it anew next time.
+        let mut download = Download { bytes: vec![0; 60_000], file: None, told: &|_, _| {} };
+        let err = http_fetch(&url, MAX_BINARY_BYTES, &cancel, None, &mut download).unwrap_err();
+        assert_eq!((err.as_str(), download.bytes.len()), ("HTTP status 416", 0));
+        http_fetch(&url, MAX_BINARY_BYTES, &cancel, None, &mut download).unwrap();
+        assert_eq!(download.bytes, whole);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_page_is_told_of_each_thing_and_what_is_ready_stays_so() {
         let dir = temp_dir("board");
         let target = |name: &str| Target {
@@ -1675,7 +1832,7 @@ mod tests {
             ..plugin_target(&dir, String::new(), "1.0.0")
         };
         let (all, wanted) = ([target("a"), target("b")], [target("a")]);
-        let mut board = Board { items: Vec::new(), state: None };
+        let board = Board::new(None);
         board.list(&all, &wanted);
         assert_eq!(board.text(), "a\t1.0.0\twaiting\t\nb\t1.0.0\toff\t");
         board.set("a", "failed", "no\tsuch\nhost");
