@@ -116,6 +116,15 @@ const CHUSAN_FILES: &[&str] = &[
     "config_sp.json",
 ];
 
+/// What amdaemon needs changed for a game to run outside a shop. Later games authenticate in a
+/// way that servers outside SEGA don't know, unless told to use the old one, which segatools
+/// tells them as well. A later amdaemon takes the old way only without the AWS signature on what
+/// the server of the shop hands out: `"allnet_auth.type" and "net_delivery.use_aws_signature" are
+/// inconsistent`, and it does not go on. An earlier one does not know that key and takes no
+/// notice of it.
+const OUTSIDE_A_SHOP: &[&str] =
+    &[r#"allnet_auth.type = "1.0""#, "net_delivery.use_aws_signature = false"];
+
 /// Where lights and the like are.
 fn serial(port: u32) -> Option<Transport> {
     Some(Transport::Serial { port, baud_rate: 115200 })
@@ -227,7 +236,7 @@ game!(
             devices: vec![lights("led_1p", "led15070", 21), lights("led_2p", "led15070", 23)],
             dipsw: &[],
             files: AMDAEMON_FILES,
-            changes: &[],
+            changes: OUTSIDE_A_SHOP,
             // The game drives the lights of the buttons and of the cabinet itself.
             game_devices: Some(&["led_1p", "led_2p"]),
             led15093: None,
@@ -262,7 +271,7 @@ game!(
             devices: vec![lights("led", "led15093", 3)],
             dipsw: &[],
             files: AMDAEMON_FILES,
-            changes: &[],
+            changes: OUTSIDE_A_SHOP,
             game_devices: Some(&["led"]),
             // The game calls the firmware of any other out of date.
             led15093: Some("15093-06\t6710A\t6709 \tA0\tAA53"),
@@ -345,17 +354,6 @@ config! {
     }
 }
 
-/// CHUNITHM 2.55 authenticates in a way that servers outside SEGA don't know, unless told to use
-/// the old one, which also needs the AWS signature off. Its e-money needs a reader that srs has
-/// no answer for yet. Accounting and the ABaaS log go to SEGA, which such servers are not.
-const CHUSAN_CHANGES: &[&str] = &[
-    r#"allnet_auth.type = "1.0""#,
-    "net_delivery.use_aws_signature = false",
-    "emoney.enable = false",
-    "allnet_accounting.enable = false",
-    "abaas_log.enable = false",
-];
-
 impl ChusanSettings {
     fn cabinet(&self) -> Cabinet {
         let cvt = self.cabinet.trim().eq_ignore_ascii_case("cvt");
@@ -375,7 +373,7 @@ impl ChusanSettings {
             devices,
             dipsw,
             files: CHUSAN_FILES,
-            changes: CHUSAN_CHANGES,
+            changes: OUTSIDE_A_SHOP,
             game_devices: None,
             led15093: None,
             // The CVT cabinet has the model before the current one.
