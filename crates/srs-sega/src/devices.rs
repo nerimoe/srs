@@ -376,14 +376,17 @@ impl Io4 {
         self.interface.state(&format!("spinner.{channel}")).map(Adc)
     }
 
+    /// Adds coins that have been counted already to a chute (0 or 1). A coin key or switch is
+    /// the button `coin` instead: it counts when it is pressed, and once for all that press it
+    /// together.
     pub fn insert_coin(&self, chute: u8, count: u16) -> Result<()> {
         let [a, b] = count.to_le_bytes();
-        let coin = self.interface.state("coin")?;
+        let coin = self.interface.state("coin.add")?;
         if coin.has_subscribers() {
             coin.set(&[chute, a, b]);
             Ok(())
         } else {
-            Err(Error("no subscriber for 'coin'".into()))
+            Err(Error("no subscriber for 'coin.add'".into()))
         }
     }
 

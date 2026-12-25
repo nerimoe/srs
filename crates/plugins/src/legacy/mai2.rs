@@ -15,7 +15,7 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
     ctx.when(move |ctx, (io4, mai2): (Io4, Mai2)| {
         let op =
             [Button(io4.state_as("test", "mai2io")?), Button(io4.state_as("service", "mai2io")?)];
-        let coin = mai2.interface.state_as("coin", "mai2io")?;
+        let coin = Button(mai2.interface.state_as("coin", "mai2io")?);
         let mut buttons = mai2.buttons("mai2io")?;
         let io = poll_io.clone();
         ctx.spawn("poll", move |stop| {
@@ -29,15 +29,14 @@ pub fn attach(io: Io, ctx: Ctx) -> Result<()> {
                 io.call("get_gamebtns", &mut [Arg::Out(&mut now_p1), Arg::Out(&mut now_p2)]);
                 let (now_op, now_p1, now_p2) =
                     (now_op[0], u16::from_le_bytes(now_p1), u16::from_le_bytes(now_p2));
-                if now_op & OPBTN_COIN != 0 {
-                    coin.set(&[]);
-                }
-                let op_bits = now_op & (OPBTN_TEST | OPBTN_SERVICE);
+                // The coin switch is one of them: it is a coin when it closes.
+                let op_bits = now_op & (OPBTN_TEST | OPBTN_SERVICE | OPBTN_COIN);
                 let now = (op_bits, now_p1, now_p2);
                 if last != Some(now) {
                     if last.is_none_or(|(op_was, ..)| op_was != op_bits) {
                         op[0].set(now_op & OPBTN_TEST != 0);
                         op[1].set(now_op & OPBTN_SERVICE != 0);
+                        coin.set(now_op & OPBTN_COIN != 0);
                     }
                     if last.is_none_or(|(_, p1, p2)| p1 != now_p1 || p2 != now_p2) {
                         buttons.set((now_p1 as u32 & 0x1FF) | ((now_p2 as u32 & 0x1FF) << 9));

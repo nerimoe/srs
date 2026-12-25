@@ -597,7 +597,7 @@ fn controls<G: Game>(ctx: Ctx, devices: impl Controls) -> Result<Handles> {
         "coin",
         io4.target("coin"),
         RefTransform::Identity,
-        Control::pulse()
+        Control::button()
             .group("cabinet")
             .group_texts(GROUP_CABINET)
             .order(base + 2)
@@ -776,7 +776,7 @@ mod tests {
             ControlKind::Pressure
         );
         assert_eq!(graph.find("chusan.coin").unwrap().kind, srs_plugin::graph::MemberKind::State);
-        assert_eq!(graph.find("chusan.coin").unwrap().control().unwrap().kind, ControlKind::Pulse);
+        assert_eq!(graph.find("chusan.coin").unwrap().control().unwrap().kind, ControlKind::Button);
         assert!(graph.find("chusan.buttons").is_none());
         assert!(graph.find("chusan.touch").unwrap().control().is_none());
     }

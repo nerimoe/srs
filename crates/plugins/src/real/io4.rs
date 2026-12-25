@@ -117,7 +117,7 @@ impl Inputs {
             adcs: channels("adc", 8)?.try_into().ok().unwrap(),
             spinners: channels("spinner", 4)?.try_into().ok().unwrap(),
             unique: open("unique".into())?,
-            coin: open("coin".into())?,
+            coin: open("coin.add".into())?,
             active_low: io4.interface.state("active_low")?,
             last: None,
         })

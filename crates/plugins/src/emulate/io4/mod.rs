@@ -217,16 +217,8 @@ impl Emulator for Io4Board {
         let unique_changed = iface.state("io4.unique.changed", MergeMode::Latest)?;
 
         let coins: Arc<[AtomicU16; 2]> = Arc::default();
-        let counter = coins.clone();
-        let coin_ev = coin_inserted;
-        let coin_refresh = commands.clone();
-        let coin_counter = iface.state("coin", MergeMode::Latest)?.subscribe(false, move |u| {
-            let Some(data) = u.data else { return };
-            let (chute, added) = match *data {
-                [chute @ 0..=1, a, b] => (chute, u16::from_le_bytes([a, b])),
-                [] => (0, 1),
-                _ => return,
-            };
+        let (counter, coin_ev, coin_refresh) = (coins.clone(), coin_inserted, commands.clone());
+        let count = Arc::new(move |chute: u8, added: u16| {
             let [a, b] = added.to_le_bytes();
             let total =
                 counter[chute as usize].fetch_add(added, Ordering::Relaxed).wrapping_add(added);
@@ -235,11 +227,32 @@ impl Emulator for Io4Board {
                 coin_ev.set(&[chute, a, b, c, d]);
             }
             let _ = coin_refresh.refresh();
+        });
+        // The coin switch of the first chute, as the board has one: whoever holds a coin key
+        // closes it, and a coin is counted when it closes. Several that read the same key, such
+        // as the keyboard and an IO DLL that reads it too, close one switch, and that is one coin.
+        let (closed, coin) = (AtomicBool::new(false), count.clone());
+        let coin_switch = iface.state("coin", MergeMode::Or)?.subscribe(false, move |u| {
+            let now = u.value.is_some_and(|value| value.iter().any(|&byte| byte != 0));
+            if now && !closed.swap(now, Ordering::Relaxed) {
+                coin(0, 1);
+            } else {
+                closed.store(now, Ordering::Relaxed);
+            }
         })?;
-        commands.refresh_after(&coin_counter)?;
+        commands.refresh_after(&coin_switch)?;
+        // Coins that somebody else has counted already, such as a real board: the chute (0 or
+        // 1), and how many (`u16` LE).
+        let coins_added =
+            iface.state("coin.add", MergeMode::Latest)?.subscribe(false, move |u| {
+                if let Some(&[chute @ 0..=1, a, b]) = u.data {
+                    count(chute, u16::from_le_bytes([a, b]));
+                }
+            })?;
+        commands.refresh_after(&coins_added)?;
         iface.describe(
             "coin",
-            &Control::pulse()
+            &Control::button()
                 .advanced()
                 .group("cabinet")
                 .group_texts(cabinet_group)
@@ -451,9 +464,10 @@ mod tests {
         }
         assert_eq!(counting::count() - before, 0);
 
-        // `Io4::insert_coin` errors when nobody is subscribed to `io4.coin`.
+        // `Io4::insert_coin` errors when nobody is subscribed to `io4.coin.add`.
         let (_, mock_io4_ctx) = t.plugin_with("mock_io4", &["io4"], &[]);
-        let _coin = mock_io4_ctx.provide("io4").unwrap().state("coin", MergeMode::Latest).unwrap();
+        let mock = mock_io4_ctx.provide("io4").unwrap();
+        let _coin = mock.state("coin.add", MergeMode::Latest).unwrap();
         let (_, caller_ctx) = t.plugin_with("caller", &[], &["io4"]);
         let io4 = caller_ctx.service_as::<Io4>().unwrap();
         assert!(io4.insert_coin(0, 1).is_err());
@@ -549,9 +563,18 @@ mod tests {
         let log = rig.record("io4", &["io4.gpio.changed"]);
         io4.insert_coin(0, 1).unwrap();
         io4.insert_coin(0, 2).unwrap();
-        assert!(io4.state("coin").unwrap().set(&[]) > 0);
+        // The coin switch counts when it closes, and once however many hold it closed: a key
+        // that the keyboard and an IO DLL both read is one coin for each press.
+        let (key, dll) = (io4.state_as("coin", "F3").unwrap(), io4.state_as("coin", "io").unwrap());
+        for _ in 0..2 {
+            key.set(&[1]);
+            dll.set(&[1]);
+            key.set(&[1]);
+            dll.set(&[0]);
+            key.set(&[0]);
+        }
         rig.builtin.flush();
-        assert_eq!(words(&rig.device.poll().unwrap(), 25), [4 << 8, 0]);
+        assert_eq!(words(&rig.device.poll().unwrap(), 25), [5 << 8, 0]);
 
         let board = &rig.device;
         assert_eq!(board.poll().unwrap()[33], 0x02);
