@@ -1,4 +1,10 @@
 //! Security functions of the keychip: billing files, play counts and the trace log.
+//!
+//! A game that accounts for its plays asks the keychip for the certificate of the billing server
+//! and for the key of the keychip, and does not go on without them (error 949). This keychip has
+//! those of segatools (its `pki`, in the public domain), which are what a server for games run
+//! this way has the other half of. A server with others gives its own, for `billing_ca` and
+//! `billing_pub` to name.
 
 use windows_sys::Win32::Foundation::{
     ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
@@ -37,6 +43,10 @@ const IOCTL_GET_NEARFULL: u32 = ioctl(0x883, FILE_RW);
 const IOCTL_PUT_NEARFULL: u32 = ioctl(0x884, FILE_RW);
 const IOCTL_GET_NVRAM_GEOMETRY: u32 = ioctl(0x893, FILE_RW);
 
+/// The certificate of the billing server and the key of the keychip that segatools comes with.
+const BILLING_CA: &[u8] = include_bytes!("billing/ca.crt");
+const BILLING_PUB: &[u8] = include_bytes!("billing/billing.pub");
+
 struct Keychip {
     ctx: Ctx,
     billing_ca: String,
@@ -58,9 +68,17 @@ fn reply_u32(cmd: &mut Request, value: u32) {
     cmd.reply(&value.to_le_bytes());
 }
 
+/// A billing file: the one at `path`, or `own` where the settings name none.
+fn billing_file(path: &str, own: &[u8]) -> std::io::Result<Vec<u8>> {
+    match path.trim() {
+        "" => Ok(own.to_vec()),
+        path => std::fs::read(path),
+    }
+}
+
 /// Replies with as much of the file as the caller has room for.
-fn reply_file(ctx: Ctx, path: &str, cmd: &mut Request) {
-    match std::fs::read(path) {
+fn reply_file(ctx: Ctx, path: &str, own: &[u8], cmd: &mut Request) {
+    match billing_file(path, own) {
         Ok(bytes) => cmd.reply(&bytes),
         Err(e) => {
             ctx.log(format!("cannot read billing file '{path}': {e}"));
@@ -132,8 +150,8 @@ impl Keychip {
                 reply_u32(cmd, 10);
                 reply_u32(cmd, 4096);
             }
-            IOCTL_GET_BILLING_CA_CERT => reply_file(self.ctx, &self.billing_ca, cmd),
-            IOCTL_GET_BILLING_PUBKEY => reply_file(self.ctx, &self.billing_pub, cmd),
+            IOCTL_GET_BILLING_CA_CERT => reply_file(self.ctx, &self.billing_ca, BILLING_CA, cmd),
+            IOCTL_GET_BILLING_PUBKEY => reply_file(self.ctx, &self.billing_pub, BILLING_PUB, cmd),
             IOCTL_GET_PLAY_LIMIT => reply_u32(cmd, self.play_limit),
             IOCTL_PUT_PLAY_LIMIT => match le32(cmd.data, 0) {
                 Some(value) => self.play_limit = value,
@@ -162,11 +180,21 @@ config! {
     )]
     pub struct Settings {
         #[name(en = "Billing certificate", zh = "计费证书", ja = "課金の証明書")]
+        #[doc(
+            en = "The certificate file of the billing server. Empty: the one built into srs, the same as that of segatools.",
+            zh = "计费服务器的证书文件。留空则使用 srs 内置的证书，与 segatools 附带的相同。",
+            ja = "課金サーバーの証明書ファイル。空欄なら srs 内蔵の証明書（segatools 付属のものと同じ）を使います。",
+        )]
         #[advanced]
-        billing_ca: String = r"DEVICE\ca.crt",
+        billing_ca: String = "",
         #[name(en = "Billing key", zh = "计费公钥", ja = "課金の公開鍵")]
+        #[doc(
+            en = "The public key file of the keychip, whose other half the billing server has. Empty: the one built into srs, the same as that of segatools.",
+            zh = "keychip 的公钥文件，与计费服务器持有的私钥配对。留空则使用 srs 内置的公钥，与 segatools 附带的相同。",
+            ja = "キーチップの公開鍵ファイル。課金サーバーが持つ秘密鍵と対になります。空欄なら srs 内蔵の公開鍵（segatools 付属のものと同じ）を使います。",
+        )]
         #[advanced]
-        billing_pub: String = r"DEVICE\billing.pub",
+        billing_pub: String = "",
         #[name(en = "Billing type", zh = "计费类型", ja = "課金の種類")]
         #[advanced]
         billing_type: u16 = 1,
@@ -199,5 +227,26 @@ impl Emulator for Nusec {
             },
             Keychip::handle,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keychip_has_billing_files_of_its_own_unless_the_settings_name_others() {
+        // A certificate that fits where the game has room for it, and an RSA key, both in DER.
+        assert!(BILLING_CA.starts_with(&[0x30, 0x82]) && BILLING_CA.len() <= 1024);
+        assert!(BILLING_PUB.starts_with(&[0x30, 0x81]) && BILLING_PUB.len() == 162);
+        assert_eq!(billing_file("", BILLING_CA).unwrap(), BILLING_CA);
+        assert_eq!(billing_file("  ", BILLING_PUB).unwrap(), BILLING_PUB);
+
+        let file = std::env::temp_dir().join(format!("srs_billing_{}.pub", std::process::id()));
+        std::fs::write(&file, b"another").unwrap();
+        assert_eq!(billing_file(&file.to_string_lossy(), BILLING_PUB).unwrap(), b"another");
+        std::fs::remove_file(&file).unwrap();
+        // A file that is named and not there is not made up for.
+        assert!(billing_file(&file.to_string_lossy(), BILLING_PUB).is_err());
     }
 }
