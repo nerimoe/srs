@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use srs_plugin::abi::{HResult, S_OK};
 use srs_plugin::command::Mux;
-use srs_plugin::device::{Devices, RawDevice};
+use srs_plugin::device::{Declared, Devices, RawDevice, Transport};
 use srs_plugin::{config, export, Ctx, Flow, Import, Plugin, Result};
 use srs_sega::{Card, Io4, Nfc};
 
@@ -33,6 +33,9 @@ config! {
 struct TestPlugin {
     #[allow(dead_code)]
     nfc: Nfc,
+    /// What keeps `com7` declared and taken.
+    #[allow(dead_code)]
+    com7: (srs_plugin::State, srs_plugin::Subscription),
 }
 export!(TestPlugin);
 
@@ -82,9 +85,12 @@ impl Plugin for TestPlugin {
         config: Settings,
         (devices, nfc, mux): (Devices, Nfc, Mux<Nfc>),
     ) -> Result<Self> {
-        // Claim an otherwise unused COM port.
-        let com7 = devices.get("com7")?;
-        com7.claim(EchoPort { buf: Mutex::default() })?;
+        // A device of its own: a COM port that nothing else uses, which it declares and takes.
+        let port = Transport::Serial { port: 7, baud_rate: 115200 };
+        let declared = devices.declare(&[Declared::new("com7", Some(port))])?;
+        let taken = devices
+            .when_device(ctx, "com7", |_, com7| com7.claim(EchoPort { buf: Mutex::default() }))?;
+        let com7 = (declared, taken);
 
         if config.present_card {
             nfc.set_card(Some(Card::aime([
@@ -192,6 +198,6 @@ impl Plugin for TestPlugin {
             _ => {}
         }
 
-        Ok(Self { nfc })
+        Ok(Self { nfc, com7 })
     }
 }

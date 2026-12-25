@@ -4,15 +4,14 @@
 //! for ordinary plugins: they run on your own thread and cannot stall the game or other plugins. Use
 //! this module only when claiming raw OS transports (to speak raw protocol bytes or bridge real
 //! hardware) or declaring cabinet devices.
+//!
+//! A device is a hook of the service `raw.<kind>` of its kind, such as `nfc` of `raw.nfc`, that
+//! only one plugin can have: whoever attaches to it has the device, and srs runs it with what the
+//! game writes and reads, see [`Device`].
 
-use std::ffi::{c_void, CStr};
-
-use crate::abi::{
-    self, CMirrorEvent, CMirrorPatch, CMirrorSpec, CRawDevice, CWireFraming, HResult,
-};
+use crate::abi::{self, CMirrorPatch, CMirrorSpec, CWireFraming, HResult};
 use crate::{
-    c_str, err, guard, leak, slice, Flow, HookCtx, Import, Interface, Result, State, Subscription,
-    H,
+    c_str, err, Ctx, Flow, HookCtx, HookRef, Import, Interface, Result, State, Subscription, When,
 };
 
 /// One locally-answered mirror read or write-behind event drained from game shared memory.
@@ -90,10 +89,9 @@ impl<T: RawDevice + ?Sized> RawDevice for std::sync::Arc<T> {
     }
 }
 
-/// Handle to the `devices` service (cabinet device registry & alias resolver).
+/// Handle to the `devices` service: what the cabinet has, as plugins declare it.
 ///
-/// Plugins that need raw OS devices (for `claim` or direct-command IOCTLs) declare
-/// `type Uses = Devices;` (or via `Ctx::when`) and look up devices through [`Devices::get`].
+/// The devices themselves are in the services `raw.<kind>`, see [`Device::of`].
 #[derive(Clone, Copy)]
 pub struct Devices {
     iface: Interface,
@@ -107,28 +105,7 @@ impl Import for Devices {
     }
 }
 
-/// The hook of `devices` that gets a name resolved before it is looked up.
-const RESOLVE: &str = "resolve";
-
 impl Devices {
-    /// Looks up a cabinet device (e.g. `"nfc"`, `"io4"`, `"nusec"`, or an unused `"com7"`).
-    /// This runs `devices`'s `Hook("resolve")` first, so plugins can alias names or create ports on demand.
-    pub fn get(&self, name: &str) -> Result<Device> {
-        let (c_resolver, c_name) = (c_str(RESOLVE), c_str(name));
-        let handle = unsafe {
-            (self.iface.0.api().get_device)(self.iface.0 .0, c_resolver.as_ptr(), c_name.as_ptr())
-        };
-        H::check(handle, format!("device '{name}'")).map(Device)
-    }
-
-    /// Attaches a custom device-name resolver ahead of built-in `devices`.
-    pub fn on_resolve<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&mut HookCtx<'_>) -> Flow + Send + Sync + 'static,
-    {
-        self.iface.hook(RESOLVE)?.attach(f)
-    }
-
     /// Raw [`Interface`] handle for the `devices` service.
     pub fn interface(&self) -> &Interface {
         &self.iface
@@ -154,6 +131,35 @@ impl Devices {
         let state = self.iface.state("declare")?;
         state.set(lines.join("\n").as_bytes());
         Ok(state)
+    }
+
+    /// Runs `f` with the device `id` of the cabinet, such as `nfc` or `led_1p`, whenever srs
+    /// handles devices of its kind: the device is of the service `raw.<kind>`, and what `f`
+    /// registers through its ctx is undone when that service goes. For a plugin that takes a
+    /// device by its name; one that speaks with all devices of a kind uses the service itself.
+    ///
+    /// Nothing happens until somebody has declared the device. Keep what this returns.
+    pub fn when_device<T: Send + 'static>(
+        &self,
+        ctx: Ctx,
+        id: &str,
+        f: impl Fn(Ctx, Device) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<Subscription> {
+        let (id, f) = (id.to_string(), std::sync::Arc::new(f));
+        // The scope of the kind that the device turned out to be of.
+        let scope: std::sync::Mutex<Option<When<T>>> = std::sync::Mutex::default();
+        self.iface.state("declare")?.subscribe(true, move |update| {
+            let mut scope = scope.lock().unwrap();
+            let text = String::from_utf8_lossy(update.value.unwrap_or_default());
+            let declared = text.lines().filter_map(Declared::parse).find(|d| d.id == id);
+            let (Some(declared), None) = (declared, scope.as_ref()) else {
+                return;
+            };
+            let (id, f) = (id.clone(), f.clone());
+            let service = format!("raw.{}", declared.of().0);
+            *scope =
+                ctx.when_service(&service, move |ctx, raw| f(ctx, Device::of(&raw, &id)?)).ok();
+        })
     }
 
     /// The devices that the cabinet has now, as plugins have declared them.
@@ -301,7 +307,7 @@ impl Real {
     }
 }
 
-/// Raw OS transport description passed to [`Ctx::register_transport`](crate::Ctx::register_transport).
+/// How the game reaches a device, see [`Export::device`](crate::Export::device).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport {
     Virtual,
@@ -436,140 +442,135 @@ impl MirrorSpec {
     }
 }
 
-/// Handle to a raw OS transport device (`Serial`, `Hid`, `Ioctl`).
+/// A device of the cabinet: the hook of that name in the service `raw.<kind>` of its kind, which
+/// only one plugin can have. srs runs it with each message of the game, and gives the game what
+/// its handler answers; [`Self::claim`] is a handler that hands them to a [`RawDevice`].
 #[derive(Clone, Copy)]
-pub struct Device(pub(crate) H);
+pub struct Device(pub(crate) HookRef);
+
+/// Answers with the `HRESULT` and then the bytes that `f` puts into the `room` that it gets.
+fn answer(
+    hook: &mut HookCtx<'_>,
+    room: usize,
+    f: impl FnOnce(&mut [u8]) -> std::result::Result<usize, HResult>,
+) {
+    let (mut small, mut large) = ([0u8; 4 + 512], Vec::new());
+    let out: &mut [u8] = match room <= 512 {
+        true => &mut small[..4 + room],
+        false => {
+            large.resize(4 + room, 0);
+            &mut large
+        }
+    };
+    match f(&mut out[4..]) {
+        Ok(n) => {
+            out[..4].copy_from_slice(&abi::S_OK.to_le_bytes());
+            hook.set(&out[..4 + n.min(room)]);
+        }
+        Err(hr) if hr < 0 || hr == abi::S_FALSE => hook.set(&hr.to_le_bytes()),
+        Err(_) => hook.set(&abi::E_FAIL.to_le_bytes()),
+    }
+}
+
+/// The event in a `DEVICE_MIRROR_EVENT` message, after its first byte.
+fn mirror_event(data: &[u8]) -> Option<MirrorEvent<'_>> {
+    fn part(rest: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (len, rest) = rest.split_at_checked(2)?;
+        rest.split_at_checked(u16::from_le_bytes([len[0], len[1]]) as usize)
+    }
+    let (head, rest) = data.split_at_checked(8)?;
+    let (name, rest) = rest.split_at_checked(head[7] as usize)?;
+    let (req, rest) = part(rest)?;
+    let (reply, _) = part(rest)?;
+    let kind = match head[0] as u32 {
+        abi::MIRROR_HID_READ => MirrorKind::HidRead,
+        abi::MIRROR_IOCTL => MirrorKind::Ioctl,
+        abi::MIRROR_SERIAL_REQ_REPLY => MirrorKind::SerialReqReply,
+        abi::MIRROR_SERIAL_STREAM => MirrorKind::SerialStream,
+        abi::MIRROR_WRITE_BEHIND => MirrorKind::WriteBehind,
+        _ => MirrorKind::None,
+    };
+    Some(MirrorEvent {
+        kind,
+        write_behind: head[1] != 0,
+        code: u32::from_le_bytes([head[3], head[4], head[5], head[6]]),
+        slot_name: std::str::from_utf8(name).ok()?,
+        req,
+        reply,
+    })
+}
+
+/// Hands a message of the game to `raw`, and answers it, see `abi::Api::add_device`.
+fn serve<R: RawDevice>(raw: &R, hook: &mut HookCtx<'_>) {
+    let Some((&what, data)) = hook.data().split_first() else {
+        return;
+    };
+    let number = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    };
+    let count = |at: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+    };
+    match what {
+        abi::DEVICE_OPEN => hook.set(&raw.on_open().to_le_bytes()),
+        abi::DEVICE_CLOSE => {
+            raw.on_close();
+            hook.set(&[0]);
+        }
+        abi::DEVICE_WRITE => hook.set(&raw.on_write(data).to_le_bytes()),
+        abi::DEVICE_WRITE_BEHIND => hook.set(&raw.on_write_behind(data).to_le_bytes()),
+        abi::DEVICE_READ => {
+            if let Some(max) = number(0) {
+                answer(hook, max as usize, |out| raw.on_read(out));
+            }
+        }
+        abi::DEVICE_IOCTL => {
+            if let (Some(code), Some(room)) = (number(0), number(4)) {
+                answer(hook, room as usize, |out| {
+                    raw.on_ioctl(code, &data[8..], out).unwrap_or(Err(abi::S_FALSE))
+                });
+            }
+        }
+        abi::DEVICE_MIRROR_EVENT => {
+            if let Some(event) = mirror_event(data) {
+                raw.on_mirror_event(&event);
+            }
+        }
+        abi::DEVICE_MIRROR_OVERFLOW => {
+            if let (Some(delta), Some(total)) = (count(0), count(8)) {
+                raw.on_mirror_overflow(delta, total);
+            }
+        }
+        _ => hook.set(&abi::E_FAIL.to_le_bytes()),
+    }
+}
 
 impl Device {
+    /// # Safety
+    /// `hook` must be the handle of the hook of a device, as a host hands it out.
+    pub unsafe fn from_raw(hook: *mut abi::Handle) -> Self {
+        Self(HookRef(crate::H(hook)))
+    }
+
+    /// The device `id` of the service `raw.<kind>` of its kind, such as `nfc` of `raw.nfc`. The
+    /// state `devices` of that service lists those that it has, one per line as [`Declared`].
+    pub fn of(service: &Interface, id: &str) -> Result<Self> {
+        service.hook(id).map(Self)
+    }
+
     /// Takes over the whole device. Of several plugins, the one loaded last gets it, and the others stop.
     /// Games don't forgive a device that does not answer within 2 seconds, so do this once you can.
     pub fn claim<R: RawDevice>(&self, raw: R) -> Result<()> {
-        unsafe extern "C" fn open<R: RawDevice>(user_data: *mut c_void) -> HResult {
-            guard(user_data, abi::E_FAIL, |raw: &R| raw.on_open())
-        }
-        unsafe extern "C" fn close<R: RawDevice>(user_data: *mut c_void) {
-            guard(user_data, (), |raw: &R| raw.on_close())
-        }
-        unsafe extern "C" fn write<R: RawDevice>(
-            user_data: *mut c_void,
-            data: *const u8,
-            len: usize,
-        ) -> HResult {
-            guard(user_data, abi::E_FAIL, |raw: &R| raw.on_write(slice(data, len)))
-        }
-        unsafe extern "C" fn write_behind<R: RawDevice>(
-            user_data: *mut c_void,
-            data: *const u8,
-            len: usize,
-        ) -> HResult {
-            guard(user_data, abi::E_FAIL, |raw: &R| raw.on_write_behind(slice(data, len)))
-        }
-        unsafe fn finish(
-            result: std::result::Result<usize, HResult>,
-            out_len: *mut usize,
-        ) -> HResult {
-            match result {
-                Ok(n) => {
-                    *out_len = n;
-                    abi::S_OK
-                }
-                Err(hr) if hr < 0 => hr,
-                Err(_) => abi::E_FAIL,
-            }
-        }
-        unsafe fn out_slice<'a>(out: *mut u8, cap: usize) -> &'a mut [u8] {
-            match cap {
-                0 => &mut [],
-                _ => std::slice::from_raw_parts_mut(out, cap),
-            }
-        }
-        unsafe extern "C" fn read<R: RawDevice>(
-            user_data: *mut c_void,
-            out: *mut u8,
-            cap: usize,
-            out_len: *mut usize,
-        ) -> HResult {
-            finish(
-                guard(user_data, Err(abi::E_FAIL), |raw: &R| raw.on_read(out_slice(out, cap))),
-                out_len,
-            )
-        }
-        unsafe extern "C" fn ioctl<R: RawDevice>(
-            user_data: *mut c_void,
-            code: u32,
-            data: *const u8,
-            len: usize,
-            out: *mut u8,
-            cap: usize,
-            out_len: *mut usize,
-        ) -> HResult {
-            match guard(user_data, Some(Err(abi::E_FAIL)), |raw: &R| {
-                raw.on_ioctl(code, slice(data, len), out_slice(out, cap))
-            }) {
-                Some(result) => finish(result, out_len),
-                None => abi::S_FALSE,
-            }
-        }
-        unsafe extern "C" fn mirror_event<R: RawDevice>(
-            user_data: *mut c_void,
-            ev: *const CMirrorEvent,
-        ) {
-            if ev.is_null() {
-                return;
-            }
-            let ev = &*ev;
-            let kind = match ev.kind {
-                abi::MIRROR_HID_READ => MirrorKind::HidRead,
-                abi::MIRROR_IOCTL => MirrorKind::Ioctl,
-                abi::MIRROR_SERIAL_REQ_REPLY => MirrorKind::SerialReqReply,
-                abi::MIRROR_SERIAL_STREAM => MirrorKind::SerialStream,
-                abi::MIRROR_WRITE_BEHIND => MirrorKind::WriteBehind,
-                _ => MirrorKind::None,
-            };
-            let slot_name = if ev.slot_name.is_null() {
-                ""
-            } else {
-                CStr::from_ptr(ev.slot_name).to_str().unwrap_or("")
-            };
-            let event = MirrorEvent {
-                kind,
-                code: ev.code,
-                write_behind: (ev.flags & abi::MIRROR_EVENT_FLAG_WRITE_BEHIND) != 0,
-                slot_name,
-                req: slice(ev.req, ev.req_len),
-                reply: slice(ev.reply, ev.reply_len),
-            };
-            guard(user_data, (), |raw: &R| raw.on_mirror_event(&event));
-        }
-        unsafe extern "C" fn mirror_overflow<R: RawDevice>(
-            user_data: *mut c_void,
-            delta: u64,
-            total: u64,
-        ) {
-            guard(user_data, (), |raw: &R| raw.on_mirror_overflow(delta, total));
-        }
-        let raw = CRawDevice {
-            struct_size: std::mem::size_of::<CRawDevice>() as u32,
-            user_data: leak(self.0, raw),
-            on_open: Some(open::<R>),
-            on_close: Some(close::<R>),
-            on_write: Some(write::<R>),
-            on_read: Some(read::<R>),
-            on_ioctl: Some(ioctl::<R>),
-            on_mirror_event: Some(mirror_event::<R>),
-            on_mirror_overflow: Some(mirror_overflow::<R>),
-            on_write_behind: Some(write_behind::<R>),
-        };
-        match unsafe { (self.0.api().claim_device)(self.0 .0, &raw) } {
-            hr if hr < 0 => err("this device cannot be claimed"),
-            _ => Ok(()),
-        }
+        self.0.attach(move |hook| {
+            serve(&raw, hook);
+            Flow::Stop
+        })
     }
 
     /// Ends [`Self::claim`], so that whoever else wants it can go on, such as the built-in emulation. For
     /// hardware that has been unplugged.
     pub fn release(&self) {
-        unsafe { (self.0.api().release_device)(self.0 .0) }
+        self.0.detach()
     }
 
     /// Binds a keyed response [`State`] to be mirrored to the game process for matching requests.
@@ -619,8 +620,9 @@ impl Device {
             patches: if patches.is_empty() { std::ptr::null() } else { patches.as_ptr() },
             patch_count: patches.len(),
         };
+        let hook = self.0 .0;
         let hr = unsafe {
-            (self.0.api().device_mirror)(self.0 .0, c_name.as_ptr(), &c_spec, state.raw_handle().0)
+            (hook.api().hook_mirror)(hook.0, c_name.as_ptr(), &c_spec, state.raw_handle().0)
         };
         if hr < 0 {
             err(format!("cannot mirror '{name}' on device"))
@@ -632,9 +634,10 @@ impl Device {
     /// Clears a previously declared mirror slot on this device.
     pub fn clear_mirror(&self, name: &str) -> Result<()> {
         let c_name = c_str(name);
+        let hook = self.0 .0;
         let hr = unsafe {
-            (self.0.api().device_mirror)(
-                self.0 .0,
+            (hook.api().hook_mirror)(
+                hook.0,
                 c_name.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null_mut(),

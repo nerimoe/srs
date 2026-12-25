@@ -1981,6 +1981,7 @@ fn parse_hex(s: &str) -> std::result::Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::host::test::TestDevices as _;
     use std::io::{BufReader, Read, Write};
     use std::net::TcpStream;
     use std::sync::{Arc, Mutex};

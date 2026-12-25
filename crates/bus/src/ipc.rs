@@ -45,7 +45,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use winhook::dprintf;
 
-use crate::device::{Claimed, Device, MirrorSink, RawDevice, RecordedEvent, Transport};
+use crate::device::{wire, Device, MirrorSink, RawDevice, RecordedEvent, Transport};
+use crate::interface::{HookBuf, HookCall, HookHandler};
 use crate::mirror::{
     decode_request, format_reply_into, matches_key, MirrorKind, MirrorQuery, ShmMirrorSpec,
     WireFraming, MAX_MIRROR_SLOTS, MIRROR_MAX_LEN, MIRROR_PENDING_WAIT, MIRROR_RING_CAP,
@@ -491,12 +492,12 @@ const OP_CONFIG: u8 = 4;
 const OP_WRITTEN: u8 = 5;
 
 // Device operations on an attached pipe.
-const MSG_RAW_OPEN: u8 = 11;
-const MSG_RAW_CLOSE: u8 = 12;
-const MSG_RAW_WRITE: u8 = 13;
-const MSG_RAW_READ: u8 = 14;
-const MSG_RAW_IOCTL: u8 = 15;
-const MSG_RAW_WRITE_BEHIND: u8 = 16;
+const MSG_RAW_OPEN: u8 = wire::OPEN;
+const MSG_RAW_CLOSE: u8 = wire::CLOSE;
+const MSG_RAW_WRITE: u8 = wire::WRITE;
+const MSG_RAW_READ: u8 = wire::READ;
+const MSG_RAW_IOCTL: u8 = wire::IOCTL;
+const MSG_RAW_WRITE_BEHIND: u8 = wire::WRITE_BEHIND;
 
 // Flags in `MSG_DISPATCH` reply header.
 
@@ -1030,12 +1031,13 @@ fn decode_used_keys(mut data: &[u8]) -> Option<Vec<String>> {
 /// The same as `srs_plugin::mux::TIMEOUT`, which is about plugins behind a device.
 const HANDOVER_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Who answers for a device. The game keeps it open while the plugins behind it come and go.
+/// Who answers for a device: the plugin that has its hook. The game keeps the device open while
+/// the plugins behind it come and go.
 struct Handler<'a> {
     bus: &'a Bus,
     id: &'a str,
     /// The last one, only to notice when it changes.
-    last: Option<Weak<dyn RawDevice>>,
+    last: Option<Weak<HookHandler>>,
     /// Whether the game has opened the device.
     open: bool,
     /// Nobody took over in time, so don't make the game wait again.
@@ -1044,20 +1046,20 @@ struct Handler<'a> {
 
 impl Handler<'_> {
     /// Waits for a new one if there is none, as long as that looks worthwhile.
-    fn get(&mut self, wait: bool) -> Option<Claimed> {
+    fn get(&mut self, wait: bool) -> Option<HookCall> {
         let deadline = Instant::now() + HANDOVER_TIMEOUT;
         loop {
-            if let Some(raw) = self.bus.find_device(self.id).and_then(|device| device.raw()) {
+            if let Some(call) = self.bus.find_device(self.id).and_then(|d| d.hook().first()) {
                 self.gone = false;
                 let last = self.last.as_ref().and_then(Weak::upgrade);
-                if !last.is_some_and(|last| raw.same_as(&last)) {
+                if !last.is_some_and(|last| Arc::ptr_eq(&last, call.handler())) {
                     // It has not seen the game open the device.
                     if self.last.is_some() && self.open {
-                        raw.on_open();
+                        ask(Some(&call), &[MSG_RAW_OPEN], 4, &mut Vec::new());
                     }
-                    self.last = Some(Arc::downgrade(&raw.handler()));
+                    self.last = Some(Arc::downgrade(call.handler()));
                 }
-                return Some(raw);
+                return Some(call);
             }
             if !wait || self.gone {
                 return None;
@@ -1070,6 +1072,29 @@ impl Handler<'_> {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+}
+
+/// Hands the message `req` of the game to the plugin behind the device, see [`wire`], and gives
+/// what it answers, of which the game takes `room` bytes at most. Nothing if it does not answer.
+fn ask<'a>(
+    call: Option<&HookCall>,
+    req: &[u8],
+    room: usize,
+    reply: &'a mut Vec<u8>,
+) -> Option<&'a [u8]> {
+    let call = call?;
+    reply.clear();
+    reply.extend_from_slice(req);
+    let mut buf = HookBuf::dynamic(reply);
+    call.run(&mut buf);
+    let answered = buf.is_modified();
+    reply.truncate(room);
+    answered.then_some(reply.as_slice())
+}
+
+/// The `HRESULT` that an answer starts with.
+fn result_of(answer: Option<&[u8]>, otherwise: HRESULT) -> HRESULT {
+    answer.and_then(|answer| le_i32(answer, 0)).unwrap_or(otherwise)
 }
 
 struct MirrorClientState {
@@ -1341,7 +1366,8 @@ fn serve_device(
     crate::plugin::raise_for_game();
     let _deactivate = DeactivateGuard(cs.clone());
     let mut handler = Handler { bus, id: &device.id, last: None, open: false, gone: false };
-    let mut reply_buf = [0u8; INLINE_BUF];
+    // What the plugin answers, kept from one message to the next so that none allocates.
+    let mut reply = Vec::with_capacity(INLINE_BUF);
     loop {
         let Ok(msg) = read_message(pipe.0) else {
             return;
@@ -1351,11 +1377,12 @@ fn serve_device(
             return;
         };
         // Reading again later is what the game does anyway, but anything else must not get lost.
-        let raw = handler.get(tag != MSG_RAW_READ && tag != MSG_RAW_CLOSE);
+        let call = handler.get(tag != MSG_RAW_READ && tag != MSG_RAW_CLOSE);
+        let call = call.as_ref();
         let ok = match tag {
             MSG_RAW_OPEN => {
                 handler.open = true;
-                let hr = raw.as_ref().map_or(S_OK, |r| r.on_open());
+                let hr = result_of(ask(call, req, 4, &mut reply), S_OK);
                 if hr >= 0 {
                     if let Some(cs) = &cs {
                         device.sync_sink(&**cs, || cs.open());
@@ -1369,9 +1396,7 @@ fn serve_device(
                     cs.drain();
                     cs.deactivate();
                 }
-                if let Some(raw) = raw {
-                    raw.on_close();
-                }
+                ask(call, req, 1, &mut reply);
                 write_message(pipe.0, &[0]).is_ok()
             }
             MSG_RAW_WRITE => {
@@ -1379,92 +1404,37 @@ fn serve_device(
                     cs.drain();
                     cs.begin_write();
                 }
-                let hr = raw.as_ref().map_or(S_OK, |r| r.on_write(&req[1..]));
+                let hr = result_of(ask(call, req, 4, &mut reply), S_OK);
                 if let Some(cs) = &cs {
                     device.sync_sink(&**cs, || cs.end_write());
                 }
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
             }
             MSG_RAW_WRITE_BEHIND => {
-                let hr = raw.as_ref().map_or(S_OK, |r| r.on_write_behind(&req[1..]));
+                let hr = result_of(ask(call, req, 4, &mut reply), S_OK);
                 write_message(pipe.0, &hr.to_le_bytes()).is_ok()
             }
-            MSG_RAW_READ => handle_raw_read(pipe.0, raw, &req[1..], &mut reply_buf),
-            MSG_RAW_IOCTL => handle_raw_ioctl(pipe.0, raw, &req[1..], &mut reply_buf),
+            // The answer is the `HRESULT` and then the bytes, as the game side takes it.
+            MSG_RAW_READ => {
+                let Some(max_len) = le_u32(req, 1).map(|n| (n as usize).min(MAX_MESSAGE)) else {
+                    return;
+                };
+                let none = S_OK.to_le_bytes();
+                let answer = ask(call, req, 4 + max_len, &mut reply).filter(|a| a.len() >= 4);
+                write_message(pipe.0, answer.unwrap_or(&none)).is_ok()
+            }
+            MSG_RAW_IOCTL => {
+                let Some(out_cap) = le_u32(req, 5).map(|n| (n as usize).min(MAX_MESSAGE)) else {
+                    return;
+                };
+                let usual = S_FALSE.to_le_bytes();
+                let answer = ask(call, req, 4 + out_cap, &mut reply).filter(|a| a.len() >= 4);
+                write_message(pipe.0, answer.unwrap_or(&usual)).is_ok()
+            }
             _ => false,
         };
         if !ok {
             return;
-        }
-    }
-}
-
-fn handle_raw_read(
-    pipe: HANDLE,
-    raw: Option<Claimed>,
-    req: &[u8],
-    reply_buf: &mut [u8; INLINE_BUF],
-) -> bool {
-    let Some(max_len) = le_u32(req, 0).map(|n| (n as usize).min(MAX_MESSAGE)) else {
-        return false;
-    };
-    let Some(raw) = raw else {
-        return write_message(pipe, &S_OK.to_le_bytes()).is_ok();
-    };
-    if 4 + max_len <= reply_buf.len() {
-        match raw.on_read(&mut reply_buf[4..4 + max_len]) {
-            Ok(n) => {
-                let n = n.min(max_len);
-                reply_buf[0..4].copy_from_slice(&S_OK.to_le_bytes());
-                write_message(pipe, &reply_buf[..4 + n]).is_ok()
-            }
-            Err(hr) => write_message(pipe, &hr.to_le_bytes()).is_ok(),
-        }
-    } else {
-        let mut buf = vec![0u8; 4 + max_len];
-        match raw.on_read(&mut buf[4..]) {
-            Ok(n) => {
-                let n = n.min(max_len);
-                buf[0..4].copy_from_slice(&S_OK.to_le_bytes());
-                write_message(pipe, &buf[..4 + n]).is_ok()
-            }
-            Err(hr) => write_message(pipe, &hr.to_le_bytes()).is_ok(),
-        }
-    }
-}
-
-fn handle_raw_ioctl(
-    pipe: HANDLE,
-    raw: Option<Claimed>,
-    req: &[u8],
-    reply_buf: &mut [u8; INLINE_BUF],
-) -> bool {
-    let (Some(code), Some(out_cap)) = (le_u32(req, 0), le_u32(req, 4)) else {
-        return false;
-    };
-    let out_cap = (out_cap as usize).min(MAX_MESSAGE);
-    let data = &req[8..];
-    let Some(raw) = raw else {
-        return write_message(pipe, &S_FALSE.to_le_bytes()).is_ok();
-    };
-    if 4 + out_cap <= reply_buf.len() {
-        match raw.on_ioctl(code, data, &mut reply_buf[4..4 + out_cap]) {
-            Ok(n) => {
-                let n = n.min(out_cap);
-                reply_buf[0..4].copy_from_slice(&S_OK.to_le_bytes());
-                write_message(pipe, &reply_buf[..4 + n]).is_ok()
-            }
-            Err(hr) => write_message(pipe, &hr.to_le_bytes()).is_ok(),
-        }
-    } else {
-        let mut buf = vec![0u8; 4 + out_cap];
-        match raw.on_ioctl(code, data, &mut buf[4..]) {
-            Ok(n) => {
-                let n = n.min(out_cap);
-                buf[0..4].copy_from_slice(&S_OK.to_le_bytes());
-                write_message(pipe, &buf[..4 + n]).is_ok()
-            }
-            Err(hr) => write_message(pipe, &hr.to_le_bytes()).is_ok(),
         }
     }
 }
@@ -2192,14 +2162,14 @@ mod tests {
     fn attached(id: &str, raw: Arc<dyn RawDevice>) -> Attached {
         use crate::{Member, MergeMode, State};
         let bus = Bus::default();
-        let device = bus.add_device(id);
+        let device = bus.test_device(id);
         let plugin = bus.add_plugin(id, id).unwrap();
         let svc = bus.provide_service(&plugin, id).unwrap();
         svc.add("answer", Member::State(Arc::new(State::new(MergeMode::Highest))));
         let (answer, conn) = bus.connect_state(&plugin, &svc, "answer", "").unwrap();
         answer.set_with(&conn, &[1, 2, 3]);
-        let claimed = bus.device(&plugin, id).unwrap();
-        assert!(claimed.claim(&plugin, raw));
+        let claimed = bus.find_device(id).unwrap();
+        claimed.claim(&plugin, raw);
         claimed.set_mirror(&plugin, "a", &MirrorSpec::hid_read(), Some(&answer)).unwrap();
 
         let sec = UserSecurity::current_user().unwrap();

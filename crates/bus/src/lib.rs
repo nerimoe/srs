@@ -19,12 +19,12 @@ use std::time::{Duration, Instant};
 
 use winhook::dprintf;
 
-pub use device::{Claimed, Device, MirrorSink, RawDevice, Transport};
+pub use device::{serve, wire, Device, Game, MirrorSink, RawDevice, Transport};
 pub use ignore::Ignore;
 pub use interface::{
-    ChangeWatch, Connection, ConnectionInfo, Forward, Hook, HookBuf, HookFlow, HookFn, HookOutcome,
-    Interface, ListenerInfo, Member, MemberInfo, MemberKind, MergeMode, RefTransform, ServiceInfo,
-    State, StateSource, StateUpdate, StateUpdateFn, Subscription,
+    ChangeWatch, Connection, ConnectionInfo, Forward, Hook, HookBuf, HookCall, HookFlow, HookFn,
+    HookHandler, HookOutcome, Interface, ListenerInfo, Member, MemberInfo, MemberKind, MergeMode,
+    RefTransform, ServiceInfo, State, StateSource, StateUpdate, StateUpdateFn, Subscription,
 };
 pub use mirror::{
     ChecksumKind, CopyPatch, EscapeMode, FramingMode, MalformedFrame, MirrorEvent, MirrorKind,
@@ -74,55 +74,66 @@ impl Drop for Changing<'_> {
     }
 }
 
-/// Handle to a raw OS device on the bus.
-#[derive(Clone)]
-pub struct DeviceRef {
-    device: Arc<Device>,
-    late: bool,
-}
-
 impl Bus {
     // ---- Devices ----
 
-    /// Registers a bus-only (`Transport::Virtual`) device.
-    pub fn add_device(&self, id: &str) -> Arc<Device> {
-        self.register_device(id, Transport::Virtual)
-    }
-
-    /// Registers a raw OS transport under logical `id` (e.g. `nfc`, `io4`, `led15070.0`, `com7`).
-    pub fn register_device(&self, id: &str, transport: Transport) -> Arc<Device> {
-        let mut devices = self.devices.write().unwrap();
-        if let Some(existing) = devices.get(id) {
-            return existing.clone();
-        }
-        let device = Arc::new(Device::new(id.to_string(), transport, self.claims.clone()));
-        devices.insert(id.to_string(), device.clone());
-        device
-    }
-
-    /// Same, but the device disappears when `plugin` stops. A device that is there already is now
-    /// reached like this, though a game that has been told otherwise goes on as it was told.
-    pub fn register_device_of(
+    /// Makes `id` a device of `service`: a hook of that name that only one plugin can have, see
+    /// [`wire`], and through which the game reaches whoever has it, by `transport`. A device that
+    /// the service has already is reached like this from now on, though a game that has been
+    /// told otherwise goes on as it was told. Nothing if another service has a device of that
+    /// name, or the service another member.
+    pub fn add_device(
         &self,
-        plugin: &Arc<Plugin>,
+        service: &Arc<Interface>,
         id: &str,
         transport: Transport,
-    ) -> Arc<Device> {
-        let known = self.find_device(id);
-        if let Some(device) = known.as_ref().filter(|d| d.transport() != transport) {
-            device.set_transport(transport.clone());
-            if self.too_late_for(device) {
-                dprintf!("Devices: {id} changes for games that start from now on\n");
+    ) -> Option<Arc<Device>> {
+        let mut devices = self.devices.write().unwrap();
+        if let Some(known) = devices.get(id) {
+            if !known.is_in(service) {
+                dprintf!("Devices: another service has a device '{id}' already\n");
+                return None;
             }
+            if known.transport() != transport {
+                known.set_transport(transport);
+                if self.too_late_for(known) {
+                    dprintf!("Devices: {id} changes for games that start from now on\n");
+                }
+            }
+            return Some(known.clone());
         }
-        let device = self.register_device(id, transport);
-        if known.is_none() {
-            let (devices, ours) = (self.devices.clone(), device.clone());
-            plugin.own(move || {
-                devices.write().unwrap().retain(|_, device| !Arc::ptr_eq(device, &ours));
-            });
+        let hook = Arc::new(Hook::exclusive());
+        if !service.add(id, Member::Hook(hook.clone())) {
+            dprintf!("Devices: '{}' has a member '{id}' already\n", service.name);
+            return None;
         }
-        device
+        let device = Device::new(id.to_string(), transport, hook, service);
+        if self.too_late_for(&device) {
+            dprintf!("Devices: {id} is new for games that start from now on\n");
+        }
+        devices.insert(id.to_string(), device.clone());
+        Some(device)
+    }
+
+    /// The devices of a service go with it.
+    fn forget_devices(devices: &RwLock<BTreeMap<String, Arc<Device>>>, service: &Arc<Interface>) {
+        devices.write().unwrap().retain(|_, device| !device.is_in(service));
+    }
+
+    /// A device with a service and a plugin of its own, `raw.<id>` of `devices.<id>`, as tests
+    /// need them.
+    pub fn test_device(&self, id: &str) -> Arc<Device> {
+        self.test_device_with(id, Transport::Virtual)
+    }
+
+    /// Same, reached by `transport`. The one that is there already, if there is one.
+    pub fn test_device_with(&self, id: &str, transport: Transport) -> Arc<Device> {
+        if let Some(known) = self.find_device(id) {
+            return known;
+        }
+        let owner = self.add_plugin(&format!("devices.{id}"), "devices").unwrap();
+        let service = self.provide_service(&owner, &format!("raw.{id}")).unwrap();
+        self.add_device(&service, id, transport).unwrap()
     }
 
     pub fn find_device(&self, id: &str) -> Option<Arc<Device>> {
@@ -153,19 +164,10 @@ impl Bus {
         announced.as_ref().is_some_and(|all| all.get(&device.id) != Some(&device.transport()))
     }
 
-    /// Looks up a registered raw device by ID (`nfc`, `io4`, `led15070.0`, `com7`, ...).
-    pub fn device(&self, plugin: &Plugin, name: &str) -> Option<DeviceRef> {
-        let Some(device) = self.devices.read().unwrap().get(name).cloned() else {
-            if plugin.order.external {
-                dprintf!(
-                    "Plugins: {}: there is no device '{name}', or it is disabled\n",
-                    plugin.file
-                );
-            }
-            return None;
-        };
-        let late = self.too_late_for(&device);
-        Some(DeviceRef { device, late })
+    /// The device that `hook` is the hook of.
+    pub fn device_of(&self, hook: &Arc<Hook>) -> Option<Arc<Device>> {
+        let devices = self.devices.read().unwrap();
+        devices.values().find(|device| Arc::ptr_eq(device.hook(), hook)).cloned()
     }
 
     // ---- Plugins ----
@@ -225,9 +227,6 @@ impl Bus {
             all.push((format!("svc.{name}"), service.owner.clone()));
             all.extend(service.registrations());
         }
-        for (id, device) in self.devices.read().unwrap().iter() {
-            all.extend(device.claimants().into_iter().map(|p| (format!("dev.{id}"), p)));
-        }
         all
     }
 
@@ -271,9 +270,6 @@ impl Bus {
     /// Everything that belongs to one plugin alone, and who wants it, the one that has it first
     fn all_claims(&self) -> Vec<(String, Vec<Arc<Plugin>>)> {
         let mut claims = Vec::new();
-        for (id, device) in self.devices.read().unwrap().iter() {
-            claims.push((format!("device '{id}'"), device.claimants()));
-        }
         for service in self.services.read().unwrap().values() {
             for (name, hook) in service.hooks() {
                 if hook.is_exclusive() {
@@ -339,7 +335,9 @@ impl Bus {
         drop(services);
         self.topology.notify();
         let (services, ours, topo) = (self.services.clone(), iface.clone(), self.topology.clone());
+        let devices = self.devices.clone();
         plugin.own(move || {
+            Self::forget_devices(&devices, &ours);
             services.write().unwrap().retain(|_, iface| !Arc::ptr_eq(iface, &ours));
             ours.watch().notify();
             topo.notify();
@@ -355,6 +353,7 @@ impl Bus {
         let gone = ours.then(|| services.remove(name)).flatten();
         drop(services);
         if let Some(gone) = &gone {
+            Self::forget_devices(&self.devices, gone);
             gone.watch().notify();
             self.topology.notify();
         }
@@ -604,26 +603,6 @@ impl Bus {
                 }
             }
         }
-        for device in self.devices.read().unwrap().values() {
-            let claimants = device.claimants();
-            let Some(winner) = claimants.first() else {
-                continue;
-            };
-            if !winner.order.external {
-                continue;
-            }
-            dprintf!("Plugins: dev.{} -> {}\n", device.id, winner.file);
-            for other in &claimants[1..] {
-                if other.order.external {
-                    dprintf!(
-                        "Plugins: WARNING: {} also wants dev.{}, but {} has priority\n",
-                        other.file,
-                        device.id,
-                        winner.file
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -635,36 +614,6 @@ fn shown(data: &[u8]) -> Vec<String> {
             text.lines().map(String::from).collect()
         }
         _ => vec![data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")],
-    }
-}
-
-impl DeviceRef {
-    /// Claims this raw OS channel. The highest-priority claimant wins.
-    pub fn claim(&self, plugin: &Arc<Plugin>, raw: Arc<dyn RawDevice>) -> bool {
-        if self.late {
-            dprintf!(
-                "Plugins: '{}' is new or has changed, which takes effect once the game restarts\n",
-                self.device.id
-            );
-        }
-        self.device.claim(plugin, raw);
-        true
-    }
-
-    /// Gives the device back to whoever else wants it.
-    pub fn release(&self, plugin: &Arc<Plugin>) {
-        self.device.unclaim(plugin);
-    }
-
-    /// Binds or clears a keyed mirror slot backed by a bus [`State`] on this claimed device.
-    pub fn set_mirror(
-        &self,
-        plugin: &Arc<Plugin>,
-        name: &str,
-        spec: &MirrorSpec,
-        state: Option<&Arc<State>>,
-    ) -> Result<(), String> {
-        self.device.set_mirror(plugin, name, spec, state)
     }
 }
 
@@ -724,7 +673,7 @@ mod tests {
     #[test]
     fn it_is_told_when_who_has_what_alone_may_have_changed() {
         let bus = Bus::default();
-        bus.add_device("x");
+        bus.test_device("x");
         let [a, other] = ["a", "other"].map(|n| bus.add_plugin(n, n).unwrap());
         let svc = bus.provide_service(&other, "svc").unwrap();
         let (port, open) = (Arc::new(Hook::exclusive()), Arc::new(Hook::default()));
@@ -739,7 +688,7 @@ mod tests {
             changed
         };
 
-        let dev = bus.device(&a, "x").unwrap();
+        let dev = bus.find_device("x").unwrap();
         dev.claim(&a, Arc::new(DummyRaw));
         assert!(told(), "a device is claimed");
         dev.release(&a);
@@ -755,14 +704,14 @@ mod tests {
         let waiting =
             std::thread::spawn(move || claims.wait_changed(seen, Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(20));
-        bus.device(&other, "x").unwrap().claim(&other, Arc::new(DummyRaw));
+        bus.find_device("x").unwrap().claim(&other, Arc::new(DummyRaw));
         assert_ne!(waiting.join().unwrap(), seen);
     }
 
     #[test]
     fn only_those_who_lose_everything_are_displaced() {
         let bus = Bus::default();
-        bus.add_device("x");
+        bus.test_device("x");
         let [low, high, other] = ["low", "high", "other"].map(|n| bus.add_plugin(n, n).unwrap());
         let svc = bus.provide_service(&other, "svc").unwrap();
         let port = Arc::new(Hook::exclusive());
@@ -773,7 +722,7 @@ mod tests {
             all.map(|d| (d.plugin.name.clone(), d.lost.into_iter().map(what).collect())).collect()
         };
 
-        bus.device(&low, "x").unwrap().claim(&low, Arc::new(DummyRaw));
+        bus.find_device("x").unwrap().claim(&low, Arc::new(DummyRaw));
         port.attach(
             &low,
             Arc::new(|buf| {
@@ -793,13 +742,13 @@ mod tests {
         );
         assert_eq!(port.run(&[]).1, b"high", "nobody else is asked");
         assert!(displaced().is_empty(), "it still has the device");
-        bus.device(&high, "x").unwrap().claim(&high, Arc::new(DummyRaw));
-        let lost = vec!["device 'x' high".to_string(), "port of 'svc' high".to_string()];
+        bus.find_device("x").unwrap().claim(&high, Arc::new(DummyRaw));
+        let lost = vec!["x of 'raw.x' high".to_string(), "port of 'svc' high".to_string()];
         assert_eq!(displaced(), [("low".to_string(), lost)]);
 
-        assert!(bus.still_has(&high, "device 'x'") && !bus.still_has(&low, "device 'x'"));
-        bus.device(&high, "x").unwrap().release(&high);
-        assert!(displaced().is_empty() && bus.still_has(&low, "device 'x'"));
+        assert!(bus.still_has(&high, "x of 'raw.x'") && !bus.still_has(&low, "x of 'raw.x'"));
+        bus.find_device("x").unwrap().release(&high);
+        assert!(displaced().is_empty() && bus.still_has(&low, "x of 'raw.x'"));
 
         bus.remove_plugin(&high);
         assert!(displaced().is_empty());
@@ -829,14 +778,14 @@ mod tests {
     #[test]
     fn the_last_claim_wins() {
         let bus = Bus::default();
-        let (x0, x1) = (bus.add_device("x.0"), bus.add_device("x.1"));
+        let (x0, x1) = (bus.test_device("x.0"), bus.test_device("x.1"));
         let [a, b] = ["a", "b"].map(|n| bus.add_plugin(n, n).unwrap());
-        assert!(bus.device(&a, "x").is_none());
-        let dev = bus.device(&a, "x.1").unwrap();
-        assert!(dev.claim(&b, Arc::new(DummyRaw)));
-        assert!(dev.claim(&a, Arc::new(DummyRaw)));
+        assert!(bus.find_device("x").is_none());
+        let dev = bus.find_device("x.1").unwrap();
+        dev.claim(&b, Arc::new(DummyRaw));
+        dev.claim(&a, Arc::new(DummyRaw));
         assert_eq!(x1.claimants()[0].id, b.id);
-        assert!(x0.raw().is_none());
+        assert!(x0.hook().first().is_none());
 
         assert!(x1.is_active() && !x0.is_active());
     }
@@ -1434,16 +1383,16 @@ mod tests {
         );
         let held = sentinel.clone();
         let _sub = state.subscribe(&a, false, Arc::new(move |_| _ = &held)).unwrap();
-        bus.register_device_of(&a, "dev", Transport::Ioctl { path: "dev".into() });
-        bus.device(&a, "dev").unwrap().claim(&a, Arc::new(DummyRaw));
-        bus.provide_service(&a, "own").unwrap();
+        let own = bus.provide_service(&a, "own").unwrap();
+        let device = bus.add_device(&own, "dev", Transport::Ioctl { path: "dev".into() }).unwrap();
+        device.claim(&a, Arc::new(DummyRaw));
         assert_eq!(bus.registrations().iter().filter(|(_, p)| p.name == "a").count(), 4);
         let heard: Vec<String> = bus
             .listeners()
             .iter()
             .map(|l| format!("{} {}.{}", l.plugin_name, l.service, l.member))
             .collect();
-        assert_eq!(heard, ["a svc.hook", "a svc.state"]);
+        assert_eq!(heard, ["a own.dev", "a svc.hook", "a svc.state"]);
 
         let order = Arc::new(Mutex::new(Vec::new()));
         for i in 0..2 {
@@ -1540,7 +1489,7 @@ mod tests {
     #[test]
     fn runtime_priority_follows_plugin_order_not_startup_id() {
         let bus = Bus::default();
-        let x = bus.add_device("x");
+        let x = bus.test_device("x");
         // External high-priority provider starts FIRST (smallest id), followed by lower-priority
         // external plugin, followed by a built-in plugin (largest id).
         let ext_high = bus
@@ -1599,10 +1548,10 @@ mod tests {
         );
         assert_eq!(hook.run(&[]).1, vec![3, 2, 1]);
 
-        let dev = bus.device(&ext_high, "x").unwrap();
-        assert!(dev.claim(&builtin_late, Arc::new(DummyRaw)));
-        assert!(dev.claim(&ext_low, Arc::new(DummyRaw)));
-        assert!(dev.claim(&ext_high, Arc::new(DummyRaw)));
+        let dev = bus.find_device("x").unwrap();
+        dev.claim(&builtin_late, Arc::new(DummyRaw));
+        dev.claim(&ext_low, Arc::new(DummyRaw));
+        dev.claim(&ext_high, Arc::new(DummyRaw));
         assert_eq!(
             x.claimants().iter().map(|p| p.id).collect::<Vec<_>>(),
             vec![ext_high.id, ext_low.id, builtin_late.id]
@@ -1684,7 +1633,7 @@ mod tests {
         };
 
         let bus = Bus::default();
-        let dev = bus.add_device("hid");
+        let dev = bus.test_device("hid");
         let sink = Arc::new(DummySink::default());
         dev.attach_mirror_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn MirrorSink>);
         assert!(!sink.0.lock().unwrap().active);
@@ -1703,14 +1652,14 @@ mod tests {
         svc_high.add("poll", Member::State(st_high.clone()));
         let (_, conn_high) = bus.connect_state(&high, &svc_high, "poll", "").unwrap();
 
-        let low_ref = bus.device(&low, "hid").unwrap();
+        let low_ref = bus.find_device("hid").unwrap();
         st_low.set_with(&conn_low, b"too-early");
         low_ref.set_mirror(&low, "poll", &MirrorSpec::hid_read(), Some(&st_low)).unwrap();
         // Before claim, mirror is not active on sinks.
         assert_eq!(dev.mirror_value("poll"), None);
         assert_eq!(first_slot(&sink), None);
 
-        assert!(low_ref.claim(&low, Arc::new(DummyRaw)));
+        low_ref.claim(&low, Arc::new(DummyRaw));
         assert!(sink.0.lock().unwrap().active);
         assert_eq!(dev.mirror_value("poll").as_deref(), Some(&b"too-early"[..]));
         assert_eq!(first_slot(&sink).as_deref(), Some(&b"too-early"[..]));
@@ -1720,8 +1669,8 @@ mod tests {
         assert_eq!(first_slot(&sink).as_deref(), Some(&b"low"[..]));
 
         // Handover to higher-priority plugin immediately clears old mirror slots.
-        let high_ref = bus.device(&high, "hid").unwrap();
-        assert!(high_ref.claim(&high, Arc::new(DummyRaw)));
+        let high_ref = bus.find_device("hid").unwrap();
+        high_ref.claim(&high, Arc::new(DummyRaw));
         assert_eq!(dev.mirror_value("poll"), None);
         assert!(sink.0.lock().unwrap().active);
         assert_eq!(first_slot(&sink), None);
@@ -1835,7 +1784,7 @@ mod tests {
 
         // input -> (forward by "mux") -> signal -> (feeding subscription of "frame") -> answer
         let bus = Bus::default();
-        let dev = bus.add_device("dev");
+        let dev = bus.test_device("dev");
         let sink = Arc::new(Sink::default());
         dev.attach_mirror_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn MirrorSink>);
         let [frame, mux, input] = ["frame", "mux", "input"].map(|n| bus.add_plugin(n, n).unwrap());
@@ -1847,8 +1796,8 @@ mod tests {
         let (button, button_conn) = own_state(&bus, &input, "input", "button", MergeMode::Or);
         let _forward = button.forward(mux_conn, signal.clone(), &[1]).unwrap();
 
-        let device = bus.device(&frame, "dev").unwrap();
-        assert!(device.claim(&frame, Arc::new(DummyRaw)));
+        let device = bus.find_device("dev").unwrap();
+        device.claim(&frame, Arc::new(DummyRaw));
         device.set_mirror(&frame, "a", &MirrorSpec::hid_read(), Some(&answer)).unwrap();
         answer.set_with(&answer_conn, b"old");
         assert_eq!(sink.slot.lock().unwrap().as_deref(), Some(&b"old"[..]));
@@ -1999,7 +1948,7 @@ mod tests {
 
         // input -> (forward by "mux") -> signal -> (feeding subscription of "frame") -> answer
         let bus = Bus::default();
-        let dev = bus.add_device("dev");
+        let dev = bus.test_device("dev");
         let sink = Arc::new(Sink::default());
         dev.attach_mirror_sink(Arc::downgrade(&sink) as std::sync::Weak<dyn MirrorSink>);
         let [frame, mux, input] = ["frame", "mux", "input"].map(|n| bus.add_plugin(n, n).unwrap());
@@ -2020,8 +1969,8 @@ mod tests {
         let subscription = signal.subscribe(&frame, false, callback).unwrap();
         subscription.feeds(&answer);
 
-        let device = bus.device(&frame, "dev").unwrap();
-        assert!(device.claim(&frame, Arc::new(DummyRaw)));
+        let device = bus.find_device("dev").unwrap();
+        device.claim(&frame, Arc::new(DummyRaw));
         let hid = MirrorSpec::hid_read();
         device.set_mirror(&frame, "a", &hid, Some(&answer)).unwrap();
         answer.set_with(&answer_conn, b"old");

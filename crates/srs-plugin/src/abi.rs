@@ -41,7 +41,7 @@ pub const TRANSFORM_IDENTITY: u32 = 0;
 pub const TRANSFORM_BIT_REMAP: u32 = 1;
 pub const TRANSFORM_INT_CONVERT: u32 = 2;
 
-/// Transport kinds for `register_transport`.
+/// Transport kinds for `add_device`.
 pub const TRANSPORT_VIRTUAL: u32 = 0;
 pub const TRANSPORT_SERIAL: u32 = 1;
 pub const TRANSPORT_HID: u32 = 2;
@@ -71,7 +71,15 @@ pub const CHECKSUM_SUM: u8 = 1;
 pub const CHECKSUM_NEG_SUM: u8 = 2;
 pub const CHECKSUM_XOR: u8 = 3;
 
-pub const MIRROR_EVENT_FLAG_WRITE_BEHIND: u32 = 1 << 0;
+/// What the hook of a device is run with, see `Api::add_device`: the first byte of the message.
+pub const DEVICE_OPEN: u8 = 11;
+pub const DEVICE_CLOSE: u8 = 12;
+pub const DEVICE_WRITE: u8 = 13;
+pub const DEVICE_READ: u8 = 14;
+pub const DEVICE_IOCTL: u8 = 15;
+pub const DEVICE_WRITE_BEHIND: u8 = 16;
+pub const DEVICE_MIRROR_EVENT: u8 = 17;
+pub const DEVICE_MIRROR_OVERFLOW: u8 = 18;
 
 /// First byte of a setting's value, and what kind of setting it is. Followed by 1 byte (0 or 1), 8
 /// bytes LE, UTF-8, and for lists by each item as `u32` LE length and value.
@@ -90,7 +98,7 @@ pub const SETTING_ADVANCED: u32 = 1 << 1;
 /// nobody is told what it is set to.
 pub const SETTING_SECRET: u32 = 1 << 2;
 
-/// Everything srs hands out (ctx, interface, export, state, hook, device) starts
+/// Everything srs hands out (ctx, interface, export, state, hook) starts
 /// like this. They stay valid for the life of the process and may be used from any thread.
 #[repr(C)]
 pub struct Handle {
@@ -124,45 +132,6 @@ pub struct CCommand {
     pub out: *mut u8,
     pub out_cap: usize,
     pub out_len: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CRawDevice {
-    pub struct_size: u32,
-    pub user_data: *mut c_void,
-    pub on_open: Option<unsafe extern "C" fn(*mut c_void) -> HResult>,
-    pub on_close: Option<unsafe extern "C" fn(*mut c_void)>,
-    pub on_write: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> HResult>,
-    pub on_read: Option<unsafe extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> HResult>,
-    pub on_ioctl: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            u32,
-            *const u8,
-            usize,
-            *mut u8,
-            usize,
-            *mut usize,
-        ) -> HResult,
-    >,
-    pub on_mirror_event: Option<unsafe extern "C" fn(*mut c_void, *const CMirrorEvent)>,
-    pub on_mirror_overflow: Option<unsafe extern "C" fn(*mut c_void, u64, u64)>,
-    pub on_write_behind: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> HResult>,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CMirrorEvent {
-    pub struct_size: u32,
-    pub kind: u32,
-    pub code: u32,
-    pub flags: u32,
-    pub slot_name: Str,
-    pub req: *const u8,
-    pub req_len: usize,
-    pub reply: *const u8,
-    pub reply_len: usize,
 }
 
 #[repr(C)]
@@ -415,17 +384,44 @@ pub struct Api {
     /// its plugin and returns its ID (`NOBODY` if none).
     pub hook_detach_stuck: unsafe extern "C" fn(hook: H, min_age_ms: u32) -> u32,
 
-    /// `Serial`: `param0 = port`, `param1 = baud`; `Hid`: `param0 = report_len`, `param1 = period_us`.
-    pub register_transport:
-        unsafe extern "C" fn(ctx: H, id: Str, kind: u32, path: Str, param0: u32, param1: u32) -> H,
-    /// `devices` is the interface of the `devices` service. Looks up the device `name`, after the
-    /// `Hook` of `devices` called `resolver` (if not empty) has run on it, which may change it.
-    pub get_device: unsafe extern "C" fn(devices: H, resolver: Str, name: Str) -> H,
-    pub claim_device: unsafe extern "C" fn(device: H, raw: *const CRawDevice) -> HResult,
-    pub release_device: unsafe extern "C" fn(device: H),
-    /// Mirrors (`state != null`) or clears (`state == null`) a response state on a claimed device.
-    pub device_mirror:
-        unsafe extern "C" fn(device: H, name: Str, spec: *const CMirrorSpec, state: H) -> HResult,
+    /// Takes the handlers of the plugin off `hook` again, while the plugin goes on.
+    pub hook_detach: unsafe extern "C" fn(hook: H),
+
+    /// Makes `id` a device of the service: a hook of that name that only one plugin can have,
+    /// and through which the game reaches whoever has it. `Serial`: `param0 = port`, `param1 =
+    /// baud`; `Hid`: `param0 = report_len`, `param1 = period_us`. Again for a device that the
+    /// service has already, it changes how the game reaches it.
+    ///
+    /// srs runs the hook with each message of the game, and gives the game what the handler
+    /// writes back. The first byte of a message says what it is:
+    ///
+    /// | message | answer |
+    /// |---|---|
+    /// | `DEVICE_OPEN` | `HRESULT` (4 bytes LE) |
+    /// | `DEVICE_CLOSE` | one byte, 0 |
+    /// | `DEVICE_WRITE`, `DEVICE_WRITE_BEHIND`, then the bytes | `HRESULT` |
+    /// | `DEVICE_READ`, then how many bytes at most (`u32` LE) | `HRESULT`, then the bytes. Must not block: none if there are none yet |
+    /// | `DEVICE_IOCTL`, then code and room for the answer (`u32` LE each), then the input | `HRESULT`, then the output; `S_FALSE` for the usual handling |
+    /// | `DEVICE_MIRROR_EVENT`, then the kind of the mirror, whether it was a write behind and the slot (a byte each), the code (`u32` LE), the name of the mirror after its length (a byte), the request and its answer, each after its length (`u16` LE) | none |
+    /// | `DEVICE_MIRROR_OVERFLOW`, then how many more events were dropped and how many in all (`u64` LE each) | none |
+    ///
+    /// The game waits for all but the last two, which tell afterwards what the game side
+    /// answered from a mirror by itself, on the thread of the plugin. A handler that writes
+    /// nothing back has nothing to say: the game gets `S_OK` and no bytes, and the usual
+    /// handling for an IOCTL.
+    pub add_device: unsafe extern "C" fn(
+        export: H,
+        id: Str,
+        kind: u32,
+        path: Str,
+        param0: u32,
+        param1: u32,
+    ) -> H,
+    /// Mirrors (`state != null`) or clears (`state == null`) a response state on the device that
+    /// `hook` is the hook of: the game side answers requests that match `spec` from it by itself,
+    /// while the plugin is the one that has the device.
+    pub hook_mirror:
+        unsafe extern "C" fn(hook: H, name: Str, spec: *const CMirrorSpec, state: H) -> HResult,
 
     pub add_loader:
         unsafe extern "C" fn(ctx: H, cb: Option<LoaderFn>, user_data: *mut c_void) -> HResult,
@@ -625,7 +621,6 @@ mod tests {
         for (rust_start, c_start) in [
             ("pub struct Api {", "\nstruct srs_api {"),
             ("pub struct CCommand {", "\nstruct srs_command {"),
-            ("pub struct CRawDevice {", "typedef struct srs_raw_device {"),
             ("pub struct CRegistrar {", "typedef struct srs_registrar {"),
             ("pub struct CFile {", "typedef struct srs_file {"),
             ("pub struct CSetting {", "typedef struct srs_setting {"),
@@ -634,7 +629,6 @@ mod tests {
             ("pub struct CMirrorPatch {", "typedef struct srs_mirror_patch {"),
             ("pub struct CWireFraming {", "typedef struct srs_wire_framing {"),
             ("pub struct CMirrorSpec {", "typedef struct srs_mirror_spec {"),
-            ("pub struct CMirrorEvent {", "typedef struct srs_mirror_event {"),
         ] {
             let names = fields(rust, rust_start, rust_name);
             assert!(names.len() > 1, "{rust_start}");
@@ -651,12 +645,11 @@ mod tests {
         let sizes = [
             size_of::<super::Api>(),
             size_of::<super::CCommand>(),
-            size_of::<super::CRawDevice>(),
             size_of::<super::CRegistrar>(),
             size_of::<super::CFile>(),
             size_of::<super::CSetting>(),
             size_of::<super::CSettingText>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [432, 88, 80, 128, 32, 56, 40]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [416, 88, 128, 32, 56, 40]));
     }
 }

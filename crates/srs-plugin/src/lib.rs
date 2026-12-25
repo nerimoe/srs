@@ -79,7 +79,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use device::{Device, Transport};
 use settings::{Setting, Settings};
 
 use abi::{Api, CFile, CRegistrar, HResult, Handle};
@@ -372,6 +371,11 @@ impl Ctx {
     /// `ctx` must be what the `init` callback was called with.
     pub unsafe fn from_raw(ctx: *mut Handle) -> Self {
         Self(H(ctx))
+    }
+
+    /// What [`Self::from_raw`] was made from, for a host.
+    pub fn as_raw(&self) -> *mut Handle {
+        self.0 .0
     }
 
     pub fn log(&self, message: impl Display) {
@@ -686,26 +690,6 @@ impl Ctx {
         get(buf.as_mut_ptr().cast(), buf.len());
         buf.truncate(len);
         Some(String::from_utf8_lossy(&buf).into_owned())
-    }
-
-    /// Registers a raw OS transport under logical `id` (e.g. `nfc`, `io4`, `led15070.0`, `com7`).
-    pub fn register_transport(&self, id: &str, transport: &Transport) -> Result<Device> {
-        let c_id = c_str(id);
-        let (kind, path, port, baud) = match transport {
-            Transport::Virtual => (abi::TRANSPORT_VIRTUAL, None, 0, 0),
-            Transport::Serial { port, baud_rate } => {
-                (abi::TRANSPORT_SERIAL, None, *port, *baud_rate)
-            }
-            Transport::Hid { path, report_len, period_us } => {
-                (abi::TRANSPORT_HID, Some(c_str(path)), *report_len, *period_us)
-            }
-            Transport::Ioctl { path } => (abi::TRANSPORT_IOCTL, Some(c_str(path)), 0, 0),
-        };
-        let path_ptr = path.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
-        let handle = unsafe {
-            (self.0.api().register_transport)(self.0 .0, c_id.as_ptr(), kind, path_ptr, port, baud)
-        };
-        H::check(handle, format!("transport '{id}'")).map(Device)
     }
 
     /// Teaches srs to load another kind of plugin, such as scripts. `f` is asked about every file
@@ -1430,6 +1414,30 @@ impl Export {
         H::check(handle, format!("hook '{name}'")).map(HookRef).map(Hook)
     }
 
+    /// Makes `id` a device of this service, such as `nfc` of `raw.nfc`: a hook of that name
+    /// that only one plugin can have, and through which the game reaches whoever has it, see
+    /// [`device::Device`]. Again for a device that the service has already, it changes how the
+    /// game reaches it.
+    pub fn device(&self, id: &str, transport: &device::Transport) -> Result<Hook> {
+        use device::Transport;
+        let c_id = c_str(id);
+        let (kind, path, port, baud) = match transport {
+            Transport::Virtual => (abi::TRANSPORT_VIRTUAL, None, 0, 0),
+            Transport::Serial { port, baud_rate } => {
+                (abi::TRANSPORT_SERIAL, None, *port, *baud_rate)
+            }
+            Transport::Hid { path, report_len, period_us } => {
+                (abi::TRANSPORT_HID, Some(c_str(path)), *report_len, *period_us)
+            }
+            Transport::Ioctl { path } => (abi::TRANSPORT_IOCTL, Some(c_str(path)), 0, 0),
+        };
+        let path_ptr = path.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let handle = unsafe {
+            (self.0.api().add_device)(self.0 .0, c_id.as_ptr(), kind, path_ptr, port, baud)
+        };
+        H::check(handle, format!("device '{id}'")).map(HookRef).map(Hook)
+    }
+
     /// Current change counter for this exported service (bumped on state and hook mutations).
     pub fn is_stopping(&self) -> bool {
         unsafe { (self.0.api().is_stopping)(self.0 .0) != 0 }
@@ -1772,6 +1780,11 @@ impl HookRef {
             hr if hr < 0 => err("failed to attach hook handler"),
             _ => Ok(()),
         }
+    }
+
+    /// Takes the handlers of this plugin off the hook again, while the plugin goes on.
+    pub fn detach(&self) {
+        unsafe { (self.0.api().hook_detach)(self.0 .0) }
     }
 
     /// Lock-free count of handlers currently attached to this hook chain.

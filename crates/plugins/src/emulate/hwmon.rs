@@ -48,6 +48,7 @@ impl Emulator for Hwmon {
 
 #[cfg(test)]
 mod tests {
+    use crate::host::test::TestDevices as _;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 

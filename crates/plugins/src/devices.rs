@@ -9,13 +9,13 @@
 //! For each kind of device of which the cabinet has one that srs handles, there is a service
 //! `raw.<kind>`, such as `raw.nfc`, while that is so: whoever speaks with devices of that kind
 //! uses it, and so does not run for a cabinet that has none, or whose user has the game talk to
-//! the real ones. Its state `devices` lists them, one per line as in `declare`.
+//! the real ones. The devices are its hooks, each under its name and for one plugin alone: whoever
+//! attaches to one has the device, see [`srs_plugin::device::Device`]. Its state `devices` lists
+//! them, one per line as in `declare`.
 //!
 //! The game learns its devices when it starts (`srs`'s hook `handshake`), so changes apply the
-//! next time it does. A device that nobody has declared is no device.
-//!
-//! The `Hook("resolve")` of the service runs when a plugin looks up a device: plugins may alias or
-//! redirect names, and `devices` makes unused `com<N>` serial ports on demand.
+//! next time it does. A device that nobody has declared is no device: a plugin that wants one of
+//! its own, such as a COM port that the game opens, declares it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use srs_plugin::device::{Declared, Transport};
 use srs_plugin::settings::{Config, Setting, Settings};
 use srs_plugin::srs::Srs;
-use srs_plugin::{Ctx, Export, Flow, MergeMode, Plugin, Result, State, Update};
+use srs_plugin::{Ctx, Export, MergeMode, Plugin, Result, State, Update};
 use winhook::dprintf;
 
 /// `[devices]`: the devices that srs leaves alone.
@@ -160,18 +160,23 @@ fn common() -> Vec<(&'static str, Option<Transport>)> {
     ]
 }
 
+/// A kind of which srs handles a device.
+struct Offered {
+    /// `raw.<kind>`
+    service: Export,
+    /// Its state `devices`
+    listed: State,
+    /// Its devices, and how the game reaches each: not at all (`Transport::Virtual`) for one that
+    /// srs handles no longer while the service stays.
+    devices: BTreeMap<String, Transport>,
+}
+
 /// Which devices there are, and how the game reaches them.
 struct Table {
     ctx: Ctx,
     declare: State,
     disabled: BTreeSet<String>,
-    /// What has been registered, and how.
-    registered: BTreeMap<String, Transport>,
-    /// Of those, what has been declared, rather than asked for by name.
-    declared: BTreeSet<String>,
-    /// The kinds of which srs handles a device, each with its service and the state that lists
-    /// its devices.
-    offered: BTreeMap<String, (Export, State)>,
+    offered: BTreeMap<String, Offered>,
 }
 
 impl Table {
@@ -200,88 +205,80 @@ impl Table {
         all
     }
 
-    fn declared(&self) -> BTreeMap<String, Option<Transport>> {
-        self.devices().into_iter().map(|(id, device)| (id, device.transport)).collect()
+    /// The devices that srs handles now, by their kind, each with its number among them.
+    fn handled(&self) -> BTreeMap<String, Vec<Declared>> {
+        let mut kinds: BTreeMap<String, Vec<Declared>> = BTreeMap::new();
+        for device in self.devices().into_values().filter(|device| device.transport.is_some()) {
+            let (kind, unit) = device.of();
+            let (kind, id) = (kind.to_string(), device.id.clone());
+            let numbered = Declared { id, kind: Some((kind.clone(), unit)), ..device };
+            kinds.entry(kind).or_default().push(numbered);
+        }
+        kinds
+    }
+
+    /// Makes the devices of the kinds that are offered what they are now: reached as declared,
+    /// and not at all those that srs handles no longer.
+    fn sync(&mut self) {
+        let handled = self.handled();
+        for (kind, offered) in &mut self.offered {
+            let now = handled.get(kind).map(Vec::as_slice).unwrap_or_default();
+            let ids: BTreeSet<&String> =
+                now.iter().map(|device| &device.id).chain(offered.devices.keys()).collect();
+            let mut changed = Vec::new();
+            for id in ids {
+                let transport = now.iter().find(|device| device.id == *id);
+                let transport =
+                    transport.and_then(|d| d.transport.clone()).unwrap_or(Transport::Virtual);
+                if offered.devices.get(id) != Some(&transport) {
+                    changed.push((id.clone(), transport));
+                }
+            }
+            for (id, transport) in changed {
+                match offered.service.device(&id, &transport) {
+                    Ok(_) => {
+                        dprintf!(
+                            "Devices: {}\n",
+                            Declared::new(&id, Some(transport.clone())).line()
+                        );
+                        offered.devices.insert(id, transport);
+                    }
+                    Err(why) => dprintf!("Devices: {id}: {}\n", why.0),
+                }
+            }
+        }
     }
 
     /// Provides `raw.<kind>` for each kind of which srs handles a device now, with those
     /// devices, and takes back those of which it handles none any more.
     fn offer(&mut self) {
-        let mut kinds: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for device in self.devices().into_values().filter(|device| device.transport.is_some()) {
-            let (kind, unit) = device.of();
-            let (kind, id) = (kind.to_string(), device.id.clone());
-            let numbered = Declared { id, kind: Some((kind.clone(), unit)), ..device };
-            kinds.entry(kind).or_default().push(numbered.line());
-        }
+        let handled = self.handled();
         let gone: Vec<String> =
-            self.offered.keys().filter(|kind| !kinds.contains_key(*kind)).cloned().collect();
+            self.offered.keys().filter(|kind| !handled.contains_key(*kind)).cloned().collect();
         for kind in gone {
-            if let Some((service, _)) = self.offered.remove(&kind) {
-                let _ = service.withdraw();
+            if let Some(offered) = self.offered.remove(&kind) {
+                let _ = offered.service.withdraw();
             }
         }
-        for (kind, devices) in kinds {
-            if !self.offered.contains_key(&kind) {
-                let service = self.ctx.provide(&format!("raw.{kind}"));
-                let listed = service.and_then(|service| {
-                    Ok((service, service.state("devices", MergeMode::Latest)?))
-                });
-                match listed {
-                    Ok(offered) => _ = self.offered.insert(kind.clone(), offered),
-                    Err(why) => dprintf!("Devices: raw.{kind}: {}\n", why.0),
-                }
-            }
-            if let Some((_, listed)) = self.offered.get(&kind) {
-                listed.set(devices.join("\n").as_bytes());
+        let new: Vec<&String> =
+            handled.keys().filter(|kind| !self.offered.contains_key(*kind)).collect();
+        for kind in new {
+            let service = self.ctx.provide(&format!("raw.{kind}"));
+            let offered = service.and_then(|service| {
+                let listed = service.state("devices", MergeMode::Latest)?;
+                Ok(Offered { service, listed, devices: BTreeMap::new() })
+            });
+            match offered {
+                Ok(offered) => _ = self.offered.insert(kind.clone(), offered),
+                Err(why) => dprintf!("Devices: raw.{kind}: {}\n", why.0),
             }
         }
-    }
-
-    /// Registers what is declared now. Devices no longer there are no longer reached.
-    fn sync(&mut self) {
-        let declared = self.declared();
-        let ids: BTreeSet<String> = declared.keys().chain(&self.declared).cloned().collect();
-        for id in ids {
-            let transport = match declared.get(&id) {
-                Some(Some(transport)) => transport.clone(),
-                // It was there, and the game must not reach it through srs any more.
-                _ if self.registered.contains_key(&id) => Transport::Virtual,
-                _ => continue,
-            };
-            self.register(&id, transport);
-            self.declared.insert(id);
-        }
-    }
-
-    fn register(&mut self, id: &str, transport: Transport) {
-        if self.registered.get(id) == Some(&transport) {
-            return;
-        }
-        if self.ctx.register_transport(id, &transport).is_ok() {
-            dprintf!("Devices: {}\n", Declared::new(id, Some(transport.clone())).line());
-            self.registered.insert(id.to_string(), transport);
-        }
-    }
-
-    /// Makes `name` a device if it is one: one that is declared, or an unused `com<N>`.
-    fn resolve(&mut self, name: &str) {
+        // The devices are there before whoever takes them reads which there are.
         self.sync();
-        if self.registered.contains_key(name) {
-            return;
-        }
-        let port = name.strip_prefix("com").and_then(|n| n.parse::<u32>().ok()).filter(|&n| n > 0);
-        // Nobody has declared it: there is no such device.
-        let Some(port) = port else { return };
-        let taken = self
-            .registered
-            .values()
-            .any(|transport| matches!(transport, Transport::Serial { port: p, .. } if *p == port));
-        match taken {
-            true => dprintf!("Devices: COM{port} belongs to a declared device, use its name\n"),
-            false => {
-                let serial = Transport::Serial { port, baud_rate: 115200 };
-                self.register(name, serial);
+        for (kind, devices) in handled {
+            if let Some(offered) = self.offered.get(&kind) {
+                let lines: Vec<String> = devices.iter().map(Declared::line).collect();
+                offered.listed.set(lines.join("\n").as_bytes());
             }
         }
     }
@@ -298,39 +295,24 @@ impl Plugin for DeviceTable {
 
     fn start(ctx: Ctx, config: Disabled, srs: Srs) -> Result<Self> {
         let svc = ctx.provide("devices")?;
-        let (declare, resolve) = (svc.state("declare", MergeMode::Keyed)?, svc.hook("resolve")?);
-        let (registered, declared, offered) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
+        let declare = svc.state("declare", MergeMode::Keyed)?;
         let (declare_, disabled) = (declare.clone(), config.0);
-        let table = Table { ctx, declare: declare_, disabled, registered, declared, offered };
+        let table = Table { ctx, declare: declare_, disabled, offered: BTreeMap::new() };
         let table = Arc::new(Mutex::new(table));
         // As any plugin would, see `Devices::declare`.
         let common = common().into_iter().map(|(id, t)| Declared::new(id, t).line());
         declare.set(common.collect::<Vec<_>>().join("\n").as_bytes());
-        table.lock().unwrap().sync();
         table.lock().unwrap().offer();
         // The plugin of the game may declare its devices at any time.
         let (declared, known) = (declare.clone(), table.clone());
         declare.subscribe(false, move |_| {
             describe(ctx, &declared);
-            let mut table = known.lock().unwrap();
-            table.sync();
-            table.offer();
+            known.lock().unwrap().offer();
         })?;
         describe(ctx, &declare);
-        let by_name = table.clone();
-        resolve.attach(move |h| {
-            if let Ok(name) = std::str::from_utf8(h.data()) {
-                by_name.lock().unwrap().resolve(name);
-            }
-            Flow::Stop
-        })?;
         let before_game = table.clone();
         // What the user has turned on or off since counts from here on: for this game.
-        srs.on_handshake(move || {
-            let mut table = before_game.lock().unwrap();
-            table.sync();
-            table.offer();
-        })?;
+        srs.on_handshake(move || before_game.lock().unwrap().offer())?;
         Ok(Self(table))
     }
 

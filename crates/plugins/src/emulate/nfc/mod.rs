@@ -462,6 +462,7 @@ impl Emulator for NfcReader {
 mod tests {
     use super::*;
     use crate::emulate::test::Rig;
+    use crate::host::test::TestDevices as _;
 
     type NfcRig = Rig<crate::frame::Reader>;
 

@@ -153,7 +153,7 @@ impl RawDevice for Bridge {
     }
 }
 
-struct SerialBridge;
+struct SerialBridge(#[allow(dead_code)] srs_plugin::Subscription);
 export!(SerialBridge);
 
 impl Plugin for SerialBridge {
@@ -166,35 +166,39 @@ impl Plugin for SerialBridge {
         if port.is_empty() {
             return Err(Error("no port in srs.toml".into()));
         }
-        let bridge = Bridge { ctx, device: devices.get(&device)?, port: Arc::default() };
-
-        // Not having the device is nothing unusual, so wait for it, again and again.
-        ctx.spawn("connect", move |stop| {
-            let mut pause = Duration::ZERO;
-            let mut waiting = false;
-            while stop.sleep(pause) {
-                pause = Duration::from_secs(1);
-                if bridge.port.lock().unwrap().is_some() {
-                    continue;
-                }
-                match Port::open(&port, baud) {
-                    Ok(open) => {
-                        *bridge.port.lock().unwrap() = Some(open);
-                        waiting = false;
-                        // From now on the built-in emulation of this device stands by.
-                        if bridge.device.claim(bridge.clone()).is_err() {
-                            return;
+        // Whenever srs handles the device: it is of the service `raw.<kind>` of its kind.
+        let name = device.clone();
+        let taken = devices.when_device(ctx, &name, move |ctx, taken| {
+            let bridge = Bridge { ctx, device: taken, port: Arc::default() };
+            let (device, port) = (device.clone(), port.clone());
+            // Not having the device is nothing unusual, so wait for it, again and again.
+            ctx.spawn("connect", move |stop| {
+                let mut pause = Duration::ZERO;
+                let mut waiting = false;
+                while stop.sleep(pause) {
+                    pause = Duration::from_secs(1);
+                    if bridge.port.lock().unwrap().is_some() {
+                        continue;
+                    }
+                    match Port::open(&port, baud) {
+                        Ok(open) => {
+                            *bridge.port.lock().unwrap() = Some(open);
+                            waiting = false;
+                            // From now on the built-in emulation of this device stands by.
+                            if bridge.device.claim(bridge.clone()).is_err() {
+                                return;
+                            }
+                            ctx.log(format!("{device} is connected to {port}"));
                         }
-                        ctx.log(format!("{device} is connected to {port}"));
+                        Err(e) if !waiting => {
+                            waiting = true;
+                            ctx.log(format!("waiting for {port}: {e}"));
+                        }
+                        Err(_) => {}
                     }
-                    Err(e) if !waiting => {
-                        waiting = true;
-                        ctx.log(format!("waiting for {port}: {e}"));
-                    }
-                    Err(_) => {}
                 }
-            }
+            })
         })?;
-        Ok(Self)
+        Ok(Self(taken))
     }
 }

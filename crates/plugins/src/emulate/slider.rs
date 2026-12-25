@@ -105,6 +105,7 @@ impl Emulator for Slider {
 
 #[cfg(test)]
 mod tests {
+    use crate::host::test::TestDevices as _;
     use srs_sega::Slider as Touch;
 
     use super::*;

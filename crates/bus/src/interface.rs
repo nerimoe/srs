@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use winhook::dprintf;
 
-use crate::plugin::{HandleToken, Plugin};
+use crate::plugin::{Entered, HandleToken, Plugin};
 
 const SLOW_HANDLER: Duration = Duration::from_millis(50);
 const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -47,7 +47,8 @@ pub(crate) fn without<T: Clone>(
     list.iter().filter(|e| !std::ptr::eq(Arc::as_ptr(owner(e)), plugin)).cloned().collect()
 }
 
-pub type HookFn = Arc<dyn Fn(&mut HookBuf<'_>) -> HookFlow + Send + Sync>;
+pub type HookHandler = dyn Fn(&mut HookBuf<'_>) -> HookFlow + Send + Sync;
+pub type HookFn = Arc<HookHandler>;
 
 /// How multiple connection sources of a [`State`] are merged into its value by the core.
 #[repr(u32)]
@@ -1719,6 +1720,29 @@ pub struct Hook {
     exclusive: bool,
     next_token: AtomicU64,
     in_flight: Mutex<Vec<InFlight>>,
+    /// Run when its handlers have changed, see [`Self::on_changed`].
+    on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// The handler that a hook goes to first, with its plugin held: the plugin does not stop while
+/// this exists. For a hook that the core runs by itself, such as that of a device.
+pub struct HookCall {
+    hook: Arc<Hook>,
+    entry: HookEntry,
+    _entered: Entered,
+}
+
+impl HookCall {
+    /// Runs the handler on `buf`, as [`Hook::run_buf`] would.
+    pub fn run(&self, buf: &mut HookBuf<'_>) -> HookFlow {
+        let _guard = InFlightGuard::new(&self.hook, &self.entry);
+        (self.entry.handler)(buf)
+    }
+
+    /// Tells one handler from another, also one that is gone.
+    pub fn handler(&self) -> &HookFn {
+        &self.entry.handler
+    }
 }
 
 impl Default for Hook {
@@ -1733,6 +1757,7 @@ impl Default for Hook {
             exclusive: false,
             next_token: AtomicU64::new(0),
             in_flight: Mutex::default(),
+            on_change: OnceLock::new(),
         }
     }
 }
@@ -1768,6 +1793,15 @@ impl Hook {
         if let Some(w) = self.claims.get().filter(|_| self.exclusive) {
             w.notify();
         }
+        if let Some(f) = self.on_change.get() {
+            f();
+        }
+    }
+
+    /// Runs `f` whenever the handlers of the hook have changed, after they have. Only the first
+    /// `f` counts.
+    pub(crate) fn on_changed(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_change.set(Box::new(f));
     }
 
     pub fn label(&self) -> &str {
@@ -1788,7 +1822,8 @@ impl Hook {
         plugin.own(move || hook.detach(&owner));
     }
 
-    fn detach(&self, plugin: &Arc<Plugin>) {
+    /// Takes the handlers of `plugin` off again, while the plugin goes on.
+    pub fn detach(&self, plugin: &Arc<Plugin>) {
         let mut entries = self.entries.lock().unwrap();
         let before = entries.len();
         *entries = without(&entries, plugin, |e| &e.plugin);
@@ -1824,6 +1859,9 @@ impl Hook {
                 if let Some(w) = self.watch.get() {
                     w.notify();
                 }
+                if let Some(f) = self.on_change.get() {
+                    f();
+                }
                 return Some((plugin, elapsed));
             }
         }
@@ -1833,6 +1871,21 @@ impl Hook {
     /// In the order in which they are called
     pub(crate) fn owners(&self) -> Vec<Arc<Plugin>> {
         self.entries.lock().unwrap().iter().map(|e| e.plugin.clone()).collect()
+    }
+
+    /// The plugin that the hook goes to first now, with its handler.
+    pub(crate) fn winner(&self) -> Option<(Arc<Plugin>, HookFn)> {
+        let entries = self.entries.lock().unwrap();
+        entries.iter().find(|e| e.plugin.alive()).map(|e| (e.plugin.clone(), e.handler.clone()))
+    }
+
+    /// The handler that the hook goes to first now, held so that it can be run.
+    pub fn first(self: &Arc<Self>) -> Option<HookCall> {
+        let entries = self.entries.lock().unwrap().clone();
+        entries.iter().find_map(|entry| {
+            let entered = entry.plugin.enter()?;
+            Some(HookCall { hook: self.clone(), entry: entry.clone(), _entered: entered })
+        })
     }
 
     /// Lock-free count of handlers currently attached to this hook chain.

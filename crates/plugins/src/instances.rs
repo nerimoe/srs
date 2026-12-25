@@ -1280,6 +1280,7 @@ pub fn watch(context: &'static Context, path: PathBuf, folder: PathBuf, files: V
 
 #[cfg(test)]
 mod tests {
+    use crate::host::test::TestDevices as _;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -1417,7 +1418,7 @@ mod tests {
             let before = settled(context);
             let names = context.instances.running();
             assert!(
-                names.len() >= 12 && before.iter().any(|(what, _)| what == "dev.nfc"),
+                names.len() >= 12 && before.iter().any(|(what, _)| what == "raw.nfc.nfc"),
                 "{names:?}"
             );
             for name in &names {
@@ -1731,7 +1732,7 @@ mod tests {
         let (hook, event) =
             (svc.hook("hook").unwrap(), svc.state("event", srs_plugin::MergeMode::Latest).unwrap());
         let state = svc.state("state", srs_plugin::MergeMode::Highest).unwrap();
-        t.bus.register_device("dev", bus::Transport::Ioctl { path: "x".into() });
+        t.bus.test_device_with("dev", bus::Transport::Ioctl { path: "x".into() });
 
         struct Echo(Arc<()>);
         impl RawDevice for Echo {
@@ -1894,7 +1895,7 @@ mod tests {
 
         pub fn context() -> &'static Context {
             let c = super::context();
-            c.bus.register_device("x", bus::Transport::Ioctl { path: "x".into() });
+            c.bus.test_device_with("x", bus::Transport::Ioctl { path: "x".into() });
             add(c, None, |reg| {
                 reg.name("frame.x").provides("frame.x").on_init(parse);
             });
@@ -2007,7 +2008,7 @@ mod tests {
         });
         c.instances.settle(c);
         assert_eq!((running().as_str(), layers::ask(c, &[]).as_str()), ("raw", "raw"));
-        assert_eq!(why("frame.x"), "device 'x' belongs to 'raw'");
+        assert_eq!(why("frame.x"), "x of 'raw.x' belongs to 'raw'");
         c.instances.switch(c, "raw", false);
 
         // Another parser, for all others
@@ -2020,7 +2021,9 @@ mod tests {
         c.instances.switch(c, "other_frame", false);
         assert_eq!((running().as_str(), layers::ask(c, &[]).as_str()), (all, "emulate.x"));
         c.instances.stop_all(c);
-        assert_eq!(registrations(c), []);
+        // The device of the test is of a plugin that is none of these.
+        let left = [("svc.raw.x".to_string(), "devices.x".to_string())];
+        assert_eq!(registrations(c), left);
     }
 
     #[test]
@@ -2206,7 +2209,7 @@ mod tests {
     fn hung_handler_that_returns_becomes_failed_and_can_restart() {
         use std::sync::mpsc;
         let c = context();
-        c.bus.register_device("x", bus::Transport::Ioctl { path: "x".into() });
+        c.bus.test_device_with("x", bus::Transport::Ioctl { path: "x".into() });
         add(c, None, |reg| {
             reg.name("frame.x").provides("frame.x").on_init(layers::parse);
         });
@@ -2279,7 +2282,7 @@ mod tests {
     fn hung_handler_that_never_returns_becomes_stuck() {
         use std::sync::mpsc;
         let c = context();
-        c.bus.register_device("x", bus::Transport::Ioctl { path: "x".into() });
+        c.bus.test_device_with("x", bus::Transport::Ioctl { path: "x".into() });
         add(c, None, |reg| {
             reg.name("frame.x").provides("frame.x").on_init(layers::parse);
         });

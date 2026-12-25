@@ -3,13 +3,82 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
+use windows_sys::Win32::Foundation::{E_FAIL, S_FALSE, S_OK};
 
-use crate::interface::{ChangeWatch, State, StateMirror};
+use crate::interface::{Hook, HookBuf, HookCall, HookFlow, HookFn, Interface, State, StateMirror};
 use crate::mirror::{
     MirrorEvent, MirrorKind, MirrorQuery, MirrorSpec, ShmMirrorSpec, MAX_MIRROR_SLOTS,
 };
-use crate::plugin::{Entered, Plugin};
+use crate::plugin::Plugin;
+
+/// What the hook of a device is run with, and what its handler answers: the messages of the game
+/// side, as they come over the pipe. The first byte says what it is.
+///
+/// | request | answer |
+/// |---|---|
+/// | [`OPEN`] | `HRESULT` (4 bytes LE) |
+/// | [`CLOSE`] | one byte, 0 |
+/// | [`WRITE`], [`WRITE_BEHIND`], then the bytes | `HRESULT` |
+/// | [`READ`], then how many bytes at most (`u32` LE) | `HRESULT`, then the bytes |
+/// | [`IOCTL`], then code and room for the answer (`u32` LE each), then the input | `HRESULT`, then the output; `S_FALSE` for the usual handling |
+/// | [`MIRROR_EVENT`], see [`mirror_event`] | none |
+/// | [`MIRROR_OVERFLOW`], then how many more were dropped and how many in all (`u64` LE each) | none |
+///
+/// A handler that does not answer counts as one that has nothing to say: the game gets `S_OK`
+/// and no bytes, and the usual handling for an IOCTL.
+pub mod wire {
+    pub const OPEN: u8 = 11;
+    pub const CLOSE: u8 = 12;
+    pub const WRITE: u8 = 13;
+    pub const READ: u8 = 14;
+    pub const IOCTL: u8 = 15;
+    pub const WRITE_BEHIND: u8 = 16;
+    /// What the game side answered from a mirror by itself, told afterwards on the thread of the
+    /// plugin: the kind of the mirror, whether it was a write behind (1) and the slot (a byte
+    /// each), the code (`u32` LE), the name of the mirror, the request and its answer (each after
+    /// its length, a byte for the name and `u16` LE for the others).
+    pub const MIRROR_EVENT: u8 = 17;
+    pub const MIRROR_OVERFLOW: u8 = 18;
+
+    use super::{MirrorEvent, MirrorKind};
+
+    pub fn mirror_event(event: &MirrorEvent<'_>) -> Vec<u8> {
+        let name = &event.slot_name.as_bytes()[..event.slot_name.len().min(255)];
+        let req = &event.req[..event.req.len().min(u16::MAX as usize)];
+        let reply = &event.reply[..event.reply.len().min(u16::MAX as usize)];
+        let mut out = vec![MIRROR_EVENT, event.kind as u8, event.write_behind as u8];
+        out.push(event.slot_idx as u8);
+        out.extend_from_slice(&event.code.to_le_bytes());
+        out.push(name.len() as u8);
+        out.extend_from_slice(name);
+        for part in [req, reply] {
+            out.extend_from_slice(&(part.len() as u16).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    /// The event in a [`MIRROR_EVENT`] message.
+    pub fn parse_mirror_event(message: &[u8]) -> Option<MirrorEvent<'_>> {
+        let (head, rest) = message.split_at_checked(9)?;
+        let (name, rest) = rest.split_at_checked(head[8] as usize)?;
+        fn part(rest: &[u8]) -> Option<(&[u8], &[u8])> {
+            let (len, rest) = rest.split_at_checked(2)?;
+            rest.split_at_checked(u16::from_le_bytes([len[0], len[1]]) as usize)
+        }
+        let (req, rest) = part(rest)?;
+        let (reply, _) = part(rest)?;
+        Some(MirrorEvent {
+            kind: MirrorKind::from_u8(head[1]).unwrap_or(MirrorKind::None),
+            write_behind: head[2] != 0,
+            slot_idx: head[3] as usize,
+            code: u32::from_le_bytes([head[4], head[5], head[6], head[7]]),
+            slot_name: std::str::from_utf8(name).ok()?,
+            req,
+            reply,
+        })
+    }
+}
 
 /// Raw Win32 I/O handler for a claimed OS transport.
 pub trait RawDevice: Send + Sync {
@@ -61,27 +130,126 @@ pub trait RawDevice: Send + Sync {
     fn on_mirror_overflow(&self, _delta: u64, _total: u64) {}
 }
 
-/// The plugin behind a device, which does not stop while this exists.
-pub struct Claimed {
-    raw: Arc<dyn RawDevice>,
-    _entered: Entered,
+/// A handler for the hook of a device that hands its messages to `raw`, see [`wire`].
+pub fn serve(raw: Arc<dyn RawDevice>) -> HookFn {
+    let le = |bytes: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    Arc::new(move |buf: &mut HookBuf<'_>| {
+        let message = buf.as_slice().to_vec();
+        let Some((&what, data)) = message.split_first() else {
+            return HookFlow::Stop;
+        };
+        let answered = |result: Result<usize, HRESULT>, out: &mut Vec<u8>| match result {
+            Ok(n) => {
+                out.truncate(4 + n.min(out.len() - 4));
+                out[..4].copy_from_slice(&S_OK.to_le_bytes());
+            }
+            Err(hr) => *out = hr.to_le_bytes().to_vec(),
+        };
+        match what {
+            wire::OPEN => buf.set(&raw.on_open().to_le_bytes()),
+            wire::CLOSE => {
+                raw.on_close();
+                buf.set(&[0]);
+            }
+            wire::WRITE => buf.set(&raw.on_write(data).to_le_bytes()),
+            wire::WRITE_BEHIND => buf.set(&raw.on_write_behind(data).to_le_bytes()),
+            wire::READ => {
+                let Some(max) = le(data, 0) else {
+                    return HookFlow::Stop;
+                };
+                let mut out = vec![0u8; 4 + max as usize];
+                let result = raw.on_read(&mut out[4..]);
+                answered(result, &mut out);
+                buf.set(&out);
+            }
+            wire::IOCTL => {
+                let (Some(code), Some(cap)) = (le(data, 0), le(data, 4)) else {
+                    return HookFlow::Stop;
+                };
+                let mut out = vec![0u8; 4 + cap as usize];
+                let result = raw.on_ioctl(code, &data[8..], &mut out[4..]);
+                answered(result, &mut out);
+                buf.set(&out);
+            }
+            wire::MIRROR_EVENT => {
+                if let Some(event) = wire::parse_mirror_event(&message) {
+                    raw.on_mirror_event(&event);
+                }
+            }
+            wire::MIRROR_OVERFLOW => {
+                let count = |at: usize| -> Option<u64> {
+                    Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+                };
+                if let (Some(delta), Some(total)) = (count(0), count(8)) {
+                    raw.on_mirror_overflow(delta, total);
+                }
+            }
+            _ => buf.set(&E_FAIL.to_le_bytes()),
+        }
+        HookFlow::Stop
+    })
 }
 
-impl Claimed {
-    /// Tells one claim from another.
-    pub fn same_as(&self, other: &Arc<dyn RawDevice>) -> bool {
-        Arc::ptr_eq(&self.raw, other)
+/// Speaks with whoever has a device as the game does, without a game: for tests. See [`wire`].
+pub struct Game(HookCall);
+
+impl Game {
+    fn ask(&self, message: &[u8]) -> Option<Vec<u8>> {
+        let mut answer = message.to_vec();
+        let mut buf = HookBuf::dynamic(&mut answer);
+        self.0.run(&mut buf);
+        buf.is_modified().then_some(answer)
     }
 
-    pub fn handler(&self) -> Arc<dyn RawDevice> {
-        self.raw.clone()
+    fn result(answer: Option<&[u8]>, otherwise: HRESULT) -> HRESULT {
+        let head = answer.and_then(|answer| answer.get(..4));
+        head.map_or(otherwise, |head| HRESULT::from_le_bytes(head.try_into().unwrap()))
     }
-}
 
-impl std::ops::Deref for Claimed {
-    type Target = dyn RawDevice;
-    fn deref(&self) -> &Self::Target {
-        &*self.raw
+    /// What the answer to a read or an IOCTL puts into `out`.
+    fn taken(
+        answer: Option<Vec<u8>>,
+        otherwise: HRESULT,
+        out: &mut [u8],
+    ) -> Result<usize, HRESULT> {
+        match Self::result(answer.as_deref(), otherwise) {
+            S_OK => {
+                let data = answer.as_deref().map_or(&[][..], |answer| &answer[4..]);
+                let n = data.len().min(out.len());
+                out[..n].copy_from_slice(&data[..n]);
+                Ok(n)
+            }
+            hr => Err(hr),
+        }
+    }
+
+    pub fn on_open(&self) -> HRESULT {
+        Self::result(self.ask(&[wire::OPEN]).as_deref(), S_OK)
+    }
+
+    pub fn on_close(&self) {
+        self.ask(&[wire::CLOSE]);
+    }
+
+    pub fn on_write(&self, data: &[u8]) -> HRESULT {
+        Self::result(self.ask(&[&[wire::WRITE][..], data].concat()).as_deref(), S_OK)
+    }
+
+    pub fn on_write_behind(&self, data: &[u8]) -> HRESULT {
+        Self::result(self.ask(&[&[wire::WRITE_BEHIND][..], data].concat()).as_deref(), S_OK)
+    }
+
+    pub fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
+        let message = [&[wire::READ][..], &(out.len() as u32).to_le_bytes()].concat();
+        Self::taken(self.ask(&message), S_OK, out)
+    }
+
+    pub fn on_ioctl(&self, code: u32, data: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+        let room = (out.len() as u32).to_le_bytes();
+        let message = [&[wire::IOCTL][..], &code.to_le_bytes(), &room, data].concat();
+        Self::taken(self.ask(&message), S_FALSE, out)
     }
 }
 
@@ -244,33 +412,49 @@ impl MirrorState {
     }
 }
 
-/// A pure raw OS channel on the bus.
+/// A raw OS channel on the bus: a hook that only one plugin can have, see [`wire`], and how the
+/// game reaches what is behind it.
 ///
 /// Only claimed channels are announced to the hook DLL; unclaimed channels pass straight through
 /// to real Windows hardware. What the bytes mean is up to plugins.
 pub struct Device {
-    /// Logical ID, e.g. `nfc`, `io4`, `led15070.0`, `com7`.
+    /// Logical ID, e.g. `nfc`, `io4`, `led_1p`: the name of its hook in its service.
     pub id: String,
     /// How the game reaches it, which may change until a game is told.
     transport: RwLock<Transport>,
-    claims: RwLock<Vec<(Arc<Plugin>, Arc<dyn RawDevice>)>>,
-    // Lock order invariant: always lock `mirrors` BEFORE `claims` and BEFORE any `MirrorSink`.
+    /// Who answers for it: the plugin that the hook goes to.
+    hook: Arc<Hook>,
+    /// The service that it is a member of.
+    home: Weak<Interface>,
+    // Lock order invariant: always lock `mirrors` BEFORE the handlers of `hook` and BEFORE any
+    // `MirrorSink`.
     mirrors: RwLock<MirrorState>,
     overflow_total: AtomicU64,
-    /// Told when who has claimed it changes, see [`crate::Bus::claims`].
-    claimed: Arc<ChangeWatch>,
 }
 
 impl Device {
-    pub(crate) fn new(id: String, transport: Transport, claimed: Arc<ChangeWatch>) -> Self {
-        Self {
+    pub(crate) fn new(
+        id: String,
+        transport: Transport,
+        hook: Arc<Hook>,
+        home: &Arc<Interface>,
+    ) -> Arc<Self> {
+        let device = Arc::new(Self {
             id,
-            claimed,
+            hook: hook.clone(),
+            home: Arc::downgrade(home),
             transport: RwLock::new(transport),
-            claims: RwLock::default(),
             mirrors: RwLock::default(),
             overflow_total: AtomicU64::new(0),
-        }
+        });
+        // The answers of whoever had it before are no longer for the game.
+        let ours = Arc::downgrade(&device);
+        hook.on_changed(move || {
+            if let Some(device) = ours.upgrade() {
+                device.sync_mirrors();
+            }
+        });
+        device
     }
 
     pub fn transport(&self) -> Transport {
@@ -281,27 +465,27 @@ impl Device {
         *self.transport.write().unwrap() = transport;
     }
 
-    pub(crate) fn claim(self: &Arc<Self>, plugin: &Arc<Plugin>, raw: Arc<dyn RawDevice>) {
-        let mut claims = self.claims.write().unwrap();
-        claims.push((plugin.clone(), raw));
-        claims.sort_by_key(|(plugin, _)| plugin.priority_key());
-        drop(claims);
-        // Clear any prior claimant's mirrors immediately on claim/handover (`0 ms`).
-        self.sync_mirrors();
-        self.claimed.notify();
-        let (device, owner) = (self.clone(), plugin.clone());
-        plugin.own(move || device.unclaim(&owner));
+    /// Whoever attaches to it has claimed the device.
+    pub fn hook(&self) -> &Arc<Hook> {
+        &self.hook
     }
 
-    pub(crate) fn unclaim(&self, plugin: &Arc<Plugin>) {
-        self.claims.write().unwrap().retain(|(p, _)| !Arc::ptr_eq(p, plugin));
-        self.remove_mirrors_of(plugin);
-        self.claimed.notify();
+    pub(crate) fn is_in(&self, service: &Arc<Interface>) -> bool {
+        std::ptr::eq(self.home.as_ptr(), Arc::as_ptr(service))
+    }
+
+    /// Claims the device for `raw`, see [`serve`]. The highest-priority claimant wins.
+    pub fn claim(&self, plugin: &Arc<Plugin>, raw: Arc<dyn RawDevice>) {
+        self.hook.attach(plugin, serve(raw));
+    }
+
+    /// Gives the device back to whoever else wants it.
+    pub fn release(&self, plugin: &Arc<Plugin>) {
+        self.hook.detach(plugin);
     }
 
     fn winner_plugin(&self) -> Option<Arc<Plugin>> {
-        let claims = self.claims.read().unwrap();
-        claims.iter().rev().find(|(p, _)| p.alive()).map(|(p, _)| p.clone())
+        self.hook.winner().map(|(plugin, _)| plugin)
     }
 
     fn is_winner(&self, plugin: &Arc<Plugin>) -> bool {
@@ -567,7 +751,7 @@ impl Device {
         let total =
             self.overflow_total.fetch_add(dropped, Ordering::Relaxed).saturating_add(dropped);
         let m = self.mirrors.read().unwrap();
-        let Some((plugin, raw)) = self.winner_claim() else {
+        let Some((plugin, handler)) = self.hook.winner() else {
             return;
         };
         let mut names: [String; MAX_MIRROR_SLOTS] = Default::default();
@@ -578,9 +762,10 @@ impl Device {
         }
         drop(m);
         plugin.post(move || {
+            let tell = |mut message: Vec<u8>| _ = handler(&mut HookBuf::dynamic(&mut message));
             for ev in &events {
                 let slot_name = names.get(ev.slot_idx).map_or("", String::as_str);
-                raw.on_mirror_event(&MirrorEvent {
+                tell(wire::mirror_event(&MirrorEvent {
                     slot_idx: ev.slot_idx,
                     slot_name,
                     kind: ev.kind,
@@ -588,38 +773,30 @@ impl Device {
                     write_behind: ev.write_behind,
                     req: &ev.req,
                     reply: &ev.reply,
-                });
+                }));
             }
             if dropped > 0 {
-                raw.on_mirror_overflow(dropped, total);
+                let mut message = vec![wire::MIRROR_OVERFLOW];
+                message.extend_from_slice(&dropped.to_le_bytes());
+                message.extend_from_slice(&total.to_le_bytes());
+                tell(message);
             }
         });
     }
 
-    /// The highest-priority live plugin claiming this channel, and its `RawDevice`.
-    fn winner_claim(&self) -> Option<(Arc<Plugin>, Arc<dyn RawDevice>)> {
-        let claims = self.claims.read().unwrap();
-        claims.iter().rev().find(|(p, _)| p.alive()).map(|(p, raw)| (p.clone(), raw.clone()))
+    /// Whoever has the device now, to speak with as the game does: for tests.
+    pub fn raw(&self) -> Option<Game> {
+        self.hook.first().map(Game)
     }
 
     /// True when at least one live plugin has claimed this raw transport.
     pub fn is_active(&self) -> bool {
-        self.claims.read().unwrap().iter().any(|(p, _)| p.alive())
-    }
-
-    /// The highest-priority live `RawDevice` claiming this channel.
-    pub fn raw(&self) -> Option<Claimed> {
-        let claims = self.claims.read().unwrap();
-        claims
-            .iter()
-            .rev()
-            .find_map(|(p, raw)| Some(Claimed { _entered: p.enter()?, raw: raw.clone() }))
+        self.winner_plugin().is_some()
     }
 
     /// Live plugins claiming this channel, effective one first.
     pub fn claimants(&self) -> Vec<Arc<Plugin>> {
-        let claims = self.claims.read().unwrap();
-        claims.iter().rev().map(|(p, _)| p.clone()).filter(|p| p.alive()).collect()
+        self.hook.owners().into_iter().filter(|p| p.alive()).collect()
     }
 }
 
@@ -648,14 +825,14 @@ mod tests {
     #[test]
     fn a_change_while_a_mirror_is_bound_is_not_lost() {
         let bus = Bus::default();
-        let device = bus.add_device("dev");
+        let device = bus.test_device("dev");
         let plugin = bus.add_plugin("frame", "frame").unwrap();
         let svc = bus.provide_service(&plugin, "frame").unwrap();
         svc.add("answer", Member::State(Arc::new(State::new(MergeMode::Highest))));
         let (answer, conn) = bus.connect_state(&plugin, &svc, "answer", "").unwrap();
         answer.set_with(&conn, b"old");
-        let claimed = bus.device(&plugin, "dev").unwrap();
-        assert!(claimed.claim(&plugin, Arc::new(Quiet)));
+        let claimed = device.clone();
+        claimed.claim(&plugin, Arc::new(Quiet));
 
         // Changed right after the mirror was attached, before the value read then is taken: that
         // value is older than the change and must not replace it.

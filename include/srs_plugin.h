@@ -21,7 +21,7 @@
        srs_state_subscribe, srs_state_set, ...  use what the service `nfc` offers
        srs_on_command, srs_on_reply       answer commands of the game along with others: `mux.nfc`
        srs_claim_commands                 answer all of them alone: `frame.nfc`
-       srs_claim_device                   be the hardware: the device `nfc` of the service `devices`
+       srs_claim_device                   be the hardware: the device `nfc` of the service `raw.nfc`
 
    Built-in plugins and external DLLs start in topological order (`provides -> uses`).
    At runtime, external plugins always outrank built-in plugins; among external plugins, later
@@ -108,7 +108,15 @@
 #define SRS_CHECKSUM_NEG_SUM 2
 #define SRS_CHECKSUM_XOR     3
 
-#define SRS_MIRROR_EVENT_FLAG_WRITE_BEHIND (1u << 0)
+/* What the hook of a device is run with, see srs_add_device: the first byte of the message. */
+#define SRS_DEVICE_OPEN            11
+#define SRS_DEVICE_CLOSE           12
+#define SRS_DEVICE_WRITE           13
+#define SRS_DEVICE_READ            14
+#define SRS_DEVICE_IOCTL           15
+#define SRS_DEVICE_WRITE_BEHIND    16
+#define SRS_DEVICE_MIRROR_EVENT    17
+#define SRS_DEVICE_MIRROR_OVERFLOW 18
 
 /* First byte of a setting's value, and what kind of setting it is */
 #define SRS_VALUE_ANY  0 /* Only for describing settings */
@@ -133,7 +141,6 @@ typedef struct srs_exported { const srs_api *api; } srs_exported;
 typedef struct srs_state { const srs_api *api; } srs_state;
 typedef struct srs_subscription { const srs_api *api; } srs_subscription;
 typedef struct srs_forward { const srs_api *api; } srs_forward;
-typedef struct srs_device { const srs_api *api; } srs_device;
 typedef struct srs_hook { const srs_api *api; } srs_hook;
 typedef struct srs_hook_ref { const srs_api *api; } srs_hook_ref;
 
@@ -211,11 +218,12 @@ struct srs_command {
     size_t out_len;
 };
 
+/* What the game process answered from a mirror by itself, see srs_raw_device. Only valid during
+   the call. */
 typedef struct srs_mirror_event {
-    uint32_t struct_size;
-    uint32_t kind;      /* SRS_MIRROR_* */
-    uint32_t code;      /* IOCTL code or 0 */
-    uint32_t flags;     /* SRS_MIRROR_EVENT_FLAG_* */
+    uint32_t kind;        /* SRS_MIRROR_* */
+    uint32_t code;        /* IOCTL code or 0 */
+    int32_t write_behind; /* Nonzero for a write that the game side sent on by itself */
     const char *slot_name;
     const uint8_t *req;
     size_t req_len;
@@ -223,9 +231,9 @@ typedef struct srs_mirror_event {
     size_t reply_len;
 } srs_mirror_event;
 
-/* Raw access to a device, below its command parser. Unused callbacks may be NULL. */
+/* Raw access to a device, below its command parser, for srs_claim_device: the messages of the
+   device's hook as calls. Unused callbacks may be NULL. */
 typedef struct srs_raw_device {
-    uint32_t struct_size;
     void *user_data;
     HRESULT (*on_open)(void *user_data);
     void (*on_close)(void *user_data);
@@ -241,6 +249,7 @@ typedef struct srs_raw_device {
        and on the plugin's own thread, as state updates are. So is on_mirror_overflow. */
     void (*on_mirror_event)(void *user_data, const srs_mirror_event *event);
     void (*on_mirror_overflow)(void *user_data, uint64_t delta, uint64_t total);
+    /* A write that the game side has answered already; on_write if NULL. */
     HRESULT (*on_write_behind)(void *user_data, const uint8_t *data, size_t len);
 } srs_raw_device;
 
@@ -400,15 +409,14 @@ struct srs_api {
             uint32_t *out_provider, srs_write_bytes_fn write_out, void *write_data);
     uint32_t (*hook_detach_stuck)(srs_hook *, uint32_t min_age_ms);
 
+    void (*hook_detach)(srs_hook_ref *);
+
     /* Serial: param0 = port, param1 = baud. Hid: param0 = report_len, param1 = period_us. */
-    srs_device *(*register_transport)(
-            srs_ctx *, const char *id, uint32_t kind, const char *path,
+    srs_hook *(*add_device)(
+            srs_exported *, const char *id, uint32_t kind, const char *path,
             uint32_t param0, uint32_t param1);
-    srs_device *(*get_device)(srs_interface *, const char *resolver, const char *name);
-    HRESULT (*claim_device)(srs_device *, const srs_raw_device *raw);
-    void (*release_device)(srs_device *);
-    HRESULT (*device_mirror)(
-            srs_device *, const char *name, const srs_mirror_spec *spec, srs_state *state);
+    HRESULT (*hook_mirror)(
+            srs_hook_ref *, const char *name, const srs_mirror_spec *spec, srs_state *state);
 
     HRESULT (*add_loader)(srs_ctx *, srs_loader_fn, void *user_data);
     HRESULT (*on_stop)(void *handle, srs_stop_fn, void *user_data); /* Any handle */
@@ -678,19 +686,37 @@ static inline HRESULT srs_add_loader(srs_ctx *ctx, srs_loader_fn callback, void 
 
 /* ---- Be the hardware ---- */
 
-/* `devices` is the service of that name. Devices are those in [devices.*], such as "nfc",
-   "io4" or "led15070.0", or an unused port like "com5". NULL if there is no such device.
-   The hook "resolve" of the service runs first and may change the name. */
-static inline srs_device *srs_get_device(srs_interface *devices, const char *name)
+/* A device of the cabinet is a hook that only one plugin can have, in the service `raw.<kind>` of
+   its kind: `nfc` of `raw.nfc`, the light boards `led_1p` and `led_2p` of `raw.led15070`. The
+   state `devices` of that service lists them, one per line as in `declare` of the service
+   `devices`. NULL if the service has no such device. Declare `raw.<kind>` with srs_reg_use, or
+   wait for it with srs_when. */
+static inline srs_hook_ref *srs_device(srs_interface *raw, const char *id)
 {
-    return devices->api->get_device(devices, "resolve", name);
+    return raw->api->get_hook(raw, id);
 }
 
-static inline srs_device *srs_register_transport(
-        srs_ctx *ctx, const char *id, uint32_t kind, const char *path,
+/* Makes `id` a device of the service `svc`, which only whoever says what the cabinet has does:
+   the built-in `devices` for what plugins declare in its state `declare`. srs runs the hook with
+   each message of the game and gives the game what the handler writes back. The first byte of a
+   message says what it is:
+
+       SRS_DEVICE_OPEN                                      HRESULT (4 bytes LE)
+       SRS_DEVICE_CLOSE                                     one byte, 0
+       SRS_DEVICE_WRITE, SRS_DEVICE_WRITE_BEHIND, the bytes HRESULT
+       SRS_DEVICE_READ, how many at most (u32 LE)           HRESULT, the bytes; must not block
+       SRS_DEVICE_IOCTL, code, room for the answer          HRESULT, the output; S_FALSE for the
+           (u32 LE each), the input                         usual handling
+       SRS_DEVICE_MIRROR_EVENT, SRS_DEVICE_MIRROR_OVERFLOW  none, see srs_serve_device
+
+   A handler that writes nothing back has nothing to say: the game gets S_OK and no bytes, and
+   the usual handling for an IOCTL. srs_claim_device attaches a handler that turns the messages
+   into the calls of a srs_raw_device. */
+static inline srs_hook *srs_add_device(
+        srs_exported *svc, const char *id, uint32_t kind, const char *path,
         uint32_t param0, uint32_t param1)
 {
-    return ctx->api->register_transport(ctx, id, kind, path, param0, param1);
+    return svc->api->add_device(svc, id, kind, path, param0, param1);
 }
 
 /* ---- Commands ----
@@ -1210,25 +1236,164 @@ static inline void srs_reg_text(
     reg->add_text(reg->opaque, key, lang, name, doc);
 }
 
-/* Replaces a device, command parser included. `raw` is copied. Games don't forgive a device that does not
-   answer within 2 seconds, so do this once you can. */
-static inline HRESULT srs_claim_device(srs_device *device, const srs_raw_device *raw)
+static inline uint32_t srs_le32(const uint8_t *p)
 {
-    return device->api->claim_device(device, raw);
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-/* Gives it back to whoever else wants it, such as the built-in emulation. */
-static inline void srs_release_device(srs_device *device)
+static inline uint64_t srs_le64(const uint8_t *p)
 {
-    device->api->release_device(device);
+    return (uint64_t)srs_le32(p) | (uint64_t)srs_le32(p + 4) << 32;
 }
 
-/* Mirrors (`state != NULL`) or clears (`state == NULL`) a response state on this claimed
-   device. */
+/* A handler for the hook of a device that turns its messages into the calls of the
+   srs_raw_device that `user_data` points to, see srs_add_device. */
+static inline int32_t srs_serve_device(
+        void *user_data, const uint8_t *in, size_t len, srs_write_bytes_fn write_out,
+        void *write_data)
+{
+    const srs_raw_device *raw = (const srs_raw_device *)user_data;
+    void *ud = raw->user_data;
+    uint8_t head[4];
+    HRESULT hr = S_OK;
+
+    if (len == 0) {
+        return SRS_HOOK_STOP;
+    }
+    switch (in[0]) {
+    case SRS_DEVICE_OPEN:
+        hr = raw->on_open ? raw->on_open(ud) : S_OK;
+        break;
+    case SRS_DEVICE_CLOSE:
+        if (raw->on_close) {
+            raw->on_close(ud);
+        }
+        head[0] = 0;
+        write_out(write_data, head, 1);
+        return SRS_HOOK_STOP;
+    case SRS_DEVICE_WRITE:
+        hr = raw->on_write ? raw->on_write(ud, in + 1, len - 1) : S_OK;
+        break;
+    case SRS_DEVICE_WRITE_BEHIND:
+        if (raw->on_write_behind) {
+            hr = raw->on_write_behind(ud, in + 1, len - 1);
+        } else {
+            hr = raw->on_write ? raw->on_write(ud, in + 1, len - 1) : S_OK;
+        }
+        break;
+    case SRS_DEVICE_READ:
+    case SRS_DEVICE_IOCTL: {
+        /* The HRESULT, then the bytes */
+        int ioctl = in[0] == SRS_DEVICE_IOCTL;
+        size_t at = ioctl ? 5 : 1;
+        uint8_t fixed[4 + 512];
+        uint8_t *out = fixed;
+        size_t cap, n = 0;
+
+        if (len < at + 4) {
+            return SRS_HOOK_STOP;
+        }
+        cap = srs_le32(in + at);
+        if (cap > sizeof(fixed) - 4) {
+            out = (uint8_t *)malloc(4 + cap);
+            if (!out) {
+                return SRS_HOOK_STOP;
+            }
+        }
+        if (ioctl) {
+            hr = raw->on_ioctl
+                    ? raw->on_ioctl(ud, srs_le32(in + 1), in + 9, len - 9, out + 4, cap, &n)
+                    : S_FALSE;
+        } else {
+            hr = raw->on_read ? raw->on_read(ud, out + 4, cap, &n) : S_OK;
+        }
+        if (hr < 0 || (ioctl && hr == S_FALSE)) {
+            n = 0;
+        } else {
+            hr = S_OK;
+        }
+        memcpy(out, &hr, 4);
+        write_out(write_data, out, 4 + (n < cap ? n : cap));
+        if (out != fixed) {
+            free(out);
+        }
+        return SRS_HOOK_STOP;
+    }
+    case SRS_DEVICE_MIRROR_EVENT: {
+        /* Kind, write behind and slot (a byte each), the code, then the name of the mirror, the
+           request and its answer, each after its length (a byte, and u16 LE for the others). */
+        srs_mirror_event event;
+        char name[256];
+        const uint8_t *p = in + 1;
+        const uint8_t *end = in + len;
+        size_t name_len;
+
+        if (!raw->on_mirror_event || len < 9 || (size_t)(end - (p + 8)) < p[7]) {
+            return SRS_HOOK_STOP;
+        }
+        event.kind = p[0];
+        event.write_behind = p[1];
+        event.code = srs_le32(p + 3);
+        name_len = p[7];
+        memcpy(name, p + 8, name_len);
+        name[name_len] = 0;
+        event.slot_name = name;
+        p += 8 + name_len;
+        if (end - p < 2 || (size_t)(end - (p + 2)) < (size_t)(p[0] | p[1] << 8)) {
+            return SRS_HOOK_STOP;
+        }
+        event.req_len = (size_t)(p[0] | p[1] << 8);
+        event.req = p + 2;
+        p += 2 + event.req_len;
+        if (end - p < 2 || (size_t)(end - (p + 2)) < (size_t)(p[0] | p[1] << 8)) {
+            return SRS_HOOK_STOP;
+        }
+        event.reply_len = (size_t)(p[0] | p[1] << 8);
+        event.reply = p + 2;
+        raw->on_mirror_event(ud, &event);
+        return SRS_HOOK_STOP;
+    }
+    case SRS_DEVICE_MIRROR_OVERFLOW:
+        if (raw->on_mirror_overflow && len >= 17) {
+            raw->on_mirror_overflow(ud, srs_le64(in + 1), srs_le64(in + 9));
+        }
+        return SRS_HOOK_STOP;
+    default:
+        hr = E_FAIL;
+        break;
+    }
+    memcpy(head, &hr, 4);
+    write_out(write_data, head, 4);
+    return SRS_HOOK_STOP;
+}
+
+/* Replaces a device, command parser included: `device` is from srs_device, and `raw` has to stay
+   as it is until the plugin stops. Of several plugins, the one loaded last gets the device. Games
+   don't forgive a device that does not answer within 2 seconds, so do this once you can. */
+static inline HRESULT srs_claim_device(srs_hook_ref *device, const srs_raw_device *raw)
+{
+    return device->api->hook_attach(device, srs_serve_device, (void *)raw);
+}
+
+/* Takes the handlers of the plugin off a hook again, while the plugin goes on. */
+static inline void srs_hook_detach(srs_hook_ref *hook)
+{
+    hook->api->hook_detach(hook);
+}
+
+/* Gives a device back to whoever else wants it, such as the built-in emulation. */
+static inline void srs_release_device(srs_hook_ref *device)
+{
+    srs_hook_detach(device);
+}
+
+/* Mirrors (`state != NULL`) or clears (`state == NULL`) a response state on a device: the game
+   side answers requests that match `spec` from it by itself, while the plugin is the one that
+   has the device. */
 static inline HRESULT srs_device_mirror(
-        srs_device *device, const char *name, const srs_mirror_spec *spec, srs_state *state)
+        srs_hook_ref *device, const char *name, const srs_mirror_spec *spec, srs_state *state)
 {
-    return device->api->device_mirror(device, name, spec, state);
+    return device->api->hook_mirror(device, name, spec, state);
 }
 
 /* ---- Entry points ---- */

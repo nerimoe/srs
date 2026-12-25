@@ -6,24 +6,22 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_FALSE, S_OK};
+use windows_sys::Win32::Foundation::{E_HANDLE, E_INVALIDARG, S_OK};
 
 use bus::{
-    Bus, ChecksumKind, Connection, CopyPatch, DeviceRef, EscapeMode, FramingMode, HandleToken,
-    Hook, HookBuf, HookFlow, HookOutcome, Interface, Member, MergeMode, MirrorEvent, MirrorKind,
-    MirrorSpec, Plugin, RawDevice, RefTransform, State, StateSource, StateUpdate, Transport,
-    WireFraming,
+    Bus, ChecksumKind, Connection, CopyPatch, EscapeMode, FramingMode, HandleToken, Hook, HookBuf,
+    HookFlow, HookOutcome, Interface, Member, MergeMode, MirrorKind, MirrorSpec, Plugin,
+    RefTransform, State, StateSource, StateUpdate, Transport, WireFraming,
 };
 use srs_plugin::abi::{
-    Api, CBitMap, CMirrorEvent, CMirrorSpec, CRawDevice, CSetting, CSettingText, CTransform,
-    CWireFraming, ConnectionEnumFn, DropFn, Handle, HookFn, InitFn, ListenerEnumFn, LoaderFn,
-    MemberEnumFn, ServiceEnumFn, SourceFn, StateUpdateFn, StopFn, TopologyFn, UpdateFn, ValueFn,
-    WriteBytesFn, ABI_VERSION, CHECKSUM_NEG_SUM, CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR,
-    ESCAPE_ADD, ESCAPE_NONE, ESCAPE_SUB, ESCAPE_XOR, FRAMING_DELIMITED, FRAMING_RAW,
-    HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP, MIRROR_EVENT_FLAG_WRITE_BEHIND,
-    MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE, MIRROR_SERIAL_REQ_REPLY, MIRROR_SERIAL_STREAM,
-    MIRROR_WRITE_BEHIND, NOBODY, TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY, TRANSFORM_INT_CONVERT,
-    TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
+    Api, CBitMap, CMirrorSpec, CSetting, CSettingText, CTransform, CWireFraming, ConnectionEnumFn,
+    DropFn, Handle, HookFn, InitFn, ListenerEnumFn, LoaderFn, MemberEnumFn, ServiceEnumFn,
+    SourceFn, StateUpdateFn, StopFn, TopologyFn, UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION,
+    CHECKSUM_NEG_SUM, CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR, ESCAPE_ADD, ESCAPE_NONE,
+    ESCAPE_SUB, ESCAPE_XOR, FRAMING_DELIMITED, FRAMING_RAW, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
+    HOOK_STOP, MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE, MIRROR_SERIAL_REQ_REPLY,
+    MIRROR_SERIAL_STREAM, MIRROR_WRITE_BEHIND, NOBODY, TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY,
+    TRANSFORM_INT_CONVERT, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -209,11 +207,9 @@ static API: Api = Api {
     hook_rev,
     hook_run,
     hook_detach_stuck,
-    register_transport,
-    get_device,
-    claim_device,
-    release_device,
-    device_mirror,
+    hook_detach,
+    add_device,
+    hook_mirror,
     add_loader,
     on_stop,
     is_stopping,
@@ -438,7 +434,6 @@ struct HookObject {
     owner: bool,
     context: &'static Context,
 }
-type DeviceObject = DeviceRef;
 
 unsafe fn text<'a>(s: *const c_char) -> &'a str {
     match s.is_null() {
@@ -1026,36 +1021,20 @@ unsafe extern "C" fn state_unforward(forward: *mut Handle) {
     drop(take_closable::<ForwardObject>(forward, |_| true));
 }
 
-unsafe extern "C" fn get_device(
-    iface: *mut Handle,
-    resolver: *const c_char,
-    name: *const c_char,
-) -> *mut Handle {
-    let (iface, mut name) = (live!(InterfaceObject, iface), text(name).to_string());
-    // The service may alias names or make devices on demand, as its own hook says.
-    if !resolver.is_null() {
-        if let Some(Member::Hook(resolve)) = iface.inner.member(text(resolver)) {
-            let (_, resolved) = resolve.run(name.as_bytes());
-            if let Some(resolved) = String::from_utf8(resolved).ok().filter(|r| !r.is_empty()) {
-                name = resolved;
-            }
-        }
-    }
-    match iface.inner.context.bus.device(iface.plugin, &name) {
-        Some(device) => make(iface.plugin, device),
-        None => std::ptr::null_mut(),
-    }
+unsafe extern "C" fn hook_detach(hook: *mut Handle) {
+    let hook = live!(HookObject, hook);
+    hook.inner.hook.detach(hook.plugin);
 }
 
-unsafe extern "C" fn register_transport(
-    ctx: *mut Handle,
+unsafe extern "C" fn add_device(
+    export: *mut Handle,
     id: *const c_char,
     kind: u32,
     path: *const c_char,
     param0: u32,
     param1: u32,
 ) -> *mut Handle {
-    let ctx = live!(CtxObject, ctx);
+    let export = live!(InterfaceObject, export);
     let id = text(id);
     if id.is_empty() {
         return std::ptr::null_mut();
@@ -1069,9 +1048,16 @@ unsafe extern "C" fn register_transport(
         TRANSPORT_IOCTL => Transport::Ioctl { path: text(path).to_string() },
         _ => return std::ptr::null_mut(),
     };
-    ctx.inner.context.bus.register_device_of(ctx.plugin, id, transport);
-    match ctx.inner.context.bus.device(ctx.plugin, id) {
-        Some(device) => make(ctx.plugin, device),
+    let context = export.inner.context;
+    match context.bus.add_device(&export.inner.interface, id, transport) {
+        Some(device) => {
+            let hook = device.hook().clone();
+            make_once(export.plugin, Arc::as_ptr(&hook).cast(), || HookObject {
+                hook,
+                owner: true,
+                context,
+            })
+        }
         None => std::ptr::null_mut(),
     }
 }
@@ -1080,27 +1066,23 @@ unsafe extern "C" fn has_member(interface: *mut Handle, name: *const c_char) -> 
     live!(InterfaceObject, interface).inner.member(text(name)).is_some() as i32
 }
 
-unsafe extern "C" fn claim_device(device: *mut Handle, raw: *const CRawDevice) -> HRESULT {
-    if raw.is_null() || ((*raw).struct_size as usize) < std::mem::size_of::<CRawDevice>() {
-        return E_INVALIDARG;
-    }
-    let device = live!(DeviceObject, device, E_HANDLE);
-    result(device.inner.claim(device.plugin, Arc::new(Raw(*raw))))
-}
-
-unsafe extern "C" fn release_device(device: *mut Handle) {
-    let device = live!(DeviceObject, device);
-    device.inner.release(device.plugin);
-}
-
-unsafe extern "C" fn device_mirror(
-    device: *mut Handle,
+unsafe extern "C" fn hook_mirror(
+    hook: *mut Handle,
     name: *const c_char,
     spec: *const CMirrorSpec,
     state: *mut Handle,
 ) -> HRESULT {
-    let device = live!(DeviceObject, device, E_HANDLE);
+    let hook = live!(HookObject, hook, E_HANDLE);
     let name = text(name);
+    let Some(device) = hook.inner.context.bus.device_of(&hook.inner.hook) else {
+        dprintf!(
+            "Plugins: {}: {} is not the hook of a device\n",
+            hook.plugin.name,
+            hook.inner.hook.label()
+        );
+        return E_INVALIDARG;
+    };
+    let device = InUse { plugin: hook.plugin, inner: device };
     if state.is_null() {
         return match device.inner.set_mirror(device.plugin, name, &MirrorSpec::default(), None) {
             Ok(()) => S_OK,
@@ -1522,96 +1504,6 @@ unsafe extern "C" fn hook_detach_stuck(hook: *mut Handle, min_age_ms: u32) -> u3
     id
 }
 
-struct Raw(CRawDevice);
-
-// The plugin promises that `ctx` and the callbacks may be used from any thread.
-unsafe impl Send for Raw {}
-unsafe impl Sync for Raw {}
-
-impl RawDevice for Raw {
-    fn on_open(&self) -> HRESULT {
-        self.0.on_open.map_or(S_OK, |f| unsafe { f(self.0.user_data) })
-    }
-
-    fn on_close(&self) {
-        if let Some(f) = self.0.on_close {
-            unsafe { f(self.0.user_data) }
-        }
-    }
-
-    fn on_write(&self, data: &[u8]) -> HRESULT {
-        let user_data = self.0.user_data;
-        self.0.on_write.map_or(S_OK, |f| unsafe { f(user_data, data.as_ptr(), data.len()) })
-    }
-
-    fn on_write_behind(&self, data: &[u8]) -> HRESULT {
-        let user_data = self.0.user_data;
-        match self.0.on_write_behind {
-            Some(f) => unsafe { f(user_data, data.as_ptr(), data.len()) },
-            None => self.on_write(data),
-        }
-    }
-
-    fn on_read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
-        let Some(f) = self.0.on_read else {
-            return Ok(0);
-        };
-        let mut n = 0;
-        match unsafe { f(self.0.user_data, out.as_mut_ptr(), out.len(), &mut n) } {
-            hr if hr < 0 => Err(hr),
-            _ => Ok(n.min(out.len())),
-        }
-    }
-
-    fn on_ioctl(&self, code: u32, data: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-        let Some(f) = self.0.on_ioctl else {
-            return Err(S_FALSE);
-        };
-        let (cap, mut n) = (out.len(), 0);
-        let (din, dout) = (data.as_ptr(), out.as_mut_ptr());
-        match unsafe { f(self.0.user_data, code, din, data.len(), dout, cap, &mut n) } {
-            hr if hr < 0 || hr == S_FALSE => Err(hr),
-            _ => Ok(n.min(cap)),
-        }
-    }
-
-    fn on_mirror_event(&self, event: &MirrorEvent<'_>) {
-        let Some(f) = self.0.on_mirror_event else {
-            return;
-        };
-        let mut name_buf = [0u8; 65];
-        let n = event.slot_name.len().min(64);
-        name_buf[..n].copy_from_slice(&event.slot_name.as_bytes()[..n]);
-        name_buf[n] = 0;
-        let kind = match event.kind {
-            MirrorKind::None => MIRROR_NONE,
-            MirrorKind::HidRead => MIRROR_HID_READ,
-            MirrorKind::Ioctl => MIRROR_IOCTL,
-            MirrorKind::SerialReqReply => MIRROR_SERIAL_REQ_REPLY,
-            MirrorKind::SerialStream => MIRROR_SERIAL_STREAM,
-            MirrorKind::WriteBehind => MIRROR_WRITE_BEHIND,
-        };
-        let ev = CMirrorEvent {
-            struct_size: std::mem::size_of::<CMirrorEvent>() as u32,
-            kind,
-            code: event.code,
-            flags: if event.write_behind { MIRROR_EVENT_FLAG_WRITE_BEHIND } else { 0 },
-            slot_name: name_buf.as_ptr().cast(),
-            req: event.req.as_ptr(),
-            req_len: event.req.len(),
-            reply: event.reply.as_ptr(),
-            reply_len: event.reply.len(),
-        };
-        unsafe { f(self.0.user_data, &ev) };
-    }
-
-    fn on_mirror_overflow(&self, delta: u64, total: u64) {
-        if let Some(f) = self.0.on_mirror_overflow {
-            unsafe { f(self.0.user_data, delta, total) };
-        }
-    }
-}
-
 /// Runs plugins written with the SDK against a bus of their own.
 pub mod test {
     use super::*;
@@ -1621,6 +1513,48 @@ pub mod test {
     pub struct TestBus {
         pub bus: &'static Bus,
         pub context: &'static Context,
+    }
+
+    /// Devices for tests, without `devices`.
+    #[cfg(test)]
+    pub trait TestDevices {
+        /// A device `id` with a service `raw.<id>` of its own, see [`Bus::test_device_with`], for
+        /// this plugin to take.
+        fn register_transport(
+            &self,
+            id: &str,
+            transport: &srs_plugin::device::Transport,
+        ) -> srs_plugin::Result<srs_plugin::device::Device>;
+    }
+
+    #[cfg(test)]
+    impl TestDevices for Ctx {
+        fn register_transport(
+            &self,
+            id: &str,
+            transport: &srs_plugin::device::Transport,
+        ) -> srs_plugin::Result<srs_plugin::device::Device> {
+            use srs_plugin::device::Transport as Sdk;
+            let transport = match transport.clone() {
+                Sdk::Virtual => Transport::Virtual,
+                Sdk::Serial { port, baud_rate } => Transport::Serial { port, baud_rate },
+                Sdk::Hid { path, report_len, period_us } => {
+                    Transport::Hid { path, report_len, period_us }
+                }
+                Sdk::Ioctl { path } => Transport::Ioctl { path },
+            };
+            let handle = unsafe {
+                let ctx = get::<CtxObject>(self.as_raw()).expect("a ctx that is in use");
+                let context = ctx.inner.context;
+                let hook = context.bus.test_device_with(id, transport).hook().clone();
+                make_once(ctx.plugin, Arc::as_ptr(&hook).cast(), || HookObject {
+                    hook,
+                    owner: false,
+                    context,
+                })
+            };
+            Ok(unsafe { srs_plugin::device::Device::from_raw(handle) })
+        }
     }
 
     impl TestBus {

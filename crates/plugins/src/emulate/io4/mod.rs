@@ -352,6 +352,7 @@ impl Emulator for Io4Board {
 
 #[cfg(test)]
 mod tests {
+    use crate::host::test::TestDevices as _;
     use std::sync::Mutex;
 
     use windows_sys::Win32::Foundation::E_FAIL;
