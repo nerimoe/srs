@@ -75,6 +75,8 @@ struct VirtualKey {
     root: isize,
     subkey_lower: String,
     values: Vec<RegValueEntry>,
+    /// Of a tree, see [`reg_hook_push_tree`]: what the game writes to it is kept.
+    kept: bool,
 }
 
 struct OpenVirtualHandle {
@@ -84,6 +86,8 @@ struct OpenVirtualHandle {
 
 struct RegState {
     keys: Vec<VirtualKey>,
+    /// Keys under which every key is the game's own to make, see [`reg_hook_push_tree`].
+    trees: Vec<(isize, String)>,
     open_handles: Vec<OpenVirtualHandle>,
     next_handle: isize,
 }
@@ -107,6 +111,7 @@ fn state() -> &'static Mutex<RegState> {
     STATE.get_or_init(|| {
         Mutex::new(RegState {
             keys: Vec::new(),
+            trees: Vec::new(),
             open_handles: Vec::new(),
             next_handle: 0x7E00_0001,
         })
@@ -122,7 +127,21 @@ pub fn reg_hook_push_key(root: HKEY, subkey: &str, values: Vec<RegValueEntry>) {
         {
             existing.values.extend(values);
         } else {
-            st.keys.push(VirtualKey { root: root as isize, subkey_lower, values });
+            st.keys.push(VirtualKey { root: root as isize, subkey_lower, values, kept: false });
+        }
+    }
+}
+
+/// Makes `subkey` and all below it the game's own: it can make any key there and set any value,
+/// and reads back what it has set, until it ends. Nothing of it is in the registry of Windows.
+/// For keys that a program makes for itself and that Windows would only let an administrator
+/// make.
+pub fn reg_hook_push_tree(root: HKEY, subkey: &str) {
+    reg_hook_init();
+    let tree = (root as isize, subkey.trim_matches('\\').to_ascii_lowercase());
+    if let Ok(mut st) = state().lock() {
+        if !st.trees.contains(&tree) {
+            st.trees.push(tree);
         }
     }
 }
@@ -132,6 +151,8 @@ pub fn reg_hook_push_key(root: HKEY, subkey: &str, values: Vec<RegValueEntry>) {
 /// dword 1`. The root is `HKLM` or `HKCU`. In the path, `%20` is a space and `%25` a `%`. The
 /// kinds: `dword` with a number (`0x` for hex), `sz` with the text up to the end of the line,
 /// `binary` with hex digits, and `void` for a text value that is listed but cannot be read.
+/// `<root>\<key>\* tree` is no value: it makes the key and all below it the game's own, see
+/// [`reg_hook_push_tree`].
 pub fn parse_line(line: &str) -> Result<(HKEY, String, RegValueEntry), String> {
     let line = line.trim_start();
     let (path, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -169,6 +190,11 @@ pub fn parse_line(line: &str) -> Result<(HKEY, String, RegValueEntry), String> {
 
 /// Adds the value that `line` describes, see [`parse_line`].
 pub fn reg_hook_push_line(line: &str) -> Result<(), String> {
+    if let Some(path) = line.trim().strip_suffix(" tree") {
+        let (root, key, _) = parse_line(&format!("{path} void"))?;
+        reg_hook_push_tree(root, &key);
+        return Ok(());
+    }
     let (root, key, entry) = parse_line(line)?;
     reg_hook_push_key(root, &key, vec![entry]);
     Ok(())
@@ -188,7 +214,23 @@ unsafe fn wstr_to_string(p: *const u16) -> String {
 fn try_open_virtual(root: HKEY, subkey: &str) -> Option<HKEY> {
     let norm = subkey.trim_matches('\\').to_ascii_lowercase();
     let mut st = state().lock().ok()?;
-    let idx = st.keys.iter().position(|k| k.root == root as isize && k.subkey_lower == norm)?;
+    let known = st.keys.iter().position(|k| k.root == root as isize && k.subkey_lower == norm);
+    let idx = match known {
+        Some(idx) => idx,
+        // A key of a tree is there once it is asked for.
+        None => {
+            let under = |(of, tree): &(isize, String)| {
+                let below = norm.strip_prefix(tree.as_str());
+                *of == root as isize
+                    && below.is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+            };
+            st.trees.iter().find(|tree| under(tree))?;
+            let key =
+                VirtualKey { root: root as isize, subkey_lower: norm, values: vec![], kept: true };
+            st.keys.push(key);
+            st.keys.len() - 1
+        }
+    };
     let handle = st.next_handle;
     st.next_handle += 1;
     st.open_handles.push(OpenVirtualHandle { handle, key_index: idx });
@@ -311,7 +353,23 @@ unsafe extern "system" fn hook_reg_create_w(
         *mut HKEY,
         *mut u32,
     ) -> u32 = std::mem::transmute(NEXT_REG_CREATE_W);
-    next(hkey, subkey, reserved, class, opts, sam, sec, out_key, disp)
+    let result = next(hkey, subkey, reserved, class, opts, sam, sec, out_key, disp);
+    if result != ERROR_SUCCESS && !subkey.is_null() {
+        refused(hkey, &wstr_to_string(subkey), result);
+    }
+    result
+}
+
+/// Says that Windows did not let the game make a key, which games take badly: amdaemon goes on
+/// with an error of its own and then takes no coins. It is mostly a key under
+/// `HKEY_LOCAL_MACHINE`, which needs srs to be run as administrator.
+fn refused(root: HKEY, subkey: &str, error: u32) {
+    let root = match root {
+        HKEY_LOCAL_MACHINE => "HKEY_LOCAL_MACHINE".to_string(),
+        HKEY_CURRENT_USER => "HKEY_CURRENT_USER".to_string(),
+        other => format!("{other:p}"),
+    };
+    crate::dprintf!("Registry: the game cannot make {root}\\{subkey}: Windows error {error}\n");
 }
 
 unsafe extern "system" fn hook_reg_create_a(
@@ -420,6 +478,45 @@ unsafe extern "system" fn hook_reg_query_a(
     next(hkey, val_name, reserved, ty, data, len)
 }
 
+/// What the game sets in a key that is made up: handed to whoever takes it, kept in a key of a
+/// tree, and else let go of. False for a key that is not made up.
+fn write_virtual(hkey: HKEY, name: &str, ty: u32, data: &[u8], wide: bool) -> bool {
+    let Ok(mut st) = state().lock() else { return false };
+    let open = st.open_handles.iter().find(|h| h.handle == hkey as isize);
+    let Some(index) = open.map(|open| open.key_index) else { return false };
+    let key = &mut st.keys[index];
+    let at = key.values.iter().position(|v| v.name.eq_ignore_ascii_case(name));
+    if let Some(writer) = at.and_then(|at| key.values[at].writer.as_ref()) {
+        writer(data);
+        return true;
+    }
+    if !key.kept {
+        return true;
+    }
+    let text = || match wide {
+        true => {
+            let units: Vec<u16> =
+                data.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+            String::from_utf16_lossy(units.split(|&unit| unit == 0).next().unwrap_or_default())
+        }
+        false => String::from_utf8_lossy(data.split(|&byte| byte == 0).next().unwrap_or_default())
+            .into_owned(),
+    };
+    let value = match ty {
+        REG_DWORD if data.len() >= 4 => {
+            RegValueData::Dword(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+        }
+        REG_SZ => RegValueData::WideStr(text()),
+        _ => RegValueData::Binary(data.to_vec()),
+    };
+    let entry = RegValueEntry::dynamic(name, ty, Some(Box::new(move || value.clone())), None);
+    match at {
+        Some(at) => key.values[at] = entry,
+        None => key.values.push(entry),
+    }
+    true
+}
+
 unsafe extern "system" fn hook_reg_set_w(
     hkey: HKEY,
     val_name: *const u16,
@@ -428,26 +525,12 @@ unsafe extern "system" fn hook_reg_set_w(
     data: *const u8,
     len: u32,
 ) -> u32 {
-    let is_virtual = state()
-        .lock()
-        .ok()
-        .and_then(|st| {
-            let open = st.open_handles.iter().find(|h| h.handle == hkey as isize)?;
-            let name = wstr_to_string(val_name);
-            let key = &st.keys[open.key_index];
-            if let Some(val) = key.values.iter().find(|v| v.name.eq_ignore_ascii_case(&name)) {
-                if let Some(writer) = &val.writer {
-                    let slice = if data.is_null() {
-                        &[]
-                    } else {
-                        std::slice::from_raw_parts(data, len as usize)
-                    };
-                    writer(slice);
-                }
-            }
-            Some(())
-        })
-        .is_some();
+    let slice: &[u8] = match data.is_null() {
+        true => &[],
+        false => std::slice::from_raw_parts(data, len as usize),
+    };
+    let name = if val_name.is_null() { String::new() } else { wstr_to_string(val_name) };
+    let is_virtual = write_virtual(hkey, &name, ty, slice, true);
 
     if is_virtual {
         return ERROR_SUCCESS;
@@ -466,30 +549,15 @@ unsafe extern "system" fn hook_reg_set_a(
     data: *const u8,
     len: u32,
 ) -> u32 {
-    let is_virtual = state()
-        .lock()
-        .ok()
-        .and_then(|st| {
-            let open = st.open_handles.iter().find(|h| h.handle == hkey as isize)?;
-            let name = if val_name.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(val_name as *const i8).to_string_lossy().into_owned()
-            };
-            let key = &st.keys[open.key_index];
-            if let Some(val) = key.values.iter().find(|v| v.name.eq_ignore_ascii_case(&name)) {
-                if let Some(writer) = &val.writer {
-                    let slice = if data.is_null() {
-                        &[]
-                    } else {
-                        std::slice::from_raw_parts(data, len as usize)
-                    };
-                    writer(slice);
-                }
-            }
-            Some(())
-        })
-        .is_some();
+    let slice: &[u8] = match data.is_null() {
+        true => &[],
+        false => std::slice::from_raw_parts(data, len as usize),
+    };
+    let name = match val_name.is_null() {
+        true => String::new(),
+        false => CStr::from_ptr(val_name as *const i8).to_string_lossy().into_owned(),
+    };
+    let is_virtual = write_virtual(hkey, &name, ty, slice, false);
 
     if is_virtual {
         return ERROR_SUCCESS;

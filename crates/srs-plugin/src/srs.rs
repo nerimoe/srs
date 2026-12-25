@@ -507,6 +507,11 @@ pub enum RegValue {
     Binary(Vec<u8>),
     /// A text that is listed, but cannot be read.
     Void,
+    /// No value: with the name `*`, the key and all below it are the game's own. It can make any
+    /// key there and set any value, and reads back what it has set until it ends; nothing of it
+    /// is in the registry of Windows. For keys that a program makes for itself, and that Windows
+    /// would only let an administrator make.
+    Tree,
 }
 
 impl RegValue {
@@ -524,6 +529,7 @@ impl RegValue {
                 format!("{path} binary {hex}")
             }
             Self::Void => format!("{path} void"),
+            Self::Tree => format!("{path} tree"),
         }
     }
 }
