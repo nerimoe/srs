@@ -1421,6 +1421,23 @@ mod tests {
                 names.len() >= 12 && before.iter().any(|(what, _)| what == "raw.nfc.nfc"),
                 "{names:?}"
             );
+            // The plugin of the game says which files of it are for amdaemon.
+            let files = context.bus.service("amdaemon").and_then(|amdaemon| {
+                let states = amdaemon.states();
+                let (_, files) = states.iter().find(|(name, _)| name == "files")?;
+                Some(String::from_utf8_lossy(&files.value_bytes()?).into_owned())
+            });
+            let files = files.unwrap_or_default();
+            let files: Vec<&str> = files.lines().collect();
+            let common = ["config_common.json", "config_server.json", "config_client.json"];
+            match game_id {
+                "SDHD" => assert_eq!(
+                    files,
+                    [&common[..], &["config_cvt.json", "config_sp.json"]].concat()
+                ),
+                "SDBT" => assert_eq!(files, [""; 0]),
+                _ => assert_eq!(files, common),
+            }
             for name in &names {
                 context.instances.switch(context, name, false);
                 let left = context.instances.running();

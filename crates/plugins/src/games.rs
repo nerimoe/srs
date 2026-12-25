@@ -49,6 +49,9 @@ struct Cabinet {
     /// Beyond those of every cabinet.
     devices: Vec<Declared>,
     dipsw: &'static [(u8, bool)],
+    /// The files of the game for amdaemon, in the order that the game has them read in. Which of
+    /// them are for this cabinet, `amdaemon` tells.
+    files: &'static [&'static str],
     /// For amdaemon, `key = <JSON>`.
     changes: &'static [&'static str],
     /// The devices that the game opens itself, where it leaves all else to amdaemon: it gets
@@ -93,7 +96,7 @@ fn unity_args(display: &Display, size: (u32, u32)) -> String {
 
 /// `launch`, with a type so that it can be asked for together with others.
 #[derive(Clone, Copy)]
-struct Launch(Interface);
+pub(crate) struct Launch(pub(crate) Interface);
 
 impl Import for Launch {
     const INTERFACE: &'static str = "launch";
@@ -101,6 +104,17 @@ impl Import for Launch {
         Ok(Self(interface))
     }
 }
+
+/// The files for amdaemon that the games of ALLS come with.
+const AMDAEMON_FILES: &[&str] = &["config_common.json", "config_server.json", "config_client.json"];
+/// Those of CHUNITHM, which has two kinds of cabinet.
+const CHUSAN_FILES: &[&str] = &[
+    "config_common.json",
+    "config_server.json",
+    "config_client.json",
+    "config_cvt.json",
+    "config_sp.json",
+];
 
 /// Where lights and the like are.
 fn serial(port: u32) -> Option<Transport> {
@@ -212,6 +226,7 @@ game!(
         Cabinet {
             devices: vec![lights("led_1p", "led15070", 21), lights("led_2p", "led15070", 23)],
             dipsw: &[],
+            files: AMDAEMON_FILES,
             changes: &[],
             // The game drives the lights of the buttons and of the cabinet itself.
             game_devices: Some(&["led_1p", "led_2p"]),
@@ -246,6 +261,7 @@ game!(
             // The board of the lights of the side buttons, which the game drives itself.
             devices: vec![lights("led", "led15093", 3)],
             dipsw: &[],
+            files: AMDAEMON_FILES,
             changes: &[],
             game_devices: Some(&["led"]),
             // The game calls the firmware of any other out of date.
@@ -296,6 +312,8 @@ game!(
         Cabinet {
             devices: vec![],
             dipsw: &[],
+            // It has no amdaemon.
+            files: &[],
             changes: &[],
             game_devices: None,
             led15093: None,
@@ -356,6 +374,7 @@ impl ChusanSettings {
         Cabinet {
             devices,
             dipsw,
+            files: CHUSAN_FILES,
             changes: CHUSAN_CHANGES,
             game_devices: None,
             led15093: None,
@@ -473,14 +492,16 @@ fn describe(ctx: Ctx, cabinet: Cabinet) -> Result<()> {
             })
             .collect::<Result<Vec<DipSwitch>>>()
     })?;
-    let changes = cabinet.changes.join("\n");
-    if !changes.is_empty() {
-        ctx.when_service("amdaemon", move |_, amdaemon| {
-            let state = amdaemon.state("change")?;
-            state.set(changes.as_bytes());
+    let said = [("files", cabinet.files.join("\n")), ("change", cabinet.changes.join("\n"))];
+    ctx.when_service("amdaemon", move |_, amdaemon| {
+        let said = said.iter().filter(|(_, text)| !text.is_empty());
+        let tell = said.map(|(name, text)| {
+            let state = amdaemon.state(name)?;
+            state.set(text.as_bytes());
             Ok(state)
-        })?;
-    }
+        });
+        tell.collect::<Result<Vec<State>>>()
+    })?;
     if let Some(devices) = cabinet.game_devices {
         ctx.when_service("launch", move |_, launch| {
             let state = launch.state("game_devices")?;

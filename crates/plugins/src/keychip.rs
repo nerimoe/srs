@@ -3,6 +3,7 @@
 //! any plugin could. The security functions of the keychip are the device `nusec`.
 //!
 //! - Service `keychip`, state `subnet`: the network of the shop as the keychip has it, 4 bytes.
+//! - State `region`: the region of the cabinet as the keychip has it, a `u32`.
 
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
@@ -115,13 +116,21 @@ impl Settings {
 pub struct Keychip {
     srs: Srs,
     settings: Arc<Mutex<Settings>>,
+    said: Said,
+}
+
+/// What the plugin says of the keychip on the bus.
+#[derive(Clone)]
+struct Said {
     subnet: State,
+    region: State,
 }
 
 /// Tells the game and other plugins about the keychip, as the settings and the game are now.
-fn tell(srs: &Srs, settings: &Settings, subnet: &State) -> Result<()> {
+fn tell(srs: &Srs, settings: &Settings, said: &Said) -> Result<()> {
     srs.set_registry(&settings.values(&srs.game_id()?, &srs.platform_id()?))?;
-    subnet.set(&settings.subnet().octets());
+    said.subnet.set(&settings.subnet().octets());
+    said.region.set(&settings.region.to_le_bytes());
     Ok(())
 }
 
@@ -134,22 +143,26 @@ impl Plugin for Keychip {
     type Uses = Srs;
 
     fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
-        let subnet = ctx.provide("keychip")?.state("subnet", MergeMode::Highest)?;
-        tell(&srs, &settings, &subnet)?;
+        let keychip = ctx.provide("keychip")?;
+        let said = Said {
+            subnet: keychip.state("subnet", MergeMode::Highest)?,
+            region: keychip.state("region", MergeMode::Highest)?,
+        };
+        tell(&srs, &settings, &said)?;
         let settings = Arc::new(Mutex::new(settings));
         // The game may be another one from now on.
         for id in ["game_id", "platform_id"] {
-            let (srs, settings, subnet) = (srs, Arc::clone(&settings), subnet.clone());
+            let (srs, settings, said) = (srs, Arc::clone(&settings), said.clone());
             srs.interface.state(id)?.subscribe(false, move |_| {
-                let _ = tell(&srs, &settings.lock().unwrap(), &subnet);
+                let _ = tell(&srs, &settings.lock().unwrap(), &said);
             })?;
         }
-        Ok(Self { srs, settings, subnet })
+        Ok(Self { srs, settings, said })
     }
 
     /// Games read the registry as they start; the next one reads these.
     fn update(&mut self, _ctx: Ctx, settings: Settings) -> Result<Update> {
-        tell(&self.srs, &settings, &self.subnet)?;
+        tell(&self.srs, &settings, &self.said)?;
         *self.settings.lock().unwrap() = settings;
         Ok(Update::Applied)
     }

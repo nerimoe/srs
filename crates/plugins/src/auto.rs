@@ -915,9 +915,19 @@ fn find_id(json: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
+/// What the files for amdaemon next to the game say it is, `config_*.json` by name.
 fn read_amdaemon_config(game_dir: &Path) -> AmdaemonConfig {
     let mut cfg = AmdaemonConfig::default();
-    for candidate in crate::amdaemon::FILES {
+    let names = std::fs::read_dir(game_dir).into_iter().flatten().flatten();
+    let names = names.map(|entry| entry.file_name().to_string_lossy().into_owned());
+    let mut names: Vec<String> = names
+        .filter(|name| {
+            let name = name.to_ascii_lowercase();
+            name.starts_with("config_") && name.ends_with(".json")
+        })
+        .collect();
+    names.sort();
+    for candidate in &names {
         let Ok(content) = std::fs::read_to_string(game_dir.join(candidate)) else {
             continue;
         };
