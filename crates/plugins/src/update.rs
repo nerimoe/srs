@@ -19,11 +19,11 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use srs_plugin::settings::Table;
+use srs_plugin::settings::{Setting, Table};
 use srs_plugin::srs::{Srs, Updatable};
 use srs_plugin::web::{Http, Page, Response, WebUi};
 use srs_plugin::{
-    config, text, Ctx, MergeMode, Plugin, Result, State, Stop, Update as PluginUpdate,
+    config, text, Ctx, MergeMode, Plugin, Result, State, Stop, Subscription, Update as PluginUpdate,
 };
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -89,9 +89,9 @@ config! {
         skip: Vec<String> = [] as [&str; 0],
         #[name(en = "Manifests of plugins", zh = "插件的更新清单", ja = "プラグインの更新マニフェスト")]
         #[doc(
-            en = "Overrides the update address a plugin declares: <plugin name> = \"<manifest address>\", for example to use its beta manifest. Must be an https:// address. The address for srs.exe is set in \"Manifest URL\".",
-            zh = "覆盖插件自身声明的更新地址，格式为 <插件名> = \"<更新清单地址>\"，例如改用测试版清单。须为 https:// 地址。srs.exe 的地址在“更新清单地址”中设置。",
-            ja = "プラグインの更新元を、プラグイン自身が示すものの代わりに指定します：<プラグイン名> = \"<マニフェストのアドレス>\"（ベータ版のマニフェストなど）。https:// のアドレスに限ります。srs.exe のものは上の url です。",
+            en = "The address of the update manifest of each plugin, by the name of the plugin. Every plugin that declares an update address is listed below with that address; set another one to change where its updates come from, for example its beta manifest. Must be an https:// address. The address for srs.exe is set in \"Manifest URL\".",
+            zh = "各插件的更新清单地址，键名为插件名。已声明更新地址的插件都列在下面，值是插件自身声明的地址；改成别的地址即可更换该插件的更新来源，例如改用测试版清单。须为 https:// 地址。srs.exe 的地址在“更新清单地址”中设置。",
+            ja = "各プラグインの更新マニフェストのアドレス。キーはプラグインの名前です。更新元を宣言しているプラグインは、その宣言したアドレスとともに以下に並びます。別のアドレスにすると、そのプラグインの更新元が変わります（ベータ版のマニフェストなど）。https:// のアドレスに限ります。srs.exe のものは上の url です。",
         )]
         urls: Table<String>,
     }
@@ -114,6 +114,32 @@ impl Settings {
 
 pub struct Updater {
     settings: Key,
+    /// Keeps the settings of `urls` described.
+    _described: Subscription,
+}
+
+/// The setting of `urls` for the plugin `name`: the address that the plugin declares, until the
+/// user sets another. It needs no text of its own: its key is the name, and `urls` says the rest.
+fn manifest_setting(name: &str, url: &str) -> Setting {
+    Setting::new(format!("urls.{name}"), Some(url.to_string()))
+}
+
+/// Tells the user, in the config, of a setting in `urls` for each plugin that says where its
+/// updates are, so that its name and its address are there to read and to change.
+fn describe(ctx: Ctx, srs: &Srs) -> Result<Subscription> {
+    // srs says the same list again whenever plugins have settled, also after this has described.
+    let told: Mutex<Option<Vec<(String, String)>>> = Mutex::default();
+    srs.on_updatable(move |plugins| {
+        let plugins = plugins.into_iter().filter(|p| p.name != SRS);
+        let now: Vec<(String, String)> = plugins.map(|p| (p.name, p.url)).collect();
+        let mut told = told.lock().unwrap();
+        if told.as_ref() != Some(&now) {
+            let all: Vec<Setting> =
+                now.iter().map(|(name, url)| manifest_setting(name, url)).collect();
+            let _ = ctx.describe_settings(&all);
+            *told = Some(now);
+        }
+    })
 }
 
 impl Plugin for Updater {
@@ -126,8 +152,9 @@ impl Plugin for Updater {
     fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
         let svc = ctx.provide("update")?;
         let key = settings.key();
+        let described = describe(ctx, &srs)?;
         if srs.describing()? || !allowed("UPDATE") {
-            return Ok(Self { settings: key });
+            return Ok(Self { settings: key, _described: described });
         }
         let exe = Exe {
             manifest: key.0.clone(),
@@ -266,7 +293,7 @@ impl Plugin for Updater {
             cancel.abort();
             let _ = wake.send(Wake::Stop);
         });
-        Ok(Self { settings: key })
+        Ok(Self { settings: key, _described: described })
     }
 
     fn update(&mut self, _: Ctx, settings: Settings) -> Result<PluginUpdate> {

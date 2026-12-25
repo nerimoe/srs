@@ -105,6 +105,17 @@ impl Srs {
         Ok(text.lines().filter_map(plugin).collect())
     }
 
+    /// Runs with what [`Self::updatable`] gives, now and whenever srs says it again.
+    pub fn on_updatable(
+        &self,
+        f: impl Fn(Vec<Updatable>) + Send + Sync + 'static,
+    ) -> Result<Subscription> {
+        let srs = *self;
+        self.interface.state("srs.plugins.updatable")?.subscribe(true, move |_| {
+            f(srs.updatable().unwrap_or_default());
+        })
+    }
+
     /// Whether srs only says what plugins say (`srs.exe --describe`), so that nothing is to start.
     pub fn describing(&self) -> Result<bool> {
         Ok(self.text("describe")? == "1")
