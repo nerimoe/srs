@@ -7,7 +7,10 @@
 //! - State `path`: where amdaemon is, as `auto` finds it. None, no amdaemon.
 //! - State `change`: changes to what the files say, one per line, `key = <JSON>`, such as
 //!   `allnet_auth.type = "1.0"`. Of several for one key, that of the plugin loaded last counts.
-//!   srs writes them to a file of its own, which comes last.
+//!   srs writes them to a file of its own, which comes last, each with the whole section that it
+//!   is in: amdaemon knows nothing of a section that a file has turned off (`enable: false`) but
+//!   that it is off, so one that only said `emoney.enable: true` would leave it without the
+//!   rest, which amdaemon takes for a mistake and does not start with.
 //! - It tells `launch` how to start amdaemon, through its hook `daemon`, as the files are then.
 //! - When a game connects, it tells `devices` where the card reader is and how fast, as the files
 //!   say for the DIP switches of the cabinet.
@@ -21,9 +24,12 @@ use serde_json::{Map, Value as Json};
 use std::sync::{Arc, Mutex};
 
 use srs_plugin::device::{Declared, Devices, Transport};
-use srs_plugin::srs::{DipSwitch, Srs};
+use srs_plugin::srs::{DipSwitch, RegValue, Srs};
 use srs_plugin::{config, Ctx, Flow, MergeMode, Plugin, Result, State, Update, When};
 use winhook::dprintf;
+
+/// Where amdaemon keeps what its payment service (e-money) is set up with.
+const PAYMENT_KEYS: &str = r"HKLM\SOFTWARE\TFPaymentService";
 
 /// The files amdaemon may have, in the order it reads them.
 pub const FILES: &[&str] = &[
@@ -85,37 +91,55 @@ fn changes(state: &State) -> BTreeMap<String, Json> {
     all
 }
 
-/// `allnet_auth.type = "1.0"` becomes `{"allnet_auth": {"type": "1.0"}}`.
-fn changes_as_json(changes: &BTreeMap<String, Json>) -> Json {
-    let mut root = Map::new();
-    for (key, value) in changes {
-        let mut parts: Vec<&str> = key.split('.').collect();
-        let leaf = parts.pop().unwrap_or_default();
-        let mut table = &mut root;
-        for part in parts {
-            let entry = table.entry(part).or_insert_with(|| Json::Object(Map::new()));
-            if !entry.is_object() {
-                *entry = Json::Object(Map::new());
-            }
-            table = entry.as_object_mut().expect("made an object above");
+/// Sets what `key` names, such as `allnet_auth.type`, in `all`, and makes what is on the way.
+fn set(all: &mut Json, key: &str, value: &Json) {
+    let mut parts: Vec<&str> = key.split('.').collect();
+    let leaf = parts.pop().unwrap_or_default();
+    let mut table = all;
+    for part in parts {
+        if !table.is_object() {
+            *table = Json::Object(Map::new());
         }
-        table.insert(leaf.to_string(), value.clone());
+        let map = table.as_object_mut().expect("made an object above");
+        table = map.entry(part).or_insert_with(|| Json::Object(Map::new()));
     }
-    Json::Object(root)
+    if !table.is_object() {
+        *table = Json::Object(Map::new());
+    }
+    table.as_object_mut().expect("made an object above").insert(leaf.to_string(), value.clone());
+}
+
+/// The section of a key, such as `allnet_auth` of `allnet_auth.type`.
+fn section(key: &str) -> &str {
+    key.split('.').next().unwrap_or(key)
 }
 
 /// What `over` says, and what `base` says that `over` does not.
-fn merge(base: &mut Json, over: Json) {
+fn deep(base: &mut Json, over: Json) {
     match (base, over) {
         (Json::Object(base), Json::Object(over)) => {
             for (key, value) in over {
                 match base.get_mut(&key) {
-                    Some(old) => merge(old, value),
+                    Some(old) => deep(old, value),
                     None => _ = base.insert(key, value),
                 }
             }
         }
         (base, over) => *base = over,
+    }
+}
+
+/// What a later file (`over`) makes of what the earlier ones say (`base`): in each section, what
+/// it says and what they say that it does not. Of a section that they have turned off
+/// (`enable: false`), amdaemon knows nothing else, so there the later file says all there is.
+fn merge(base: &mut Json, over: Json) {
+    let (Json::Object(base), Json::Object(over)) = (base, over) else { return };
+    for (name, section) in over {
+        let off = |old: &Json| old.get("enable") == Some(&Json::Bool(false));
+        match base.get_mut(&name) {
+            Some(old) if !off(old) => deep(old, section),
+            _ => _ = base.insert(name, section),
+        }
     }
 }
 
@@ -167,16 +191,26 @@ fn files(path: &str) -> Vec<String> {
     named.filter(|file| file.exists()).map(|file| file.to_string_lossy().into_owned()).collect()
 }
 
-/// The command line that starts amdaemon at `path`, empty without one.
-fn command(path: &str, changes: &BTreeMap<String, Json>) -> String {
+/// What the file of srs says: each section that a change is in, whole, as the files have it on a
+/// cabinet with these DIP switches and with the changes.
+fn changed_sections(path: &str, dipsw: u8, changes: &BTreeMap<String, Json>) -> Json {
+    let all = effective(path, dipsw, changes);
+    let sections = changes.keys().map(|key| section(key));
+    let whole = sections.filter_map(|name| Some((name.to_string(), all.get(name)?.clone())));
+    Json::Object(whole.collect())
+}
+
+/// The command line that starts amdaemon at `path` on a cabinet with these DIP switches, empty
+/// without one.
+fn command(path: &str, dipsw: u8, changes: &BTreeMap<String, Json>) -> String {
     let path = path.trim();
     if path.is_empty() {
         return String::new();
     }
     let mut configs: Vec<String> = files(path).iter().map(|c| quote(c)).collect();
     if !changes.is_empty() {
-        let text =
-            serde_json::to_string_pretty(&changes_as_json(changes)).expect("JSON of plain values");
+        let text = serde_json::to_string_pretty(&changed_sections(path, dipsw, changes))
+            .expect("JSON of plain values");
         match write_changes(&text) {
             Ok(file) => configs.push(quote(&file.to_string_lossy())),
             Err(e) => dprintf!("amdaemon: cannot write the changes, they do not apply: {e}\n"),
@@ -201,7 +235,10 @@ fn effective(path: &str, dipsw: u8, changes: &BTreeMap<String, Json>) -> Json {
             Err(e) => dprintf!("amdaemon: cannot read {file}: {e}\n"),
         }
     }
-    merge(&mut all, changes_as_json(changes));
+    // A change says one thing of a section, and leaves the rest of it as it is.
+    for (key, value) in changes {
+        set(&mut all, key, value);
+    }
     all
 }
 
@@ -240,23 +277,33 @@ impl Plugin for Amdaemon {
         let (path, change) =
             (svc.state("path", MergeMode::Highest)?, svc.state("change", MergeMode::Keyed)?);
         let (l_path, l_change) = (path.clone(), change.clone());
-        ctx.when_service("launch", move |_, launch| {
+        ctx.when_service("launch", move |ctx, launch| {
             let (path, change) = (l_path.clone(), l_change.clone());
-            launch.hook("daemon")?.attach(move |h| {
-                let command = command(&read_text(&path).unwrap_or_default(), &changes(&change));
-                match command.is_empty() {
-                    true => Flow::Continue,
-                    false => {
-                        h.set(command.as_bytes());
-                        Flow::Stop
+            // Which files amdaemon reads is up to the DIP switches of the cabinet.
+            ctx.when(move |_, srs: Srs| {
+                let (path, change) = (path.clone(), change.clone());
+                launch.hook("daemon")?.attach(move |h| {
+                    let path = read_text(&path).unwrap_or_default();
+                    let command = command(&path, dipsw(&srs), &changes(&change));
+                    match command.is_empty() {
+                        true => Flow::Continue,
+                        false => {
+                            h.set(command.as_bytes());
+                            Flow::Stop
+                        }
                     }
-                }
-            })
+                })
+            })?;
+            Ok(())
         })?;
         let server = settings.server();
         let cabinet = ctx.when(move |_, (srs, devices): (Srs, Devices)| {
             let dipsw1 = srs.dipsw(1)?;
             dipsw1.set(server);
+            // With e-money on, amdaemon makes keys for its payment service and writes to them,
+            // which Windows only lets an administrator do: refused, it goes on with an error
+            // (4105) and then neither takes coins nor spends credits. They are its own here.
+            srs.set_registry(&[(PAYMENT_KEYS, "*", RegValue::Tree)])?;
             let declared: Arc<Mutex<Option<State>>> = Arc::default();
             let (h_path, h_change) = (path.clone(), change.clone());
             srs.on_handshake(move || {
@@ -291,18 +338,14 @@ mod tests {
 
     #[test]
     fn changes_nest_and_keep_their_types() {
-        let changes: BTreeMap<String, Json> = [
-            ("allnet_auth.type", Json::from("1.0")),
-            ("net_delivery.use_aws_signature", Json::from(false)),
-            ("credit.max_credit", Json::from(24)),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
-        let json = changes_as_json(&changes);
-        assert_eq!(json["allnet_auth"]["type"], "1.0");
-        assert_eq!(json["net_delivery"]["use_aws_signature"], false);
-        assert_eq!(json["credit"]["max_credit"], 24);
+        let mut all = serde_json::json!({"credit": {"enable": true, "max_credit": 9}});
+        set(&mut all, "allnet_auth.type", &Json::from("1.0"));
+        set(&mut all, "net_delivery.use_aws_signature", &Json::from(false));
+        set(&mut all, "credit.max_credit", &Json::from(24));
+        assert_eq!(all["allnet_auth"]["type"], "1.0");
+        assert_eq!(all["net_delivery"]["use_aws_signature"], false);
+        assert_eq!(all["credit"], serde_json::json!({"enable": true, "max_credit": 24}));
+        assert_eq!(section("allnet_auth.type"), "allnet_auth");
     }
 
     #[test]
@@ -326,11 +369,40 @@ mod tests {
         assert_eq!(reader(&all), Some(Transport::Serial { port: 4, baud_rate: 38400 }));
     }
 
+    /// amdaemon does not start with a file that turns e-money on and says no more, after one that
+    /// has turned it off: `"emoney.resource_path" is empty`.
+    #[test]
+    fn a_section_that_is_off_is_known_for_nothing_else_and_a_change_has_the_whole_of_it() {
+        let dir = std::env::temp_dir().join(format!("srs_amdaemon_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let common = serde_json::json!({
+            "allnet_accounting": {"enable": false, "mode": "A"},
+            "emoney": {"enable": false, "resource_path": "tfps-res-pro", "log": {"level": 2}},
+        });
+        std::fs::write(dir.join("config_common.json"), common.to_string()).unwrap();
+        // As files of others have it: on, and nothing else.
+        let hook = serde_json::json!({"allnet_accounting": {"enable": true}});
+        std::fs::write(dir.join("config_hook.json"), hook.to_string()).unwrap();
+        let path = dir.join("amdaemon.exe").to_string_lossy().into_owned();
+
+        let none = BTreeMap::new();
+        let all = effective(&path, 1, &none);
+        assert_eq!(all["allnet_accounting"], serde_json::json!({"enable": true}), "no mode");
+
+        let on: BTreeMap<String, Json> = [("emoney.enable".to_string(), Json::from(true))].into();
+        let written = changed_sections(&path, 1, &on);
+        let whole = serde_json::json!({
+            "emoney": {"enable": true, "resource_path": "tfps-res-pro", "log": {"level": 2}},
+        });
+        assert_eq!(written, whole, "only the section of the change, and all of it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn no_program_means_no_command() {
-        assert_eq!(command("", &BTreeMap::new()), "");
+        assert_eq!(command("", 1, &BTreeMap::new()), "");
         assert_eq!(
-            command(r"my dir\amdaemon.exe", &BTreeMap::new()),
+            command(r"my dir\amdaemon.exe", 1, &BTreeMap::new()),
             r#""my dir\amdaemon.exe" -f"#
         );
     }
