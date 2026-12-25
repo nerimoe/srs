@@ -1,5 +1,3 @@
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-
 use srs_plugin::abi::VALUE_STR;
 use srs_plugin::settings::{IntoSetting, Raw, Value};
 
@@ -56,10 +54,6 @@ impl Key {
             Raw::Str(s) => s,
             _ => String::new(),
         }
-    }
-
-    pub fn down(self) -> bool {
-        self.0 != 0 && unsafe { GetAsyncKeyState(self.0 as i32) } < 0
     }
 }
 

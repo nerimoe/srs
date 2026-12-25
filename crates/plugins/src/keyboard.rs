@@ -10,35 +10,31 @@
 //! Default presets cover all built-in game services (`mai2`, `mu3`, `chusan`, `chuni`) and
 //! `nfc.scan`. Hardware services (`io4`, `slider`) never get default bindings.
 //!
-//! Input delivery uses low-level Windows hooks (`WH_KEYBOARD_LL`, plus `WH_MOUSE_LL` when a
-//! `Mouse` axis is bound) on a dedicated message-loop thread so key presses reach the bus
-//! immediately instead of on a 1 ms poll; if hook installation fails, UIPI hides foreground
-//! input, or cross-checking detects missed events, it logs why and falls back to 1 ms polling.
+//! Input is raw input (`WM_INPUT`, of the keyboard, and of the mouse while a `Mouse` axis is
+//! bound), which Windows sends to a window of a thread of its own whatever is in the foreground:
+//! each event says which key went down or up, or how far the mouse moved. That is all there is
+//! to the state of a key here. Nothing asks Windows how a key is, which it would answer with what
+//! was before when asked while it tells of a change, and nothing waits on a timer.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT,
-    TRUE, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, FALSE, HANDLE, HWND, LPARAM, POINT, TRUE, WAIT_FAILED, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-};
-use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
-    ResetEvent, SetEvent, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, INFINITE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VSC_TO_VK_EX};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RAWKEYBOARD, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
+    QS_ALLINPUT, SM_CXSCREEN, WM_INPUT, WM_QUIT,
 };
 
 use srs_plugin::abi::VALUE_STR;
@@ -57,9 +53,6 @@ pub const ALL: [fn(&mut Registrar<'_>); 1] = [register::<Keyboard>];
 const PRESSURE: u8 = 128;
 /// Delay after the last topology/config change before warning about unmatched user bindings.
 const UNMATCHED_SETTLE_DELAY: Duration = Duration::from_millis(250);
-/// Interval between OS key-state / foreground-integrity cross-checks while LL hooks are active.
-const HOOK_CHECK_INTERVAL_MS: u32 = 25;
-
 /// Built-in default bindings keyed by full `<service>.<member>` control ID.
 const PRESETS: &[(&str, &str)] = &[
     ("nfc.scan", "Enter"),
@@ -809,30 +802,15 @@ impl Keyboard {
             }
         })?;
 
-        // Event-driven input thread (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`), falling back to 1 ms
-        // polling if hook installation fails or hook delivery stops working.
+        // The thread that hears of keys and of the mouse, see `run_input`.
         let input_coord = Arc::clone(&coord);
         let stop_event = WinEvent::new_manual();
         let stop_signal = stop_event.as_ref().map(|e| e.0 as usize).unwrap_or(0);
-        let install_hooks = stop_event.is_some() && input_coord.input_wake.is_some();
         ctx.spawn("input", move |stop| {
             let _keep_stop = stop_event;
-            let mut proc = InputProcessor::new();
-            if install_hooks {
-                match run_hook_loop(&stop, &input_coord, stop_signal as HANDLE, &mut proc) {
-                    Ok(()) => return,
-                    Err(reason) => {
-                        input_coord
-                            .ctx
-                            .log(format!("{}; switching to 1 ms polling", reason.message()));
-                    }
-                }
-            } else {
-                input_coord
-                    .ctx
-                    .log("keyboard input wake event unavailable; switching to 1 ms polling");
+            if let Err(why) = run_input(&stop, &input_coord, stop_signal as HANDLE) {
+                input_coord.ctx.log(format!("keys and the mouse are not heard: {why}"));
             }
-            run_poll_loop(&stop, &input_coord, proc);
         })?;
 
         let stop_flag = Arc::clone(&stopped);
@@ -852,47 +830,42 @@ impl Keyboard {
     }
 }
 
-struct HookGuard(HHOOK);
-
-impl Drop for HookGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { UnhookWindowsHookEx(self.0) };
-        }
-    }
-}
-
-fn install_hook(
-    kind: i32,
-    proc: windows_sys::Win32::UI::WindowsAndMessaging::HOOKPROC,
-) -> Option<HookGuard> {
-    let h = unsafe { SetWindowsHookExW(kind, proc, std::ptr::null_mut(), 0) };
-    (!h.is_null()).then_some(HookGuard(h))
-}
-
-#[derive(Default)]
+/// What is down, and where the mouse is, as raw input has told: each key under its virtual key
+/// code, both sides of Shift, Ctrl and Alt under their own and under the one that stands for
+/// either.
 struct InputProcessor {
     seen_gen: u64,
     snap: Arc<Snapshot>,
     /// Whether each key of `snap` was down, by position: nothing allocates per event.
     was_down: Vec<bool>,
+    /// Whether each key there is is down.
+    held: [bool; 256],
     last_mouse: Option<i16>,
-    /// Left/right Shift, Ctrl, Alt state so side-specific hook VKs keep `0x10..=0x12` accurate.
-    mod_sides: [bool; 6],
+    /// Where a mouse that says how far it has moved is, in pixels from the left of the screen.
+    mouse_at: Option<i32>,
 }
 
 impl InputProcessor {
     fn new() -> Self {
-        Self { seen_gen: u64::MAX, ..Self::default() }
+        Self {
+            seen_gen: u64::MAX,
+            snap: Arc::default(),
+            was_down: Vec::new(),
+            held: [false; 256],
+            last_mouse: None,
+            mouse_at: None,
+        }
     }
 
-    fn sync(&mut self, coord: &Coordinator, mut is_down: impl FnMut(Key) -> bool) {
+    /// Takes the bindings that there are now, if they have changed.
+    fn sync(&mut self, coord: &Coordinator) {
         let gen = coord.snapshot_gen.load(Ordering::Acquire);
         if gen == self.seen_gen {
             return;
         }
         let next = coord.snapshot.read().unwrap().clone();
-        // A key held on a handle that stays is still held; newly bound keys sync from OS state.
+        // A key held on a handle that stays is still held; a key that is newly bound is as the
+        // events have left it.
         let mut next_down = Vec::with_capacity(next.keys.len());
         for new in &next.keys {
             let held = self
@@ -906,16 +879,16 @@ impl InputProcessor {
         self.snap = next;
         self.was_down = next_down;
         self.seen_gen = gen;
-        for (idx, vk) in (0xA0u16..=0xA5).enumerate() {
-            self.mod_sides[idx] = is_down(Key(vk));
-        }
-        poll_keys(&self.snap.keys, &mut self.was_down, is_down);
+        let held = &self.held;
+        poll_keys(&self.snap.keys, &mut self.was_down, |key| held[key.0 as usize & 0xFF]);
         if self.snap.mice.is_empty() {
             self.last_mouse = None;
+            self.mouse_at = None;
         }
     }
 
     fn apply_vk(&mut self, target_vk: u16, down: bool) {
+        self.held[target_vk as usize & 0xFF] = down;
         for (entry, prev) in self.snap.keys.iter().zip(self.was_down.iter_mut()) {
             if entry.key.0 == target_vk {
                 apply_key_edge(entry, prev, down);
@@ -923,14 +896,14 @@ impl InputProcessor {
         }
     }
 
+    /// A key has gone down or up. Of Shift, Ctrl and Alt, `vk` is the left or the right one
+    /// (`0xA0..=0xA5`), and the key that stands for either is down while one of them is.
     fn on_key(&mut self, vk: u16, down: bool) {
         self.apply_vk(vk, down);
         if let Some(idx) = (0xA0u16..=0xA5).position(|code| code == vk) {
-            self.mod_sides[idx] = down;
-            let pair = idx & !1;
-            let generic_vk = 0x10 + (pair as u16 / 2);
-            let combined = self.mod_sides[pair] || self.mod_sides[pair + 1];
-            self.apply_vk(generic_vk, combined);
+            let pair = 0xA0 + (idx & !1);
+            let generic_vk = 0x10 + (idx as u16 / 2);
+            self.apply_vk(generic_vk, self.held[pair] || self.held[pair + 1]);
         }
     }
 
@@ -949,360 +922,176 @@ impl InputProcessor {
         }
     }
 
-    /// Reconciles hook-tracked key/mouse state with OS polling, updating any missed edges without
-    /// double-triggering and returning `true` when any discrepancy was seen.
-    fn reconcile(
-        &mut self,
-        mut is_down: impl FnMut(Key) -> bool,
-        mouse_x: Option<i32>,
-        width: i32,
-    ) -> bool {
-        let mut mismatch = false;
-        for (entry, prev) in self.snap.keys.iter().zip(self.was_down.iter_mut()) {
-            let down = is_down(entry.key);
-            if down != *prev {
-                mismatch = true;
-                apply_key_edge(entry, prev, down);
-            }
+    /// The mouse has moved. One that says where it is (a tablet, a remote desktop) says it as
+    /// `x` of 65535 across; any other says how many pixels it went, from where the pointer was
+    /// (`pointer_x`) when it was first heard of, and no further than the screen is wide.
+    fn on_mouse_move(&mut self, absolute: bool, x: i32, pointer_x: impl FnOnce() -> i32) {
+        if self.snap.mice.is_empty() {
+            self.mouse_at = None;
+            return;
         }
-        if mismatch {
-            for (idx, vk) in (0xA0u16..=0xA5).enumerate() {
-                self.mod_sides[idx] = is_down(Key(vk));
-            }
+        if absolute {
+            return self.on_mouse_x(x, u16::MAX as i32);
         }
-        if let Some(x) = mouse_x {
-            if !self.snap.mice.is_empty() {
-                let pos = scale_mouse_x(x, width);
-                if self.last_mouse.is_some_and(|prev| prev != pos) {
-                    mismatch = true;
+        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+        let at = self.mouse_at.unwrap_or_else(pointer_x).saturating_add(x).clamp(0, width);
+        self.mouse_at = Some(at);
+        self.on_mouse_x(at, width);
+    }
+
+    /// One `WM_INPUT`.
+    fn on_raw(&mut self, input: LPARAM) {
+        let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };
+        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+        let header = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+        let data = (&mut raw as *mut RAWINPUT).cast();
+        let got =
+            unsafe { GetRawInputData(input as HRAWINPUT, RID_INPUT, data, &mut size, header) };
+        // What is neither a key nor the mouse does not fit, and is not asked for.
+        if got == u32::MAX {
+            return;
+        }
+        match raw.header.dwType {
+            RIM_TYPEKEYBOARD => {
+                let key = unsafe { raw.data.keyboard };
+                if let Some(vk) = key_of(&key) {
+                    self.on_key(vk, key.Flags & RI_KEY_BREAK == 0);
                 }
-                self.on_mouse_x(x, width);
             }
-        }
-        mismatch
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FallbackReason {
-    InstallFailed(&'static str),
-    HigherIntegrityForeground,
-    HookSilentMismatch,
-}
-
-impl FallbackReason {
-    fn message(self) -> String {
-        match self {
-            Self::InstallFailed(kind) => format!("{kind} installation failed"),
-            Self::HigherIntegrityForeground => {
-                "foreground window has higher integrity level than srs (UIPI blocks low-level hooks)"
-                    .into()
+            RIM_TYPEMOUSE => {
+                let mouse = unsafe { raw.data.mouse };
+                let absolute = mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0;
+                if absolute || mouse.lLastX != 0 {
+                    self.on_mouse_move(absolute, mouse.lLastX, pointer_x);
+                }
             }
-            Self::HookSilentMismatch => {
-                "low-level hook missed key/mouse changes seen by GetAsyncKeyState".into()
-            }
+            _ => {}
         }
     }
 }
 
-#[derive(Default)]
-struct HookHealth {
-    last_hook_events: u64,
-    mismatch_streak: u32,
-}
+/// `RAWKEYBOARD::Flags`: the key went up.
+const RI_KEY_BREAK: u16 = 1;
+/// `RAWKEYBOARD::Flags`: of two keys of a kind, the one further right (Ctrl, Alt).
+const RI_KEY_E0: u16 = 2;
+/// `RAWMOUSE::usFlags`: the mouse says where it is, not how far it has moved.
+const MOUSE_MOVE_ABSOLUTE: u16 = 1;
 
-impl HookHealth {
-    fn observe(
-        &mut self,
-        hook_events: u64,
-        mismatch: bool,
-        higher_integrity_fg: bool,
-    ) -> Option<FallbackReason> {
-        if higher_integrity_fg {
-            return Some(FallbackReason::HigherIntegrityForeground);
-        }
-        if hook_events != self.last_hook_events {
-            self.last_hook_events = hook_events;
-            self.mismatch_streak = u32::from(mismatch);
-            return None;
-        }
-        if mismatch {
-            self.mismatch_streak += 1;
-            if self.mismatch_streak >= 2 {
-                return Some(FallbackReason::HookSilentMismatch);
-            }
-        }
-        None
+/// The key that a raw keyboard event is about. Shift, Ctrl and Alt come as the key that stands
+/// for either side, and which side it was is in the scan code or in a flag. Nothing for what is no
+/// key: a part of a longer sequence, as keyboards send them for some keys.
+fn key_of(key: &RAWKEYBOARD) -> Option<u16> {
+    let right = key.Flags & RI_KEY_E0 != 0;
+    match key.VKey {
+        0 | 0xFF => None,
+        0x10 => match unsafe { MapVirtualKeyW(key.MakeCode as u32, MAPVK_VSC_TO_VK_EX) } {
+            0xA1 => Some(0xA1),
+            _ => Some(0xA0),
+        },
+        0x11 => Some(if right { 0xA3 } else { 0xA2 }),
+        0x12 => Some(if right { 0xA5 } else { 0xA4 }),
+        vk => Some(vk),
     }
 }
 
-#[derive(Clone, Copy)]
-enum HookEvent {
-    Key { vk: u16, down: bool },
-    MouseX(i32),
+fn pointer_x() -> i32 {
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut point) };
+    point.x
 }
 
-struct HookThreadState {
-    events: Vec<HookEvent>,
-    hook_events: u64,
-}
+/// A window that nobody sees, for Windows to send raw input to.
+struct InputWindow(HWND);
 
-impl HookThreadState {
-    fn new() -> Self {
-        Self { events: Vec::with_capacity(64), hook_events: 0 }
-    }
-}
-
-thread_local! {
-    static HOOK_QUEUE: RefCell<Option<HookThreadState>> = const { RefCell::new(None) };
-}
-
-struct HookQueueGuard;
-
-impl Drop for HookQueueGuard {
+impl Drop for InputWindow {
     fn drop(&mut self) {
-        HOOK_QUEUE.with(|cell| {
-            *cell.borrow_mut() = None;
-        });
+        unsafe { DestroyWindow(self.0) };
     }
 }
 
-fn flush_hook_events(proc: &mut InputProcessor) -> u64 {
-    HOOK_QUEUE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let Some(st) = slot.as_mut() else { return 0 };
-        if !st.events.is_empty() {
-            let mut width = None;
-            for ev in st.events.drain(..) {
-                match ev {
-                    HookEvent::Key { vk, down } => proc.on_key(vk, down),
-                    HookEvent::MouseX(x) => {
-                        let w = *width
-                            .get_or_insert_with(|| unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1));
-                        proc.on_mouse_x(x, w);
-                    }
-                }
-            }
-        }
-        st.hook_events
-    })
-}
+/// Raw input devices: the usage page is 1, and the usage this.
+const KEYBOARD: u16 = 6;
+const MOUSE: u16 = 2;
 
-unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        let down = match wparam as u32 {
-            WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
-            WM_KEYUP | WM_SYSKEYUP => Some(false),
-            _ => None,
+impl InputWindow {
+    fn new() -> std::result::Result<Self, String> {
+        // A class that Windows has anyway: all that the window does is to be sent to.
+        let class: Vec<u16> = "Static\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            let (name, none) = (class.as_ptr(), std::ptr::null_mut());
+            let instance = GetModuleHandleW(std::ptr::null());
+            CreateWindowExW(0, name, name, 0, 0, 0, 0, 0, HWND_MESSAGE, none, instance, none)
         };
-        if let Some(down) = down {
-            let vk = (*(lparam as *const KBDLLHOOKSTRUCT)).vkCode as u16;
-            HOOK_QUEUE.with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    if let Some(st) = slot.as_mut() {
-                        st.hook_events = st.hook_events.wrapping_add(1);
-                        st.events.push(HookEvent::Key { vk, down });
-                    }
-                }
-            });
+        match hwnd.is_null() {
+            true => Err(format!("no window for raw input: {}", std::io::Error::last_os_error())),
+            false => Ok(Self(hwnd)),
         }
     }
-    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
-}
 
-unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && wparam as u32 == WM_MOUSEMOVE {
-        let x = (*(lparam as *const MSLLHOOKSTRUCT)).pt.x;
-        HOOK_QUEUE.with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                if let Some(st) = slot.as_mut() {
-                    st.hook_events = st.hook_events.wrapping_add(1);
-                    st.events.push(HookEvent::MouseX(x));
-                }
-            }
-        });
-    }
-    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
-}
-
-struct HandleGuard(HANDLE);
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CloseHandle(self.0) };
+    /// Has Windows send the input of all devices of `usage` here, whatever is in the foreground,
+    /// or no longer.
+    fn listen(&self, usage: u16, on: bool) -> std::result::Result<(), String> {
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: usage,
+            dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+            hwndTarget: if on { self.0 } else { std::ptr::null_mut() },
+        };
+        let size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+        match unsafe { RegisterRawInputDevices(&device, 1, size) } {
+            0 => Err(format!("no raw input: {}", std::io::Error::last_os_error())),
+            _ => Ok(()),
         }
     }
 }
 
-fn token_integrity_rid(token: HANDLE) -> Option<u32> {
-    let mut buf = [0u64; 16];
-    let mut needed = 0u32;
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenIntegrityLevel,
-            buf.as_mut_ptr().cast(),
-            std::mem::size_of_val(&buf) as u32,
-            &mut needed,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    unsafe {
-        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
-        if label.Label.Sid.is_null() {
-            return None;
-        }
-        let count = *GetSidSubAuthorityCount(label.Label.Sid);
-        (count > 0).then(|| *GetSidSubAuthority(label.Label.Sid, (count - 1) as u32))
-    }
-}
-
-fn self_integrity_rid() -> Option<u32> {
-    static SELF_RID: OnceLock<Option<u32>> = OnceLock::new();
-    *SELF_RID.get_or_init(|| unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return None;
-        }
-        let _guard = HandleGuard(token);
-        token_integrity_rid(token)
-    })
-}
-
-fn is_foreground_higher_integrity(hwnd: HWND) -> bool {
-    if hwnd.is_null() {
-        return false;
-    }
-    let Some(self_rid) = self_integrity_rid() else {
-        return false;
-    };
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
-        return false;
-    }
-    let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
-    if proc.is_null() {
-        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
-    }
-    let _proc_guard = HandleGuard(proc);
-    let mut token: HANDLE = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(proc, TOKEN_QUERY, &mut token) } == 0 {
-        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
-    }
-    let _tok_guard = HandleGuard(token);
-    token_integrity_rid(token).is_some_and(|target_rid| target_rid > self_rid)
-}
-
-/// Runs the event-driven Win32 hook message loop. Returns `Err(reason)` if hook registration
-/// fails or periodic cross-checking detects that hook delivery stopped working.
-fn run_hook_loop(
+/// Hears of keys, and of the mouse while something is bound to it, until the plugin stops: what
+/// Windows sends, and that the bindings have changed.
+fn run_input(
     stop: &srs_plugin::Stop,
     coord: &Coordinator,
     stop_event: HANDLE,
-    proc: &mut InputProcessor,
-) -> std::result::Result<(), FallbackReason> {
-    let Some(_kbd_hook) = install_hook(WH_KEYBOARD_LL, Some(keyboard_hook_proc)) else {
-        return Err(FallbackReason::InstallFailed("WH_KEYBOARD_LL"));
-    };
-    let Some(wake_ev) = coord.input_wake.as_ref() else {
-        return Err(FallbackReason::InstallFailed("input wake event"));
-    };
-    let mut mouse_hook: Option<HookGuard> = None;
-    HOOK_QUEUE.with(|cell| {
-        *cell.borrow_mut() = Some(HookThreadState::new());
-    });
-    let _queue_guard = HookQueueGuard;
-    let handles = [stop_event, wake_ev.0];
-    let mut health = HookHealth::default();
-    let mut last_fg_hwnd: HWND = std::ptr::null_mut();
-    let mut last_fg_higher = false;
-
+) -> std::result::Result<(), String> {
+    let wake = coord.input_wake.as_ref().filter(|_| !stop_event.is_null());
+    let wake = wake.ok_or("no event to wake the thread with")?;
+    let window = InputWindow::new()?;
+    window.listen(KEYBOARD, true)?;
+    let mut proc = InputProcessor::new();
+    let mut mouse = false;
+    let handles = [stop_event, wake.0];
     loop {
-        wake_ev.reset();
-        proc.sync(coord, Key::down);
+        wake.reset();
+        proc.sync(coord);
         let need_mouse = !proc.snap.mice.is_empty();
-        if need_mouse && mouse_hook.is_none() {
-            mouse_hook = install_hook(WH_MOUSE_LL, Some(mouse_hook_proc));
-            if mouse_hook.is_none() {
-                return Err(FallbackReason::InstallFailed("WH_MOUSE_LL"));
-            }
-        } else if !need_mouse {
-            mouse_hook = None;
+        if need_mouse != mouse {
+            window.listen(MOUSE, need_mouse)?;
+            mouse = need_mouse;
         }
-
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
-            if msg.message == WM_QUIT {
-                let _ = flush_hook_events(proc);
-                return Ok(());
+            match msg.message {
+                WM_QUIT => return Ok(()),
+                WM_INPUT => proc.on_raw(msg.lParam),
+                _ => {}
             }
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            // Also for raw input, which Windows frees then.
+            unsafe { DispatchMessageW(&msg) };
         }
-        let hook_events = flush_hook_events(proc);
         if stop.is_set() {
             return Ok(());
         }
-
-        let has_bindings = !proc.snap.keys.is_empty() || !proc.snap.mice.is_empty();
-        if has_bindings {
-            let fg_hwnd = unsafe { GetForegroundWindow() };
-            if fg_hwnd != last_fg_hwnd {
-                last_fg_hwnd = fg_hwnd;
-                last_fg_higher = is_foreground_higher_integrity(fg_hwnd);
-            }
-            let (mouse_x, width) = if proc.snap.mice.is_empty() {
-                (None, 1)
-            } else {
-                let mut point = POINT { x: 0, y: 0 };
-                let w = unsafe {
-                    GetCursorPos(&mut point);
-                    GetSystemMetrics(SM_CXSCREEN).max(1)
-                };
-                (Some(point.x), w)
-            };
-            let mismatch = proc.reconcile(Key::down, mouse_x, width);
-            if let Some(reason) = health.observe(hook_events, mismatch, last_fg_higher) {
-                return Err(reason);
-            }
-        }
-
-        let timeout_ms = if has_bindings { HOOK_CHECK_INTERVAL_MS } else { INFINITE };
+        let count = handles.len() as u32;
         let wait = unsafe {
             MsgWaitForMultipleObjectsEx(
-                handles.len() as u32,
+                count,
                 handles.as_ptr(),
-                timeout_ms,
+                INFINITE,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             )
         };
         if wait == WAIT_OBJECT_0 || wait == WAIT_FAILED || stop.is_set() {
             return Ok(());
-        }
-    }
-}
-
-/// 1 ms fallback poll loop used when low-level hooks cannot deliver input.
-fn run_poll_loop(stop: &srs_plugin::Stop, coord: &Coordinator, mut proc: InputProcessor) {
-    let mut tick = stop.every(Duration::from_millis(1));
-    while tick.wait() {
-        proc.sync(coord, Key::down);
-        poll_keys(&proc.snap.keys, &mut proc.was_down, Key::down);
-        if !proc.snap.mice.is_empty() {
-            let mut point = POINT { x: 0, y: 0 };
-            let width = unsafe {
-                GetCursorPos(&mut point);
-                GetSystemMetrics(SM_CXSCREEN).max(1)
-            };
-            proc.on_mouse_x(point.x, width);
-        } else {
-            proc.last_mouse = None;
         }
     }
 }
@@ -1983,7 +1772,7 @@ mod tests {
 
         let coord = coord_slot.lock().unwrap().take().unwrap();
         let mut proc = InputProcessor::new();
-        proc.sync(&coord, |_| false);
+        proc.sync(&coord);
 
         let (_, watch_ctx) = TestBus { bus, context }.plugin_with("watcher", &[], &["game"]);
         let game = watch_ctx.service("game").unwrap();
@@ -2024,18 +1813,15 @@ mod tests {
         proc.on_mouse_x(1000, 1000);
         assert_eq!(axis.value(|d| d.map(<[u8]>::to_vec)), Some(i16::MAX.to_le_bytes().to_vec()));
 
-        // Reconciling a missed pulse release + press delivers once without double-triggering on poll handoff.
-        let f3 = Key::parse("F3").unwrap();
-        assert!(proc.reconcile(|_| false, None, 1000));
-        assert!(proc.reconcile(|k| k == f3, None, 1000));
-        bus.find_plugin("watcher").unwrap().flush();
-        assert_eq!(pulse_hits.load(Ordering::Relaxed), 3);
-        // Polling the same held state does not re-trigger the pulse.
-        poll_keys(&proc.snap.keys, &mut proc.was_down, |k| k == f3);
-        bus.find_plugin("watcher").unwrap().flush();
-        assert_eq!(pulse_hits.load(Ordering::Relaxed), 3);
-        assert!(proc.reconcile(|_| false, None, 1000));
-        assert!(!proc.reconcile(|_| false, None, 1000));
+        // A mouse that says how far it has moved starts where the pointer is, and stops at the
+        // edges of the screen; one that says where it is says so of 65535.
+        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+        proc.on_mouse_move(false, -5, || 5);
+        assert_eq!(axis.value(|d| d.map(<[u8]>::to_vec)), Some(i16::MIN.to_le_bytes().to_vec()));
+        proc.on_mouse_move(false, 3 * width, || unreachable!("it is known where it is"));
+        assert_eq!(axis.value(|d| d.map(<[u8]>::to_vec)), Some(i16::MAX.to_le_bytes().to_vec()));
+        proc.on_mouse_move(true, 0, || unreachable!());
+        assert_eq!(axis.value(|d| d.map(<[u8]>::to_vec)), Some(i16::MIN.to_le_bytes().to_vec()));
 
         drop(coord);
         context.instances.stop_all(context);
@@ -2043,25 +1829,25 @@ mod tests {
     }
 
     #[test]
-    fn hook_health_decision_logic_handles_uipi_transient_races_and_silent_hooks() {
-        let mut health = HookHealth::default();
-
-        // Healthy hook with matching state stays in hook mode.
-        assert_eq!(health.observe(0, false, false), None);
-        assert_eq!(health.observe(5, false, false), None);
-
-        // Single transient race followed by hook delivery resets streak and does not switch.
-        assert_eq!(health.observe(5, true, false), None);
-        assert_eq!(health.observe(6, false, false), None);
-
-        // Two mismatches with zero hook deliveries in between (even with idle ticks between)
-        // triggers HookSilentMismatch.
-        assert_eq!(health.observe(6, true, false), None);
-        assert_eq!(health.observe(6, false, false), None);
-        assert_eq!(health.observe(6, true, false), Some(FallbackReason::HookSilentMismatch));
-
-        // Higher-integrity foreground triggers immediately regardless of mismatch streak.
-        let mut fresh = HookHealth::default();
-        assert_eq!(fresh.observe(10, false, true), Some(FallbackReason::HigherIntegrityForeground));
+    fn raw_keys_are_told_apart_by_their_side() {
+        let key = |vk: u16, make: u16, flags: u16| RAWKEYBOARD {
+            MakeCode: make,
+            Flags: flags,
+            Reserved: 0,
+            VKey: vk,
+            Message: 0,
+            ExtraInformation: 0,
+        };
+        // Ctrl and Alt say which side in a flag, Shift in its scan code.
+        assert_eq!(key_of(&key(0x11, 0x1D, 0)), Some(0xA2));
+        assert_eq!(key_of(&key(0x11, 0x1D, RI_KEY_E0)), Some(0xA3));
+        assert_eq!(key_of(&key(0x12, 0x38, RI_KEY_E0 | RI_KEY_BREAK)), Some(0xA5));
+        assert_eq!(key_of(&key(0x10, 0x2A, 0)), Some(0xA0));
+        assert_eq!(key_of(&key(0x10, 0x36, 0)), Some(0xA1));
+        // One that was pressed by a program, without a scan code, is the left one.
+        assert_eq!(key_of(&key(0x10, 0, 0)), Some(0xA0));
+        assert_eq!(key_of(&key(0x72, 0x3D, 0)), Some(0x72));
+        // What keyboards send in front of some keys is no key.
+        assert_eq!(key_of(&key(0xFF, 0x2A, RI_KEY_E0)), None);
     }
 }
