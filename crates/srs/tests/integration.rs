@@ -1489,6 +1489,29 @@ fn a_plugin_for_another_interface_is_left_out_and_srs_runs() {
     let silent = "Plugins: silent.dll is not used: it does not say which interface of srs";
     assert!(log.contains(silent), "{log}");
     assert!(log.contains("Plugins: test_plugin.dll runs as 'test_plugin'"), "{log}");
+
+    // One that says in its file what it is called and where its updates are can be updated, as
+    // a later version may be for this srs: plugins such as `update` learn of it.
+    let mut named = std::fs::read(dir.0.join("plugins").join("other.dll")).unwrap();
+    let mut write = |from: usize, text: &[u8]| {
+        named[at + from..at + from + text.len()].copy_from_slice(text);
+    };
+    write(48, b"elsewhere\0");
+    write(112, b"0.9.0\0");
+    write(144, b"https://example.invalid/elsewhere.json\0");
+    std::fs::write(dir.0.join("plugins").join("other.dll"), named).unwrap();
+    let out = Command::new(srs_exe())
+        .current_dir(&dir.0)
+        .env("SRS_PLUGINS", dir.0.join("plugins"))
+        .env("SRS_UPDATE", "0")
+        .arg("--describe")
+        .output()
+        .expect("run srs.exe --describe");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    let says = "elsewhere\t0.9.0\thttps://example.invalid/elsewhere.json\t";
+    let listed = stdout.lines().find(|line| line.contains(says)).unwrap_or_default();
+    assert!(listed.contains("other.dll\tunused"), "{stdout}");
 }
 
 #[test]

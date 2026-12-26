@@ -189,10 +189,7 @@ fn parse_args() -> Args {
                     eprintln!("srs: {} requires a DLL path", plugins::CHECK_PLUGIN_ARG);
                     std::process::exit(1);
                 };
-                match plugins::describe_plugin(std::path::Path::new(dll)) {
-                    Ok(json) => println!("{json}"),
-                    Err(e) => fail(e),
-                }
+                println!("{}", plugins::describe_plugin(std::path::Path::new(dll)));
                 std::process::exit(0);
             }
             _ => break,

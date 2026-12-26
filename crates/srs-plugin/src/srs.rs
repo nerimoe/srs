@@ -83,7 +83,8 @@ impl Srs {
     }
 
     /// The plugins from DLLs that say where their updates are ([`Plugin::UPDATE_URL`]), each DLL
-    /// once, whether they run or not.
+    /// once, whether they run or not, also those that srs does not load, as they are for another
+    /// interface of srs ([`Updatable::unused`]).
     ///
     /// Only what srs itself says counts: an updater replaces the DLLs named here, and any plugin
     /// may set a state of a service, also one written by a `.toml` in the plugins folder or over
@@ -100,7 +101,9 @@ impl Srs {
         let plugin = |line: &str| {
             let mut fields = line.split('\t').map(String::from);
             let mut next = || fields.next();
-            Some(Updatable { name: next()?, version: next()?, url: next()?, path: next()? })
+            let (name, version, url, path) = (next()?, next()?, next()?, next()?);
+            let unused = next().is_some_and(|field| field == UNUSED);
+            Some(Updatable { name, version, url, path, unused })
         };
         Ok(text.lines().filter_map(plugin).collect())
     }
@@ -352,7 +355,14 @@ pub struct Updatable {
     pub url: String,
     /// Its DLL in the plugins folder, not the copy that runs.
     pub path: String,
+    /// srs does not load the DLL, as it is for another interface of srs than this srs has
+    /// ([`crate::interface`]), and all of this is what the DLL says in its file. An update may be
+    /// for the interface of this srs.
+    pub unused: bool,
 }
+
+/// What a line of `srs.plugins.updatable` ends with for [`Updatable::unused`].
+pub const UNUSED: &str = "unused";
 
 /// The network that a game believes the PC to be in, see [`Srs::set_network`].
 #[derive(Clone, Debug, PartialEq, Eq)]

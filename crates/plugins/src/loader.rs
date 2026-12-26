@@ -145,12 +145,36 @@ pub struct Unknown {
     order: PluginOrder,
     /// For a plugin of srs that srs does not load itself, why not.
     why: Option<String>,
+    /// And what it says of itself in its file, if anything.
+    said: Option<CInterface>,
 }
 
 impl Unknown {
     #[cfg(test)]
     pub fn for_test(path: impl Into<PathBuf>, exports: Vec<String>) -> Self {
-        Self { path: path.into(), exports, order: PluginOrder::external(0, 0), why: None }
+        let order = PluginOrder::external(0, 0);
+        Self { path: path.into(), exports, order, why: None, said: None }
+    }
+
+    /// A plugin of srs that srs does not load, which says this of itself in its file.
+    #[cfg(test)]
+    pub fn plugin_for_test(path: impl Into<PathBuf>, said: CInterface) -> Self {
+        let why = Some("it is for another interface".to_string());
+        Self { why, said: Some(said), ..Self::for_test(path, vec![REGISTER.into()]) }
+    }
+
+    /// A plugin of srs that srs does not load, if it says in its file what it is called and where
+    /// its updates are: a later version may be one that srs loads.
+    pub fn updatable(&self) -> Option<instances::Updatable> {
+        let said =
+            self.said.as_ref().filter(|s| !s.name().is_empty() && !s.update_url().is_empty())?;
+        Some(instances::Updatable {
+            name: said.name().to_string(),
+            version: said.version().to_string(),
+            url: said.update_url().to_string(),
+            path: self.path.clone(),
+            unused: true,
+        })
     }
 
     /// Why it is not used, if no loader takes it.
@@ -416,8 +440,7 @@ pub const REGISTER: &str = "srs_plugin_register";
 /// file, so that nothing of a DLL that does not fit runs: its calls would go to other functions
 /// than it means, or to none.
 pub fn fits(file: &[u8]) -> Result<(), String> {
-    let said = exported(file, interface::EXPORT).and_then(CInterface::read);
-    let Some(said) = said else {
+    let Some(said) = said(file) else {
         return Err("it does not say which interface of srs it is for, as plugins made for an \
                     earlier srs do not: it needs to be updated"
             .into());
@@ -431,6 +454,11 @@ pub fn fits(file: &[u8]) -> Result<(), String> {
         (name, version) => format!("it is {name} {version}, which is"),
     };
     Err(format!("{what} for another interface of srs than this srs has: update it, and srs"))
+}
+
+/// What the plugin DLL `file` says of itself in what it exports, read from the file.
+fn said(file: &[u8]) -> Option<CInterface> {
+    exported(file, interface::EXPORT).and_then(CInterface::read)
 }
 
 /// Loads a DLL that exports `srs_plugin_register`, from a copy. `Err` says why it is not used.
@@ -575,14 +603,15 @@ pub fn look(
                 }
                 // A loader may know how to run a plugin of another interface.
                 (true, Err(why)) => {
-                    let why = Some(why);
-                    Ok((Vec::new(), vec![Unknown { path, exports: names, order, why }]))
+                    let (why, said) = (Some(why), said(&bytes));
+                    Ok((Vec::new(), vec![Unknown { path, exports: names, order, why, said }]))
                 }
             }
         }
         // Loaders may know what to do with it, also with one of another kind.
         Dll::Exports { names, .. } => {
-            Ok((Vec::new(), vec![Unknown { path, exports: names, order, why: None }]))
+            let file = Unknown { path, exports: names, order, why: None, said: None };
+            Ok((Vec::new(), vec![file]))
         }
         Dll::Invalid => Err("it is not a DLL".to_string()),
     }

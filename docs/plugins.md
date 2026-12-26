@@ -201,7 +201,7 @@ impl Plugin for MyPlugin {
 }
 ```
 
-In C, `srs_reg_update_url(reg, "https://.../example.json")` in `srs_plugin_register`; with a `Registrar`, `reg.update_url(...)`.
+In C, define `SRS_PLUGIN_UPDATE_URL` before including the header and call `srs_reg_update_url(reg, SRS_PLUGIN_UPDATE_URL)` in `srs_plugin_register`; with a `Registrar`, `reg.update_url(...)`.
 
 A few seconds after srs starts, the built-in `update` plugin checks `srs.exe` and every such plugin, one after the other, all the same way:
 
@@ -224,9 +224,11 @@ A few seconds after srs starts, the built-in `update` plugin checks `srs.exe` an
 
 Only plugins loaded from a DLL of their own can be updated, not those that a loader makes from other files. srs takes the plugin's name from the DLL and its update URL from what it registers; it knows nothing more about it.
 
+A plugin DLL that srs does not load, as it is for another interface of srs, is updated the same way: its name, version and update URL are in what it says of itself in its file (`srs_plugin_interface`), which srs reads without running anything of it. So when the interface of srs changes, a plugin that has a version for the new one comes back by itself, at the start after srs has got it. Until there is such a version, the log says `Update: example 1.2.5 is not for this version of srs, and no later version of it is there yet`, and the page of `update` shows it as not used. A DLL made before plugins said this (before srs 0.4.2) has to be replaced by hand.
+
 For users, in `[update]`: `enable = false` turns all of it off; `skip = ["example"]` leaves plugins as they are, by name, and `"srs"` stands for `srs.exe`; `mirror = "https://ghproxy.net/"` is put in front of every address that is downloaded from (manifests and files); `url` is the manifest of `srs.exe` only, and `[update.urls]` names the manifest of a plugin in place of what the plugin says, `example = "https://.../beta/srs-update.json"`, such as for its beta versions; srs lists every plugin that says where its updates are there, under its name and with that address, so the user sees which key to change (for the development builds of srs itself, `url = "https://github.com/nerimoe/srs/releases/download/pre-release/update.json"`). The log says `Update: example 1.2.5 is ready and will apply on the next launch`, or `Update: example: <why not>`.
 
-Another plugin that provides `update` replaces all of this. It learns of the plugins from `srs_plugin::srs::Srs::updatable` (the state `srs.plugins.updatable` of `srs`: one plugin per line, name, version, update URL and DLL, separated by tabs). Only what the plugin `srs` itself set there counts, as the DLLs named are the files that get replaced, and any plugin can set a state.
+Another plugin that provides `update` replaces all of this. It learns of the plugins from `srs_plugin::srs::Srs::updatable` (the state `srs.plugins.updatable` of `srs`: one plugin per line, name, version, update URL and DLL, separated by tabs, and then `unused` for one that srs does not load). Only what the plugin `srs` itself set there counts, as the DLLs named are the files that get replaced, and any plugin can set a state.
 
 ## Games
 

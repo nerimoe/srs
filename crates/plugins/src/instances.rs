@@ -72,6 +72,9 @@ pub struct Updatable {
     pub url: String,
     /// The DLL in the plugins folder, not the copy that runs.
     pub path: PathBuf,
+    /// srs does not load the DLL, as it is for another interface of srs: all of this is what it
+    /// says in its file.
+    pub unused: bool,
 }
 
 /// What a plugin, running or not, says of the settings of its section.
@@ -1065,7 +1068,7 @@ impl Instances {
     }
 
     /// The plugins from DLLs that say where their updates are, each DLL once, whether they run or
-    /// not.
+    /// not, and after them those that srs does not load: an update may be one that it does.
     pub fn updatable(&self) -> Vec<Updatable> {
         let units = self.units.lock().unwrap();
         let mut all: Vec<Updatable> = Vec::new();
@@ -1080,7 +1083,15 @@ impl Instances {
                     version: spec.version.clone(),
                     url: spec.update_url.clone(),
                     path: source.path.clone(),
+                    unused: false,
                 });
+            }
+        }
+        drop(units);
+        for plugin in self.unknown.lock().unwrap().iter().filter_map(Unknown::updatable) {
+            // Its name is what its settings and the user call it: one of each.
+            if !all.iter().any(|u| u.name == plugin.name || u.path == plugin.path) {
+                all.push(plugin);
             }
         }
         all

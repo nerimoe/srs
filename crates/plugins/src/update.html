@@ -44,10 +44,14 @@ const t = words({
   ready: ["Downloaded", "已下载", "ダウンロード済み"],
   failed: ["Failed", "失败", "失敗"],
   off: ["Not updated", "不更新", "更新しない"],
+  unused: ["Not used", "未使用", "未使用"],
+  unusedNote: ["It is not for this version of srs, and no later version of it is there yet.",
+    "不适用于此版本的 srs，目前还没有更新的版本。",
+    "このバージョンの srs では使えず、より新しいバージョンもまだありません。"],
   none: ["Nothing here is updated.", "没有可更新的项目。", "更新するものはありません。"],
 });
 const $ = (id) => document.getElementById(id);
-const KINDS = { latest: "ok", ready: "warn", failed: "bad" };
+const KINDS = { latest: "ok", ready: "warn", failed: "bad", unused: "bad" };
 
 function draw() {
   const text = bus.state("update.items").value?.text ?? "";
@@ -61,7 +65,7 @@ function draw() {
     el("td", { class: "mono" }, name),
     el("td", {}, version || "–"),
     el("td", {}, el("span", { class: `badge ${KINDS[state] ?? ""}` }, t(state))),
-    el("td", { class: "note" }, note ?? ""))));
+    el("td", { class: "note" }, state === "unused" ? t("unusedNote") : note ?? ""))));
 }
 
 $("check").addEventListener("click", () => fetch("/pages/update/check", { method: "POST" }));

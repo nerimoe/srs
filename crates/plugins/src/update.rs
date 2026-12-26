@@ -8,6 +8,9 @@
 //! swaps it into place so the next launch uses it. For a
 //! plugin that is the DLL in the plugins folder; srs runs a copy of it, which is left alone.
 //!
+//! A plugin DLL that srs does not load, as it is for another interface of srs, is checked like
+//! the others if it says in its file where its updates are: a new version may be one for this srs.
+//!
 //! Any external plugin declaring `provides = ["update"]` replaces it.
 
 use std::collections::BTreeMap;
@@ -235,6 +238,13 @@ impl Plugin for Updater {
                             dprintf!("Update: {}\n", staged_message(&target.name, &version, &lang));
                             board.set(&target.name, "ready", &version);
                         }
+                        // No version for this srs is there yet: it is checked again when
+                        // srs starts again, or when the user asks.
+                        Ok(None) if target.unused => {
+                            let said = unused_message(&target.name, &target.version, &lang);
+                            dprintf!("Update: {said}\n");
+                            board.set(&target.name, "unused", "");
+                        }
                         // Said too: no line at all could also mean that nothing looked.
                         Ok(None) => {
                             let said = latest_message(&target.name, &target.version, &lang);
@@ -312,7 +322,8 @@ enum Wake {
 
 /// What the page shows, as the state `items`: a line `<name>\t<version>\t<state>\t<note>` for
 /// each thing that could be updated. The state is `waiting`, `checking`, `latest`, `ready` (the
-/// note is the new version, there from the next start), `failed` (the note says why) or `off`.
+/// note is the new version, there from the next start), `failed` (the note says why), `unused` (a
+/// plugin that is not for this srs, and of which there is no later version) or `off`.
 struct Board {
     items: Mutex<Vec<[String; 4]>>,
     /// Not there in tests.
@@ -404,6 +415,15 @@ fn latest_message(name: &str, version: &str, lang: &str) -> String {
     )
 }
 
+fn unused_message(name: &str, version: &str, lang: &str) -> String {
+    text!(
+        lang,
+        en = "{name} {version} is not for this version of srs, and no later version of it is there yet",
+        zh = "{name} {version} 不适用于此版本的 srs，目前还没有更新的版本",
+        ja = "{name} {version} はこのバージョンの srs では使えず、より新しいバージョンもまだありません",
+    )
+}
+
 /// What srs knows of itself for an update.
 #[derive(Clone)]
 struct Exe {
@@ -446,6 +466,8 @@ struct Target {
     version: String,
     /// Empty if not known.
     commit: String,
+    /// A plugin that srs does not load as it is, see [`Updatable::unused`].
+    unused: bool,
 }
 
 /// What to check for updates: srs.exe if it has a manifest, then the plugins, except for those
@@ -466,6 +488,7 @@ fn targets(
                 manifest: exe.manifest,
                 version: exe.version,
                 commit: exe.commit,
+                unused: false,
             }
         });
     let plugins =
@@ -477,6 +500,7 @@ fn targets(
             path: p.path.into(),
             version: p.version,
             commit: String::new(),
+            unused: p.unused,
         });
     exe.into_iter().chain(plugins).collect()
 }
@@ -1339,17 +1363,24 @@ fn check_plugin(
     let json: Value = serde_json::from_str(text.trim())
         .map_err(|e| format!("invalid {CHECK_PLUGIN_ARG} JSON: {e}"))?;
     let get = |k: &str| json.get(k).and_then(Value::as_str).unwrap_or("");
-    verify_registration(get("name"), get("version"), name, expected_ver)
+    match get("error") {
+        "" => verify_registration(get("name"), get("version"), name, expected_ver),
+        why => Err(format!("the downloaded DLL cannot be used: {why}")),
+    }
 }
 
 /// The argument of srs.exe that prints what a plugin DLL registers, see [`describe_plugin`].
 pub const CHECK_PLUGIN_ARG: &str = "--check-plugin";
 
-/// What srs.exe prints for [`CHECK_PLUGIN_ARG`]: the name and version the plugin DLL at `path`
-/// registers, as JSON, from a copy that is loaded but not started.
-pub fn describe_plugin(path: &Path) -> std::result::Result<String, String> {
-    let spec = crate::loader::register_copy(path)?;
-    Ok(serde_json::json!({ "name": spec.name, "version": spec.version }).to_string())
+/// What srs.exe prints for [`CHECK_PLUGIN_ARG`], as JSON: the name and version the plugin DLL at
+/// `path` registers, from a copy that is loaded but not started, or as `error` why this srs does
+/// not load it.
+pub fn describe_plugin(path: &Path) -> String {
+    match crate::loader::register_copy(path) {
+        Ok(spec) => serde_json::json!({ "name": spec.name, "version": spec.version }),
+        Err(why) => serde_json::json!({ "error": why }),
+    }
+    .to_string()
 }
 
 fn verify_registration(
@@ -1612,6 +1643,7 @@ mod tests {
             manifest,
             version: version.into(),
             commit: String::new(),
+            unused: false,
         }
     }
 
@@ -1914,8 +1946,10 @@ mod tests {
     #[test]
     fn describe_plugin_tells_name_and_version_or_why_not() {
         let root = std::env::var("SystemRoot").unwrap();
-        let err = describe_plugin(Path::new(&format!(r"{root}\System32\version.dll"))).unwrap_err();
-        assert!(err.contains("which interface of srs"), "{err}");
+        let said = describe_plugin(Path::new(&format!(r"{root}\System32\version.dll")));
+        let said: Value = serde_json::from_str(&said).unwrap();
+        let why = said["error"].as_str().unwrap();
+        assert!(why.contains("which interface of srs") && said.get("name").is_none(), "{said}");
     }
 
     #[test]
@@ -2091,6 +2125,7 @@ mod tests {
             version: "1.0.0".into(),
             url: "https://example.com/p.json".into(),
             path: format!("{name}.dll"),
+            unused: false,
         };
         let names = |t: Vec<Target>| t.into_iter().map(|t| t.name).collect::<Vec<_>>();
         let plugins = || vec![plugin("a"), plugin("b")];
@@ -2103,9 +2138,14 @@ mod tests {
         assert_eq!(names(targets(Some((no_url, "srs.exe".into())), plugins(), &[])), ["a", "b"]);
         let a = &targets(None, plugins(), &[])[0];
         assert_eq!(
-            (a.kind, a.path.as_path(), a.version.as_str()),
-            (Kind::Plugin, Path::new("a.dll"), "1.0.0")
+            (a.kind, a.path.as_path(), a.version.as_str(), a.unused),
+            (Kind::Plugin, Path::new("a.dll"), "1.0.0", false)
         );
+        // One that srs does not load is checked as the others, and can be left out as they.
+        let unused = || vec![plugin("a"), Updatable { unused: true, ..plugin("b") }];
+        let all = targets(None, unused(), &[]);
+        assert_eq!(all.iter().map(|t| t.unused).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(names(targets(None, unused(), &["b".into()])), ["a"]);
 
         // `[update.urls]` says where a plugin gets its updates from, in place of the plugin.
         let urls = [("b".to_string(), " https://example.com/beta.json ".to_string())].into();

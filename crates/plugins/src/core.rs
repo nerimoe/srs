@@ -52,7 +52,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use srs_plugin::settings::{Config as _, Section};
-use srs_plugin::srs::Tables;
+use srs_plugin::srs::{Tables, UNUSED};
 use srs_plugin::{config, Ctx, Hook, MergeMode, Plugin, Result, State, Update};
 use winhook::dprintf;
 use winhook::toml::TomlValue;
@@ -311,14 +311,16 @@ impl CoreBridge {
     }
 
     /// Tells plugins, such as `update`, which plugins say where their updates are: one per line,
-    /// name, version, update URL and DLL, separated by tabs.
+    /// name, version, update URL and DLL, separated by tabs, and then `unused` for one that srs
+    /// does not load.
     pub(crate) fn plugins_updatable(&self, plugins: &[Updatable]) {
         let state = self.handles.lock().unwrap().as_ref().map(|h| h.updatable.clone());
         let Some(state) = state else { return };
         let mut text = String::new();
         for plugin in plugins {
             let path = plugin.path.to_string_lossy();
-            let fields = [&plugin.name, &plugin.version, &plugin.url, &*path];
+            let mut fields = vec![&*plugin.name, &*plugin.version, &*plugin.url, &*path];
+            fields.extend(plugin.unused.then_some(UNUSED));
             // Nothing that would end a field early.
             if fields.iter().any(|f| f.contains(['\t', '\n', '\r'])) {
                 continue;
@@ -717,16 +719,39 @@ mod tests {
             from_dll("plain", "", 1),
             reader,
         ]);
+        // DLLs of plugins that srs does not load, as they are for another interface.
+        let unused = |file: &str, name: &str, url: &str| {
+            let said = srs_plugin::interface::CInterface::of(name, "0.9.0", url);
+            crate::loader::Unknown::plugin_for_test(dir.join(file), said)
+        };
+        ctx.instances.add_unknown(vec![
+            unused("old.dll", "old", "https://example.com/old.json"),
+            unused("ext_old.dll", "ext", "https://example.com/ext.json"),
+            unused("silent.dll", "silent", ""),
+            crate::loader::Unknown::for_test(dir.join("other.dll"), vec!["other".into()]),
+        ]);
         ctx.instances.configure_quietly(ctx);
         bridge.plugins_updatable(&ctx.instances.updatable());
 
         let srs = srs.get().expect("reader runs");
-        let ext = [Updatable {
-            name: "ext".into(),
-            version: "1.2.3".into(),
-            url: "https://example.com/ext.json".into(),
-            path: dir.join("ext.dll").to_string_lossy().into_owned(),
-        }];
+        let ext = [
+            Updatable {
+                name: "ext".into(),
+                version: "1.2.3".into(),
+                url: "https://example.com/ext.json".into(),
+                path: dir.join("ext.dll").to_string_lossy().into_owned(),
+                unused: false,
+            },
+            // What it says in its file, as nothing of it runs. Not `ext_old.dll`, which is a
+            // plugin that is there, nor `silent.dll`, which does not say where its updates are.
+            Updatable {
+                name: "old".into(),
+                version: "0.9.0".into(),
+                url: "https://example.com/old.json".into(),
+                path: dir.join("old.dll").to_string_lossy().into_owned(),
+                unused: true,
+            },
+        ];
         // Not `ext2`, another instance of the same DLL, nor `plain`, which says nothing.
         assert_eq!(srs.updatable().unwrap(), ext);
         // Nor what another plugin says, which would name the file that is replaced.
