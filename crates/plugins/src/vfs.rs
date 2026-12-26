@@ -234,7 +234,6 @@ pub struct Vfs(Shared);
 impl Plugin for Vfs {
     const NAME: &'static str = "vfs";
     const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
-    const FORMERLY: &'static [&'static str] = &["srs.vfs"];
     type Config = Settings;
     type Uses = Srs;
 

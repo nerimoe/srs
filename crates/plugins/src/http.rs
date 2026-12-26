@@ -834,16 +834,6 @@ impl Engine {
             .map(|s| s.iface)
             .ok_or_else(|| format!("service '{}' is not available", info.service))?;
 
-        if control.kind == ControlKind::Pulse {
-            let state = iface
-                .state_as(&info.name, label)
-                .map_err(|e| format!("failed to open control '{id}': {e}"))?;
-            let rev = state.set(&payload);
-            state.release();
-            drop(state);
-            return Ok(rev);
-        }
-
         let key = HeldKey {
             client_id,
             service: info.service.clone(),
@@ -1749,7 +1739,6 @@ fn control_kind_str(kind: ControlKind) -> &'static str {
         ControlKind::Pressure => "pressure",
         ControlKind::Axis => "axis",
         ControlKind::Analog => "analog",
-        ControlKind::Pulse => "pulse",
     }
 }
 
@@ -1898,7 +1887,6 @@ fn encode_payload(bytes: &[u8], control: Option<&Control>) -> Value {
         ControlKind::Pressure => bytes.first().map(|&b| json!(b)),
         ControlKind::Axis => bytes.get(..2).map(|b| json!(i16::from_le_bytes([b[0], b[1]]))),
         ControlKind::Analog => bytes.get(..2).map(|b| json!(u16::from_le_bytes([b[0], b[1]]))),
-        ControlKind::Pulse => Some(Value::Null),
     });
     let mut map = serde_json::Map::new();
     map.insert("hex".into(), json!(hex));
@@ -1919,7 +1907,6 @@ fn decode_control_input(control: &Control, body: &Value) -> std::result::Result<
             ControlKind::Button => bytes.len() == 1 && (bytes[0] == 0 || bytes[0] == 1),
             ControlKind::Pressure => bytes.len() == 1,
             ControlKind::Axis | ControlKind::Analog => bytes.len() == 2,
-            ControlKind::Pulse => bytes.is_empty(),
         };
         if !ok {
             return Err(format!("hex payload length/value invalid for {:?}", control.kind));
@@ -1955,12 +1942,6 @@ fn decode_control_input(control: &Control, body: &Value) -> std::result::Result<
             Some(n) if n <= u16::MAX as u64 => Ok((n as u16).to_le_bytes().to_vec()),
             _ => Err("analog expects integer 'value' in 0..=65535".into()),
         },
-        ControlKind::Pulse => {
-            if val.is_some_and(|v| !v.is_null()) {
-                return Err("pulse takes no 'value'".into());
-            }
-            Ok(Vec::new())
-        }
     }
 }
 
@@ -2167,17 +2148,13 @@ mod tests {
         }
     }
 
-    fn setup(
-        extra_toml: &str,
-    ) -> (&'static bus::Bus, &'static Context, SocketAddr, Arc<Mutex<Vec<u64>>>) {
+    fn setup(extra_toml: &str) -> (&'static bus::Bus, &'static Context, SocketAddr) {
         let bus: &'static bus::Bus = Box::leak(Box::default());
         let toml = format!("[http]\nenable = true\nlisten = \"127.0.0.1:0\"\n{extra_toml}");
         let doc = TomlDoc::parse(&toml);
         let context: &'static Context =
             Box::leak(Box::new(Context::new(bus, Arc::new(doc), "SDEZ")));
 
-        let pulses = Arc::new(Mutex::new(Vec::new()));
-        let pulse_log = Arc::clone(&pulses);
         let io4 = builtin_spec(|reg| {
             reg.name("mock.io4").provides("io4").on_init(|ctx| {
                 let exp = ctx.provide("io4")?;
@@ -2190,9 +2167,8 @@ mod tests {
                 Ok(())
             });
         });
-        let game = builtin_spec(move |reg| {
-            let pulse_log = Arc::clone(&pulse_log);
-            reg.name("mock.game").provides("game").uses("io4").on_init(move |ctx| {
+        let game = builtin_spec(|reg| {
+            reg.name("mock.game").provides("game").uses("io4").on_init(|ctx| {
                 let io4 = ctx.service("io4")?;
                 let exp = ctx.provide("game")?;
                 exp.control(
@@ -2220,14 +2196,8 @@ mod tests {
                     "coin",
                     io4.target("coin"),
                     RefTransform::Identity,
-                    Control::pulse().group("cabinet").order(3).text("en", "Coin", ""),
+                    Control::button().group("cabinet").order(3).text("en", "Coin", ""),
                 )?;
-                let counter = Arc::clone(&pulse_log);
-                io4.state("coin")?.subscribe(false, move |u| {
-                    if let Some(d) = u.data {
-                        counter.lock().unwrap().push(d.len() as u64);
-                    }
-                })?;
                 Ok(())
             });
         });
@@ -2245,7 +2215,7 @@ mod tests {
             })
             .unwrap();
         let addr: SocketAddr = String::from_utf8(listen_bytes).unwrap().parse().unwrap();
-        (bus, context, addr, pulses)
+        (bus, context, addr)
     }
 
     #[test]
@@ -2303,7 +2273,7 @@ mod tests {
 
     #[test]
     fn ws_handshake_security_and_frame_parsing() {
-        let (_bus, context, addr, _pulses) = setup("");
+        let (_bus, context, addr) = setup("");
 
         // Cross-origin and non-local Host handshakes are refused with 403.
         let (code, _) = TestWs::connect(addr, &[("Origin", "https://evil.example")]).err().unwrap();
@@ -2377,7 +2347,7 @@ mod tests {
 
     #[test]
     fn no_clients_means_zero_subscriptions_and_refcount_tracks_clients() {
-        let (bus, context, addr, _pulses) = setup("");
+        let (bus, context, addr) = setup("");
 
         let state_of = |svc: &str, mem: &str| -> Arc<bus::State> {
             match bus.service(svc).unwrap().member(mem).unwrap() {
@@ -2436,8 +2406,8 @@ mod tests {
     }
 
     #[test]
-    fn ws_replay_set_release_pulse_disconnect_and_non_control_refusal() {
-        let (bus, context, addr, pulses) = setup("");
+    fn ws_replay_set_release_disconnect_and_non_control_refusal() {
+        let (_bus, context, addr) = setup("");
 
         let mut ws = TestWs::connect(addr, &[]).unwrap();
         let hello = ws.read_json();
@@ -2500,16 +2470,9 @@ mod tests {
         let (_, btn_after) = http_request(addr, "GET", "/api/states/game/btn", None);
         assert!(btn_after["value"].is_null());
 
-        // Pulse (`set` with no value) triggers subscriber once and leaves zero connections.
+        // A control is set to something: a `set` that says nothing is refused.
         ws.send_json(&json!({ "op": "set", "id": "game.coin", "label": "touch", "req": 8 }));
-        let pulse_res = ws.read_until(|v| v["type"] == "result" && v["req"] == 8);
-        assert_eq!(pulse_res["ok"], true);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && pulses.lock().unwrap().is_empty() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(*pulses.lock().unwrap(), vec![0]);
-        assert!(bus.connections().iter().all(|c| c.via_member != "coin"));
+        assert_eq!(ws.read_until(|v| v["req"] == 8)["type"], "error");
 
         // Closing the WS releases all remaining held inputs (`game.lever`).
         ws.close();
@@ -2642,7 +2605,7 @@ mod tests {
 
     #[test]
     fn a_connection_left_waiting_does_not_call_in_once_http_has_stopped() {
-        let (_bus, context, addr, _pulses) = setup("");
+        let (_bus, context, addr) = setup("");
         let mut slow = TcpStream::connect(addr).unwrap();
         slow.write_all(b"GET /api/graph HTTP/1.1\r\n").unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -2660,7 +2623,7 @@ mod tests {
 
     #[test]
     fn ws_receives_topology_changes_and_late_prefix_subscriptions() {
-        let (_bus, context, addr, _pulses) = setup("");
+        let (_bus, context, addr) = setup("");
         let mut ws = TestWs::connect(addr, &[]).unwrap();
         let _ = ws.read_json();
         ws.send_json(&json!({ "op": "subscribe", "prefixes": ["late."], "req": 1 }));
@@ -2898,7 +2861,7 @@ mod tests {
 
     #[test]
     fn graph_exposes_idle_connections_through_refs_to_root() {
-        let (_bus, context, addr, _pulses) = setup("");
+        let (_bus, context, addr) = setup("");
         let binder = builtin_spec(|reg| {
             reg.name("binder").uses("game").on_init(|ctx| {
                 let conn = ctx.service("game")?.state_as("btn", "KeyW")?;

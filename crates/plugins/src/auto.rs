@@ -22,6 +22,9 @@
 //! file again as plugins declare their settings (`srs.settings.declared`): in their order, with what
 //! they say about them in the language of the config, and with defaults for what is missing. What
 //! is set stays, and so do settings that no running plugin declares, along with their comments.
+//! What nothing uses (`srs.settings.unused`) is turned off at the end of the file, until
+//! something uses it again, and what its plugin says can be nothing to it
+//! (`srs.settings.dropped`) is removed.
 //! The first line of the file, `# srs-version: <version> (<commit>)`, says which srs wrote it; a newer srs
 //! changes that line and nothing else.
 //!
@@ -69,9 +72,6 @@ impl Plugin for Auto {
 
     fn start(ctx: Ctx, settings: Settings, srs: Srs) -> Result<Self> {
         ctx.provide("auto")?;
-        if !allowed("AUTO") {
-            return Ok(Self);
-        }
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let games = srs
             .state("srs.games")
@@ -98,7 +98,7 @@ impl Plugin for Auto {
         let mut import = import.filter(|_| generated);
         // The folder was one of segatools until now.
         let plugins = srs.plugins()?;
-        let tidy = settings.write_file && !describing && allowed("AUTO_WRITE");
+        let tidy = settings.write_file && !describing;
         if let Some(import) = import.as_mut().filter(|_| tidy && config_path.exists()) {
             if !plugins.is_empty() {
                 for line in import.tidy(&cwd.join(&plugins)) {
@@ -106,26 +106,24 @@ impl Plugin for Auto {
                 }
             }
         }
-        let seen = std::sync::Mutex::new(
-            None::<(BTreeMap<String, (TomlValue, String)>, BTreeMap<String, String>, String)>,
-        );
+        // What was declared, by key and by table, in which language, and what was not to stay.
+        type Lists = (BTreeSet<String>, BTreeSet<String>);
+        type Seen =
+            (BTreeMap<String, (TomlValue, String)>, BTreeMap<String, String>, String, Lists);
+        let seen = std::sync::Mutex::new(None::<Seen>);
         srs.state("srs.settings.declared")?.subscribe(true, move |u| {
             let Some(data) = u.data else { return };
             let mut declared = Declared::decode(data);
-            // srs says what nothing uses before it says what is declared.
-            let unused = srs.state("srs.settings.unused").ok().and_then(|state| {
-                state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()))
-            });
-            declared.unused =
-                unused.iter().flat_map(|text| text.lines()).map(str::to_string).collect();
-            let renamed = srs.state("srs.settings.renamed").ok().and_then(|state| {
-                state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()))
-            });
-            let renamed = renamed.iter().flat_map(|text| text.lines());
-            declared.renamed = renamed
-                .filter_map(|line| line.split_once('\t'))
-                .map(|(old, new)| (old.to_string(), new.to_string()))
-                .collect();
+            // srs says what nothing uses, and what is to go, before it says what is declared.
+            let keys = |state: &str| -> BTreeSet<String> {
+                let text = srs.state(state).ok().and_then(|state| {
+                    state.value(|v| v.map(|data| String::from_utf8_lossy(data).into_owned()))
+                });
+                text.iter().flat_map(|text| text.lines()).map(str::to_string).collect()
+            };
+            declared.unused = keys("srs.settings.unused");
+            declared.dropped = keys("srs.settings.dropped");
+            let lists = (declared.unused.clone(), declared.dropped.clone());
             let lang = srs.language().unwrap_or_default();
             let should_refresh = {
                 let mut guard = seen.lock().unwrap();
@@ -139,13 +137,14 @@ impl Plugin for Auto {
                                 .collect(),
                             declared.sections.clone(),
                             lang.clone(),
+                            lists,
                         ));
                         true
                     }
-                    Some((seen_settings, seen_sections, seen_lang)) => {
-                        let mut changed = *seen_lang != lang;
+                    Some((seen_settings, seen_sections, seen_lang, seen_lists)) => {
+                        let mut changed = *seen_lang != lang || *seen_lists != lists;
                         if changed {
-                            *seen_lang = lang.clone();
+                            (*seen_lang, *seen_lists) = (lang.clone(), lists);
                         }
                         for (k, v, c) in &declared.settings {
                             if seen_settings.get(k) != Some(&(v.clone(), c.clone())) {
@@ -209,9 +208,8 @@ pub struct Declared {
     sections: BTreeMap<String, String>,
     /// The keys that nothing uses, see `srs.settings.unused`.
     unused: BTreeSet<String>,
-    /// The sections that have another name now: the former name, and the name. See
-    /// `srs.settings.renamed`.
-    renamed: Vec<(String, String)>,
+    /// The keys that are to be removed, see `srs.settings.dropped`.
+    dropped: BTreeSet<String>,
 }
 
 impl Declared {
@@ -240,13 +238,6 @@ impl Declared {
     }
 }
 
-/// Whether srs may touch `srs.toml`: `SRS_<name>` is unset or not `0`, `false` or `no`.
-fn allowed(name: &str) -> bool {
-    std::env::var(format!("SRS_{name}"))
-        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or(true)
-}
-
 /// Whether `[auto]` lets srs change the file it has.
 fn may_change(doc: &TomlDoc) -> bool {
     doc.get_bool("auto.enable", true) && doc.get_bool("auto.write_file", true)
@@ -272,7 +263,7 @@ fn write(path: &Path, text: &str, what: &str) -> bool {
 
 /// Creates the plugins folder if it does not exist yet.
 fn ensure_plugins_dir(dir: &Path) -> bool {
-    if !allowed("AUTO_WRITE") || dir.as_os_str().is_empty() || dir.exists() {
+    if dir.as_os_str().is_empty() || dir.exists() {
         return false;
     }
     match std::fs::create_dir_all(dir) {
@@ -371,8 +362,8 @@ fn brackets(text: &str) -> i32 {
 ///
 /// What nothing uses (`declared.unused`) is turned off: it goes to the end of the file, as
 /// [`OFF_MARK`] lines, so that the file only sets what counts. It comes back by itself once
-/// something uses it again, such as when its plugin is back. If its section has another name now
-/// (`declared.renamed`), it goes there instead, unless that is set already.
+/// something uses it again, such as when its plugin is back. What its plugin says can be nothing
+/// to it (`declared.dropped`) is removed, wherever it is.
 fn refresh(
     config_path: &Path,
     declared: &Declared,
@@ -380,7 +371,7 @@ fn refresh(
     note: Option<&str>,
     version: &str,
 ) -> AutoAction {
-    if !allowed("AUTO_WRITE") || declared.settings.is_empty() {
+    if declared.settings.is_empty() {
         return AutoAction::NoOp;
     }
     let _writing = crate::config::WRITING.lock().unwrap();
@@ -400,19 +391,18 @@ fn refresh(
         return AutoAction::NoOp;
     };
     let set = doc.keys_with_prefix("");
-    // Where a key is now, if its section has another name.
-    let renamed = |key: &str| {
-        declared.renamed.iter().find_map(|(old, new)| {
-            Some(format!("{new}.{}", key.strip_prefix(old.as_str())?.strip_prefix('.')?))
-        })
-    };
-    // What nothing uses, set or turned off before, goes to its new name, or else is turned off.
-    // `gone` are the keys that are set now and will not be.
-    let (mut off, mut back, mut moved) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    let (mut gone, mut newly) = (BTreeSet::new(), Vec::new());
+    // What nothing uses, set or turned off before, is turned off. `gone` are the keys that are set
+    // now and will not be.
+    let (mut off, mut back) = (BTreeMap::new(), BTreeMap::new());
+    let (mut gone, mut newly, mut removed) = (BTreeSet::new(), Vec::new(), BTreeSet::new());
     let was_off = doc.off().iter().map(|(key, value)| (key.as_str(), value, false));
     let is_set = set.iter().map(|key| (*key, doc.peek(key).expect("listed"), true));
     for (key, value, set) in was_off.chain(is_set) {
+        if declared.dropped.contains(key) {
+            gone.extend(set.then_some(key));
+            removed.insert(key);
+            continue;
+        }
         if !declared.unused.contains(key) {
             // In use again, unless the player has set it anew in the meantime.
             if !set && doc.peek(key).is_none() {
@@ -423,16 +413,8 @@ fn refresh(
         if set {
             gone.insert(key);
         }
-        match renamed(key).filter(|to| doc.peek(to).is_none() && !moved.contains_key(to)) {
-            Some(to) => {
-                dprintf!("Auto: {key} is {to} now: moved in {}\n", config_path.display());
-                moved.insert(to, value);
-            }
-            None => {
-                off.insert(key, value);
-                newly.extend(set.then_some(key));
-            }
-        }
+        off.insert(key, value);
+        newly.extend(set.then_some(key));
     }
     if !newly.is_empty() {
         dprintf!(
@@ -441,11 +423,18 @@ fn refresh(
             config_path.display()
         );
     }
+    if !removed.is_empty() {
+        let keys: Vec<&str> = removed.into_iter().collect();
+        dprintf!(
+            "Auto: {} can be nothing to its plugin: removed from {}\n",
+            keys.join(", "),
+            config_path.display()
+        );
+    }
     if !back.is_empty() {
         let keys: Vec<&str> = back.keys().map(String::as_str).collect();
         dprintf!("Auto: {} in use again: back in {}\n", keys.join(", "), config_path.display());
     }
-    back.extend(moved);
     // What is set, as far as the new file goes.
     let value_of = |key: &str| match gone.contains(key) {
         true => None,
@@ -732,13 +721,11 @@ pub fn ensure_config(dir: &Path, config_path: &Path, games: &[Game]) -> AutoActi
         let Some(toml) = detect_and_generate(dir, games) else {
             return AutoAction::NoOp;
         };
-        if allowed("AUTO_WRITE") {
-            if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if !write(config_path, &toml, "generated") {
-                return AutoAction::NoOp;
-            }
+        if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if !write(config_path, &toml, "generated") {
+            return AutoAction::NoOp;
         }
         return AutoAction::Generated;
     }
@@ -762,7 +749,7 @@ pub fn ensure_config(dir: &Path, config_path: &Path, games: &[Game]) -> AutoActi
     else {
         return AutoAction::NoOp;
     };
-    if allowed("AUTO_WRITE") && !write(config_path, &merged, "completed") {
+    if !write(config_path, &merged, "completed") {
         return AutoAction::NoOp;
     }
     AutoAction::Completed
@@ -1008,7 +995,7 @@ mod tests {
         assert_eq!(found.command(), r"Package\Sinmai.exe");
         assert_eq!(found.amdaemon().as_deref(), Some(r"Package\amdaemon.exe"));
         // What plugins declare is theirs to write, see `srs.settings.declared`.
-        assert!(doc.get("srs.keychip.id").is_none());
+        assert!(doc.get("keychip.id").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1189,50 +1176,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What a plugin has no use for goes as the plugin says: aside, where it stays, or away.
     #[test]
-    fn what_is_set_under_a_former_name_of_a_section_moves_to_the_new_one() {
-        let dir = temp_dir("renamed");
+    fn what_a_plugin_has_no_use_for_is_turned_off_or_removed_as_it_says() {
+        let dir = temp_dir("refused");
         let cfg = dir.join("srs.toml");
         std::fs::write(
             &cfg,
-            "[srs.keychip]\nid = \"mine\"\nregion = 2\n\n[keychip]\nregion = 4\n\n[old]\nx = 1\n\n\
-             #~ srs.dns.default = \"my.server\"\n",
+            "[devices]\nnfc = false\nnfcc = false\n\n# Mine\n[devices.nfc]\nenable = true\n\n\
+             #~ devices.io4.enable = true\n",
         )
         .unwrap();
-        let text = |key: &str, default: &str| {
-            (key.to_string(), TomlValue::Str(default.into()), String::new())
-        };
-        let declared = Declared {
-            settings: vec![
-                text("keychip.id", "A69E"),
-                ("keychip.region".into(), TomlValue::Int(1), String::new()),
-                text("dns.default", "127.0.0.1"),
-            ],
-            unused: ["srs.keychip.id", "srs.keychip.region", "old.x", "srs.dns.default"]
-                .map(str::to_string)
-                .into(),
-            renamed: [("srs.keychip", "keychip"), ("srs.dns", "dns"), ("srs.netenv", "netenv")]
-                .map(|(old, new)| (old.to_string(), new.to_string()))
-                .into(),
+        let settings: Vec<Default> = ["io4", "nfc"]
+            .map(|id| (format!("devices.{id}"), TomlValue::Bool(true), String::new()))
+            .into();
+        let keys = |keys: &[&str]| keys.iter().map(|key| key.to_string()).collect();
+        let declared = |unused: &[&str], dropped: &[&str]| Declared {
+            settings: settings.clone(),
+            unused: keys(unused),
+            dropped: keys(dropped),
             ..Declared::default()
         };
         let version = version_line("1.2.3", "");
-        assert_eq!(refresh(&cfg, &declared, "en", None, &version), AutoAction::Completed);
+        let dropped = ["devices.nfc.enable", "devices.io4.enable"];
+        let said = declared(&["devices.nfcc"], &dropped);
+        assert_eq!(refresh(&cfg, &said, "en", None, &version), AutoAction::Completed);
         let text = std::fs::read_to_string(&cfg).unwrap();
         let doc = TomlDoc::parse(&text);
-        // Set under the former name: it is set under the new one, and gone from the old.
-        assert_eq!(doc.peek("keychip.id"), Some(&TomlValue::Str("mine".into())));
-        assert_eq!(doc.peek("srs.keychip.id"), None);
-        assert!(!doc.off().contains_key("srs.keychip.id"), "{text}");
-        // Turned off by an earlier srs that did not know where it belongs: back, under the new one.
-        assert_eq!(doc.peek("dns.default"), Some(&TomlValue::Str("my.server".into())));
-        assert!(!doc.off().contains_key("srs.dns.default"), "{text}");
-        // What the player has set under the new name already counts, and the old one is turned off.
-        assert_eq!(doc.peek("keychip.region"), Some(&TomlValue::Int(4)));
-        assert_eq!(doc.off().get("srs.keychip.region"), Some(&TomlValue::Int(2)));
-        // No new name: turned off.
-        assert_eq!(doc.off().get("old.x"), Some(&TomlValue::Int(1)));
-        assert!(!text.contains("[srs.keychip]") && !text.contains("[old]"), "{text}");
+        assert_eq!(doc.peek("devices.nfc"), Some(&TomlValue::Bool(false)), "{text}");
+        assert!(doc.peek("devices.nfcc").is_none() && !text.contains(".enable"), "{text}");
+        assert!(doc.peek("devices.nfc.enable").is_none() && doc.off().len() == 1, "{text}");
+        assert!(
+            text.ends_with("#~ devices.nfcc = false\n") && !text.contains("[devices."),
+            "{text}"
+        );
+        // Nobody says anything of them any more, as they are not set: what is aside stays there
+        // as long as nothing uses it, and what is gone is gone.
+        let said = declared(&["devices.nfcc"], &[]);
+        assert_eq!(refresh(&cfg, &said, "en", None, &version), AutoAction::NoOp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

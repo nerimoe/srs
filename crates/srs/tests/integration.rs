@@ -1357,8 +1357,7 @@ fn the_pc_that_the_game_sees_is_what_plugins_say() {
          'kernel32.dll!srs_nowhere path Q:\\nowhere\\']\n",
     )
     .unwrap();
-    // Under the former name of the section.
-    dir.write_config(&format!("{BASE_CONFIG}\n[srs.pcbid]\nserial_no = 'ACAE01A12345678'\n"));
+    dir.write_config(&format!("{BASE_CONFIG}\n[pcbid]\nserial_no = 'ACAE01A12345678'\n"));
     let log = dir.run("fake_game_pc");
     assert!(!log.contains("Config: WARNING") && !log.contains("ERROR"), "{log}");
     assert!(!log.contains("PC: '") && !log.contains("Functions: '"), "{log}");
@@ -1417,6 +1416,52 @@ fn real_light_boards_are_looked_for_where_told_when_the_game_sets_its_lights() {
     );
 }
 
+/// `[devices]` has a setting for each device, under its name, and nothing else: srs writes none
+/// besides, and what a player has written there that is none goes as `devices` says.
+#[test]
+fn devices_has_a_setting_for_each_device_and_what_is_none_does_not_stay() {
+    let dir = TestDir::new("only_devices_there");
+    let toml = || std::fs::read_to_string(dir.0.join("srs.toml")).unwrap();
+    dir.write_config(BASE_CONFIG);
+    let log = dir.run("fake_game_overwrites");
+    assert!(!log.contains("Devices: WARNING"), "{log}");
+    let devices = |toml: &str| {
+        let at = toml.find("\n[devices]\n").unwrap_or_else(|| panic!("{toml}")) + 1;
+        toml[at..].split("\n[").next().unwrap().to_string()
+    };
+    let section = devices(&toml());
+    for device in ["# io4 = true", "# nfc = true", "vfd = true", "# nusec = true"] {
+        assert!(section.lines().any(|line| line.trim() == device), "{device}\n{section}");
+    }
+    assert!(!section.contains("enable") && !toml().contains("[devices."), "{}", toml());
+
+    // A name that is not that of a device, and what is no name: a table, as of a device.
+    let named = "[devices]\nvfd = true";
+    let config = BASE_CONFIG.replace(named, &format!("{named}\nnfcc = false"));
+    dir.write_config(&format!("{config}\n[devices.nfc]\nenable = false\n"));
+    let log = dir.run("fake_game_overwrites");
+    for name in ["nfcc", "nfc.enable"] {
+        let told = format!("Devices: WARNING: there is no device '{name}'");
+        assert_eq!(log.matches(&told).count(), 1, "{name}\n{log}");
+    }
+    let after = toml();
+    assert!(!devices(&after).contains("nfcc") && !after.contains("[devices."), "{after}");
+    assert!(after.contains("#~ devices.nfcc = false") && !after.contains("nfc.enable"), "{after}");
+    // The one stays aside as long as nobody declares such a device, and the other is gone.
+    let log = dir.run("fake_game_overwrites");
+    assert!(!log.contains("Devices: WARNING") && !log.contains("in use again"), "{log}");
+    assert_eq!(toml(), after);
+
+    // What is aside comes back once a plugin declares a device of that name.
+    dir.install_test_plugin();
+    dir.write_config(&format!("{after}#~ devices.com7 = false\n"));
+    let log = dir.run("fake_game_overwrites");
+    assert!(log.contains("Auto: devices.com7 in use again"), "{log}");
+    let (section, after) = (devices(&toml()), toml());
+    assert!(section.lines().any(|line| line.trim() == "com7 = false"), "{after}\n{log}");
+    assert!(after.contains("#~ devices.nfcc = false") && !after.contains("#~ devices.com7"));
+}
+
 #[test]
 fn a_file_that_the_game_writes_anew_has_nothing_of_the_old_one() {
     let dir = TestDir::new("overwrites");
@@ -1462,7 +1507,7 @@ fn srs_stays_out_of_the_game_itself_when_told_so() {
     let dir = TestDir::new("left_alone");
     let launch = TestDir::launch_of("fake_game_left_alone");
     dir.write_config(&format!(
-        "{BASE_CONFIG}\n[amdaemon]\nenable = false\n{launch}hook_game = false\n"
+        "{BASE_CONFIG}\n[amdaemon]\nenable = false\n{launch}game_without_srs = true\n"
     ));
     let log = dir.run_with(&[]);
     assert!(!log.contains("srs hook startup"), "{log}");
@@ -1491,8 +1536,7 @@ fn the_drives_that_the_game_sees_are_what_plugins_say() {
     let config = BASE_CONFIG.replace("[vfs]\nenable = false\n", "");
     assert_ne!(config, BASE_CONFIG);
     let folders = "[vfs]\namfs = 'amfs'\nappdata = 'my appdata'\noption = 'option'\n\
-                   [srs.system]\nfreeplay = true\n";
-    // The last one is under the name that the section had: it counts from the first start on.
+                   [system]\nfreeplay = true\n";
     let dir = TestDir::new("drives");
     let at = |path: &str| dir.0.join(path);
     std::fs::create_dir_all(at("amfs/sub")).unwrap();

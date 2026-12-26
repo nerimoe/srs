@@ -8,10 +8,11 @@
 //! same in every copy of a build, however it was unpacked, which the entry point is not. The
 //! files are in the folder `srs_patches` next to that of the plugins. One puts them there by
 //! hand, or names an address in `[patch] url`: srs then asks it for `<url>/<file>` for each
-//! program that it starts, the game and amdaemon, once each time srs runs, and again when the
-//! page of the plugin says so. What comes takes the place of the file that was there; where
-//! nothing comes, that file stays. A game does not wait for it: it gets the patches of the files
-//! that are there when it starts.
+//! program that it starts, as `launch` says them (its state `programs`), once each time srs
+//! runs, and again when the page of the plugin says so. What comes takes the place of the file
+//! that was there; where nothing comes, that file stays. A game does not wait for it: it gets
+//! the patches of the files that are there when it starts. The programs are those that srs
+//! starts itself: with `launch` turned off, there are none to patch.
 //!
 //! In a file is a list of patches as spice2x has them (its `patches.json`), of which those of
 //! the type `memory` are taken: each has a name, a description, and places, with the name of the
@@ -380,8 +381,8 @@ struct Patcher {
     lang: String,
     folder: PathBuf,
     items: State,
-    /// `path` of `amdaemon` and `game` of `launch`, while those are there.
-    programs: [When<Heard>; 2],
+    /// `programs` of `launch`, while that is there.
+    programs: When<Heard>,
     wanted: Arc<Mutex<(String, BTreeMap<String, bool>)>>,
     /// What the last fetch said of each patch file.
     fetched: Mutex<BTreeMap<String, (&'static str, String)>>,
@@ -413,9 +414,14 @@ impl Patcher {
 
     fn programs(&self) -> Vec<(PathBuf, Arc<Image>, String)> {
         let mut all: Vec<(PathBuf, Arc<Image>, String)> = Vec::new();
-        for heard in self.programs.iter().filter_map(When::get) {
-            let said = heard.0.value(|v| v.map(|v| String::from_utf8_lossy(v).into_owned()));
-            let Some(path) = said.as_deref().and_then(program_of) else { continue };
+        let said = self.programs.get().map(|heard| {
+            heard.0.value(|v| String::from_utf8_lossy(v.unwrap_or_default()).into_owned())
+        });
+        // A line each: what the program is to srs, and its command line.
+        let commands =
+            said.iter().flat_map(|said| said.lines()).filter_map(|line| line.split_once('\t'));
+        for (_, command) in commands {
+            let Some(path) = program_of(command) else { continue };
             let Some(image) = self.image(&path) else { continue };
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let file = file_of(&name, image.timestamp);
@@ -557,16 +563,14 @@ impl Plugin for Patch {
         let folder = plugins.parent().unwrap_or(Path::new("")).join(FOLDER);
         svc.state("folder", MergeMode::Latest)?.set(folder.to_string_lossy().as_bytes());
 
-        // What srs starts is what others say: amdaemon where it is, and the game.
-        let hear = |service: &str, state: &'static str| {
-            let wake = wake.clone();
-            ctx.when_service(service, move |_, service| {
-                let said = service.state(state)?;
-                let wake = wake.clone();
-                let heard = said.subscribe(true, move |_| _ = wake.send(Wake::Look))?;
-                Ok(Heard(said, Arc::new(heard)))
-            })
-        };
+        // What srs starts is what `launch` says.
+        let look = wake.clone();
+        let programs = ctx.when_service("launch", move |_, launch| {
+            let said = launch.state("programs")?;
+            let wake = look.clone();
+            let heard = said.subscribe(true, move |_| _ = wake.send(Wake::Look))?;
+            Ok(Heard(said, Arc::new(heard)))
+        })?;
         let (fetch, jobs) = mpsc::channel::<(String, String)>();
         let patcher = Patcher {
             ctx,
@@ -574,7 +578,7 @@ impl Plugin for Patch {
             lang: srs.language().unwrap_or_default(),
             folder,
             items: svc.state("items", MergeMode::Latest)?,
-            programs: [hear("amdaemon", "path")?, hear("launch", "game")?],
+            programs,
             wanted: wanted.clone(),
             fetched: Mutex::default(),
             said: Mutex::default(),

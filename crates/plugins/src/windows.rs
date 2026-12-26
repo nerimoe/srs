@@ -33,7 +33,6 @@ pub struct Windows(Srs);
 impl Plugin for Windows {
     const NAME: &'static str = "windows";
     const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
-    const FORMERLY: &'static [&'static str] = &["srs.misc"];
     type Config = Settings;
     type Uses = Srs;
 

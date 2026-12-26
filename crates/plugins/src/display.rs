@@ -70,7 +70,6 @@ pub struct DisplayPlugin;
 impl Plugin for DisplayPlugin {
     const NAME: &'static str = "display";
     const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
-    const FORMERLY: &'static [&'static str] = &["srs.gfx"];
     type Config = Settings;
     type Uses = Srs;
 

@@ -170,7 +170,7 @@ class Bus {
   }
 
   press(id, value, label = "page") {
-    this.#send({ op: "set", id, label, ...(value === undefined ? {} : { value }) });
+    this.#send({ op: "set", id, label, value });
   }
 
   release(id, label = "page") {

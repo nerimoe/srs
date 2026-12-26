@@ -35,6 +35,9 @@
 //!   files stay as they are
 //! - `State`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
 //!   of `[key, default, comment]` for settings and `[table, comment]` for sections (`MergeMode::Latest`)
+//! - `State`: `srs.settings.unused`, the keys of the config that nothing uses, and
+//!   `srs.settings.dropped`, those that are to be removed from it, one per line: set before
+//!   `srs.settings.declared`, for whoever writes the config
 //! - `Hook`: `tables`, which changes the seven above as all plugins together have them, before a game
 //!   gets them: lines of `<table> <line>`, see `Srs::on_tables`
 //! - `Hook`: `handshake`, run when a process with the hook connects, before it learns its devices
@@ -137,7 +140,7 @@ struct SrsHandles {
     file_written: State,
     settings_declared: State,
     settings_unused: State,
-    settings_renamed: State,
+    settings_dropped: State,
     /// One for each of [`TABLES`].
     said: [State; TABLES.len()],
     updatable: State,
@@ -281,14 +284,12 @@ impl CoreBridge {
         }
     }
 
-    /// The sections that have another name now, one per line: the former name, a tab, the name.
-    /// Before `settings_declared`, too.
-    pub(crate) fn settings_renamed(&self, renamed: &[(String, String)]) {
-        let state = self.handles.lock().unwrap().as_ref().map(|h| h.settings_renamed.clone());
+    /// The keys of the config that are to be removed from it, one per line. Before
+    /// `settings_declared`, too.
+    pub(crate) fn settings_dropped(&self, keys: &[String]) {
+        let state = self.handles.lock().unwrap().as_ref().map(|h| h.settings_dropped.clone());
         if let Some(state) = state {
-            let lines: Vec<String> =
-                renamed.iter().map(|(old, new)| format!("{old}\t{new}")).collect();
-            state.set(lines.join("\n").as_bytes());
+            state.set(keys.join("\n").as_bytes());
         }
     }
 
@@ -498,7 +499,7 @@ impl Srs {
         let file_written = svc.state("srs.file.written", MergeMode::Latest)?;
         let settings_declared = svc.state("srs.settings.declared", MergeMode::Latest)?;
         let settings_unused = svc.state("srs.settings.unused", MergeMode::Latest)?;
-        let settings_renamed = svc.state("srs.settings.renamed", MergeMode::Latest)?;
+        let settings_dropped = svc.state("srs.settings.dropped", MergeMode::Latest)?;
         let updatable = svc.state("srs.plugins.updatable", MergeMode::Latest)?;
         let handshake = svc.hook("handshake")?;
         let tables = svc.hook("tables")?;
@@ -519,7 +520,7 @@ impl Srs {
                 file_written,
                 settings_declared,
                 settings_unused,
-                settings_renamed,
+                settings_dropped,
                 said,
                 updatable,
                 handshake,

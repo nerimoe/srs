@@ -22,7 +22,6 @@ pub struct Dvd;
 impl Plugin for Dvd {
     const NAME: &'static str = "dvd";
     const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
-    const FORMERLY: &'static [&'static str] = &["srs.dvd"];
     type Config = Settings;
     type Uses = Srs;
 

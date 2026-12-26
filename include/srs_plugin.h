@@ -343,9 +343,6 @@ typedef struct srs_registrar {
     void (*set_init)(void *opaque, srs_init_fn init, void *init_data);
     /* Where srs looks for new versions of the plugin's DLL: the URL of an update manifest. */
     void (*set_update_url)(void *opaque, const char *url);
-    /* A name that the section of the plugin had in an earlier version. What users have set there and
-       nothing uses any more is moved to the section of the plugin. */
-    void (*add_former_name)(void *opaque, const char *name);
     /* Text that says what the game of the plugin looks like on disk, for srs to recognize it, see
        "Games" in docs/plugins.md. */
     void (*add_game_files)(void *opaque, const char *text);
@@ -437,6 +434,8 @@ struct srs_api {
 
     HRESULT (*describe_settings)(srs_ctx *, const srs_setting *settings, size_t count,
                                  const srs_setting_text *texts, size_t text_count);
+    HRESULT (*unused_settings)(srs_ctx *, const char *const *aside, size_t aside_count,
+                               const char *const *dropped, size_t dropped_count);
 
     void (*enum_listeners)(srs_ctx *, srs_listener_enum_fn, void *user_data);
 };
@@ -667,6 +666,17 @@ static inline HRESULT srs_describe_settings(srs_ctx *ctx, const srs_setting *set
                                             const srs_setting_text *texts, size_t text_count)
 {
     return ctx->api->describe_settings(ctx, settings, count, texts, text_count);
+}
+
+/* Says which settings of the plugin's section, of those that are set, are nothing to it: with "*"
+   registered, srs takes every key there as one that the plugin uses, so the plugin sees to what
+   they are itself. Those of `aside` are turned off in the config, where they stay until the plugin
+   describes them by name (srs_describe_settings); those of `dropped` are removed from it. Both
+   take the place of those said before, and are forgotten when the plugin stops. */
+static inline HRESULT srs_unused_settings(srs_ctx *ctx, const char *const *aside, size_t aside_count,
+                                          const char *const *dropped, size_t dropped_count)
+{
+    return ctx->api->unused_settings(ctx, aside, aside_count, dropped, dropped_count);
 }
 
 /* Runs `callback` whenever what srs_enum_services, srs_enum_members, srs_enum_connections and
@@ -974,13 +984,6 @@ static inline void srs_reg_on_init(srs_registrar *reg, srs_init_fn init, void *i
 static inline void srs_reg_update_url(srs_registrar *reg, const char *url)
 {
     reg->set_update_url(reg->opaque, url);
-}
-
-/* A name that the section of this plugin had in an earlier version, such as "hinata_srs". srs moves
-   what users have set in `[<name>]`, and nothing uses any more, to the section of the plugin. */
-static inline void srs_reg_former_name(srs_registrar *reg, const char *name)
-{
-    reg->add_former_name(reg->opaque, name);
 }
 
 /* For the plugin of a game: what the game looks like on disk, for srs to recognize it, as text. See

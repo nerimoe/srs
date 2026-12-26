@@ -191,7 +191,6 @@ struct RegistrarState {
     settings: Vec<Setting>,
     min_srs: String,
     update_url: String,
-    former: Vec<String>,
     game_files: Vec<String>,
     category: crate::instances::Category,
     init: Option<(InitFn, UserData)>,
@@ -224,13 +223,6 @@ unsafe extern "C" fn reg_add_category(user_data: *mut c_void, order: u32, lang: 
 
 unsafe extern "C" fn reg_set_update_url(user_data: *mut c_void, url: Str) {
     (*(user_data as *mut RegistrarState)).update_url = text(url);
-}
-
-unsafe extern "C" fn reg_add_former_name(user_data: *mut c_void, name: Str) {
-    let name = text(name);
-    if !name.is_empty() {
-        (*(user_data as *mut RegistrarState)).former.push(name);
-    }
 }
 
 unsafe extern "C" fn reg_add_game_files(user_data: *mut c_void, files: Str) {
@@ -341,7 +333,6 @@ fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
         set_resident: reg_set_resident,
         set_init: reg_set_init,
         set_update_url: reg_set_update_url,
-        add_former_name: reg_add_former_name,
         add_game_files: reg_add_game_files,
         add_category: reg_add_category,
     }
@@ -367,7 +358,6 @@ fn spec_from_state(
         uses: state.uses,
         resident: state.resident,
         update_url: state.update_url,
-        former: state.former,
         game_files: state.game_files,
         category: state.category,
         source: None,
@@ -639,7 +629,7 @@ impl Host {
         context.set_on_settled(move |ctx| {
             let lang = config::language(&ctx.doc().get_str("srs.language", ""));
             settled_bridge.settings_unused(&ctx.instances.unused(ctx));
-            settled_bridge.settings_renamed(&ctx.instances.renamed());
+            settled_bridge.settings_dropped(&ctx.instances.dropped(ctx));
             settled_bridge.settings_declared(&ctx.instances.declared(lang));
             settled_bridge.plugins_updatable(&ctx.instances.updatable());
         });

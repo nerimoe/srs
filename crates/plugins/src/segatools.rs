@@ -69,7 +69,7 @@ enum As {
 }
 
 /// `[section] key` of segatools, and where it goes in `srs.toml`. Where segatools has a device
-/// off, the real one is used: that is `devices.<id>.enable` of srs.
+/// off, the real one is used: that is `<id> = false` in `[devices]` of srs.
 const MAP: &[(&str, &str, &str, As)] = &[
     ("vfs", "enable", "vfs.enable", As::Flag),
     ("vfs", "amfs", "vfs.amfs", As::Text),

@@ -19,7 +19,7 @@ use bus::{Plugin, PluginOrder};
 use srs_plugin::abi::InitFn;
 use windows_sys::Win32::Foundation::S_FALSE;
 use winhook::dprintf;
-use winhook::toml::{TomlDoc, TomlValue};
+use winhook::toml::TomlValue;
 
 use crate::config::{self, Setting};
 use crate::folder::Changes;
@@ -45,8 +45,6 @@ pub struct Spec {
     pub resident: bool,
     /// Where its DLL gets new versions from: the URL of an update manifest, or empty.
     pub update_url: String,
-    /// Names that its section had in earlier versions.
-    pub former: Vec<String>,
     /// What its game looks like on disk, see "Games" in `docs/plugins.md`.
     pub game_files: Vec<String>,
     /// What it is for, as it says.
@@ -74,6 +72,22 @@ pub struct Updatable {
     pub url: String,
     /// The DLL in the plugins folder, not the copy that runs.
     pub path: PathBuf,
+}
+
+/// What a plugin, running or not, says of the settings of its section.
+struct Said {
+    spec: Arc<Spec>,
+    /// See `describe_settings`
+    described: Arc<[config::Setting]>,
+    /// See `unused_settings`
+    refused: Arc<(Vec<String>, Vec<String>)>,
+}
+
+impl Said {
+    /// The whole key of `key` of its section.
+    fn full(&self, key: &str) -> String {
+        format!("{}.{key}", self.spec.name)
+    }
 }
 
 /// What a plugin has said about its settings, for the config.
@@ -752,11 +766,6 @@ impl Instances {
     pub fn configure_quietly(&self, context: &'static Context) {
         let _busy = self.busy.lock().unwrap();
         let _changing = context.bus.changing();
-        // What users have set under the former name of a section counts at once, not only when
-        // `auto` has moved it in the file.
-        if let Some(doc) = context.doc().with_former_names(&self.renamed()) {
-            context.set_doc(Arc::new(doc));
-        }
         self.configure_copies(context);
         let ids: Vec<usize> = {
             let units = self.units.lock().unwrap();
@@ -879,14 +888,6 @@ impl Instances {
         for mistake in doc.unread() {
             self.tell(mistake);
         }
-        // What is under a former name counts under the name as well, and is looked at there.
-        let former: Vec<String> =
-            self.renamed().into_iter().map(|(old, _)| format!("{old}.")).collect();
-        let keys = doc.keys_with_prefix("").into_iter();
-        let keys = keys.filter(|key| !former.iter().any(|old| key.starts_with(old)));
-        let doc = TomlDoc::from_entries(
-            keys.filter_map(|key| Some((key.to_string(), doc.peek(key)?.clone()))),
-        );
         let specs: Vec<Arc<Spec>> = {
             let units = self.units.lock().unwrap();
             let top = units.iter().filter(|u| !matches!(u.parent, Some(Parent::Scope(_))));
@@ -902,28 +903,53 @@ impl Instances {
         }
     }
 
-    /// The settings that nothing uses, whether they are set or turned off (`TomlDoc::off`): no
-    /// plugin that srs has, running or not, has said anything about them.
-    pub fn unused(&self, context: &Context) -> Vec<String> {
-        let doc = context.doc();
-        let specs: Vec<Arc<Spec>> = {
-            let units = self.units.lock().unwrap();
-            let top = units.iter().filter(|u| !matches!(u.parent, Some(Parent::Scope(_))));
-            top.map(|u| u.spec.clone()).collect()
-        };
-        let plugins: Vec<(&str, &[config::Setting])> =
-            specs.iter().map(|s| (s.name.as_str(), &s.settings[..])).collect();
-        let keys = doc.keys_with_prefix("").into_iter().chain(doc.off().keys().map(String::as_str));
-        config::unused(keys, &plugins)
-    }
-
-    /// The sections that have another name now: the former name, and the plugin that says so.
-    pub fn renamed(&self) -> Vec<(String, String)> {
+    /// What each plugin, running or not, has said of its settings, what it has described while it
+    /// runs, and the settings of its section that it has no use for: those to turn off, and
+    /// those to remove, see `unused_settings`.
+    fn said(&self) -> Vec<Said> {
         let units = self.units.lock().unwrap();
         let top = units.iter().filter(|u| !matches!(u.parent, Some(Parent::Scope(_))));
-        let renamed =
-            top.flat_map(|u| u.spec.former.iter().map(|old| (old.clone(), u.spec.name.clone())));
-        renamed.collect()
+        top.map(|u| Said {
+            spec: u.spec.clone(),
+            described: u.live.as_ref().map_or_else(|| Arc::new([]) as _, |live| live.described()),
+            refused: u.live.as_ref().map(|live| live.refused()).unwrap_or_default(),
+        })
+        .collect()
+    }
+
+    /// The settings that nothing uses, whether they are set or turned off (`TomlDoc::off`): no
+    /// plugin that srs has, running or not, has said anything about them, or the plugin whose
+    /// they are says that it has no use for them. What is turned off is in use again once a
+    /// plugin names it, also while it runs.
+    pub fn unused(&self, context: &Context) -> Vec<String> {
+        let (doc, said) = (context.doc(), self.said());
+        let registered: Vec<(&str, &[config::Setting])> =
+            said.iter().map(|s| (s.spec.name.as_str(), &s.spec.settings[..])).collect();
+        let named: Vec<(&str, Vec<config::Setting>)> = said
+            .iter()
+            .map(|s| (s.spec.name.as_str(), [&s.spec.settings[..], &s.described[..]].concat()))
+            .collect();
+        let named: Vec<(&str, &[config::Setting])> =
+            named.iter().map(|(name, settings)| (*name, &settings[..])).collect();
+        let set = doc.keys_with_prefix("").into_iter();
+        let mut unused = config::unused(set, std::iter::empty(), &registered);
+        let off = doc.off().keys().map(String::as_str);
+        unused.extend(config::unused(std::iter::empty(), off, &named));
+        let aside = said.iter().flat_map(|s| s.refused.0.iter().map(|key| s.full(key)));
+        for key in aside.filter(|key| doc.peek(key).is_some()) {
+            if !unused.contains(&key) {
+                unused.push(key);
+            }
+        }
+        unused
+    }
+
+    /// The settings that are to be removed from the config: the plugin whose they are says that
+    /// they can be nothing to it.
+    pub fn dropped(&self, context: &Context) -> Vec<String> {
+        let (doc, said) = (context.doc(), self.said());
+        let dropped = said.iter().flat_map(|s| s.refused.1.iter().map(|key| s.full(key)));
+        dropped.filter(|key| doc.peek(key).is_some()).collect()
     }
 
     fn tell(&self, mistake: String) {
@@ -1006,9 +1032,11 @@ impl Instances {
         all
     }
 
-    /// Lets everything clean up before srs ends.
+    /// Lets everything clean up before srs ends. What plugins have said of their settings goes
+    /// with them, which says nothing about the config: nobody is told (`describe_settings`).
     pub fn stop_all(&self, context: &'static Context) {
         let _busy = self.busy.lock().unwrap();
+        let _changing = context.bus.changing();
         loop {
             let last = {
                 let units = self.units.lock().unwrap();

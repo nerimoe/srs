@@ -10,7 +10,7 @@
 //! 0       4      magic = b"SRSC"
 //! 4       1      version = 1 or 2
 //! 5       1      kind: 0=Button(u8 0/1), 1=Pressure(u8 0..=255), 2=Axis(i16 LE),
-//!                      3=Analog(u16 LE), 4=Pulse(empty payload)
+//!                      3=Analog(u16 LE)
 //! 6       1      level: 0=Normal, 1=Advanced, 2=Hidden
 //! 7       2      order: u16 LE
 //! 9       1      group_len: u8, followed by UTF-8 group bytes
@@ -39,8 +39,6 @@ pub enum ControlKind {
     Axis = 2,
     /// `State`: `u16` little-endian (`0..=65535`).
     Analog = 3,
-    /// Empty payload (`&[]`) triggers one pulse on each set.
-    Pulse = 4,
 }
 
 impl ControlKind {
@@ -50,7 +48,6 @@ impl ControlKind {
             1 => Some(Self::Pressure),
             2 => Some(Self::Axis),
             3 => Some(Self::Analog),
-            4 => Some(Self::Pulse),
             _ => None,
         }
     }
@@ -93,10 +90,6 @@ impl Control {
 
     pub fn analog() -> Self {
         Self::new(ControlKind::Analog)
-    }
-
-    pub fn pulse() -> Self {
-        Self::new(ControlKind::Pulse)
     }
 
     pub fn text(mut self, lang: &str, name: &str, doc: &str) -> Self {

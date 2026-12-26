@@ -249,7 +249,10 @@ platform_id = "ACA1"
 [vfs]
 enable = false
 
-[srs.gfx]
+[display]
+enable = false
+
+[auto]
 enable = false
 
 [launch]
@@ -269,7 +272,10 @@ platform_id = "ACA1"
 [vfs]
 enable = false
 
-[srs.gfx]
+[display]
+enable = false
+
+[auto]
 enable = false
 
 [launch]
@@ -292,7 +298,10 @@ platform_id = "ACA2"
 [vfs]
 enable = false
 
-[srs.gfx]
+[display]
+enable = false
+
+[auto]
 enable = false
 
 [launch]
@@ -416,8 +425,7 @@ fn run_scenario(
         fs::write(&toml_path, srs_toml(sc.kind) + "\n" + &extra).map_err(|e| e.to_string())?;
 
         let mut c = Command::new(&paths.srs_exe);
-        c.env("SRS_AUTO", "0")
-            .env("SRS_UPDATE", "0")
+        c.env("SRS_UPDATE", "0")
             .env("SRS_CONFIG", &toml_path)
             .env("SRS_PLUGINS", &plugins_dir)
             .arg(&paths.bench_game)

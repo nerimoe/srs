@@ -487,6 +487,19 @@ pub struct Api {
         text_count: usize,
     ) -> HResult,
 
+    /// Says which settings of the plugin's section, of those that are set, are nothing to it: a
+    /// plugin with `*` sees to what its keys are itself. Those of `aside` are turned off in the
+    /// config, where they stay until the plugin describes them by name (`describe_settings`), and
+    /// those of `dropped` are removed from it. They take the place of those that the plugin has
+    /// said this of before, and are forgotten when it stops.
+    pub unused_settings: unsafe extern "C" fn(
+        ctx: H,
+        aside: *const Str,
+        aside_count: usize,
+        dropped: *const Str,
+        dropped_count: usize,
+    ) -> HResult,
+
     /// Who hears what: the subscribers of states and the handlers of hooks. Those that set states
     /// are in `enum_connections`.
     pub enum_listeners:
@@ -512,7 +525,7 @@ pub struct CSetting {
     pub kind: u32,
     /// `SETTING_*`
     pub flags: u32,
-    /// Relative to the section. `*` stands for any.
+    /// Relative to the section. `*` stands for any: the plugin sees to those itself.
     pub key: Str,
     /// Encoded value, or null for none.
     pub default_value: *const u8,
@@ -568,9 +581,6 @@ pub struct CRegistrar {
     /// Where srs looks for new versions of the plugin's DLL: the URL of an update manifest. Only
     /// for plugins that are a DLL of their own.
     pub set_update_url: unsafe extern "C" fn(opaque: *mut c_void, url: Str),
-    /// A name that the section of the plugin had in an earlier version, such as `hinata_srs`. What
-    /// users have set there and nothing uses any more is moved to the section of the plugin.
-    pub add_former_name: unsafe extern "C" fn(opaque: *mut c_void, name: Str),
     /// Text that says what the game of the plugin looks like on disk, for srs to recognize it, see
     /// "Games" in `docs/plugins.md`.
     pub add_game_files: unsafe extern "C" fn(opaque: *mut c_void, text: Str),
@@ -650,6 +660,6 @@ mod tests {
             size_of::<super::CSetting>(),
             size_of::<super::CSettingText>(),
         ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [416, 88, 128, 32, 56, 40]));
+        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 120, 32, 56, 40]));
     }
 }

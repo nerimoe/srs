@@ -217,7 +217,7 @@ function buttons() {
   const games = new Set(parts.filter((p) => p.control).map((p) => p.control.split(".")[0]));
   const more = bus.graph.members
     .filter((m) => games.has(m.service) && !inDrawing.has(m.id))
-    .filter((m) => m.control?.level === "normal" && ["button", "pulse"].includes(m.control.kind))
+    .filter((m) => m.control?.level === "normal" && m.control.kind === "button")
     .sort((a, b) => a.control.order - b.control.order)
     .map((m) => m.id);
   if (more.join() === rest.map((p) => p.control).join()) return;
@@ -238,14 +238,13 @@ function hold(who, part, event) {
   if (before !== part) {
     held.delete(who);
     const still = [...held.values()].includes(before);
-    if (before && !still && kindOf(before.control) !== "pulse") bus.release(before.control, LABEL);
+    if (before && !still) bus.release(before.control, LABEL);
     if (!part) return;
     held.set(who, part);
     detail = part;
     soon();
     const kind = kindOf(part.control);
-    if (kind === "pulse") bus.press(part.control, undefined, LABEL);
-    else if (!isAxis(part.control)) bus.press(part.control, kind === "pressure" ? 255 : 1, LABEL);
+    if (!isAxis(part.control)) bus.press(part.control, kind === "pressure" ? 255 : 1, LABEL);
   }
   if (part && isAxis(part.control) && event) {
     const box = part.node.getBoundingClientRect();

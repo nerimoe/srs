@@ -116,6 +116,9 @@ pub struct Live {
     update: Mutex<Option<(UpdateFn, UserData)>>,
     /// The settings that it has described while it runs, see `describe_settings`.
     described: Mutex<Arc<[Setting]>>,
+    /// The settings that it has no use for, see `unused_settings`: those to turn off, and those
+    /// to remove.
+    refused: Mutex<Arc<(Vec<String>, Vec<String>)>>,
     /// The services that it has opened while it runs, under a name declared with `.*`.
     offered: Mutex<std::collections::BTreeSet<String>>,
 }
@@ -139,12 +142,17 @@ impl Live {
             values: RwLock::new(Arc::new(values)),
             update: Mutex::default(),
             described: Mutex::new(Arc::new([])),
+            refused: Mutex::default(),
             offered: Mutex::default(),
         }
     }
 
     pub fn described(&self) -> Arc<[Setting]> {
         self.described.lock().unwrap().clone()
+    }
+
+    pub fn refused(&self) -> Arc<(Vec<String>, Vec<String>)> {
+        self.refused.lock().unwrap().clone()
     }
 
     pub fn values(&self) -> Values {
@@ -223,6 +231,7 @@ static API: Api = Api {
     enum_connections,
     on_topology,
     describe_settings,
+    unused_settings,
     enum_listeners,
 };
 
@@ -1234,7 +1243,6 @@ unsafe extern "C" fn when(
         uses: services.iter().map(|s| text(*s).to_string()).collect(),
         resident: false,
         update_url: String::new(),
-        former: Vec::new(),
         game_files: Vec::new(),
         category: Default::default(),
         source: None,
@@ -1296,6 +1304,31 @@ unsafe extern "C" fn describe_settings(
     // Whoever writes the config hears of them as of a plugin that has started. While plugins
     // start, they are told when that is done, with all that was described until then.
     if !ctx.inner.context.bus.is_changing() {
+        ctx.inner.context.notify_settled();
+    }
+    S_OK
+}
+
+unsafe extern "C" fn unused_settings(
+    ctx: *mut Handle,
+    aside: *const *const c_char,
+    aside_count: usize,
+    dropped: *const *const c_char,
+    dropped_count: usize,
+) -> HRESULT {
+    let ctx = live!(CtxObject, ctx, E_HANDLE);
+    unsafe fn keys(at: *const *const c_char, count: usize) -> Vec<String> {
+        match at.is_null() {
+            true => Vec::new(),
+            false => {
+                std::slice::from_raw_parts(at, count).iter().map(|s| text(*s).into()).collect()
+            }
+        }
+    }
+    let refused = Arc::new((keys(aside, aside_count), keys(dropped, dropped_count)));
+    let same = std::mem::replace(&mut *ctx.inner.live.refused.lock().unwrap(), refused.clone());
+    // As what it describes: whoever writes the config hears of it.
+    if same != refused && !ctx.inner.context.bus.is_changing() {
         ctx.inner.context.notify_settled();
     }
     S_OK

@@ -165,7 +165,7 @@ pub fn resolve(
 /// What a plugin has said about `key` of its section, if anything.
 pub fn described<'a>(settings: &'a [Setting], key: &str) -> Option<&'a Setting> {
     let described = settings.iter().filter(|s| s.kind != SECTION);
-    // `*` is any key, `urls.*` any key of `[<name>.urls]`.
+    // `*` is any key, `urls.*` any key of `[<name>.urls]`: the plugin sees to those itself.
     let any = |s: &&Setting| match s.key.strip_suffix('*') {
         Some(table) => key.len() > table.len() && key.starts_with(table),
         None => false,
@@ -173,22 +173,28 @@ pub fn described<'a>(settings: &'a [Setting], key: &str) -> Option<&'a Setting> 
     described.clone().find(|s| s.key == key).or_else(|| described.clone().find(any))
 }
 
-/// Which of `keys` nothing uses: no plugin of `plugins` (all there are, running or not) has said
-/// anything about them, and they are not about running a plugin either.
+/// Which keys of the config nothing uses: no plugin of `plugins` (all there are, running or not)
+/// has said anything about them, and they are not about running a plugin either. Of those that
+/// are `set`, and of those that are turned `off`: for these, what stands for any key (`*`) says
+/// nothing. A plugin with such a setting sees to what its keys are itself, so what is turned off
+/// there stays so until the plugin names it.
 pub fn unused<'a>(
-    keys: impl Iterator<Item = &'a str>,
+    set: impl Iterator<Item = &'a str>,
+    off: impl Iterator<Item = &'a str>,
     plugins: &[(&str, &[Setting])],
 ) -> Vec<String> {
     let names: BTreeSet<String> = plugins.iter().map(|(name, _)| name.to_string()).collect();
-    let unused = |full: &&str| match owner(full, &names) {
+    let unused = |full: &str, named: bool| match owner(full, &names) {
         Some(name) => {
             let key = &full[name.len() + 1..];
             let settings = plugins.iter().find(|(n, _)| *n == name).map_or(&[][..], |(_, s)| s);
-            !RESERVED.contains(&key) && described(settings, key).is_none()
+            let said = described(settings, key).filter(|setting| !named || setting.key == key);
+            !RESERVED.contains(&key) && said.is_none()
         }
         None => is_stray(full, &names),
     };
-    keys.filter(unused).map(str::to_string).collect()
+    let (set, off) = (set.filter(|key| unused(key, false)), off.filter(|key| unused(key, true)));
+    set.chain(off).map(str::to_string).collect()
 }
 
 /// Whether `key` belongs to no plugin, and is not of srs itself either.
@@ -262,6 +268,21 @@ mod tests {
 
     fn setting(key: &str, kind: u8, default: Option<TomlValue>) -> Setting {
         Setting { key: key.into(), kind, default, range: (0, 255), ..Setting::any() }
+    }
+
+    /// What is turned off under a plugin that sees to its keys itself comes back when the plugin
+    /// names it, not by what stands for any key.
+    #[test]
+    fn what_is_turned_off_is_used_again_once_a_plugin_names_it() {
+        let any = setting("*", abi::VALUE_ANY, None);
+        let named = setting("nfc", abi::VALUE_BOOL, Some(TomlValue::Bool(true)));
+        let unused = |settings: &[Setting]| {
+            let set = ["devices.io4", "devices.table.key"].into_iter();
+            unused(set, ["devices.nfc", "devices.nfcc"].into_iter(), &[("devices", settings)])
+        };
+        assert_eq!(unused(std::slice::from_ref(&any)), ["devices.nfc", "devices.nfcc"]);
+        assert_eq!(unused(&[any, named]), ["devices.nfcc"]);
+        assert_eq!(unused(&[]).len(), 4);
     }
 
     #[test]

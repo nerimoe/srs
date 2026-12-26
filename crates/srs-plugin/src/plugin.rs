@@ -28,9 +28,6 @@ pub trait Plugin: Sized + Send + 'static {
     const UPDATE_URL: &'static str = "";
     /// What it is for, see [`Category`]. Lists of plugins show those of a category together.
     const CATEGORY: Category = Category::NONE;
-    /// Names that its section had in earlier versions, such as `hinata_srs`. What users have set
-    /// there, and nothing uses any more, moves to `[<NAME>]` by itself.
-    const FORMERLY: &'static [&'static str] = &[];
     /// For the plugin of a game: what the game looks like on disk. srs recognizes it by that, and
     /// then runs the plugins that are for it. Usually one; several for a game with several exes.
     const GAME_FILES: &'static [GameFiles] = &[];
@@ -98,9 +95,6 @@ pub fn register<P: Plugin>(reg: &mut Registrar<'_>) {
         reg.update_url(P::UPDATE_URL);
     }
     reg.category(&P::CATEGORY);
-    for name in P::FORMERLY {
-        reg.former_name(name);
-    }
     for files in P::GAME_FILES {
         reg.game_files(files.text());
     }

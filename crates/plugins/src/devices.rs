@@ -4,7 +4,11 @@
 //! the state `declare` (see [`srs_plugin::Devices::declare`]); `devices` itself says those of every
 //! cabinet. Of what several say about one device, that of the plugin loaded last counts. The player
 //! only says which devices srs leaves alone, as there is a real one: `<id> = false` in `[devices]`,
-//! where there is a setting for each device that is declared.
+//! where there is a setting for each device that is declared, and nothing else. Once a game
+//! starts, as plugins may declare devices until then, `devices` says what else is there
+//! (`Ctx::unused_settings`): a name that is not that of a device is turned off in the config,
+//! where it stays until someone declares that device, and what is no name at all, such as a key
+//! of a table, is removed.
 //!
 //! For each kind of device of which the cabinet has one that srs handles, there is a service
 //! `raw.<kind>`, such as `raw.nfc`, while that is so: whoever speaks with devices of that kind
@@ -26,8 +30,9 @@ use srs_plugin::srs::Srs;
 use srs_plugin::{Ctx, Export, MergeMode, Plugin, Result, State, Update};
 use winhook::dprintf;
 
-/// `[devices]`: the devices that srs leaves alone.
-pub struct Disabled(BTreeSet<String>);
+/// `[devices]`: every key that the player has set there, which is to be the name of a device, and
+/// whether srs is to handle that one: not if it is `false`.
+pub struct Named(BTreeMap<String, bool>);
 
 /// What a setting is called and what it does in each language: `(language, name, doc)`.
 type Texts = [(&'static str, &'static str, &'static str); 3];
@@ -115,7 +120,7 @@ fn describe(ctx: Ctx, declare: &State) {
     let _ = ctx.describe_settings(&there.map(|device| setting(&device.id)).collect::<Vec<_>>());
 }
 
-impl Config for Disabled {
+impl Config for Named {
     fn describe() -> Vec<Setting> {
         let mut all = vec![
             section("", [
@@ -137,11 +142,10 @@ impl Config for Disabled {
     }
 
     fn read(settings: &Settings) -> Self {
-        let off = settings.keys().into_iter().filter(|key| {
-            let device = !key.contains('.') && !crate::config::RESERVED.contains(&key.as_str());
-            device && settings.get::<bool>(key) == Some(false)
-        });
-        Self(off.collect())
+        let names = settings.keys().into_iter();
+        let names = names.filter(|key| !crate::config::RESERVED.contains(&key.as_str()));
+        let handled = |name: &String| settings.get::<bool>(name) != Some(false);
+        Self(names.map(|name| (name.clone(), handled(&name))).collect())
     }
 }
 
@@ -175,7 +179,9 @@ struct Offered {
 struct Table {
     ctx: Ctx,
     declare: State,
-    disabled: BTreeSet<String>,
+    named: BTreeMap<String, bool>,
+    /// The keys that the player has been told are those of no device.
+    told: BTreeSet<String>,
     offered: BTreeMap<String, Offered>,
 }
 
@@ -196,13 +202,34 @@ impl Table {
                 }
             }
         });
-        for id in &self.disabled {
-            match all.get_mut(id) {
-                Some(device) => device.transport = None,
-                None => _ = all.insert(id.clone(), Declared::new(id, None)),
+        for (id, _) in self.named.iter().filter(|(_, on)| !**on) {
+            if let Some(device) = all.get_mut(id) {
+                device.transport = None;
             }
         }
         all
+    }
+
+    /// Says which keys in `[devices]` are not the name of a device that anyone has declared, and
+    /// tells the player of each once: such a setting does nothing. A name may be that of a device
+    /// again, so it is kept aside; anything else is nothing that a device can be called.
+    fn refuse(&mut self) {
+        let declared: BTreeSet<String> = self.declare.value(|data| {
+            let text = String::from_utf8_lossy(data.unwrap_or_default());
+            text.lines().filter_map(Declared::parse).map(|device| device.id).collect()
+        });
+        let unknown = self.named.keys().filter(|key| !declared.contains(*key));
+        let (dropped, aside): (Vec<&str>, Vec<&str>) =
+            unknown.map(String::as_str).partition(|key| key.contains('.'));
+        let devices = declared.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+        for key in aside.iter().chain(&dropped).filter(|key| !self.told.contains(**key)) {
+            dprintf!(
+                "Devices: WARNING: there is no device '{key}', so '{key}' in [devices] does \
+                 nothing: the devices are {devices}\n"
+            );
+        }
+        self.told.extend(aside.iter().chain(&dropped).map(|key| key.to_string()));
+        let _ = self.ctx.unused_settings(&aside, &dropped);
     }
 
     /// The devices that srs handles now, by their kind, each with its number among them.
@@ -290,14 +317,14 @@ impl Plugin for DeviceTable {
     const NAME: &'static str = "devices";
     const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
     const PROVIDES: &'static [&'static str] = &["devices", "raw.*"];
-    type Config = Disabled;
+    type Config = Named;
     type Uses = Srs;
 
-    fn start(ctx: Ctx, config: Disabled, srs: Srs) -> Result<Self> {
+    fn start(ctx: Ctx, config: Named, srs: Srs) -> Result<Self> {
         let svc = ctx.provide("devices")?;
         let declare = svc.state("declare", MergeMode::Keyed)?;
-        let (declare_, disabled) = (declare.clone(), config.0);
-        let table = Table { ctx, declare: declare_, disabled, offered: BTreeMap::new() };
+        let (declare_, named, told) = (declare.clone(), config.0, BTreeSet::new());
+        let table = Table { ctx, declare: declare_, named, told, offered: BTreeMap::new() };
         let table = Arc::new(Mutex::new(table));
         // As any plugin would, see `Devices::declare`.
         let common = common().into_iter().map(|(id, t)| Declared::new(id, t).line());
@@ -311,14 +338,19 @@ impl Plugin for DeviceTable {
         })?;
         describe(ctx, &declare);
         let before_game = table.clone();
-        // What the user has turned on or off since counts from here on: for this game.
-        srs.on_handshake(move || before_game.lock().unwrap().offer())?;
+        // What the user has turned on or off since counts from here on: for this game. Whoever
+        // declares devices has done so by now.
+        srs.on_handshake(move || {
+            let mut table = before_game.lock().unwrap();
+            table.refuse();
+            table.offer();
+        })?;
         Ok(Self(table))
     }
 
-    fn update(&mut self, _: Ctx, config: Disabled) -> Result<Update> {
+    fn update(&mut self, _: Ctx, config: Named) -> Result<Update> {
         let mut table = self.0.lock().unwrap();
-        table.disabled = config.0;
+        table.named = config.0;
         table.sync();
         Ok(Update::Applied)
     }

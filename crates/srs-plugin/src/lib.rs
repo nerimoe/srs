@@ -636,6 +636,27 @@ impl Ctx {
         }
     }
 
+    /// Says which settings of the plugin's section, of those that are set, are nothing to it:
+    /// with `*` registered, srs takes every key there as one that the plugin uses, so the plugin
+    /// sees to what they are itself. Those of `aside` are turned off in the config, at its end,
+    /// where they stay until the plugin describes them by name ([`Self::describe_settings`]):
+    /// for what may count again, such as a setting of something that is not there now. Those of
+    /// `dropped` are removed from the config: for what can never be a setting of the plugin.
+    /// Both take the place of those said before, and are forgotten when the plugin stops.
+    pub fn unused_settings(&self, aside: &[&str], dropped: &[&str]) -> Result<()> {
+        let keys = |keys: &[&str]| keys.iter().map(|key| c_str(key)).collect::<Vec<CString>>();
+        let (aside, dropped) = (keys(aside), keys(dropped));
+        let ptrs = |keys: &[CString]| keys.iter().map(|key| key.as_ptr()).collect::<Vec<_>>();
+        let (aside, dropped) = (ptrs(&aside), ptrs(&dropped));
+        let say = self.0.api().unused_settings;
+        match unsafe {
+            say(self.0 .0, aside.as_ptr(), aside.len(), dropped.as_ptr(), dropped.len())
+        } {
+            hr if hr < 0 => err("cannot tell of unused settings"),
+            _ => Ok(()),
+        }
+    }
+
     /// Runs `f` whenever the topology has changed, which [`Self::graph`] gives: services,
     /// members, references, connections and listeners. `f` gets a sequence number that grows;
     /// several changes at once may be told as one.
@@ -1058,14 +1079,6 @@ impl Registrar<'_> {
                 (self.0.add_category)(self.0.opaque, category.order, lang.as_ptr(), name.as_ptr())
             };
         }
-        self
-    }
-
-    /// A name that the section of the plugin had in an earlier version. srs moves what users have
-    /// set in `[<name>]`, and nothing uses any more, to the section of the plugin.
-    pub fn former_name(&mut self, name: impl AsRef<str>) -> &mut Self {
-        let s = c_str(name.as_ref());
-        unsafe { (self.0.add_former_name)(self.0.opaque, s.as_ptr()) };
         self
     }
 

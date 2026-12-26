@@ -244,30 +244,15 @@ impl Config for KeyboardConfig {
 #[derive(Clone)]
 enum BoundHandle {
     Button { key: Key, state: State, down_byte: u8 },
-    Pulse { key: Key, state: State },
     Mouse { state: State },
 }
 
+/// A key and the state that has `down_byte` while it is down.
 #[derive(Clone)]
 struct PollKey {
     key: Key,
-    mode: PollMode,
-}
-
-#[derive(Clone)]
-enum PollMode {
-    State { state: State, down_byte: u8 },
-    Pulse { state: State },
-}
-
-impl PollMode {
-    fn is_same(&self, other: &PollMode) -> bool {
-        match (self, other) {
-            (Self::State { state: a, .. }, Self::State { state: b, .. }) => a.is_same(b),
-            (Self::Pulse { state: a }, Self::Pulse { state: b }) => a.is_same(b),
-            _ => false,
-        }
-    }
+    state: State,
+    down_byte: u8,
 }
 
 #[derive(Default)]
@@ -346,7 +331,6 @@ struct Coordinator {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BoundKind {
     Button(u8),
-    Pulse,
     Mouse,
 }
 
@@ -452,15 +436,8 @@ impl Coordinator {
         let mut mice = Vec::new();
         for (_, _, handle) in bound.values() {
             match handle {
-                BoundHandle::Button { key, state, down_byte } => keys.push(PollKey {
-                    key: *key,
-                    mode: PollMode::State { state: state.clone(), down_byte: *down_byte },
-                }),
-                BoundHandle::Pulse { key, state } => {
-                    keys.push(PollKey {
-                        key: *key,
-                        mode: PollMode::Pulse { state: state.clone() },
-                    });
+                BoundHandle::Button { key, state, down_byte } => {
+                    keys.push(PollKey { key: *key, state: state.clone(), down_byte: *down_byte })
                 }
                 BoundHandle::Mouse { state } => mice.push(state.clone()),
             }
@@ -586,12 +563,6 @@ impl Coordinator {
                         Err(_) => None,
                     }
                 }
-                (BoundKind::Pulse, BindingValue::Key(key)) => {
-                    match iface.state_as(&item.member.name, &label) {
-                        Ok(state) => Some(BoundHandle::Pulse { key: *key, state }),
-                        Err(_) => None,
-                    }
-                }
                 (BoundKind::Mouse, BindingValue::Mouse) => {
                     match iface.state_as(&item.member.name, &label) {
                         Ok(state) => {
@@ -672,9 +643,6 @@ fn binding_kind(member: &MemberInfo, value: &BindingValue) -> Option<(BoundKind,
         }
         (MemberKind::State, ControlKind::Button, BindingValue::Key(k)) => {
             Some((BoundKind::Button(1), k.label()))
-        }
-        (MemberKind::State, ControlKind::Pulse, BindingValue::Key(k)) => {
-            Some((BoundKind::Pulse, k.label()))
         }
         _ => None,
     }
@@ -872,7 +840,7 @@ impl InputProcessor {
                 .snap
                 .keys
                 .iter()
-                .position(|old| old.key == new.key && old.mode.is_same(&new.mode))
+                .position(|old| old.key == new.key && old.state.is_same(&new.state))
                 .is_some_and(|at| self.was_down[at]);
             next_down.push(held);
         }
@@ -1101,15 +1069,7 @@ fn apply_key_edge(entry: &PollKey, prev: &mut bool, down: bool) {
         return;
     }
     *prev = down;
-    match &entry.mode {
-        PollMode::State { state, down_byte } => {
-            state.set(&[if down { *down_byte } else { 0 }]);
-        }
-        PollMode::Pulse { state } if down => {
-            state.set(&[]);
-        }
-        PollMode::Pulse { .. } => {}
-    }
+    entry.state.set(&[if down { entry.down_byte } else { 0 }]);
 }
 
 /// Processes one tick of key state transitions without allocating.
@@ -1192,10 +1152,6 @@ mod tests {
                 == Some(BoundKind::Button(1))
         );
         assert!(
-            bound(&member(MemberKind::State, Some(Control::pulse())), &key)
-                == Some(BoundKind::Pulse)
-        );
-        assert!(
             bound(&member(MemberKind::State, Some(Control::axis())), &mouse)
                 == Some(BoundKind::Mouse)
         );
@@ -1243,7 +1199,7 @@ mod tests {
                     keep.push(exp.state("coin", MergeMode::Latest)?);
                     exp.describe(
                         "coin",
-                        &srs_plugin::control::Control::pulse().advanced().text("en", "Coin", ""),
+                        &srs_plugin::control::Control::button().advanced().text("en", "Coin", ""),
                     )?;
                     ctx.on_stop(move || drop(keep));
                     Ok(())
@@ -1313,15 +1269,6 @@ mod tests {
             let val = BindingValue::parse(raw_val).expect("preset value parses");
             match (ctrl.kind, val) {
                 (ControlKind::Axis, BindingValue::Mouse) => {}
-                (ControlKind::Pulse, BindingValue::Key(k)) => {
-                    assert_eq!(member.kind, MemberKind::State);
-                    let keys = per_service_keys.entry(member.service.clone()).or_default();
-                    assert!(
-                        keys.iter().all(|(key, of)| *key != k.0 || *of == among(id, &ctrl)),
-                        "key collision on {id} ({raw_val})"
-                    );
-                    keys.insert((k.0, among(id, &ctrl)));
-                }
                 (ControlKind::Button | ControlKind::Pressure, BindingValue::Key(k)) => {
                     assert_eq!(member.kind, MemberKind::State);
                     let keys = per_service_keys.entry(member.service.clone()).or_default();
@@ -1424,7 +1371,7 @@ mod tests {
                 let test = exp.state("test", MergeMode::Or)?;
                 exp.describe("test", &srs_plugin::control::Control::button().advanced())?;
                 let coin = exp.state("coin", MergeMode::Latest)?;
-                exp.describe("coin", &srs_plugin::control::Control::pulse().advanced())?;
+                exp.describe("coin", &srs_plugin::control::Control::button().advanced())?;
                 ctx.on_stop(move || drop((sw, test, coin)));
                 Ok(())
             });
@@ -1443,7 +1390,7 @@ mod tests {
                     "coin",
                     io4.target("coin"),
                     RefTransform::Identity,
-                    srs_plugin::control::Control::pulse(),
+                    srs_plugin::control::Control::button(),
                 )?;
                 Ok(())
             });
@@ -1593,7 +1540,7 @@ mod tests {
     }
 
     #[test]
-    fn pulse_event_control_delivers_key_press_with_label() {
+    fn a_key_sets_its_control_under_its_label_once_for_each_press_and_release() {
         let bus: &'static bus::Bus = Box::leak(Box::default());
         let doc = TomlDoc::default();
         let context: &'static Context =
@@ -1615,7 +1562,7 @@ mod tests {
                         ));
                     }
                 })?;
-                exp.describe("coin", &srs_plugin::control::Control::pulse().advanced())?;
+                exp.describe("coin", &srs_plugin::control::Control::button().advanced())?;
                 Ok(())
             });
         });
@@ -1627,7 +1574,7 @@ mod tests {
                     "coin",
                     io4.target("coin"),
                     RefTransform::Identity,
-                    srs_plugin::control::Control::pulse(),
+                    srs_plugin::control::Control::button(),
                 )?;
                 Ok(())
             });
@@ -1688,7 +1635,7 @@ mod tests {
         let f3 = Key::parse("F3").unwrap();
         let mut was_down = vec![false; snap.keys.len()];
         poll_keys(&snap.keys, &mut was_down, |k| k == f3);
-        // Holding F3 down must not re-trigger pulse; release + press again triggers a second time.
+        // F3 held down sets nothing again; let go and pressed again, it does.
         poll_keys(&snap.keys, &mut was_down, |k| k == f3);
         poll_keys(&snap.keys, &mut was_down, |_| false);
         poll_keys(&snap.keys, &mut was_down, |k| k == f3);
@@ -1697,8 +1644,9 @@ mod tests {
         assert_eq!(
             *received.lock().unwrap(),
             vec![
-                (kbd_plugin.id as u32, "F3".to_string(), vec![]),
-                (kbd_plugin.id as u32, "F3".to_string(), vec![]),
+                (kbd_plugin.id as u32, "F3".to_string(), vec![1]),
+                (kbd_plugin.id as u32, "F3".to_string(), vec![0]),
+                (kbd_plugin.id as u32, "F3".to_string(), vec![1]),
             ]
         );
 
@@ -1711,7 +1659,7 @@ mod tests {
     fn event_driven_input_processor_sets_states_and_aliases_modifiers_immediately() {
         let bus: &'static bus::Bus = Box::leak(Box::default());
         let doc = TomlDoc::parse(
-            "[keyboard]\n\"game.btn\" = \"Shift\"\n\"game.pulse\" = \"F3\"\n\"game.axis\" = \"Mouse\"\n",
+            "[keyboard]\n\"game.btn\" = \"Shift\"\n\"game.coin\" = \"F3\"\n\"game.axis\" = \"Mouse\"\n",
         );
         let context: &'static Context =
             Box::leak(Box::new(Context::new(bus, Arc::new(doc), "SDEZ")));
@@ -1721,11 +1669,11 @@ mod tests {
                 let exp = ctx.provide("game")?;
                 let btn = exp.state("btn", MergeMode::Or)?;
                 exp.describe("btn", &srs_plugin::control::Control::button())?;
-                let pulse = exp.state("pulse", MergeMode::Latest)?;
-                exp.describe("pulse", &srs_plugin::control::Control::pulse())?;
+                let coin = exp.state("coin", MergeMode::Latest)?;
+                exp.describe("coin", &srs_plugin::control::Control::button())?;
                 let axis = exp.state("axis", MergeMode::Latest)?;
                 exp.describe("axis", &srs_plugin::control::Control::axis())?;
-                ctx.on_stop(move || drop((btn, pulse, axis)));
+                ctx.on_stop(move || drop((btn, coin, axis)));
                 Ok(())
             });
         });
@@ -1777,13 +1725,13 @@ mod tests {
         let (_, watch_ctx) = TestBus { bus, context }.plugin_with("watcher", &[], &["game"]);
         let game = watch_ctx.service("game").unwrap();
         let btn = game.state("btn").unwrap();
-        let pulse = game.state("pulse").unwrap();
+        let coin = game.state("coin").unwrap();
         let axis = game.state("axis").unwrap();
-        let pulse_hits = Arc::new(AtomicUsize::new(0));
-        let hits_cb = Arc::clone(&pulse_hits);
-        let _sub = pulse
+        let presses = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&presses);
+        let _sub = coin
             .subscribe(false, move |u| {
-                if u.data.is_some() {
+                if u.data == Some(&[1]) {
                     hits_cb.fetch_add(1, Ordering::Relaxed);
                 }
             })
@@ -1799,13 +1747,13 @@ mod tests {
         proc.on_key(0xA1, false);
         assert_eq!(btn.value(|d| d.map(<[u8]>::to_vec)), Some(vec![0]));
 
-        // Repeated WM_KEYDOWN does not re-trigger pulse until key up + down.
+        // A WM_KEYDOWN that repeats is no press again until the key was up.
         proc.on_key(Key::parse("F3").unwrap().0, true);
         proc.on_key(Key::parse("F3").unwrap().0, true);
         proc.on_key(Key::parse("F3").unwrap().0, false);
         proc.on_key(Key::parse("F3").unwrap().0, true);
         bus.find_plugin("watcher").unwrap().flush();
-        assert_eq!(pulse_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(presses.load(Ordering::Relaxed), 2);
 
         // Mouse coordinate scaling updates axis immediately and deduplicates identical positions.
         proc.on_mouse_x(0, 1000);

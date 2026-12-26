@@ -222,33 +222,6 @@ impl TomlDoc {
         &self.off
     }
 
-    /// The settings with what is under the former name of a section, also if it is turned off,
-    /// under its name now as well: `(former, now)`. What is set there already counts. `None` if
-    /// there is nothing of the kind.
-    pub fn with_former_names(&self, renamed: &[(String, String)]) -> Option<Self> {
-        let mut added = BTreeMap::new();
-        for (former, now) in renamed {
-            for (key, value) in self.entries.iter().chain(&self.off) {
-                let Some(rest) = key.strip_prefix(former.as_str()) else { continue };
-                let key = format!("{now}{rest}");
-                if rest.starts_with('.') && !self.entries.contains_key(&key) {
-                    added.entry(key).or_insert_with(|| value.clone());
-                }
-            }
-        }
-        if added.is_empty() {
-            return None;
-        }
-        let mut entries = self.entries.clone();
-        entries.extend(added);
-        Some(Self {
-            entries,
-            used: Mutex::new(self.used.lock().unwrap().clone()),
-            unread: self.unread.clone(),
-            off: self.off.clone(),
-        })
-    }
-
     /// What is wrong with each line that could not be read, which is left out of the settings.
     pub fn unread(&self) -> Vec<String> {
         let say = |(line, key): &(usize, Option<String>)| {
@@ -752,17 +725,6 @@ mod tests {
         assert_eq!(doc.get_u32_list("plugin.example.active_low", &[]), vec![0xF80D, 0xF80D]);
         assert_eq!(doc.unused_keys(), [] as [&str; 0]);
         assert_eq!(TomlDoc::parse("[a]\nb = 1").unused_keys(), ["a.b"]);
-
-        // Sections that have another name now.
-        let doc =
-            TomlDoc::parse("[old]\na = 1\nb = 2\n[older]\na = 5\n[new]\nb = 3\n#~ old.c = 4\n");
-        let renamed = [("old".to_string(), "new".to_string())];
-        let both = doc.with_former_names(&renamed).unwrap();
-        for (key, value) in [("new.a", 1), ("new.b", 3), ("new.c", 4), ("old.a", 1)] {
-            assert_eq!(both.peek(key), Some(&TomlValue::Int(value)), "{key}");
-        }
-        assert_eq!(both.keys_with_prefix("new").len(), 3);
-        assert!(both.with_former_names(&renamed).is_none());
     }
 
     #[test]

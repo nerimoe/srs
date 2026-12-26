@@ -89,7 +89,6 @@ pub struct System {
 impl Plugin for System {
     const NAME: &'static str = "system";
     const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
-    const FORMERLY: &'static [&'static str] = &["srs.system"];
     type Config = Settings;
     type Uses = Srs;
 

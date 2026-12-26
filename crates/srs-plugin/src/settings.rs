@@ -123,7 +123,9 @@ pub const SECTION: u8 = u8::MAX;
 /// Describes a setting, so that srs can check the config and fill in defaults.
 #[derive(Clone, Debug)]
 pub struct Setting {
-    /// Relative to the plugin's section, e.g. `port` or `keyboard.test`. `*` stands for any.
+    /// Relative to the plugin's section, e.g. `port` or `keyboard.test`. `*` stands for any, and
+    /// `urls.*` for any of `[<name>.urls]`: srs gives those to the plugin as they are, which sees
+    /// to what they are itself.
     pub key: String,
     /// One of `abi::VALUE_*`, or [`SECTION`].
     pub kind: u8,

@@ -120,7 +120,6 @@ impl Dns {
 impl Plugin for Dns {
     const NAME: &'static str = "dns";
     const CATEGORY: srs_plugin::Category = srs_sega::category::NETWORK;
-    const FORMERLY: &'static [&'static str] = &["srs.dns"];
     type Config = Settings;
     type Uses = Srs;
 

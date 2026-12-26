@@ -7,8 +7,11 @@
 //! - `launch.process.started`: `"<role>\t<process ID>\t<command line>"`
 //! - `launch.process.exited`: `"<role>\t<exit code>"`
 //!
-//! where the role is `daemon`, `game` or `single`. States of `launch`, which plugins set and
-//! `launch` reads when it starts the processes:
+//! where the role is `daemon`, `game` or `single`. Its state `programs` says what it starts, once
+//! it knows, a line each, `"<role>\t<command line>"`: whoever has to do with the programs that
+//! run goes by this, whether `[launch]` names them or plugins found them. It is said as well when
+//! srs is only being set up (`srs.exe --setup`), and nothing is started then. States of `launch`,
+//! which plugins set and `launch` reads when it starts the processes:
 //! - `game`: the game, with its arguments, for when `[launch]` names none, as `auto` finds it.
 //! - `game_devices`: the devices that the game opens itself, one ID per line, for a game that
 //!   leaves all else to amdaemon: it gets these of srs and nothing more. Not set: all of srs.
@@ -93,16 +96,16 @@ config! {
             ja = "ゲームの出力を別のコンソールウィンドウに表示します。",
         )]
         game_new_console: bool = true,
-        #[name(en = "srs in the game's process", zh = "srs 进入游戏本体", ja = "ゲーム本体にも srs を入れる")]
+        #[name(en = "Game process without srs", zh = "游戏本体不带 srs", ja = "ゲーム本体に srs を入れない")]
         #[doc(
-            en = "Whether srs also goes into the process of the game itself, next to amdaemon. There it serves the devices that the game opens itself, such as the light boards of maimai and ONGEKI.
-                  When turned off, the game's process is left as it is and those devices are the real ones. A game whose process opens every device, such as CHUNITHM, does not run then.",
-            zh = "srs 是否也进入游戏本体的进程（amdaemon 之外）。游戏本体自己打开的设备由此接管，例如舞萌和音击的灯板。
-                  关闭时游戏本体的进程保持原样，这些设备访问的是真实硬件。所有设备都由游戏本体打开的游戏（例如中二节奏）此时无法运行。",
-            ja = "amdaemon に加えて、ゲーム本体のプロセスにも srs を入れるかどうか。ゲーム本体が自分で開くデバイス（maimai やオンゲキの LED ボードなど）をここで扱います。
-                  オフにするとゲーム本体のプロセスはそのままで、それらのデバイスは実機になります。すべてのデバイスをゲーム本体が開くゲーム（CHUNITHM など）は動きません。",
+            en = "Keeps srs out of the process of the game itself; amdaemon is not affected. The devices that the game opens itself are then the real ones, and a game whose process opens every device, such as CHUNITHM, does not run.
+                  When turned off, the game decides what its process gets of srs: only its light boards for maimai and ONGEKI, everything for CHUNITHM.",
+            zh = "srs 不进入游戏本体的进程，amdaemon 不受影响。此时游戏本体自己打开的设备访问的是真实硬件；所有设备都由游戏本体打开的游戏（例如中二节奏）无法运行。
+                  关闭时，游戏本体得到 srs 的哪些部分由游戏决定：舞萌和音击只有灯板，中二节奏是全部。",
+            ja = "ゲーム本体のプロセスに srs を入れません。amdaemon には影響しません。このときゲーム本体が自分で開くデバイスは実機になり、すべてのデバイスをゲーム本体が開くゲーム（CHUNITHM など）は動きません。
+                  オフのときは、ゲーム本体が srs のどの部分を受け取るかをゲームが決めます。maimai とオンゲキは LED ボードのみ、CHUNITHM はすべてです。",
         )]
-        hook_game: bool = true,
+        game_without_srs: bool = false,
         #[name(en = "DLLs for the game", zh = "注入游戏的 DLL", ja = "ゲームに読み込む DLL")]
         #[doc(
             en = "Additional DLLs injected into the game, such as mods. Plugins can add more. Only DLLs matching the game's architecture (x64 or x86) are injected.",
@@ -180,13 +183,21 @@ struct Said {
 }
 
 impl Plan {
+    /// What it starts, for the state `programs`.
+    fn programs(&self) -> String {
+        match self {
+            Plan::Single { command, .. } => format!("single\t{command}\n"),
+            Plan::Pair { daemon, game, .. } => format!("daemon\t{daemon}\ngame\t{game}\n"),
+        }
+    }
+
     fn new(command: String, settings: &Settings, said: Said) -> Option<Self> {
         if !command.is_empty() {
             return Some(Plan::Single { command, hook: Hooked::All, role: Role::Game });
         }
-        let game_hook = match settings.hook_game {
-            true => said.game_hook,
-            false => Hooked::Devices(Vec::new()),
+        let game_hook = match settings.game_without_srs {
+            true => Hooked::Devices(Vec::new()),
+            false => said.game_hook,
         };
         let daemon = match settings.daemon.trim() {
             "" => said.daemon.trim().to_string(),
@@ -222,6 +233,8 @@ impl Plan {
 pub struct Launch {
     /// Ends every process when the plugin stops, or when srs does in whichever way.
     _job: Option<Job>,
+    /// What it starts, said for as long as the plugin runs.
+    _programs: State,
 }
 
 impl Plugin for Launch {
@@ -237,6 +250,7 @@ impl Plugin for Launch {
             svc.state("launch.process.started", MergeMode::Latest)?,
             svc.state("launch.process.exited", MergeMode::Latest)?,
         );
+        let programs = svc.state("programs", MergeMode::Latest)?;
         let command = srs.command()?;
         // Not every game has amdaemon, so `launch` does not wait for it.
         let daemon = svc.hook("daemon")?;
@@ -255,9 +269,10 @@ impl Plugin for Launch {
             roles: [settings.daemon_dlls.clone(), settings.game_dlls.clone()],
             debug: srs.debug()?,
         };
-        if srs.describing()? || srs.setting_up()? {
-            return Ok(Self { _job: Some(job) });
+        if srs.describing()? {
+            return Ok(Self { _job: Some(job), _programs: programs });
         }
+        let setting_up = srs.setting_up()?;
         // What the thread below waits for, next to the processes themselves: nothing is asked
         // again and again.
         let (ready, stopping) = (Arc::new(Signal::new()), Arc::new(Signal::new()));
@@ -265,6 +280,7 @@ impl Plugin for Launch {
         srs.on_hook_ready(move || told.set())?;
         let told = stopping.clone();
         ctx.on_stop(move || told.set());
+        let says = programs.clone();
         ctx.spawn("processes", move |stop| {
             // The game should find everything in place.
             ctx.wait_for_changes(Duration::from_secs(30));
@@ -286,7 +302,12 @@ impl Plugin for Launch {
                     Some(ids) => Hooked::Devices(text(ids).lines().map(String::from).collect()),
                 }),
             };
-            let Some(plan) = Plan::new(command, &settings, said) else {
+            let plan = Plan::new(command, &settings, said);
+            says.set(plan.as_ref().map(Plan::programs).unwrap_or_default().as_bytes());
+            if setting_up {
+                return;
+            }
+            let Some(plan) = plan else {
                 dprintf!("Launch: nothing to start, set 'game' in [launch]\n");
                 return;
             };
@@ -295,7 +316,7 @@ impl Plugin for Launch {
                 let _ = srs.exit(code);
             }
         })?;
-        Ok(Self { _job: Some(job) })
+        Ok(Self { _job: Some(job), _programs: programs })
     }
 
     fn update(&mut self, _: Ctx, _: Settings) -> Result<Update> {
@@ -719,5 +740,28 @@ impl Drop for Child {
             CloseHandle(self.hthread);
             CloseHandle(self.hproc);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_says_what_it_starts_a_line_for_each_program() {
+        let (hook, role) = (Hooked::All, Role::Game);
+        let single = Plan::Single { command: "game.exe -x".into(), hook, role };
+        assert_eq!(single.programs(), "single\tgame.exe -x\n");
+        let pair = Plan::Pair {
+            daemon: "\"C:\\a b\\amdaemon.exe\" -c one.json".into(),
+            game: "game.exe".into(),
+            game_hook: Hooked::Devices(Vec::new()),
+            delay: Duration::ZERO,
+            new_console: false,
+        };
+        assert_eq!(
+            pair.programs(),
+            "daemon\t\"C:\\a b\\amdaemon.exe\" -c one.json\ngame\tgame.exe\n"
+        );
     }
 }

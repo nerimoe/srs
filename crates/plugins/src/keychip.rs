@@ -137,7 +137,6 @@ fn tell(srs: &Srs, settings: &Settings, said: &Said) -> Result<()> {
 impl Plugin for Keychip {
     const NAME: &'static str = "keychip";
     const CATEGORY: srs_plugin::Category = srs_sega::category::NETWORK;
-    const FORMERLY: &'static [&'static str] = &["srs.keychip"];
     const PROVIDES: &'static [&'static str] = &["keychip"];
     type Config = Settings;
     type Uses = Srs;

@@ -63,7 +63,6 @@ pub struct Clock(Srs);
 impl Plugin for Clock {
     const NAME: &'static str = "clock";
     const CATEGORY: srs_plugin::Category = srs_sega::category::CABINET;
-    const FORMERLY: &'static [&'static str] = &["srs.clock"];
     type Config = Settings;
     type Uses = Srs;
 
