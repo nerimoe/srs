@@ -14,14 +14,9 @@ use bus::{
     RefTransform, State, StateSource, StateUpdate, Transport, WireFraming,
 };
 use srs_plugin::abi::{
-    Api, CBitMap, CMirrorSpec, CSetting, CSettingText, CTransform, CWireFraming, ConnectionEnumFn,
-    DropFn, Handle, HookFn, InitFn, ListenerEnumFn, LoaderFn, MemberEnumFn, ServiceEnumFn,
-    SourceFn, StateUpdateFn, StopFn, TopologyFn, UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION,
-    CHECKSUM_NEG_SUM, CHECKSUM_NONE, CHECKSUM_SUM, CHECKSUM_XOR, ESCAPE_ADD, ESCAPE_NONE,
-    ESCAPE_SUB, ESCAPE_XOR, FRAMING_DELIMITED, FRAMING_RAW, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED,
-    HOOK_STOP, MIRROR_HID_READ, MIRROR_IOCTL, MIRROR_NONE, MIRROR_SERIAL_REQ_REPLY,
-    MIRROR_SERIAL_STREAM, MIRROR_WRITE_BEHIND, NOBODY, TRANSFORM_BIT_REMAP, TRANSFORM_IDENTITY,
-    TRANSFORM_INT_CONVERT, TRANSPORT_HID, TRANSPORT_IOCTL, TRANSPORT_SERIAL, TRANSPORT_VIRTUAL,
+    Api, DropFn, Handle, HookFn, InitFn, LoaderFn, SourceFn, StateUpdateFn, StopFn, TopologyFn,
+    UpdateFn, ValueFn, WriteBytesFn, ABI_VERSION, HOOK_OUT_MODIFIED, HOOK_OUT_STOPPED, HOOK_STOP,
+    NOBODY,
 };
 use winhook::dprintf;
 use winhook::toml::TomlDoc;
@@ -226,13 +221,10 @@ static API: Api = Api {
     setting_keys,
     on_update,
     wait_for_changes,
-    enum_services,
-    enum_members,
-    enum_connections,
+    graph,
     on_topology,
     describe_settings,
     unused_settings,
-    enum_listeners,
 };
 
 /// A handle together with what it stands for and whose it is.
@@ -480,32 +472,104 @@ fn opt_bytes_ptr(opt: Option<&[u8]>) -> (*const u8, usize) {
     }
 }
 
-unsafe fn decode_transform(raw: *const CTransform) -> RefTransform {
-    if raw.is_null() {
-        return RefTransform::Identity;
+/// The transform that a plugin gives in a line, see `Api::add_ref`. Without any, values are as
+/// they are.
+fn read_transform(line: &str) -> Option<RefTransform> {
+    use srs_plugin::RefTransform as Said;
+    if line.trim().is_empty() {
+        return Some(RefTransform::Identity);
     }
-    let t = &*raw;
-    match t.kind {
-        TRANSFORM_BIT_REMAP => {
-            let pairs = if t.pairs.is_null() || t.pair_count == 0 {
-                Arc::from([])
-            } else {
-                std::slice::from_raw_parts(t.pairs, t.pair_count)
-                    .iter()
-                    .map(|p| (p.src_bit, p.dst_bit))
-                    .collect()
-            };
-            RefTransform::BitRemap {
-                src_len: t.src_len.min(u8::MAX as u32) as u8,
-                dst_len: t.dst_len.min(u8::MAX as u32) as u8,
-                pairs,
-            }
+    Some(match Said::parse(line)? {
+        Said::Identity => RefTransform::Identity,
+        Said::BitRemap { src_len, dst_len, pairs } => RefTransform::BitRemap {
+            src_len,
+            dst_len,
+            pairs: pairs.iter().map(|pair| (pair.src_bit, pair.dst_bit)).collect(),
+        },
+        Said::IntConvert { offset, invert } => RefTransform::IntConvert { offset, invert },
+    })
+}
+
+/// A transform as a plugin gives it.
+fn write_transform(transform: &RefTransform) -> String {
+    use srs_plugin::{BitMap, RefTransform as Said};
+    match transform {
+        RefTransform::Identity => Said::Identity,
+        RefTransform::BitRemap { src_len, dst_len, pairs } => Said::BitRemap {
+            src_len: *src_len,
+            dst_len: *dst_len,
+            pairs: pairs.iter().map(|&(src_bit, dst_bit)| BitMap { src_bit, dst_bit }).collect(),
+        },
+        RefTransform::IntConvert { offset, invert } => {
+            Said::IntConvert { offset: *offset, invert: *invert }
         }
-        TRANSFORM_INT_CONVERT => {
-            RefTransform::IntConvert { offset: t.offset, invert: t.invert != 0 }
-        }
-        _ => RefTransform::Identity,
     }
+    .text()
+}
+
+/// What answers the game for a device, as a plugin says it, see `Api::hook_mirror`.
+fn read_mirror(spec: &str) -> Result<MirrorSpec, String> {
+    let doc = TomlDoc::parse(spec);
+    if let Some(why) = doc.unread().into_iter().next() {
+        return Err(why);
+    }
+    let byte = |key: &str| doc.get_int(key, 0).clamp(0, 255) as u8;
+    let bytes = |key: &str| -> Vec<u8> {
+        doc.get_u32_list(key, &[]).into_iter().map(|n| n.min(255) as u8).collect()
+    };
+    let no = |what: &str, word: String| Err(format!("there is no {what} '{word}'"));
+    let kind = match doc.get_str("kind", "none").as_str() {
+        "none" => MirrorKind::None,
+        "hid_read" => MirrorKind::HidRead,
+        "ioctl" => MirrorKind::Ioctl,
+        "serial_req_reply" => MirrorKind::SerialReqReply,
+        "serial_stream" => MirrorKind::SerialStream,
+        "write_behind" => MirrorKind::WriteBehind,
+        other => return no("kind of mirror", other.into()),
+    };
+    let mode = match doc.get_str("framing.mode", "raw").as_str() {
+        "raw" => FramingMode::Raw,
+        "delimited" => FramingMode::Delimited,
+        other => return no("framing", other.into()),
+    };
+    let escape = match doc.get_str("framing.escape", "none").as_str() {
+        "none" => EscapeMode::None,
+        "add" => EscapeMode::Add,
+        "sub" => EscapeMode::Sub,
+        "xor" => EscapeMode::Xor,
+        other => return no("way to escape", other.into()),
+    };
+    let checksum = match doc.get_str("framing.checksum", "none").as_str() {
+        "none" => ChecksumKind::None,
+        "sum" => ChecksumKind::Sum,
+        "neg_sum" => ChecksumKind::NegSum,
+        "xor" => ChecksumKind::Xor,
+        other => return no("checksum", other.into()),
+    };
+    let framing = WireFraming {
+        mode,
+        sync: byte("framing.sync"),
+        escape,
+        esc: byte("framing.esc"),
+        esc_arg: byte("framing.esc_arg"),
+        include_sync: doc.get_bool("framing.include_sync", false),
+        len_offset: byte("framing.len_offset"),
+        len_bias: byte("framing.len_bias"),
+        min_body_len: byte("framing.min_body_len"),
+        checksum,
+        checksum_start: byte("framing.checksum_start"),
+    };
+    let patches = bytes("patches");
+    let patch = |p: &[u8; 3]| CopyPatch { src_offset: p[0], dst_offset: p[1], len: p[2] };
+    Ok(MirrorSpec {
+        kind,
+        framing,
+        code: doc.get_u32("code", 0),
+        exact_len: byte("exact_len"),
+        key_bytes: bytes("key"),
+        key_mask: bytes("mask"),
+        patches: patches.as_chunks().0.iter().map(patch).collect(),
+    })
 }
 
 struct UserDataBox {
@@ -858,7 +922,7 @@ unsafe extern "C" fn add_ref(
     name: *const c_char,
     target_service: *mut Handle,
     target_member: *const c_char,
-    transform: *const CTransform,
+    transform: *const c_char,
     descriptor: *const u8,
     descriptor_len: usize,
 ) -> HRESULT {
@@ -871,7 +935,12 @@ unsafe extern "C" fn add_ref(
         missing(&target, "state", text(target_member));
         return E_INVALIDARG;
     };
-    let member = Member::State(Arc::new(State::reference(s, decode_transform(transform))));
+    let Some(transform) = read_transform(text(transform)) else {
+        let (plugin, said) = (&export.plugin.name, text(transform));
+        dprintf!("Plugins: {plugin}: '{said}' is no way to turn the values of a reference\n");
+        return E_INVALIDARG;
+    };
+    let member = Member::State(Arc::new(State::reference(s, transform)));
     let desc =
         (!descriptor.is_null() && descriptor_len > 0).then(|| bytes(descriptor, descriptor_len));
     result(export.inner.add_described(text(name), member, desc))
@@ -1038,24 +1107,29 @@ unsafe extern "C" fn hook_detach(hook: *mut Handle) {
 unsafe extern "C" fn add_device(
     export: *mut Handle,
     id: *const c_char,
-    kind: u32,
-    path: *const c_char,
-    param0: u32,
-    param1: u32,
+    spec: *const c_char,
 ) -> *mut Handle {
     let export = live!(InterfaceObject, export);
     let id = text(id);
     if id.is_empty() {
         return std::ptr::null_mut();
     }
-    let transport = match kind {
-        TRANSPORT_VIRTUAL => Transport::Virtual,
-        TRANSPORT_SERIAL => Transport::Serial { port: param0, baud_rate: param1 },
-        TRANSPORT_HID => {
-            Transport::Hid { path: text(path).to_string(), report_len: param0, period_us: param1 }
+    let spec = TomlDoc::parse(text(spec));
+    let number = |key: &str| spec.get_u32(key, 0);
+    let transport = match spec.get_str("kind", "").as_str() {
+        "virtual" => Transport::Virtual,
+        "serial" => Transport::Serial { port: number("port"), baud_rate: number("baud") },
+        "hid" => Transport::Hid {
+            path: spec.get_str("path", ""),
+            report_len: number("report_len"),
+            period_us: number("period_us"),
+        },
+        "ioctl" => Transport::Ioctl { path: spec.get_str("path", "") },
+        other => {
+            let plugin = &export.plugin.name;
+            dprintf!("Plugins: {plugin}: device '{id}': a game reaches no device by '{other}'\n");
+            return std::ptr::null_mut();
         }
-        TRANSPORT_IOCTL => Transport::Ioctl { path: text(path).to_string() },
-        _ => return std::ptr::null_mut(),
     };
     let context = export.inner.context;
     match context.bus.add_device(&export.inner.interface, id, transport) {
@@ -1078,7 +1152,7 @@ unsafe extern "C" fn has_member(interface: *mut Handle, name: *const c_char) -> 
 unsafe extern "C" fn hook_mirror(
     hook: *mut Handle,
     name: *const c_char,
-    spec: *const CMirrorSpec,
+    spec: *const c_char,
     state: *mut Handle,
 ) -> HRESULT {
     let hook = live!(HookObject, hook, E_HANDLE);
@@ -1101,75 +1175,12 @@ unsafe extern "C" fn hook_mirror(
             }
         };
     }
-    if spec.is_null() || ((*spec).struct_size as usize) < std::mem::size_of::<CMirrorSpec>() {
-        return E_INVALIDARG;
-    }
-    let s = &*spec;
-    let kind = match s.kind {
-        MIRROR_NONE => MirrorKind::None,
-        MIRROR_HID_READ => MirrorKind::HidRead,
-        MIRROR_IOCTL => MirrorKind::Ioctl,
-        MIRROR_SERIAL_REQ_REPLY => MirrorKind::SerialReqReply,
-        MIRROR_SERIAL_STREAM => MirrorKind::SerialStream,
-        MIRROR_WRITE_BEHIND => MirrorKind::WriteBehind,
-        _ => return E_INVALIDARG,
-    };
-    let mode = match s.framing.mode {
-        FRAMING_RAW => FramingMode::Raw,
-        FRAMING_DELIMITED => FramingMode::Delimited,
-        _ => return E_INVALIDARG,
-    };
-    let escape = match s.framing.escape {
-        ESCAPE_NONE => EscapeMode::None,
-        ESCAPE_ADD => EscapeMode::Add,
-        ESCAPE_SUB => EscapeMode::Sub,
-        ESCAPE_XOR => EscapeMode::Xor,
-        _ => return E_INVALIDARG,
-    };
-    let checksum = match s.framing.checksum {
-        CHECKSUM_NONE => ChecksumKind::None,
-        CHECKSUM_SUM => ChecksumKind::Sum,
-        CHECKSUM_NEG_SUM => ChecksumKind::NegSum,
-        CHECKSUM_XOR => ChecksumKind::Xor,
-        _ => return E_INVALIDARG,
-    };
-    if s.framing.struct_size != 0
-        && (s.framing.struct_size as usize) < std::mem::size_of::<CWireFraming>()
-    {
-        return E_INVALIDARG;
-    }
-    let framing = WireFraming {
-        mode,
-        sync: s.framing.sync,
-        escape,
-        esc: s.framing.esc,
-        esc_arg: s.framing.esc_arg,
-        include_sync: s.framing.include_sync != 0,
-        len_offset: s.framing.len_offset,
-        len_bias: s.framing.len_bias,
-        min_body_len: s.framing.min_body_len,
-        checksum,
-        checksum_start: s.framing.checksum_start,
-    };
-    let key_bytes = bytes(s.key_bytes, s.key_len).to_vec();
-    let key_mask =
-        if s.key_mask.is_null() { Vec::new() } else { bytes(s.key_mask, s.key_len).to_vec() };
-    let patches = if s.patches.is_null() || s.patch_count == 0 {
-        Vec::new()
-    } else {
-        std::slice::from_raw_parts(s.patches, s.patch_count)
-            .iter()
-            .map(|p| CopyPatch { src_offset: p.src_offset, dst_offset: p.dst_offset, len: p.len })
-            .collect()
-    };
-    let mirror_spec = MirrorSpec {
-        kind,
-        framing,
-        code: s.code,
-        exact_len: s.exact_len as u8,
-        key_bytes,
-        key_mask,
-        patches,
+    let mirror_spec = match read_mirror(text(spec)) {
+        Ok(spec) => spec,
+        Err(why) => {
+            dprintf!("Plugins: {}: mirror '{name}': {why}\n", device.plugin.name);
+            return E_INVALIDARG;
+        }
     };
     let state_obj = live!(StateObject, state, E_HANDLE);
     match device.inner.set_mirror(device.plugin, name, &mirror_spec, Some(&state_obj.inner.state)) {
@@ -1279,27 +1290,15 @@ unsafe extern "C" fn setting_keys(
     write_out(write_data, keys.as_ptr(), keys.len());
 }
 
-unsafe extern "C" fn describe_settings(
-    ctx: *mut Handle,
-    settings: *const CSetting,
-    count: usize,
-    texts: *const CSettingText,
-    text_count: usize,
-) -> HRESULT {
+unsafe extern "C" fn describe_settings(ctx: *mut Handle, about: *const c_char) -> HRESULT {
     let ctx = live!(CtxObject, ctx, E_HANDLE);
-    unsafe fn list<'a, T>(at: *const T, count: usize) -> &'a [T] {
-        match at.is_null() {
-            true => &[],
-            false => std::slice::from_raw_parts(at, count),
+    let described = match crate::manifest::about(text(about)) {
+        Ok(described) => described,
+        Err(why) => {
+            dprintf!("Plugins: {}: of its settings: {why}\n", ctx.plugin.name);
+            return E_INVALIDARG;
         }
-    }
-    let mut described = Vec::new();
-    for setting in list(settings, count) {
-        crate::loader::add_setting(&mut described, setting);
-    }
-    for text in list(texts, text_count) {
-        crate::loader::add_text(&mut described, text.key, text.lang, text.name, text.doc);
-    }
+    };
     *ctx.inner.live.described.lock().unwrap() = described.into();
     // Whoever writes the config hears of them as of a plugin that has started. While plugins
     // start, they are told when that is done, with all that was described until then.
@@ -1354,140 +1353,80 @@ unsafe extern "C" fn wait_for_changes(ctx: *mut Handle, timeout_ms: u32) -> i32 
     ctx.inner.context.bus.wait_for_changes(ctx.plugin, timeout) as i32
 }
 
-unsafe extern "C" fn enum_services(
-    ctx: *mut Handle,
-    cb: Option<ServiceEnumFn>,
-    user_data: *mut c_void,
-) {
-    let Some(cb) = cb else {
-        return;
-    };
-    let ctx = live!(CtxObject, ctx);
-    for svc in ctx.inner.context.bus.services() {
-        let name = CString::new(svc.name).unwrap_or_default();
-        let provider = CString::new(svc.provider_name).unwrap_or_default();
-        cb(user_data, name.as_ptr(), svc.provider_id, provider.as_ptr());
+/// A field of a line of `Api::graph`.
+fn field(text: &str, line: &mut String) {
+    for c in text.chars() {
+        match c {
+            '\\' => line.push_str("\\\\"),
+            '\t' => line.push_str("\\t"),
+            '\n' => line.push_str("\\n"),
+            c => line.push(c),
+        }
     }
 }
 
-unsafe extern "C" fn enum_members(
+unsafe extern "C" fn graph(
     ctx: *mut Handle,
-    service: *const c_char,
-    cb: Option<MemberEnumFn>,
-    user_data: *mut c_void,
+    what: *const c_char,
+    write_out: WriteBytesFn,
+    write_data: *mut c_void,
 ) {
-    let Some(cb) = cb else {
-        return;
-    };
     let ctx = live!(CtxObject, ctx);
-    let filter = (!service.is_null()).then(|| text(service)).filter(|s| !s.is_empty());
-    for m in ctx.inner.context.bus.members(filter) {
-        let svc = CString::new(m.service).unwrap_or_default();
-        let name = CString::new(m.name).unwrap_or_default();
-        let ref_c = m.ref_target.map(|(s, mem)| {
-            (CString::new(s).unwrap_or_default(), CString::new(mem).unwrap_or_default())
-        });
-        let (ref_svc, ref_mem) = ref_c
-            .as_ref()
-            .map_or((std::ptr::null(), std::ptr::null()), |(s, mem)| (s.as_ptr(), mem.as_ptr()));
-        let (desc_ptr, desc_len) = if m.descriptor.is_empty() {
-            (std::ptr::null(), 0)
-        } else {
-            (m.descriptor.as_ptr(), m.descriptor.len())
-        };
-        let mut c_pairs: Vec<CBitMap> = Vec::new();
-        let c_transform = m.transform.map(|t| match t {
-            RefTransform::Identity => CTransform {
-                struct_size: size_of::<CTransform>() as u32,
-                kind: TRANSFORM_IDENTITY,
-                src_len: 0,
-                dst_len: 0,
-                invert: 0,
-                offset: 0,
-                pairs: std::ptr::null(),
-                pair_count: 0,
-            },
-            RefTransform::BitRemap { src_len, dst_len, pairs } => {
-                c_pairs =
-                    pairs.iter().map(|&(src_bit, dst_bit)| CBitMap { src_bit, dst_bit }).collect();
-                CTransform {
-                    struct_size: size_of::<CTransform>() as u32,
-                    kind: TRANSFORM_BIT_REMAP,
-                    src_len: src_len as u32,
-                    dst_len: dst_len as u32,
-                    invert: 0,
-                    offset: 0,
-                    pairs: c_pairs.as_ptr(),
-                    pair_count: c_pairs.len(),
-                }
+    let bus = ctx.inner.context.bus;
+    let mut out = String::new();
+    let mut line = |fields: &[&str]| {
+        for (n, text) in fields.iter().enumerate() {
+            if n > 0 {
+                out.push('\t');
             }
-            RefTransform::IntConvert { offset, invert } => CTransform {
-                struct_size: size_of::<CTransform>() as u32,
-                kind: TRANSFORM_INT_CONVERT,
-                src_len: 0,
-                dst_len: 0,
-                invert: u32::from(invert),
-                offset,
-                pairs: std::ptr::null(),
-                pair_count: 0,
-            },
-        });
-        cb(
-            user_data,
-            svc.as_ptr(),
-            name.as_ptr(),
-            m.kind as u32,
-            m.merge_mode.map_or(0, |mode| mode as u32),
-            ref_svc,
-            ref_mem,
-            c_transform.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-            desc_ptr,
-            desc_len,
-        );
-    }
-}
-
-unsafe extern "C" fn enum_connections(
-    ctx: *mut Handle,
-    cb: Option<ConnectionEnumFn>,
-    user_data: *mut c_void,
-) {
-    let Some(cb) = cb else {
-        return;
+            field(text, &mut out);
+        }
+        out.push('\n');
     };
-    let ctx = live!(CtxObject, ctx);
-    for conn in ctx.inner.context.bus.connections() {
-        let plugin = CString::new(conn.plugin_name).unwrap_or_default();
-        let via_svc = CString::new(conn.via_service).unwrap_or_default();
-        let via_mem = CString::new(conn.via_member).unwrap_or_default();
-        let label = CString::new(conn.label).unwrap_or_default();
-        cb(
-            user_data,
-            conn.id,
-            conn.plugin_id,
-            plugin.as_ptr(),
-            via_svc.as_ptr(),
-            via_mem.as_ptr(),
-            label.as_ptr(),
-        );
+    let what = text(what);
+    let (table, of) = what.split_once(' ').unwrap_or((what, ""));
+    match table {
+        "services" => {
+            for s in bus.services() {
+                line(&[&s.name, &s.provider_id.to_string(), &s.provider_name]);
+            }
+        }
+        "members" => {
+            for m in bus.members(Some(of).filter(|service| !service.is_empty())) {
+                let kind = match m.kind {
+                    bus::MemberKind::State => "state",
+                    bus::MemberKind::Hook => "hook",
+                };
+                let merge = m.merge_mode.map(|mode| (mode as u32).to_string()).unwrap_or_default();
+                let (ref_service, ref_member) = m.ref_target.unwrap_or_default();
+                let transform = m.transform.as_ref().map(write_transform).unwrap_or_default();
+                let descriptor: String = m.descriptor.iter().map(|b| format!("{b:02x}")).collect();
+                line(&[
+                    &m.service,
+                    &m.name,
+                    kind,
+                    &merge,
+                    &ref_service,
+                    &ref_member,
+                    &transform,
+                    &descriptor,
+                ]);
+            }
+        }
+        "connections" => {
+            for c in bus.connections() {
+                let (id, plugin) = (c.id.to_string(), c.plugin_id.to_string());
+                line(&[&id, &plugin, &c.plugin_name, &c.via_service, &c.via_member, &c.label]);
+            }
+        }
+        "listeners" => {
+            for l in bus.listeners() {
+                line(&[&l.plugin_id.to_string(), &l.plugin_name, &l.service, &l.member]);
+            }
+        }
+        _ => {}
     }
-}
-
-unsafe extern "C" fn enum_listeners(
-    ctx: *mut Handle,
-    cb: Option<ListenerEnumFn>,
-    user_data: *mut c_void,
-) {
-    let Some(cb) = cb else {
-        return;
-    };
-    let ctx = live!(CtxObject, ctx);
-    for one in ctx.inner.context.bus.listeners() {
-        let plugin = CString::new(one.plugin_name).unwrap_or_default();
-        let service = CString::new(one.service).unwrap_or_default();
-        let member = CString::new(one.member).unwrap_or_default();
-        cb(user_data, one.plugin_id, plugin.as_ptr(), service.as_ptr(), member.as_ptr());
-    }
+    write_out(write_data, out.as_ptr(), out.len());
 }
 
 unsafe extern "C" fn on_topology(
@@ -1657,6 +1596,70 @@ mod tests {
     use super::*;
     use srs_plugin::command::{serve_mux, CommandRecord, Commands, Dispatcher, Handlers, Request};
     use srs_plugin::{Flow as SdkFlow, HookOutcome as SdkOutcome};
+
+    /// What the SDK writes of a mirror is what srs reads, and srs says what it does not know.
+    #[test]
+    fn a_mirror_is_read_as_a_plugin_writes_it() {
+        use srs_plugin::device as said;
+
+        let framing = said::WireFraming {
+            mode: said::FramingMode::Delimited,
+            sync: 0xe0,
+            escape: said::EscapeMode::Add,
+            esc: 0xd0,
+            esc_arg: 1,
+            include_sync: true,
+            len_offset: 3,
+            len_bias: 4,
+            min_body_len: 5,
+            checksum: said::ChecksumKind::NegSum,
+            checksum_start: 1,
+        };
+        let spec = said::MirrorSpec::serial_req(framing, &[0x30, 0xff], &[0xff, 0x0f])
+            .with_exact_len(7)
+            .with_patch(1, 2, 3)
+            .with_patch(4, 5, 6);
+        let patch = |src_offset, dst_offset, len| CopyPatch { src_offset, dst_offset, len };
+        let read = read_mirror(&spec.text()).unwrap();
+        let want = MirrorSpec {
+            kind: MirrorKind::SerialReqReply,
+            framing: WireFraming {
+                mode: FramingMode::Delimited,
+                sync: 0xe0,
+                escape: EscapeMode::Add,
+                esc: 0xd0,
+                esc_arg: 1,
+                include_sync: true,
+                len_offset: 3,
+                len_bias: 4,
+                min_body_len: 5,
+                checksum: ChecksumKind::NegSum,
+                checksum_start: 1,
+            },
+            code: 0,
+            exact_len: 7,
+            key_bytes: vec![0x30, 0xff],
+            key_mask: vec![0xff, 0x0f],
+            patches: vec![patch(1, 2, 3), patch(4, 5, 6)],
+        };
+        assert_eq!(read, want);
+        // Every kind, and what is left out is as nothing was said.
+        let kinds = [
+            (said::MirrorSpec::hid_read(), MirrorKind::HidRead),
+            (said::MirrorSpec::ioctl(0x22_0004), MirrorKind::Ioctl),
+            (said::MirrorSpec::serial_stream(framing, 1000), MirrorKind::SerialStream),
+            (said::MirrorSpec::write_behind(framing, &[1], &[]), MirrorKind::WriteBehind),
+        ];
+        for (spec, kind) in kinds {
+            let read = read_mirror(&spec.text()).unwrap();
+            assert_eq!((read.kind, read.code), (kind, spec.code));
+        }
+        let hand = read_mirror("kind = 'ioctl'\ncode = 0x220004\n").unwrap();
+        assert_eq!(hand, MirrorSpec::ioctl(0x22_0004));
+        assert!(read_mirror("kind = 'echo'").unwrap_err().contains("'echo'"));
+        assert!(read_mirror("kind = 'ioctl'\n[framing]\nescape = 'rot13'").is_err());
+        assert!(read_mirror("kind = ioctl").unwrap_err().contains("line 1"));
+    }
 
     #[test]
     fn plugins_offer_services_to_each_other() {

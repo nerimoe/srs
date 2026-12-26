@@ -61,6 +61,7 @@ pub mod device;
 pub mod game_files;
 pub mod graph;
 pub mod interface;
+pub mod manifest;
 mod mux;
 pub mod plugin;
 pub mod settings;
@@ -82,7 +83,7 @@ use std::time::{Duration, Instant};
 
 use settings::{Setting, Settings};
 
-use abi::{Api, CFile, CRegistrar, HResult, Handle};
+use abi::{Api, CRegistrar, HResult, Handle};
 
 /// Why a plugin cannot start. Anything that is an error converts into it.
 #[derive(Debug)]
@@ -270,68 +271,40 @@ pub enum RefTransform {
 }
 
 impl RefTransform {
-    pub(crate) fn with_raw<R>(&self, f: impl FnOnce(*const abi::CTransform) -> R) -> R {
+    /// As srs takes it, in a line.
+    pub fn text(&self) -> String {
         match self {
-            RefTransform::Identity => f(std::ptr::null()),
+            RefTransform::Identity => "identity".into(),
             RefTransform::BitRemap { src_len, dst_len, pairs } => {
-                let c_pairs: Vec<abi::CBitMap> = pairs
-                    .iter()
-                    .map(|p| abi::CBitMap { src_bit: p.src_bit, dst_bit: p.dst_bit })
-                    .collect();
-                let raw = abi::CTransform {
-                    struct_size: size_of::<abi::CTransform>() as u32,
-                    kind: abi::TRANSFORM_BIT_REMAP,
-                    src_len: *src_len as u32,
-                    dst_len: *dst_len as u32,
-                    invert: 0,
-                    offset: 0,
-                    pairs: c_pairs.as_ptr(),
-                    pair_count: c_pairs.len(),
-                };
-                f(&raw)
+                let pairs = pairs.iter().map(|p| format!(" {}:{}", p.src_bit, p.dst_bit));
+                format!("bits {src_len} {dst_len}{}", pairs.collect::<String>())
             }
             RefTransform::IntConvert { offset, invert } => {
-                let raw = abi::CTransform {
-                    struct_size: size_of::<abi::CTransform>() as u32,
-                    kind: abi::TRANSFORM_INT_CONVERT,
-                    src_len: 0,
-                    dst_len: 0,
-                    invert: u32::from(*invert),
-                    offset: *offset,
-                    pairs: std::ptr::null(),
-                    pair_count: 0,
-                };
-                f(&raw)
+                format!("int {offset}{}", if *invert { " invert" } else { "" })
             }
         }
     }
 
-    pub(crate) unsafe fn from_raw(ptr: *const abi::CTransform) -> Option<Self> {
-        if ptr.is_null() {
-            return None;
-        }
-        let raw = &*ptr;
-        Some(match raw.kind {
-            abi::TRANSFORM_BIT_REMAP => {
-                let pairs = if raw.pairs.is_null() || raw.pair_count == 0 {
-                    Vec::new()
-                } else {
-                    std::slice::from_raw_parts(raw.pairs, raw.pair_count)
-                        .iter()
-                        .map(|p| BitMap { src_bit: p.src_bit, dst_bit: p.dst_bit })
-                        .collect()
+    /// From what [`Self::text`] gives. `None` if it is no transform that this knows.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split_whitespace();
+        match words.next()? {
+            "identity" => Some(RefTransform::Identity),
+            "bits" => {
+                let (src_len, dst_len) = (words.next()?.parse().ok()?, words.next()?.parse().ok()?);
+                let pair = |word: &str| {
+                    let (src, dst) = word.split_once(':')?;
+                    Some(BitMap { src_bit: src.parse().ok()?, dst_bit: dst.parse().ok()? })
                 };
-                RefTransform::BitRemap {
-                    src_len: raw.src_len.min(u8::MAX as u32) as u8,
-                    dst_len: raw.dst_len.min(u8::MAX as u32) as u8,
-                    pairs,
-                }
+                let pairs = words.map(pair).collect::<Option<Vec<BitMap>>>()?;
+                Some(RefTransform::BitRemap { src_len, dst_len, pairs })
             }
-            abi::TRANSFORM_INT_CONVERT => {
-                RefTransform::IntConvert { offset: raw.offset, invert: raw.invert != 0 }
+            "int" => {
+                let offset = words.next()?.parse().ok()?;
+                Some(RefTransform::IntConvert { offset, invert: words.next() == Some("invert") })
             }
-            _ => RefTransform::Identity,
-        })
+            _ => None,
+        }
     }
 }
 
@@ -595,43 +568,8 @@ impl Ctx {
     /// when the plugin stops. What is checked and what [`Self::settings`] gives stay as
     /// registered, so register `*` to go with them, and fill in their defaults yourself.
     pub fn describe_settings(&self, settings: &[Setting]) -> Result<()> {
-        let keys: Vec<CString> = settings.iter().map(|s| c_str(&s.key)).collect();
-        let defaults: Vec<Option<Vec<u8>>> =
-            settings.iter().map(|s| s.default.as_ref().map(|d| d.encode())).collect();
-        let mut described = Vec::new();
-        let mut words = Vec::new();
-        for ((setting, key), default) in settings.iter().zip(&keys).zip(&defaults) {
-            if setting.kind != settings::SECTION {
-                described.push(abi::CSetting {
-                    struct_size: size_of::<abi::CSetting>() as u32,
-                    kind: setting.kind.into(),
-                    flags: setting.about.flags(),
-                    key: key.as_ptr(),
-                    default_value: default.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
-                    default_len: default.as_ref().map_or(0, |d| d.len()),
-                    min: setting.range.0,
-                    max: setting.range.1,
-                });
-            }
-            for text in &setting.about.texts {
-                words.push((key, [&text.lang, &text.name, &text.doc].map(|t| c_str(t))));
-            }
-        }
-        let texts: Vec<abi::CSettingText> = words
-            .iter()
-            .map(|(key, [lang, name, doc])| abi::CSettingText {
-                struct_size: size_of::<abi::CSettingText>() as u32,
-                key: key.as_ptr(),
-                lang: lang.as_ptr(),
-                name: name.as_ptr(),
-                doc: doc.as_ptr(),
-            })
-            .collect();
-        let describe = self.0.api().describe_settings;
-        let ctx = self.0 .0;
-        match unsafe {
-            describe(ctx, described.as_ptr(), described.len(), texts.as_ptr(), texts.len())
-        } {
+        let about = c_str(&manifest::about(settings));
+        match unsafe { (self.0.api().describe_settings)(self.0 .0, about.as_ptr()) } {
             hr if hr < 0 => err("cannot describe settings"),
             _ => Ok(()),
         }
@@ -723,12 +661,13 @@ impl Ctx {
     {
         unsafe extern "C" fn call<F: Fn(&File, &mut Registrar<'_>) -> bool>(
             user_data: *mut c_void,
-            file: *const CFile,
+            file: abi::Str,
             reg: *mut CRegistrar,
         ) -> HResult {
-            let mut registrar = Registrar(&mut *reg);
-            match guard(user_data, false, |f: &F| f(&File(&*file), &mut registrar)) {
-                true => abi::S_OK,
+            let file = File::parse(&CStr::from_ptr(file).to_string_lossy());
+            let mut registrar = Registrar::from_raw(&mut *reg);
+            match guard(user_data, false, |f: &F| f(&file, &mut registrar)) {
+                true => registrar.finish(),
                 false => abi::S_FALSE,
             }
         }
@@ -977,30 +916,42 @@ type Init = Box<dyn Fn(Ctx) -> Result<()> + Send + Sync>;
 
 /// Describes a plugin to srs. [`Plugin`] does this for you; you need this for loaders, see
 /// [`Ctx::add_loader`].
-pub struct Registrar<'a>(&'a mut CRegistrar);
+pub struct Registrar<'a> {
+    raw: &'a mut CRegistrar,
+    /// What the plugin says of itself, which goes to srs as text once all is said.
+    manifest: manifest::Manifest,
+    init: Option<(abi::InitFn, *mut c_void)>,
+}
 
 impl Registrar<'_> {
     /// # Safety
     /// `raw` must point to a valid [`CRegistrar`] for the duration of `'a`.
     pub unsafe fn from_raw<'a>(raw: &'a mut CRegistrar) -> Registrar<'a> {
-        Registrar(raw)
+        Registrar { raw, manifest: manifest::Manifest::default(), init: None }
+    }
+
+    /// Registers what has been said, if it has an `init`: whoever made this with
+    /// [`Self::from_raw`] calls it at the end.
+    pub fn finish(self) -> HResult {
+        let Some((init, init_data)) = self.init else {
+            return abi::S_OK;
+        };
+        let manifest = c_str(&self.manifest.text());
+        unsafe { (self.raw.add_plugin)(self.raw.opaque, manifest.as_ptr(), Some(init), init_data) }
     }
 
     pub fn name(&mut self, name: impl AsRef<str>) -> &mut Self {
-        let s = c_str(name.as_ref());
-        unsafe { (self.0.set_name)(self.0.opaque, s.as_ptr()) };
+        self.manifest.name = name.as_ref().to_string();
         self
     }
 
     pub fn version(&mut self, version: impl AsRef<str>) -> &mut Self {
-        let s = c_str(version.as_ref());
-        unsafe { (self.0.set_version)(self.0.opaque, s.as_ptr()) };
+        self.manifest.version = version.as_ref().to_string();
         self
     }
 
     pub fn game(&mut self, game_id: impl AsRef<str>) -> &mut Self {
-        let s = c_str(game_id.as_ref());
-        unsafe { (self.0.add_game)(self.0.opaque, s.as_ptr()) };
+        self.manifest.games.push(game_id.as_ref().to_string());
         self
     }
 
@@ -1012,47 +963,38 @@ impl Registrar<'_> {
     }
 
     pub fn min_srs(&mut self, min_srs: impl AsRef<str>) -> &mut Self {
-        let s = c_str(min_srs.as_ref());
-        unsafe { (self.0.set_min_srs)(self.0.opaque, s.as_ptr()) };
+        self.manifest.min_srs = min_srs.as_ref().to_string();
         self
     }
 
     /// Declares a service this plugin provides, see [`Ctx::provide`].
     pub fn provides(&mut self, service: impl AsRef<str>) -> &mut Self {
-        let s = c_str(service.as_ref());
-        unsafe { (self.0.provide_service)(self.0.opaque, s.as_ptr()) };
+        self.manifest.provides.push(service.as_ref().to_string());
         self
     }
 
     /// Declares a service it needs, see [`Ctx::service`].
     pub fn uses(&mut self, service: impl AsRef<str>) -> &mut Self {
-        let s = c_str(service.as_ref());
-        unsafe { (self.0.use_service)(self.0.opaque, s.as_ptr()) };
+        self.manifest.uses.push(service.as_ref().to_string());
         self
     }
 
     /// Describes a setting, or a section with [`settings::SECTION`]. The user is told about others
-    /// in the plugin's section.
+    /// in the plugin's section. What is said of a key again goes with what was said of it before:
+    /// the texts of a section may come before or after a setting of that key.
     pub fn setting(&mut self, setting: &Setting) -> &mut Self {
-        let key = c_str(&setting.key);
+        let settings = &mut self.manifest.settings;
+        let Some(said) = settings.iter_mut().find(|s| s.key == setting.key) else {
+            settings.push(setting.clone());
+            return self;
+        };
+        let texts = std::mem::take(&mut said.about.texts);
         if setting.kind != settings::SECTION {
-            let default = setting.default.as_ref().map(|d| d.encode());
-            let c_setting = abi::CSetting {
-                struct_size: std::mem::size_of::<abi::CSetting>() as u32,
-                kind: setting.kind.into(),
-                flags: setting.about.flags(),
-                key: key.as_ptr(),
-                default_value: default.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
-                default_len: default.as_ref().map_or(0, |d| d.len()),
-                min: setting.range.0,
-                max: setting.range.1,
-            };
-            unsafe { (self.0.add_setting)(self.0.opaque, &c_setting) };
+            *said = setting.clone();
         }
-        for text in &setting.about.texts {
-            let [lang, name, doc] = [&text.lang, &text.name, &text.doc].map(|t| c_str(t));
-            let add = self.0.add_text;
-            unsafe { add(self.0.opaque, key.as_ptr(), lang.as_ptr(), name.as_ptr(), doc.as_ptr()) };
+        let now = std::mem::replace(&mut said.about.texts, texts);
+        for text in now.iter().chain(&setting.about.texts) {
+            said.about.name(&text.lang, &text.name).doc(&text.lang, &text.doc);
         }
         self
     }
@@ -1060,34 +1002,31 @@ impl Registrar<'_> {
     /// Declares that the plugin cannot be stopped before srs ends, because it cannot start over,
     /// e.g. as it has global state. Such a plugin cannot use services except in [`Ctx::when`].
     pub fn resident(&mut self) -> &mut Self {
-        unsafe { (self.0.set_resident)(self.0.opaque) };
+        self.manifest.resident = true;
         self
     }
 
     /// Where srs looks for new versions of the plugin's DLL: the URL of an update manifest. srs
     /// downloads them from there, checks them, and puts them in place of the DLL for its next start.
     pub fn update_url(&mut self, url: impl AsRef<str>) -> &mut Self {
-        let s = c_str(url.as_ref());
-        unsafe { (self.0.set_update_url)(self.0.opaque, s.as_ptr()) };
+        self.manifest.update_url = url.as_ref().to_string();
         self
     }
 
     /// What the plugin is for, see [`Category`].
     pub fn category(&mut self, category: &Category) -> &mut Self {
-        for (lang, name) in category.texts {
-            let (lang, name) = (c_str(lang), c_str(name));
-            unsafe {
-                (self.0.add_category)(self.0.opaque, category.order, lang.as_ptr(), name.as_ptr())
-            };
-        }
+        let texts = category.texts.iter().map(|(lang, name)| (lang.to_string(), name.to_string()));
+        let texts: Vec<(String, String)> = texts.collect();
+        self.manifest.category = (!texts.is_empty()).then_some((category.order, texts));
         self
     }
 
     /// What the game of the plugin looks like on disk, for srs to recognize it, as text: see
     /// "Games" in `docs/plugins.md`, and [`GameFiles::text`](game_files::GameFiles::text).
     pub fn game_files(&mut self, text: impl AsRef<str>) -> &mut Self {
-        let s = c_str(text.as_ref());
-        unsafe { (self.0.add_game_files)(self.0.opaque, s.as_ptr()) };
+        if !text.as_ref().trim().is_empty() {
+            self.manifest.game_files.push(text.as_ref().to_string());
+        }
         self
     }
 
@@ -1101,18 +1040,26 @@ impl Registrar<'_> {
             run_init(ctx, &*(user_data as *const Init))
         }
         let boxed: Init = Box::new(init);
-        unsafe {
-            (self.0.set_init)(self.0.opaque, Some(start), Box::into_raw(Box::new(boxed)).cast())
-        };
+        self.init = Some((start, Box::into_raw(Box::new(boxed)).cast()));
     }
 }
 
 /// A file in the plugins folder.
-pub struct File<'a>(&'a CFile);
+pub struct File {
+    path: std::path::PathBuf,
+    exports: Vec<String>,
+}
 
-impl File<'_> {
+impl File {
+    /// From what a loader is asked with: the path, and then what the file exports, in lines.
+    fn parse(text: &str) -> Self {
+        let mut lines = text.lines();
+        let path = lines.next().unwrap_or_default().into();
+        Self { path, exports: lines.map(String::from).collect() }
+    }
+
     pub fn path(&self) -> &Path {
-        Path::new(unsafe { CStr::from_ptr(self.0.path) }.to_str().unwrap_or_default())
+        &self.path
     }
 
     /// File name without extension, the usual name for a plugin.
@@ -1122,15 +1069,12 @@ impl File<'_> {
 
     /// What the DLL exports, read without loading it. It may be of another kind than srs.exe.
     pub fn exports(&self) -> Vec<String> {
-        let name = |i| unsafe { CStr::from_ptr(*self.0.exports.add(i)) };
-        (0..self.0.export_count).map(|i| name(i).to_string_lossy().into_owned()).collect()
+        self.exports.clone()
     }
 
     /// Whether it is a DLL that exports this function. The DLL is not loaded for that.
     pub fn has_export(&self, name: &str) -> bool {
-        (0..self.0.export_count).any(|i| unsafe {
-            CStr::from_ptr(*self.0.exports.add(i)).to_bytes() == name.as_bytes()
-        })
+        self.exports.iter().any(|export| export == name)
     }
 }
 
@@ -1350,17 +1294,18 @@ impl Export {
         let c_target = c_str(target.member);
         let (desc_ptr, desc_len) =
             descriptor.map_or((std::ptr::null(), 0), |d| (d.as_ptr(), d.len()));
-        let hr = transform.with_raw(|raw_t| unsafe {
+        let transform = c_str(&transform.text());
+        let hr = unsafe {
             (self.0.api().add_ref)(
                 self.0 .0,
                 c_name.as_ptr(),
                 target.service.0,
                 c_target.as_ptr(),
-                raw_t,
+                transform.as_ptr(),
                 desc_ptr,
                 desc_len,
             )
-        });
+        };
         if hr < 0 {
             err(format!("reference '{name}' could not be created"))
         } else {
@@ -1433,22 +1378,8 @@ impl Export {
     /// [`device::Device`]. Again for a device that the service has already, it changes how the
     /// game reaches it.
     pub fn device(&self, id: &str, transport: &device::Transport) -> Result<Hook> {
-        use device::Transport;
-        let c_id = c_str(id);
-        let (kind, path, port, baud) = match transport {
-            Transport::Virtual => (abi::TRANSPORT_VIRTUAL, None, 0, 0),
-            Transport::Serial { port, baud_rate } => {
-                (abi::TRANSPORT_SERIAL, None, *port, *baud_rate)
-            }
-            Transport::Hid { path, report_len, period_us } => {
-                (abi::TRANSPORT_HID, Some(c_str(path)), *report_len, *period_us)
-            }
-            Transport::Ioctl { path } => (abi::TRANSPORT_IOCTL, Some(c_str(path)), 0, 0),
-        };
-        let path_ptr = path.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
-        let handle = unsafe {
-            (self.0.api().add_device)(self.0 .0, c_id.as_ptr(), kind, path_ptr, port, baud)
-        };
+        let (c_id, spec) = (c_str(id), c_str(&transport.spec()));
+        let handle = unsafe { (self.0.api().add_device)(self.0 .0, c_id.as_ptr(), spec.as_ptr()) };
         H::check(handle, format!("device '{id}'")).map(HookRef).map(Hook)
     }
 
@@ -1932,27 +1863,22 @@ pub unsafe fn run_register(
     if (*reg).abi_version != abi::ABI_VERSION {
         return abi::E_NOTIMPL;
     }
-    let mut registrar = Registrar(&mut *reg);
+    let mut registrar = Registrar::from_raw(&mut *reg);
     if !default_version.is_empty() {
         registrar.version(default_version);
     }
     match catch_unwind(AssertUnwindSafe(|| register(&mut registrar))) {
-        Ok(()) => abi::S_OK,
+        Ok(()) => registrar.finish(),
         Err(_) => abi::E_FAIL,
     }
 }
 
 /// Same as [`export!`], for a function that takes a [`Registrar`]. What srs reads from the file
-/// before it loads the DLL, which interface of srs it was made for ([`interface`]), is exported
-/// along with it; the second argument is that with the name of the plugin, if there is one.
+/// before it loads the DLL is exported along with it: which interface of srs it was made for
+/// ([`interface`]), and what it is, which the second argument says, as
+/// `CInterface::of("name", env!("CARGO_PKG_VERSION"), "")`.
 #[macro_export]
 macro_rules! export_fn {
-    ($register:path) => {
-        $crate::export_fn!(
-            $register,
-            $crate::interface::CInterface::of("", env!("CARGO_PKG_VERSION"), "")
-        );
-    };
     ($register:path, $interface:expr) => {
         #[unsafe(no_mangle)]
         #[allow(non_upper_case_globals)]
@@ -1970,6 +1896,25 @@ macro_rules! export_fn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transform_is_a_line_that_reads_back_as_it_was() {
+        let pairs = vec![BitMap { src_bit: 0, dst_bit: 2 }, BitMap { src_bit: 9, dst_bit: 31 }];
+        let all = [
+            (RefTransform::Identity, "identity"),
+            (RefTransform::BitRemap { src_len: 2, dst_len: 4, pairs }, "bits 2 4 0:2 9:31"),
+            (RefTransform::BitRemap { src_len: 1, dst_len: 1, pairs: Vec::new() }, "bits 1 1"),
+            (RefTransform::IntConvert { offset: -32768, invert: true }, "int -32768 invert"),
+            (RefTransform::IntConvert { offset: 5, invert: false }, "int 5"),
+        ];
+        for (transform, line) in all {
+            assert_eq!(transform.text(), line);
+            assert_eq!(RefTransform::parse(line), Some(transform));
+        }
+        for wrong in ["", "bits 2", "bits 2 4 0-2", "int", "int x", "scale 2"] {
+            assert_eq!(RefTransform::parse(wrong), None, "{wrong}");
+        }
+    }
 
     #[test]
     fn stop_sleep_high_res_and_zero_duration() {

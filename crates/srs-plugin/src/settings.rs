@@ -15,22 +15,6 @@ pub enum Raw {
 }
 
 impl Raw {
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        match self {
-            Self::Bool(b) => vec![abi::VALUE_BOOL, *b as u8],
-            Self::Int(n) => [&[abi::VALUE_INT][..], &n.to_le_bytes()].concat(),
-            Self::Str(s) => [&[abi::VALUE_STR][..], s.as_bytes()].concat(),
-            Self::List(items) => {
-                let mut out = vec![abi::VALUE_LIST];
-                for item in items.iter().map(Raw::encode) {
-                    out.extend_from_slice(&(item.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&item);
-                }
-                out
-            }
-        }
-    }
-
     fn decode(data: &[u8]) -> Option<Self> {
         let (&tag, mut rest) = data.split_first()?;
         Some(match tag {
@@ -83,16 +67,6 @@ pub struct About {
 }
 
 impl About {
-    /// `abi::SETTING_*`
-    pub(crate) fn flags(&self) -> u32 {
-        let level = match self.level {
-            Level::Normal => 0,
-            Level::Advanced => abi::SETTING_ADVANCED,
-            Level::Hidden => abi::SETTING_HIDDEN,
-        };
-        level | if self.secret { abi::SETTING_SECRET } else { 0 }
-    }
-
     fn text(&mut self, lang: &str) -> &mut Text {
         match self.texts.iter().position(|t| t.lang == lang) {
             Some(at) => &mut self.texts[at],

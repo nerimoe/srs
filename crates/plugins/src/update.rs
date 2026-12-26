@@ -1,7 +1,7 @@
 //! Built-in `update` plugin (`provides = ["update"]`, config section `[update]`).
 //!
 //! In the background after startup, it checks `srs.exe` (manifest at `[update] url`) and each plugin
-//! DLL that says where its updates are (`Plugin::UPDATE_URL`, `srs_reg_update_url`), all the same
+//! DLL that says where its updates are (`Plugin::UPDATE_URL`, `SRS_PLUGIN_UPDATE_URL`), all the same
 //! way: fetches the JSON update manifest, compares versions (plus commit/hash for rolling
 //! pre-release manifests), downloads the new file, verifies its SHA-256 digest and x64 PE header,
 //! for a plugin also the name it registers with (from a copy that is loaded but not started), and
@@ -1376,7 +1376,7 @@ pub const CHECK_PLUGIN_ARG: &str = "--check-plugin";
 /// `path` registers, from a copy that is loaded but not started, or as `error` why this srs does
 /// not load it.
 pub fn describe_plugin(path: &Path) -> String {
-    match crate::loader::register_copy(path) {
+    match crate::loader::register_copy(path, bus::PluginOrder::external(0, 0)) {
         Ok(spec) => serde_json::json!({ "name": spec.name, "version": spec.version }),
         Err(why) => serde_json::json!({ "error": why }),
     }

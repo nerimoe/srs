@@ -31,6 +31,7 @@ mod launch;
 mod legacy;
 mod loader;
 mod manage;
+mod manifest;
 mod mux;
 mod netenv;
 mod panels;

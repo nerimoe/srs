@@ -9,7 +9,7 @@
 //! only one plugin can have: whoever attaches to it has the device, and srs runs it with what the
 //! game writes and reads, see [`Device`].
 
-use crate::abi::{self, CMirrorPatch, CMirrorSpec, CWireFraming, HResult};
+use crate::abi::{self, HResult};
 use crate::{
     c_str, err, Ctx, Flow, HookCtx, HookRef, Import, Interface, Result, State, Subscription, When,
 };
@@ -316,6 +316,24 @@ pub enum Transport {
     Ioctl { path: String },
 }
 
+impl Transport {
+    /// As srs takes it, see `abi::Api::add_device`.
+    pub fn spec(&self) -> String {
+        let path = |path: &str| crate::manifest::quote(path);
+        match self {
+            Self::Virtual => "kind = \"virtual\"\n".into(),
+            Self::Serial { port, baud_rate } => {
+                format!("kind = \"serial\"\nport = {port}\nbaud = {baud_rate}\n")
+            }
+            Self::Hid { path: at, report_len, period_us } => format!(
+                "kind = \"hid\"\npath = {}\nreport_len = {report_len}\nperiod_us = {period_us}\n",
+                path(at)
+            ),
+            Self::Ioctl { path: at } => format!("kind = \"ioctl\"\npath = {}\n", path(at)),
+        }
+    }
+}
+
 /// Request/response transport mode for a mirrored state.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -329,35 +347,45 @@ pub enum MirrorKind {
     WriteBehind = abi::MIRROR_WRITE_BEHIND,
 }
 
+impl MirrorKind {
+    fn word(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::HidRead => "hid_read",
+            Self::Ioctl => "ioctl",
+            Self::SerialReqReply => "serial_req_reply",
+            Self::SerialStream => "serial_stream",
+            Self::WriteBehind => "write_behind",
+        }
+    }
+}
+
 /// Framing mode for [`WireFraming`].
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FramingMode {
     #[default]
-    Raw = abi::FRAMING_RAW,
-    Delimited = abi::FRAMING_DELIMITED,
+    Raw,
+    Delimited,
 }
 
 /// Byte-stuffing escape transform for [`WireFraming`].
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EscapeMode {
     #[default]
-    None = abi::ESCAPE_NONE,
-    Add = abi::ESCAPE_ADD,
-    Sub = abi::ESCAPE_SUB,
-    Xor = abi::ESCAPE_XOR,
+    None,
+    Add,
+    Sub,
+    Xor,
 }
 
 /// Single-byte checksum algorithm for [`WireFraming`].
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChecksumKind {
     #[default]
-    None = abi::CHECKSUM_NONE,
-    Sum = abi::CHECKSUM_SUM,
-    NegSum = abi::CHECKSUM_NEG_SUM,
-    Xor = abi::CHECKSUM_XOR,
+    None,
+    Sum,
+    NegSum,
+    Xor,
 }
 
 /// Generic declarative wire framing parameters passed to shared-memory mirror slots.
@@ -439,6 +467,51 @@ impl MirrorSpec {
     pub fn with_patch(mut self, src_offset: u8, dst_offset: u8, len: u8) -> Self {
         self.patches.push(MirrorPatch { src_offset, dst_offset, len });
         self
+    }
+
+    /// As srs takes it, see `abi::Api::hook_mirror`.
+    pub fn text(&self) -> String {
+        use crate::manifest::numbers;
+        let framing = &self.framing;
+        let mode = match framing.mode {
+            FramingMode::Raw => "raw",
+            FramingMode::Delimited => "delimited",
+        };
+        let escape = match framing.escape {
+            EscapeMode::None => "none",
+            EscapeMode::Add => "add",
+            EscapeMode::Sub => "sub",
+            EscapeMode::Xor => "xor",
+        };
+        let checksum = match framing.checksum {
+            ChecksumKind::None => "none",
+            ChecksumKind::Sum => "sum",
+            ChecksumKind::NegSum => "neg_sum",
+            ChecksumKind::Xor => "xor",
+        };
+        let patches: Vec<u8> =
+            self.patches.iter().flat_map(|p| [p.src_offset, p.dst_offset, p.len]).collect();
+        [
+            format!("kind = \"{}\"", self.kind.word()),
+            format!("code = {}", self.code),
+            format!("exact_len = {}", self.exact_len),
+            format!("key = {}", numbers(&self.key_bytes)),
+            format!("mask = {}", numbers(&self.key_mask)),
+            format!("patches = {}", numbers(&patches)),
+            "[framing]".into(),
+            format!("mode = \"{mode}\""),
+            format!("sync = {}", framing.sync),
+            format!("escape = \"{escape}\""),
+            format!("esc = {}", framing.esc),
+            format!("esc_arg = {}", framing.esc_arg),
+            format!("include_sync = {}", framing.include_sync),
+            format!("len_offset = {}", framing.len_offset),
+            format!("len_bias = {}", framing.len_bias),
+            format!("min_body_len = {}", framing.min_body_len),
+            format!("checksum = \"{checksum}\""),
+            format!("checksum_start = {}", framing.checksum_start),
+        ]
+        .join("\n")
     }
 }
 
@@ -575,54 +648,10 @@ impl Device {
 
     /// Binds a keyed response [`State`] to be mirrored to the game process for matching requests.
     pub fn mirror(&self, name: &str, spec: &MirrorSpec, state: &State) -> Result<()> {
-        let c_name = c_str(name);
-        let patches: Vec<CMirrorPatch> = spec
-            .patches
-            .iter()
-            .map(|p| CMirrorPatch {
-                src_offset: p.src_offset,
-                dst_offset: p.dst_offset,
-                len: p.len,
-                _pad: 0,
-            })
-            .collect();
-        let c_spec = CMirrorSpec {
-            struct_size: std::mem::size_of::<CMirrorSpec>() as u32,
-            kind: spec.kind as u32,
-            code: spec.code,
-            exact_len: spec.exact_len as u32,
-            framing: CWireFraming {
-                struct_size: std::mem::size_of::<CWireFraming>() as u32,
-                mode: spec.framing.mode as u8,
-                sync: spec.framing.sync,
-                escape: spec.framing.escape as u8,
-                esc: spec.framing.esc,
-                esc_arg: spec.framing.esc_arg,
-                include_sync: u8::from(spec.framing.include_sync),
-                len_offset: spec.framing.len_offset,
-                len_bias: spec.framing.len_bias,
-                min_body_len: spec.framing.min_body_len,
-                checksum: spec.framing.checksum as u8,
-                checksum_start: spec.framing.checksum_start,
-                _pad: 0,
-            },
-            key_bytes: if spec.key_bytes.is_empty() {
-                std::ptr::null()
-            } else {
-                spec.key_bytes.as_ptr()
-            },
-            key_mask: if spec.key_mask.is_empty() {
-                std::ptr::null()
-            } else {
-                spec.key_mask.as_ptr()
-            },
-            key_len: spec.key_bytes.len(),
-            patches: if patches.is_empty() { std::ptr::null() } else { patches.as_ptr() },
-            patch_count: patches.len(),
-        };
+        let (c_name, spec) = (c_str(name), c_str(&spec.text()));
         let hook = self.0 .0;
         let hr = unsafe {
-            (hook.api().hook_mirror)(hook.0, c_name.as_ptr(), &c_spec, state.raw_handle().0)
+            (hook.api().hook_mirror)(hook.0, c_name.as_ptr(), spec.as_ptr(), state.raw_handle().0)
         };
         if hr < 0 {
             err(format!("cannot mirror '{name}' on device"))

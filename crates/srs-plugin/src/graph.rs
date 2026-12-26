@@ -1,24 +1,14 @@
 //! Read-only view of the services, members, refs, connections, and topology on the bus.
 
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 
 use crate::control::Control;
-use crate::{abi, c_str, slice, Ctx, MergeMode, RefTransform, H};
+use crate::{c_str, write_to_vec, Ctx, MergeMode, RefTransform, H};
 
-#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberKind {
-    State = abi::MEMBER_STATE,
-    Hook = abi::MEMBER_HOOK,
-}
-
-impl MemberKind {
-    fn from_u32(v: u32) -> Self {
-        match v {
-            abi::MEMBER_HOOK => Self::Hook,
-            _ => Self::State,
-        }
-    }
+    State,
+    Hook,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,137 +64,98 @@ pub struct ListenerInfo {
 #[derive(Clone, Copy)]
 pub struct Graph(pub(crate) H);
 
+/// A field of a line of `abi::Api::graph`, as it was before it was written there.
+fn field(written: &str) -> String {
+    let (mut out, mut chars) = (String::with_capacity(written.len()), written.chars());
+    while let Some(c) = chars.next() {
+        out.push(match (c, c == '\\') {
+            (_, false) => c,
+            (_, true) => match chars.next() {
+                Some('t') => '\t',
+                Some('n') => '\n',
+                Some(other) => other,
+                None => c,
+            },
+        });
+    }
+    out
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    let digits = |at: usize| u8::from_str_radix(text.get(at..at + 2)?, 16).ok();
+    (0..text.len() / 2).filter_map(|n| digits(n * 2)).collect()
+}
+
 impl Graph {
+    /// The lines that srs has for `what`, each as its fields. A field that a line does not have
+    /// is empty.
+    fn lines(&self, what: &str) -> Vec<Vec<String>> {
+        let (what, mut out) = (c_str(what), Vec::new());
+        let sink = &mut out as *mut Vec<u8> as *mut c_void;
+        unsafe { (self.0.api().graph)(self.0 .0, what.as_ptr(), write_to_vec, sink) };
+        let text = String::from_utf8_lossy(&out);
+        let blank = || std::iter::repeat_n(String::new(), 9);
+        text.lines().map(|l| l.split('\t').map(field).chain(blank()).take(9).collect()).collect()
+    }
+
     pub fn services(&self) -> Vec<ServiceInfo> {
-        unsafe extern "C" fn collect(
-            user_data: *mut c_void,
-            name: abi::Str,
-            provider_id: u32,
-            provider_name: abi::Str,
-        ) {
-            let out = &mut *(user_data as *mut Vec<ServiceInfo>);
-            out.push(ServiceInfo {
-                name: CStr::from_ptr(name).to_string_lossy().into_owned(),
-                provider_id,
-                provider_name: CStr::from_ptr(provider_name).to_string_lossy().into_owned(),
-            });
-        }
-        let mut out = Vec::new();
-        unsafe {
-            (self.0.api().enum_services)(
-                self.0 .0,
-                Some(collect),
-                (&mut out as *mut Vec<ServiceInfo>).cast(),
-            )
+        let service = |line: Vec<String>| {
+            let [name, id, provider_name, ..] = <[String; 9]>::try_from(line).ok()?;
+            Some(ServiceInfo { name, provider_id: id.parse().ok()?, provider_name })
         };
-        out
+        self.lines("services").into_iter().filter_map(service).collect()
     }
 
     pub fn members(&self, service: Option<&str>) -> Vec<MemberInfo> {
-        #[allow(clippy::too_many_arguments)]
-        unsafe extern "C" fn collect(
-            user_data: *mut c_void,
-            service: abi::Str,
-            name: abi::Str,
-            kind: u32,
-            merge_mode: u32,
-            ref_service: abi::Str,
-            ref_member: abi::Str,
-            transform: *const abi::CTransform,
-            descriptor: *const u8,
-            descriptor_len: usize,
-        ) {
-            let out = &mut *(user_data as *mut Vec<MemberInfo>);
-            let kind = MemberKind::from_u32(kind);
-            let ref_target = (!ref_service.is_null() && !ref_member.is_null()).then(|| {
-                (
-                    CStr::from_ptr(ref_service).to_string_lossy().into_owned(),
-                    CStr::from_ptr(ref_member).to_string_lossy().into_owned(),
-                )
-            });
-            out.push(MemberInfo {
-                service: CStr::from_ptr(service).to_string_lossy().into_owned(),
-                name: CStr::from_ptr(name).to_string_lossy().into_owned(),
+        let member = |line: Vec<String>| {
+            let [service, name, kind, merge, ref_service, ref_member, transform, descriptor, ..] =
+                <[String; 9]>::try_from(line).ok()?;
+            let kind = if kind == "hook" { MemberKind::Hook } else { MemberKind::State };
+            let mode = MergeMode::from_u32(merge.parse().unwrap_or_default());
+            let is_ref = !ref_service.is_empty();
+            Some(MemberInfo {
+                service,
+                name,
                 kind,
-                merge_mode: (kind == MemberKind::State).then(|| MergeMode::from_u32(merge_mode)),
-                ref_target,
-                transform: RefTransform::from_raw(transform),
-                descriptor: slice(descriptor, descriptor_len).to_vec(),
-            });
-        }
-        let c_svc = service.map(c_str);
-        let svc_ptr = c_svc.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
-        let mut out = Vec::new();
-        unsafe {
-            (self.0.api().enum_members)(
-                self.0 .0,
-                svc_ptr,
-                Some(collect),
-                (&mut out as *mut Vec<MemberInfo>).cast(),
-            )
+                merge_mode: (kind == MemberKind::State).then_some(mode),
+                transform: is_ref.then(|| RefTransform::parse(&transform).unwrap_or_default()),
+                ref_target: is_ref.then_some((ref_service, ref_member)),
+                descriptor: hex(&descriptor),
+            })
         };
-        out
+        let what = match service {
+            Some(service) => format!("members {service}"),
+            None => "members".into(),
+        };
+        self.lines(&what).into_iter().filter_map(member).collect()
     }
 
     pub fn connections(&self) -> Vec<ConnectionInfo> {
-        unsafe extern "C" fn collect(
-            user_data: *mut c_void,
-            id: u64,
-            plugin_id: u32,
-            plugin_name: abi::Str,
-            via_service: abi::Str,
-            via_member: abi::Str,
-            label: abi::Str,
-        ) {
-            let out = &mut *(user_data as *mut Vec<ConnectionInfo>);
-            out.push(ConnectionInfo {
-                id,
-                plugin_id,
-                plugin_name: CStr::from_ptr(plugin_name).to_string_lossy().into_owned(),
-                via_service: CStr::from_ptr(via_service).to_string_lossy().into_owned(),
-                via_member: CStr::from_ptr(via_member).to_string_lossy().into_owned(),
-                label: CStr::from_ptr(label).to_string_lossy().into_owned(),
-            });
-        }
-        let mut out = Vec::new();
-        unsafe {
-            (self.0.api().enum_connections)(
-                self.0 .0,
-                Some(collect),
-                (&mut out as *mut Vec<ConnectionInfo>).cast(),
-            )
+        let connection = |line: Vec<String>| {
+            let [id, plugin_id, plugin_name, via_service, via_member, label, ..] =
+                <[String; 9]>::try_from(line).ok()?;
+            Some(ConnectionInfo {
+                id: id.parse().ok()?,
+                plugin_id: plugin_id.parse().ok()?,
+                plugin_name,
+                via_service,
+                via_member,
+                label,
+            })
         };
-        out
+        self.lines("connections").into_iter().filter_map(connection).collect()
     }
 
     /// Who hears what: the subscribers of states and the handlers of hooks. With
     /// [`Self::connections`], those that set states, that is all a plugin can have to do with a
     /// member.
     pub fn listeners(&self) -> Vec<ListenerInfo> {
-        unsafe extern "C" fn collect(
-            user_data: *mut c_void,
-            plugin_id: u32,
-            plugin_name: abi::Str,
-            service: abi::Str,
-            member: abi::Str,
-        ) {
-            let out = &mut *(user_data as *mut Vec<ListenerInfo>);
-            out.push(ListenerInfo {
-                plugin_id,
-                plugin_name: CStr::from_ptr(plugin_name).to_string_lossy().into_owned(),
-                service: CStr::from_ptr(service).to_string_lossy().into_owned(),
-                member: CStr::from_ptr(member).to_string_lossy().into_owned(),
-            });
-        }
-        let mut out = Vec::new();
-        unsafe {
-            (self.0.api().enum_listeners)(
-                self.0 .0,
-                Some(collect),
-                (&mut out as *mut Vec<ListenerInfo>).cast(),
-            )
+        let listener = |line: Vec<String>| {
+            let [plugin_id, plugin_name, service, member, ..] =
+                <[String; 9]>::try_from(line).ok()?;
+            Some(ListenerInfo { plugin_id: plugin_id.parse().ok()?, plugin_name, service, member })
         };
-        out
+        self.lines("listeners").into_iter().filter_map(listener).collect()
     }
 
     /// Finds a member by full ID `<service>.<member>`, matching existing service names longest

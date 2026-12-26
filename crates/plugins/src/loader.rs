@@ -13,25 +13,21 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 use bus::{Bus, PluginOrder};
-use srs_plugin::abi::{
-    CFile, CRegistrar, CSetting, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL, SETTING_ADVANCED,
-    SETTING_HIDDEN, SETTING_SECRET,
-};
+use srs_plugin::abi::{CRegistrar, InitFn, RegisterFn, Str, ABI_VERSION, E_FAIL, E_NOTIMPL};
 use srs_plugin::interface::{self, CInterface, Shape};
 use srs_plugin::plugin::register;
 use srs_plugin::Registrar;
 use winhook::dprintf;
-use winhook::toml::{TomlDoc, TomlValue};
+use winhook::toml::TomlDoc;
 
-use crate::config::{Level, Setting, Text, SECTION};
 use crate::core::{self, Core, CoreBridge};
 use crate::exports::{exported, inspect, Dll};
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::{
     allnet, amdaemon, amvideo, auto, clock, config, data, devices, display, dns, duolinguo, dvd,
-    emulate, frame, games, http, keyboard, keychip, launch, legacy, manage, mux, netenv, patch,
-    pcbid, real, relay, system, system_info, update, vfs, webui, windows,
+    emulate, frame, games, http, keyboard, keychip, launch, legacy, manage, manifest, mux, netenv,
+    patch, pcbid, real, relay, system, system_info, update, vfs, webui, windows,
 };
 
 /// A loaded plugin DLL. Never unloaded: it may have threads running, or callbacks in flight.
@@ -212,186 +208,61 @@ unsafe fn text(s: Str) -> String {
     }
 }
 
+/// What a plugin has registered: what it says of itself, and how it starts.
 #[derive(Default)]
-struct RegistrarState {
-    name: String,
-    version: String,
-    games: Vec<String>,
-    provides: Vec<String>,
-    uses: Vec<String>,
-    resident: bool,
-    settings: Vec<Setting>,
-    min_srs: String,
-    update_url: String,
-    game_files: Vec<String>,
-    category: crate::instances::Category,
+struct Registered {
+    manifest: String,
     init: Option<(InitFn, UserData)>,
 }
 
-unsafe extern "C" fn reg_set_name(user_data: *mut c_void, name: Str) {
-    (*(user_data as *mut RegistrarState)).name = text(name);
-}
-
-unsafe extern "C" fn reg_set_version(user_data: *mut c_void, version: Str) {
-    (*(user_data as *mut RegistrarState)).version = text(version);
-}
-
-unsafe extern "C" fn reg_add_game(user_data: *mut c_void, game_id: Str) {
-    let g = text(game_id);
-    if !g.is_empty() {
-        (*(user_data as *mut RegistrarState)).games.push(g);
-    }
-}
-
-unsafe extern "C" fn reg_set_min_srs(user_data: *mut c_void, min_srs: Str) {
-    (*(user_data as *mut RegistrarState)).min_srs = text(min_srs);
-}
-
-unsafe extern "C" fn reg_add_category(user_data: *mut c_void, order: u32, lang: Str, name: Str) {
-    let category = &mut (*(user_data as *mut RegistrarState)).category;
-    category.order = order;
-    category.texts.push((text(lang), text(name)));
-}
-
-unsafe extern "C" fn reg_set_update_url(user_data: *mut c_void, url: Str) {
-    (*(user_data as *mut RegistrarState)).update_url = text(url);
-}
-
-unsafe extern "C" fn reg_add_game_files(user_data: *mut c_void, files: Str) {
-    let files = text(files);
-    if !files.trim().is_empty() {
-        (*(user_data as *mut RegistrarState)).game_files.push(files);
-    }
-}
-
-unsafe extern "C" fn reg_provide_service(user_data: *mut c_void, name: Str) {
-    (*(user_data as *mut RegistrarState)).provides.push(text(name));
-}
-
-unsafe extern "C" fn reg_use_service(user_data: *mut c_void, name: Str) {
-    (*(user_data as *mut RegistrarState)).uses.push(text(name));
-}
-
-unsafe extern "C" fn reg_add_setting(user_data: *mut c_void, setting: *const CSetting) {
-    let Some(setting) = setting.as_ref() else { return };
-    add_setting(&mut (*(user_data as *mut RegistrarState)).settings, setting);
-}
-
-/// Adds what a plugin says of a setting to `settings`.
-pub(crate) unsafe fn add_setting(settings: &mut Vec<Setting>, setting: &CSetting) {
-    let default = (!setting.default_value.is_null())
-        .then(|| std::slice::from_raw_parts(setting.default_value, setting.default_len));
-    let level = match setting.flags {
-        flags if flags & SETTING_HIDDEN != 0 => Level::Hidden,
-        flags if flags & SETTING_ADVANCED != 0 => Level::Advanced,
-        _ => Level::Normal,
-    };
-    let key = text(setting.key);
-    // Texts may have come first.
-    let texts = match settings.iter().position(|s| s.key == key && s.kind == SECTION) {
-        Some(at) => settings.remove(at).texts,
-        None => Vec::new(),
-    };
-    settings.push(Setting {
-        key,
-        kind: setting.kind as u8,
-        default: default.and_then(TomlValue::decode),
-        range: (setting.min, setting.max),
-        level,
-        secret: setting.flags & SETTING_SECRET != 0,
-        texts,
-    });
-}
-
-/// Goes with the setting of that key, or else with the section.
-unsafe extern "C" fn reg_add_text(
-    user_data: *mut c_void,
-    key: Str,
-    lang: Str,
-    name: Str,
-    doc: Str,
-) {
-    add_text(&mut (*(user_data as *mut RegistrarState)).settings, key, lang, name, doc);
-}
-
-/// Adds a text to the setting of that key in `settings`, or else to the section.
-pub(crate) unsafe fn add_text(
-    settings: &mut Vec<Setting>,
-    key: Str,
-    lang: Str,
-    name: Str,
-    doc: Str,
-) {
-    let (key, lang) = (text(key), text(lang));
-    if lang.is_empty() {
-        return;
-    }
-    let setting = match settings.iter().position(|s| s.key == key) {
-        Some(at) => &mut settings[at],
-        None => {
-            settings.push(Setting { key, kind: SECTION, ..Setting::any() });
-            settings.last_mut().unwrap()
-        }
-    };
-    setting.add_text(Text { lang, name: text(name), doc: text(doc) });
-}
-
-unsafe extern "C" fn reg_set_resident(user_data: *mut c_void) {
-    (*(user_data as *mut RegistrarState)).resident = true;
-}
-
-unsafe extern "C" fn reg_set_init(
-    user_data: *mut c_void,
+unsafe extern "C" fn reg_register(
+    opaque: *mut c_void,
+    manifest: Str,
     init: Option<InitFn>,
     init_data: *mut c_void,
-) {
-    let state = &mut *(user_data as *mut RegistrarState);
-    state.init = init.map(|init| (init, UserData(init_data)));
+) -> HRESULT {
+    let state = &mut *(opaque as *mut Registered);
+    // One plugin is registered at a time, and it can start.
+    let (Some(init), None) = (init, &state.init) else {
+        return E_FAIL;
+    };
+    state.manifest = text(manifest);
+    state.init = Some((init, UserData(init_data)));
+    S_OK
 }
 
-fn make_c_registrar(state: &mut RegistrarState) -> CRegistrar {
+fn make_c_registrar(state: &mut Registered) -> CRegistrar {
     CRegistrar {
         struct_size: std::mem::size_of::<CRegistrar>() as u32,
         abi_version: ABI_VERSION,
-        opaque: (state as *mut RegistrarState).cast(),
-        set_name: reg_set_name,
-        set_version: reg_set_version,
-        add_game: reg_add_game,
-        set_min_srs: reg_set_min_srs,
-        provide_service: reg_provide_service,
-        use_service: reg_use_service,
-        add_setting: reg_add_setting,
-        add_text: reg_add_text,
-        set_resident: reg_set_resident,
-        set_init: reg_set_init,
-        set_update_url: reg_set_update_url,
-        add_game_files: reg_add_game_files,
-        add_category: reg_add_category,
+        opaque: (state as *mut Registered).cast(),
+        add_plugin: reg_register,
     }
 }
 
-fn spec_from_state(
-    order: PluginOrder,
-    file: String,
-    state: RegistrarState,
-) -> Result<Spec, String> {
+/// The plugin that `state` has, which comes from `file`.
+fn spec_from_state(order: PluginOrder, file: String, state: Registered) -> Result<Spec, String> {
     let (init, init_data) = state.init.ok_or("it has no init")?;
-    let file = if file.is_empty() { state.name.clone() } else { file };
+    let said = manifest::read(&state.manifest)?;
+    let file = if file.is_empty() { said.name.clone() } else { file };
+    for key in &said.unknown {
+        dprintf!("Plugins: {file} says '{key}' of itself, which this srs does not know\n");
+    }
     Ok(Spec {
         order,
         file,
-        name: state.name,
+        name: said.name,
         copy_of: None,
-        settings: state.settings.into(),
-        version: state.version,
-        games: state.games,
-        min_srs: state.min_srs,
-        provides: state.provides,
-        uses: state.uses,
-        resident: state.resident,
-        update_url: state.update_url,
-        game_files: state.game_files,
-        category: state.category,
+        settings: said.settings.into(),
+        version: said.version,
+        games: said.games,
+        min_srs: said.min_srs,
+        provides: said.provides,
+        uses: said.uses,
+        resident: said.resident,
+        update_url: said.update_url,
+        game_files: said.game_files,
+        category: said.category,
         source: None,
         init,
         init_data,
@@ -403,7 +274,7 @@ fn collect_registration(
     file: String,
     run: impl FnOnce(&mut CRegistrar) -> HRESULT,
 ) -> Result<Spec, String> {
-    let mut state = RegistrarState::default();
+    let mut state = Registered::default();
     let mut c_reg = make_c_registrar(&mut state);
     let hr = run(&mut c_reg);
     if hr == E_NOTIMPL {
@@ -427,7 +298,7 @@ pub(crate) fn collect_builtin(
     collect_registration(order, String::new(), |c_reg| {
         let mut reg = unsafe { Registrar::from_raw(c_reg) };
         register(&mut reg);
-        S_OK
+        reg.finish()
     })
     .expect("built-in plugin registration failed")
 }
@@ -439,14 +310,14 @@ pub const REGISTER: &str = "srs_plugin_register";
 /// it exports ([`srs_plugin::interface`]). `Err` says why it is not, for the user. Read from the
 /// file, so that nothing of a DLL that does not fit runs: its calls would go to other functions
 /// than it means, or to none.
-pub fn fits(file: &[u8]) -> Result<(), String> {
+pub fn fits(file: &[u8]) -> Result<CInterface, String> {
     let Some(said) = said(file) else {
         return Err("it does not say which interface of srs it is for, as plugins made for an \
                     earlier srs do not: it needs to be updated"
             .into());
     };
     if Shape::own().takes(&said) {
-        return Ok(());
+        return Ok(said);
     }
     let what = match (said.name(), said.version()) {
         ("", _) => "it is".to_string(),
@@ -464,46 +335,69 @@ fn said(file: &[u8]) -> Option<CInterface> {
 /// Loads a DLL that exports `srs_plugin_register`, from a copy. `Err` says why it is not used.
 pub fn load_native(path: &Path, order: PluginOrder) -> Result<Spec, String> {
     let stamp = stamp(path);
-    let spec = register_native(&Library::load_copy(path)?, path, order)?;
+    let spec = register_copy(path, order)?;
     Ok(Spec { source: Some(Source { path: path.to_path_buf(), stamp }), ..spec })
 }
 
-/// What the plugin DLL at `path` registers, from a copy that is loaded but not started. For a
-/// new version of a DLL, before it takes the place of the old one.
-pub fn register_copy(path: &Path) -> Result<Spec, String> {
-    fits(&std::fs::read(path).map_err(|e| e.to_string())?)?;
-    register_native(&Library::load_copy(path)?, path, PluginOrder::external(0, 0))
+/// What the plugin DLL at `path` registers, from a copy that is loaded but not started: also for
+/// a new version of a DLL, before it takes the place of the old one. Nothing of a DLL that is
+/// not for the interface of this srs is loaded.
+pub fn register_copy(path: &Path, order: PluginOrder) -> Result<Spec, String> {
+    let said = fits(&std::fs::read(path).map_err(|e| format!("cannot read it: {e}"))?)?;
+    let lib = Library::load_copy(path)?;
+    let register = unsafe { lib.symbol::<RegisterFn>(REGISTER) }.ok_or("it has no register")?;
+    let spec = collect_registration(order, file_name(path), |c_reg| unsafe { register(c_reg) })?;
+    identified(spec, &said)
 }
 
-/// Has a plugin DLL that fits ([`fits`]) say what it is.
-fn register_native(lib: &Library, path: &Path, order: PluginOrder) -> Result<Spec, String> {
-    let register = unsafe { lib.symbol::<RegisterFn>(REGISTER) }.ok_or("it has no register")?;
-    collect_registration(order, file_name(path), |c_reg| unsafe { register(c_reg) })
+/// `spec` with what the DLL says of itself in what it exports: its name, its version and where
+/// its updates are. srs reads them there without running anything of the DLL, so that is where
+/// they are said; what it registers may say them too, and then the same.
+fn identified(mut spec: Spec, said: &CInterface) -> Result<Spec, String> {
+    if said.name().is_empty() {
+        return Err("it does not say its name in what it exports".into());
+    }
+    let same = |what: &str, registered: &mut String, exported: &str| {
+        if registered.is_empty() {
+            *registered = exported.to_string();
+        }
+        match registered == exported {
+            true => Ok(()),
+            false => Err(format!(
+                "it registers with the {what} '{registered}', and says '{exported}' in what it \
+                 exports"
+            )),
+        }
+    };
+    same("name", &mut spec.name, said.name())?;
+    same("version", &mut spec.version, said.version())?;
+    same("update address", &mut spec.update_url, said.update_url())?;
+    Ok(spec)
 }
 
 /// Asks a loader whether it can make a plugin out of a file.
 pub fn load_hosted(loader: &Loader, file: &Unknown) -> HostedLoad {
-    let Some(path) = file.path.to_str().and_then(|s| CString::new(s).ok()) else {
+    // Its path, and then what it exports, in lines.
+    let said =
+        std::iter::once(file.path.to_string_lossy().into_owned()).chain(file.exports.clone());
+    let Ok(said) = CString::new(said.collect::<Vec<_>>().join("\n")) else {
         return HostedLoad::Unknown;
     };
-    let exports: Vec<CString> =
-        file.exports.iter().filter_map(|e| CString::new(e.as_str()).ok()).collect();
-    let exports: Vec<Str> = exports.iter().map(|e| e.as_ptr()).collect();
-    let c_file = CFile {
-        struct_size: std::mem::size_of::<CFile>() as u32,
-        path: path.as_ptr(),
-        exports: exports.as_ptr(),
-        export_count: exports.len(),
-    };
-    let mut state = RegistrarState::default();
+    let mut state = Registered::default();
     let mut c_reg = make_c_registrar(&mut state);
-    let hr = unsafe { (loader.callback)(loader.user_data.get(), &c_file, &mut c_reg) };
+    let hr = unsafe { (loader.callback)(loader.user_data.get(), said.as_ptr(), &mut c_reg) };
     if hr != S_OK {
         return HostedLoad::Unknown;
     }
+    if state.init.is_none() {
+        return HostedLoad::Ignored;
+    }
     match spec_from_state(file.order, file_name(&file.path), state) {
         Ok(spec) => HostedLoad::Spec(Box::new(spec)),
-        Err(_) => HostedLoad::Ignored,
+        Err(why) => {
+            dprintf!("Plugins: {} is not used: {why}\n", file.file_name());
+            HostedLoad::Ignored
+        }
     }
 }
 
@@ -598,9 +492,7 @@ pub fn look(
         Dll::Exports { names, native } if names.iter().any(|e| e == REGISTER) => {
             match (native, fits(&bytes)) {
                 (false, _) => Err("it is not a 64-bit DLL".to_string()),
-                (true, Ok(())) => {
-                    load_native(&path, order).map(|plugin| (vec![plugin], Vec::new()))
-                }
+                (true, Ok(_)) => load_native(&path, order).map(|plugin| (vec![plugin], Vec::new())),
                 // A loader may know how to run a plugin of another interface.
                 (true, Err(why)) => {
                     let (why, said) = (Some(why), said(&bytes));

@@ -1482,8 +1482,15 @@ fn a_plugin_for_another_interface_is_left_out_and_srs_runs() {
     let mut silent = dll.clone();
     silent[at] = b'S';
     std::fs::write(dir.0.join("plugins").join("silent.dll"), silent).unwrap();
+    // One that is for this interface, but says another name in its file than it registers with.
+    let mut renamed = dll.clone();
+    renamed[at + 48..at + 54].copy_from_slice(b"twin\0\0");
+    std::fs::write(dir.0.join("plugins").join("renamed.dll"), renamed).unwrap();
     dir.write_config(BASE_CONFIG);
     let log = dir.run("fake_game_overwrites");
+    let renamed = "Plugins: renamed.dll is not used: it registers with the name 'test_plugin', \
+                   and says 'twin' in what it exports";
+    assert!(log.contains(renamed), "{log}");
     let other = "Plugins: other.dll is not used: it is test_plugin ";
     assert!(log.contains(other) && log.contains("for another interface of srs"), "{log}");
     let silent = "Plugins: silent.dll is not used: it does not say which interface of srs";

@@ -6,6 +6,11 @@
 //! entry that goes, moves or changes, and any change to another struct or to a function type,
 //! means that plugins built before are not loaded until they are built again. Comments do not
 //! count. [`ABI_VERSION`] only changes when something means another thing while it looks the same.
+//!
+//! So there is little in here: services, states and hooks, and what starts and stops a plugin.
+//! Whatever describes something goes as text, where a thing more to say is a word more: what a
+//! plugin is ([`crate::manifest`]), what its settings are, how the game reaches a device and what
+//! srs answers for it, how a reference turns values, and who has to do with whom on the bus.
 
 use std::ffi::{c_char, c_void};
 
@@ -29,51 +34,20 @@ pub const HOOK_OUT_MODIFIED: i32 = 2;
 /// No plugin has this ID.
 pub const NOBODY: u32 = u32::MAX;
 
-/// Member kinds returned by `enum_members`.
-pub const MEMBER_STATE: u32 = 0;
-pub const MEMBER_HOOK: u32 = 1;
-
-/// State merge modes passed to `add_state` and returned by `enum_members`.
+/// State merge modes passed to `add_state`, and what `graph` says of a state.
 pub const MERGE_HIGHEST: u32 = 0;
 pub const MERGE_OR: u32 = 1;
 pub const MERGE_MAX: u32 = 2;
 pub const MERGE_LATEST: u32 = 3;
 pub const MERGE_KEYED: u32 = 4;
 
-/// Declarative ref transform kinds (`CTransform::kind`).
-pub const TRANSFORM_IDENTITY: u32 = 0;
-pub const TRANSFORM_BIT_REMAP: u32 = 1;
-pub const TRANSFORM_INT_CONVERT: u32 = 2;
-
-/// Transport kinds for `add_device`.
-pub const TRANSPORT_VIRTUAL: u32 = 0;
-pub const TRANSPORT_SERIAL: u32 = 1;
-pub const TRANSPORT_HID: u32 = 2;
-pub const TRANSPORT_IOCTL: u32 = 3;
-
-/// Mirror request/response modes (`CMirrorSpec::kind`).
+/// Which kind of mirror answered, in a `DEVICE_MIRROR_EVENT`.
 pub const MIRROR_NONE: u32 = 0;
 pub const MIRROR_HID_READ: u32 = 1;
 pub const MIRROR_IOCTL: u32 = 2;
 pub const MIRROR_SERIAL_REQ_REPLY: u32 = 3;
 pub const MIRROR_SERIAL_STREAM: u32 = 4;
 pub const MIRROR_WRITE_BEHIND: u32 = 5;
-
-/// Generic wire framing modes (`CWireFraming::mode`).
-pub const FRAMING_RAW: u8 = 0;
-pub const FRAMING_DELIMITED: u8 = 1;
-
-/// Byte-stuffing transforms (`CWireFraming::escape`).
-pub const ESCAPE_NONE: u8 = 0;
-pub const ESCAPE_ADD: u8 = 1;
-pub const ESCAPE_SUB: u8 = 2;
-pub const ESCAPE_XOR: u8 = 3;
-
-/// Checksum algorithms (`CWireFraming::checksum`).
-pub const CHECKSUM_NONE: u8 = 0;
-pub const CHECKSUM_SUM: u8 = 1;
-pub const CHECKSUM_NEG_SUM: u8 = 2;
-pub const CHECKSUM_XOR: u8 = 3;
 
 /// What the hook of a device is run with, see `Api::add_device`: the first byte of the message.
 pub const DEVICE_OPEN: u8 = 11;
@@ -93,14 +67,6 @@ pub const VALUE_STR: u8 = 3;
 pub const VALUE_LIST: u8 = 4;
 /// Only for describing settings: any of these.
 pub const VALUE_ANY: u8 = 0;
-
-/// Flags for `CSetting`: don't write the default to the config.
-pub const SETTING_HIDDEN: u32 = 1 << 0;
-/// Flags for `CSetting`: written to the config with a warning not to change it without knowing why.
-pub const SETTING_ADVANCED: u32 = 1 << 1;
-/// Flags for `CSetting`: a token, a password or the like. It is in the config as others are, but
-/// nobody is told what it is set to.
-pub const SETTING_SECRET: u32 = 1 << 2;
 
 /// Everything srs hands out (ctx, interface, export, state, hook) starts
 /// like this. They stay valid for the life of the process and may be used from any thread.
@@ -138,68 +104,6 @@ pub struct CCommand {
     pub out_len: usize,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CBitMap {
-    pub src_bit: u8,
-    pub dst_bit: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CTransform {
-    pub struct_size: u32,
-    pub kind: u32,
-    pub src_len: u32,
-    pub dst_len: u32,
-    pub invert: u32,
-    pub offset: i32,
-    pub pairs: *const CBitMap,
-    pub pair_count: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CMirrorPatch {
-    pub src_offset: u8,
-    pub dst_offset: u8,
-    pub len: u8,
-    pub _pad: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct CWireFraming {
-    pub struct_size: u32,
-    pub mode: u8,
-    pub sync: u8,
-    pub escape: u8,
-    pub esc: u8,
-    pub esc_arg: u8,
-    pub include_sync: u8,
-    pub len_offset: u8,
-    pub len_bias: u8,
-    pub min_body_len: u8,
-    pub checksum: u8,
-    pub checksum_start: u8,
-    pub _pad: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CMirrorSpec {
-    pub struct_size: u32,
-    pub kind: u32,
-    pub code: u32,
-    pub exact_len: u32,
-    pub framing: CWireFraming,
-    pub key_bytes: *const u8,
-    pub key_mask: *const u8,
-    pub key_len: usize,
-    pub patches: *const CMirrorPatch,
-    pub patch_count: usize,
-}
-
 pub type Str = *const c_char;
 
 /// Caller-owned sink callback for returning arbitrary-length byte buffers across DLL boundaries
@@ -234,39 +138,6 @@ pub type StateUpdateFn = unsafe extern "C" fn(
     value: *const u8,
     value_len: usize,
     changed: i32,
-);
-
-pub type ServiceEnumFn =
-    unsafe extern "C" fn(user_data: *mut c_void, name: Str, provider_id: u32, provider_name: Str);
-#[allow(clippy::too_many_arguments)]
-pub type MemberEnumFn = unsafe extern "C" fn(
-    user_data: *mut c_void,
-    service: Str,
-    name: Str,
-    kind: u32,
-    merge_mode: u32,
-    ref_service: Str,
-    ref_member: Str,
-    transform: *const CTransform,
-    descriptor: *const u8,
-    descriptor_len: usize,
-);
-pub type ConnectionEnumFn = unsafe extern "C" fn(
-    user_data: *mut c_void,
-    id: u64,
-    plugin_id: u32,
-    plugin_name: Str,
-    via_service: Str,
-    via_member: Str,
-    label: Str,
-);
-/// A plugin that hears a member: a subscriber of a state, or a handler of a hook.
-pub type ListenerEnumFn = unsafe extern "C" fn(
-    user_data: *mut c_void,
-    plugin_id: u32,
-    plugin_name: Str,
-    service: Str,
-    member: Str,
 );
 
 /// Cleans up. Returns a failure if parts of the plugin are still running.
@@ -347,12 +218,18 @@ pub struct Api {
         unsafe extern "C" fn(state: H, target: H, payload: *const u8, len: usize) -> H,
     pub state_unforward: unsafe extern "C" fn(forward: H),
 
+    /// Makes `name` a state of the service whose storage and subscribers are those of
+    /// `target_member` of `target_service`. `transform` says how srs turns its values into those
+    /// of the target, and back, in a line: nothing or `identity` for as they are;
+    /// `bits <src_len> <dst_len> <src>:<dst> ...` to move single bits between masks of so many
+    /// bytes; `int <offset>`, with `invert` after it, for a signed 16-bit number turned into an
+    /// unsigned one.
     pub add_ref: unsafe extern "C" fn(
         export: H,
         name: Str,
         target_service: H,
         target_member: Str,
-        transform: *const CTransform,
+        transform: Str,
         descriptor: *const u8,
         descriptor_len: usize,
     ) -> HResult,
@@ -392,9 +269,10 @@ pub struct Api {
     pub hook_detach: unsafe extern "C" fn(hook: H),
 
     /// Makes `id` a device of the service: a hook of that name that only one plugin can have,
-    /// and through which the game reaches whoever has it. `Serial`: `param0 = port`, `param1 =
-    /// baud`; `Hid`: `param0 = report_len`, `param1 = period_us`. Again for a device that the
-    /// service has already, it changes how the game reaches it.
+    /// and through which the game reaches whoever has it. `spec` says how the game reaches it, as
+    /// TOML: `kind = "virtual"`; `kind = "serial"` with `port` and `baud`; `kind = "hid"` with
+    /// `path`, `report_len` and `period_us`; `kind = "ioctl"` with `path`. Again for a device that
+    /// the service has already, it changes how the game reaches it.
     ///
     /// srs runs the hook with each message of the game, and gives the game what the handler
     /// writes back. The first byte of a message says what it is:
@@ -413,19 +291,33 @@ pub struct Api {
     /// answered from a mirror by itself, on the thread of the plugin. A handler that writes
     /// nothing back has nothing to say: the game gets `S_OK` and no bytes, and the usual
     /// handling for an IOCTL.
-    pub add_device: unsafe extern "C" fn(
-        export: H,
-        id: Str,
-        kind: u32,
-        path: Str,
-        param0: u32,
-        param1: u32,
-    ) -> H,
+    pub add_device: unsafe extern "C" fn(export: H, id: Str, spec: Str) -> H,
     /// Mirrors (`state != null`) or clears (`state == null`) a response state on the device that
     /// `hook` is the hook of: the game side answers requests that match `spec` from it by itself,
-    /// while the plugin is the one that has the device.
-    pub hook_mirror:
-        unsafe extern "C" fn(hook: H, name: Str, spec: *const CMirrorSpec, state: H) -> HResult,
+    /// while the plugin is the one that has the device. `spec` is TOML:
+    ///
+    /// ```toml
+    /// kind = "serial_req_reply"   # hid_read, ioctl, serial_req_reply, serial_stream, write_behind
+    /// code = 0                    # of an IOCTL
+    /// exact_len = 0               # how long a request is, 0 for any
+    /// key = [0x30]                # what a request starts with after its frame
+    /// mask = [0xff]               # which bits of `key` count, all without it
+    /// patches = [1, 2, 1]         # bytes copied from the request into the answer: from, to, how many
+    ///
+    /// [framing]                   # how requests and answers are wrapped, raw without it
+    /// mode = "delimited"
+    /// sync = 0xe0
+    /// escape = "add"              # none, add, sub, xor
+    /// esc = 0xd0
+    /// esc_arg = 1
+    /// include_sync = true
+    /// len_offset = 0
+    /// len_bias = 0
+    /// min_body_len = 0
+    /// checksum = "sum"            # none, sum, neg_sum, xor
+    /// checksum_start = 0
+    /// ```
+    pub hook_mirror: unsafe extern "C" fn(hook: H, name: Str, spec: Str, state: H) -> HResult,
 
     pub add_loader:
         unsafe extern "C" fn(ctx: H, cb: Option<LoaderFn>, user_data: *mut c_void) -> HResult,
@@ -462,34 +354,32 @@ pub struct Api {
     /// If plugins are starting or stopping, waits until that is done and returns 1.
     pub wait_for_changes: unsafe extern "C" fn(ctx: H, timeout_ms: u32) -> i32,
 
-    pub enum_services:
-        unsafe extern "C" fn(ctx: H, cb: Option<ServiceEnumFn>, user_data: *mut c_void),
-    pub enum_members: unsafe extern "C" fn(
-        ctx: H,
-        service: Str,
-        cb: Option<MemberEnumFn>,
-        user_data: *mut c_void,
-    ),
-    pub enum_connections:
-        unsafe extern "C" fn(ctx: H, cb: Option<ConnectionEnumFn>, user_data: *mut c_void),
-    /// Calls `cb` whenever what `enum_services`, `enum_members`, `enum_connections` and
-    /// `enum_listeners` give has changed, with a sequence number that grows. Several changes at
-    /// once may be told as one. Nothing has to wait for a change.
+    /// Writes who has to do with whom on the bus, as lines of fields that tabs separate. `what`
+    /// says which lines:
+    ///
+    /// | `what` | a line |
+    /// |---|---|
+    /// | `services` | name, ID of the provider, its name |
+    /// | `members`, or `members <service>` for those of one | service, name, `state` or `hook`, merge mode of a state (`MERGE_*`), then for a reference the service and the member that it is of and its transform as `add_ref` takes it, then the descriptor in hex |
+    /// | `connections` | ID, ID of the plugin, its name, the service and the member through which it is connected, its label |
+    /// | `listeners` | ID of the plugin, its name, service, member: the subscribers of states and the handlers of hooks |
+    ///
+    /// In a field `\\`, `\t` and `\n` stand for a backslash, a tab and a line break. Later
+    /// versions may add fields at the end of a line.
+    pub graph:
+        unsafe extern "C" fn(ctx: H, what: Str, write_out: WriteBytesFn, write_data: *mut c_void),
+    /// Calls `cb` whenever what `graph` gives has changed, with a sequence number that grows.
+    /// Several changes at once may be told as one. Nothing has to wait for a change.
     pub on_topology:
         unsafe extern "C" fn(ctx: H, cb: Option<TopologyFn>, user_data: *mut c_void) -> HResult,
 
     /// Describes settings that the plugin only knows of while it runs, such as one for each thing
-    /// that it finds. Users read of them in the config as of those of `add_setting`, with their
+    /// that it finds. Users read of them in the config as of those of the manifest, with their
     /// defaults. They take the place of those that the plugin has described this way before, and
-    /// are forgotten when it stops. What is checked and what `get_setting` gives stay as
-    /// `add_setting` says, so `*` goes with them, and the plugin fills in their defaults itself.
-    pub describe_settings: unsafe extern "C" fn(
-        ctx: H,
-        settings: *const CSetting,
-        count: usize,
-        texts: *const CSettingText,
-        text_count: usize,
-    ) -> HResult,
+    /// are forgotten when it stops. `about` has them as the manifest has settings, in tables
+    /// `[about.<key>]`. What is checked and what `get_setting` gives stay as the manifest says, so
+    /// `*` goes with them, and the plugin fills in their defaults itself.
+    pub describe_settings: unsafe extern "C" fn(ctx: H, about: Str) -> HResult,
 
     /// Says which settings of the plugin's section, of those that are set, are nothing to it: a
     /// plugin with `*` sees to what its keys are itself. Those of `aside` are turned off in the
@@ -503,105 +393,37 @@ pub struct Api {
         dropped: *const Str,
         dropped_count: usize,
     ) -> HResult,
-
-    /// Who hears what: the subscribers of states and the handlers of hooks. Those that set states
-    /// are in `enum_connections`.
-    pub enum_listeners:
-        unsafe extern "C" fn(ctx: H, cb: Option<ListenerEnumFn>, user_data: *mut c_void),
-}
-
-/// A file in the plugins folder. Only valid during the call.
-#[repr(C)]
-pub struct CFile {
-    pub struct_size: u32,
-    /// Absolute, UTF-8.
-    pub path: Str,
-    /// Functions it exports, if it is a DLL.
-    pub exports: *const Str,
-    pub export_count: usize,
-}
-
-/// Describes a setting in `[<name>]`. Only has to be valid during the call.
-#[repr(C)]
-pub struct CSetting {
-    pub struct_size: u32,
-    /// `VALUE_*`
-    pub kind: u32,
-    /// `SETTING_*`
-    pub flags: u32,
-    /// Relative to the section. `*` stands for any: the plugin sees to those itself.
-    pub key: Str,
-    /// Encoded value, or null for none.
-    pub default_value: *const u8,
-    pub default_len: usize,
-    /// For numbers
-    pub min: i64,
-    pub max: i64,
-}
-
-/// What a setting or a section is called and what it does in a language, see `add_text`. Only has
-/// to be valid during the call.
-#[repr(C)]
-pub struct CSettingText {
-    pub struct_size: u32,
-    /// Of the setting, or of the section.
-    pub key: Str,
-    pub lang: Str,
-    pub name: Str,
-    pub doc: Str,
 }
 
 /// Runs once all declared dependencies are ready. May run again after the plugin was stopped.
 pub type InitFn = unsafe extern "C" fn(user_data: *mut c_void, ctx: H) -> HResult;
 
-/// Registration-phase vtable passed to `srs_plugin_register` and `LoaderFn`.
-///
-/// Plugins declare their metadata, settings and services here. Inside `init` they can only open or
-/// resolve services that they have declared.
+/// What `srs_plugin_register` and `LoaderFn` get to register a plugin with.
 #[repr(C)]
 pub struct CRegistrar {
     pub struct_size: u32,
     pub abi_version: u32,
     pub opaque: *mut c_void,
-    pub set_name: unsafe extern "C" fn(opaque: *mut c_void, name: Str),
-    pub set_version: unsafe extern "C" fn(opaque: *mut c_void, version: Str),
-    pub add_game: unsafe extern "C" fn(opaque: *mut c_void, game_id: Str),
-    pub set_min_srs: unsafe extern "C" fn(opaque: *mut c_void, min_srs: Str),
-    /// Declares a service this plugin provides.
-    pub provide_service: unsafe extern "C" fn(opaque: *mut c_void, name: Str),
-    /// Declares a service it needs.
-    pub use_service: unsafe extern "C" fn(opaque: *mut c_void, name: Str),
-    /// Describes a setting. Those that are not described are reported to the user as mistakes.
-    pub add_setting: unsafe extern "C" fn(opaque: *mut c_void, setting: *const CSetting),
-    /// What a setting, or a section such as `keyboard` (`""` for the plugin's own), is called and
-    /// what it does, in the language `lang` (`en`, `zh`, `ja`, ...). Users see it in the config.
-    pub add_text:
-        unsafe extern "C" fn(opaque: *mut c_void, key: Str, lang: Str, name: Str, doc: Str),
-    /// The plugin cannot be stopped before srs ends. It cannot use services except in `when`.
-    pub set_resident: unsafe extern "C" fn(opaque: *mut c_void),
-    /// Sets the `init` callback to run once dependencies are ready.
-    pub set_init:
-        unsafe extern "C" fn(opaque: *mut c_void, init: Option<InitFn>, init_data: *mut c_void),
-    /// Where srs looks for new versions of the plugin's DLL: the URL of an update manifest. Only
-    /// for plugins that are a DLL of their own.
-    pub set_update_url: unsafe extern "C" fn(opaque: *mut c_void, url: Str),
-    /// Text that says what the game of the plugin looks like on disk, for srs to recognize it, see
-    /// "Games" in `docs/plugins.md`.
-    pub add_game_files: unsafe extern "C" fn(opaque: *mut c_void, text: Str),
-    /// What the plugin is for, as a word in the language `lang`: lists of plugins show those of a
-    /// category together, the categories by their `order`. Once for each language.
-    pub add_category: unsafe extern "C" fn(opaque: *mut c_void, order: u32, lang: Str, name: Str),
+    /// Registers a plugin: `manifest` says what it is, as TOML ([`crate::manifest`]), and `init`
+    /// runs once all the services that it uses are there. A DLL of its own registers one, and
+    /// says its name, its version and where its updates are in what it exports
+    /// ([`crate::interface`]), not in the manifest.
+    pub add_plugin: unsafe extern "C" fn(
+        opaque: *mut c_void,
+        manifest: Str,
+        init: Option<InitFn>,
+        init_data: *mut c_void,
+    ) -> HResult,
 }
 
 /// Entrypoint exported by native plugin DLLs (`srs_plugin_register`).
 pub type RegisterFn = unsafe extern "C" fn(reg: *mut CRegistrar) -> HResult;
 
 /// `S_OK` if it registered a plugin in `reg`, `S_FALSE` if it does not know this kind of file.
-pub type LoaderFn = unsafe extern "C" fn(
-    user_data: *mut c_void,
-    file: *const CFile,
-    reg: *mut CRegistrar,
-) -> HResult;
+/// `file` is a file in the plugins folder, as lines: its path, absolute and in UTF-8, and then
+/// what it exports, if it is a DLL.
+pub type LoaderFn =
+    unsafe extern "C" fn(user_data: *mut c_void, file: Str, reg: *mut CRegistrar) -> HResult;
 
 #[cfg(test)]
 mod tests {
@@ -636,13 +458,6 @@ mod tests {
             ("pub struct Api {", "\nstruct srs_api {"),
             ("pub struct CCommand {", "\nstruct srs_command {"),
             ("pub struct CRegistrar {", "typedef struct srs_registrar {"),
-            ("pub struct CFile {", "typedef struct srs_file {"),
-            ("pub struct CSetting {", "typedef struct srs_setting {"),
-            ("pub struct CBitMap {", "typedef struct srs_bit_map {"),
-            ("pub struct CTransform {", "typedef struct srs_transform {"),
-            ("pub struct CMirrorPatch {", "typedef struct srs_mirror_patch {"),
-            ("pub struct CWireFraming {", "typedef struct srs_wire_framing {"),
-            ("pub struct CMirrorSpec {", "typedef struct srs_mirror_spec {"),
         ] {
             let names = fields(rust, rust_start, rust_name);
             assert!(names.len() > 1, "{rust_start}");
@@ -655,14 +470,8 @@ mod tests {
     #[test]
     fn the_layout_is_as_known() {
         use std::mem::size_of;
-        let sizes = [
-            size_of::<super::Api>(),
-            size_of::<super::CCommand>(),
-            size_of::<super::CRegistrar>(),
-            size_of::<super::CFile>(),
-            size_of::<super::CSetting>(),
-            size_of::<super::CSettingText>(),
-        ];
-        assert_eq!((super::ABI_VERSION, sizes), (1, [424, 88, 120, 32, 56, 40]));
+        let sizes =
+            [size_of::<super::Api>(), size_of::<super::CCommand>(), size_of::<super::CRegistrar>()];
+        assert_eq!((super::ABI_VERSION, sizes), (1, [400, 88, 24]));
     }
 }

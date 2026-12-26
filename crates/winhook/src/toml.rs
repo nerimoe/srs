@@ -96,6 +96,8 @@ fn take_sized<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
 #[derive(Debug, Default)]
 pub struct TomlDoc {
     entries: BTreeMap<String, TomlValue>,
+    /// The keys as they come in the text.
+    order: Vec<String>,
     /// Keys something asked for, to find the misspelled ones.
     used: Mutex<BTreeSet<String>>,
     /// What `parse` could not read: the line, and the key if the line has one. Never the value,
@@ -112,7 +114,8 @@ pub const OFF_MARK: &str = "#~";
 
 impl TomlDoc {
     pub fn from_entries(entries: impl IntoIterator<Item = (String, TomlValue)>) -> Self {
-        Self { entries: entries.into_iter().collect(), ..Self::default() }
+        let entries: BTreeMap<String, TomlValue> = entries.into_iter().collect();
+        Self { order: entries.keys().cloned().collect(), entries, ..Self::default() }
     }
 
     /// All settings, for sending them to another process.
@@ -141,6 +144,12 @@ impl TomlDoc {
 
     pub fn parse(src: &str) -> Self {
         let mut entries = BTreeMap::new();
+        let mut order = Vec::new();
+        let mut set = |key: String, value: TomlValue| {
+            if entries.insert(key.clone(), value).is_none() {
+                order.push(key);
+            }
+        };
         let mut section = String::new();
         let mut pending_key: Option<String> = None;
         let mut pending_val = String::new();
@@ -172,7 +181,7 @@ impl TomlDoc {
                 bracket_depth += count_brackets(line);
                 if bracket_depth <= 0 {
                     match parse_value(pending_val.trim()) {
-                        Some(val) => _ = entries.insert(key.clone(), val),
+                        Some(val) => set(key.clone(), val),
                         None => unread.push((pending_line, Some(key.clone()))),
                     }
                     pending_key = None;
@@ -204,7 +213,7 @@ impl TomlDoc {
                 bracket_depth = depth;
             } else {
                 match parse_value(v_str) {
-                    Some(val) => _ = entries.insert(full_key, val),
+                    Some(val) => set(full_key, val),
                     None => unread.push((number, Some(full_key))),
                 }
             }
@@ -214,7 +223,12 @@ impl TomlDoc {
             unread.push((pending_line, Some(key)));
         }
 
-        Self { entries, used: Mutex::default(), unread, off }
+        Self { entries, order, used: Mutex::default(), unread, off }
+    }
+
+    /// All keys, in the order they come in the text.
+    pub fn keys(&self) -> &[String] {
+        &self.order
     }
 
     /// The settings that are turned off, by their whole key.

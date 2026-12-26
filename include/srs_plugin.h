@@ -1,20 +1,27 @@
 /* srs plugin API, version 1.
 
-   A plugin is a 64-bit DLL in the `srs_plugins` folder next to srs.exe. It exports one function:
+   A plugin is a 64-bit DLL in the `srs_plugins` folder next to srs.exe. It says its name and its
+   version before it includes this header, and exports one function, which registers it with
+   what it says of itself, as TOML:
+
+       #define SRS_PLUGIN_NAME "example"
+       #define SRS_PLUGIN_VERSION "1.0.0"
+       #include "srs_plugin.h"
+
+       static const char manifest[] =
+           "uses = ['nfc']\n"
+           "[about.port]\n"
+           "default = 5\n"
+           "en = ['Port', 'The COM port of the reader.']\n"
+           "ja = ['...', '...']\n"; // Any number of languages, in UTF-8
 
        SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)
        {
-           srs_reg_name(reg, "example");
-           srs_reg_use_service(reg, "nfc");
-           srs_reg_setting_int(reg, "port", 5, 0);
-           srs_reg_text(reg, "port", "en", "Port", "The COM port of the reader.");
-           srs_reg_text(reg, "port", "ja", "...", "..."); // Any number of languages, in UTF-8
-           srs_reg_on_init(reg, my_init, NULL);
-           return S_OK;
+           return srs_register(reg, manifest, my_init, NULL);
        }
 
-   A plugin describes its services and settings in `srs_plugin_register`. `init` can only use those.
-   If `init` returns anything but S_OK, what it registered is undone.
+   The manifest says which services the plugin uses and provides, and what its settings are.
+   `init` can only use those. If `init` returns anything but S_OK, what it registered is undone.
 
    There are several ways to take part, here for the card reader:
 
@@ -34,8 +41,9 @@
    undone for it, but it has to end its threads and free its memory in srs_on_stop. Until these have
    run, everything srs handed out can be used. Afterwards it is harmless, but does nothing.
 
-   srs only loads plugins made for its own API version. This header exports that version along with
-   your plugin, so there is nothing to do but to rebuild it when the version changes.
+   srs only loads plugins made for the interface that it has. This header exports which one that
+   is along with your plugin, so there is nothing to do but to rebuild it when srs says that it is
+   for another.
 
    Names and payloads are listed in docs/plugins.md. */
 
@@ -50,21 +58,12 @@
 
 #define SRS_ABI_VERSION 1
 
-/* Member kinds for srs_enum_members */
-#define SRS_MEMBER_STATE 0
-#define SRS_MEMBER_HOOK  1
-
-/* State merge modes */
+/* State merge modes, for srs_add_state and in what srs_graph says of a state */
 #define SRS_MERGE_HIGHEST 0
 #define SRS_MERGE_OR      1
 #define SRS_MERGE_MAX     2
 #define SRS_MERGE_LATEST  3
 #define SRS_MERGE_KEYED   4
-
-/* Declarative ref transforms */
-#define SRS_TRANSFORM_IDENTITY    0
-#define SRS_TRANSFORM_BIT_REMAP   1
-#define SRS_TRANSFORM_INT_CONVERT 2
 
 /* Single-chain hook flow & outcome flags */
 #define SRS_HOOK_CONTINUE 0
@@ -79,34 +78,13 @@
 #define SRS_OP_OPEN  0xFFFFFF01u
 #define SRS_OP_CLOSE 0xFFFFFF02u
 
-#define SRS_TRANSPORT_VIRTUAL 0
-#define SRS_TRANSPORT_SERIAL  1
-#define SRS_TRANSPORT_HID     2
-#define SRS_TRANSPORT_IOCTL   3
-
-/* Mirror request/response modes (srs_mirror_spec::kind) */
+/* Which kind of mirror answered, in a srs_mirror_event */
 #define SRS_MIRROR_NONE             0
 #define SRS_MIRROR_HID_READ         1
 #define SRS_MIRROR_IOCTL            2
 #define SRS_MIRROR_SERIAL_REQ_REPLY 3
 #define SRS_MIRROR_SERIAL_STREAM    4
 #define SRS_MIRROR_WRITE_BEHIND     5
-
-/* Wire framing modes (srs_wire_framing::mode) */
-#define SRS_FRAMING_RAW       0
-#define SRS_FRAMING_DELIMITED 1
-
-/* Byte-stuffing escape modes (srs_wire_framing::escape) */
-#define SRS_ESCAPE_NONE 0
-#define SRS_ESCAPE_ADD  1
-#define SRS_ESCAPE_SUB  2
-#define SRS_ESCAPE_XOR  3
-
-/* Single-byte checksum algorithms (srs_wire_framing::checksum) */
-#define SRS_CHECKSUM_NONE    0
-#define SRS_CHECKSUM_SUM     1
-#define SRS_CHECKSUM_NEG_SUM 2
-#define SRS_CHECKSUM_XOR     3
 
 /* What the hook of a device is run with, see srs_add_device: the first byte of the message. */
 #define SRS_DEVICE_OPEN            11
@@ -125,10 +103,6 @@
 #define SRS_VALUE_STR  3 /* UTF-8, not terminated */
 #define SRS_VALUE_LIST 4 /* For each item: length (u32, little endian), value */
 
-#define SRS_SETTING_HIDDEN   (1u << 0) /* Don't write the default to the config */
-#define SRS_SETTING_ADVANCED (1u << 1) /* Written with a warning not to change it without knowing why */
-#define SRS_SETTING_SECRET   (1u << 2) /* A token, a password or the like: the web pages do not show it */
-
 /* First byte of a card, matching SEGA eDetectCardType (see docs/plugins.md) */
 #define SRS_CARD_MIFARE 0x10 /* uid_len[1], uid[uid_len], sector0[64] (blocks 0..=3) */
 #define SRS_CARD_FELICA 0x20 /* IDm[8], optionally PMm[8] */
@@ -143,58 +117,6 @@ typedef struct srs_subscription { const srs_api *api; } srs_subscription;
 typedef struct srs_forward { const srs_api *api; } srs_forward;
 typedef struct srs_hook { const srs_api *api; } srs_hook;
 typedef struct srs_hook_ref { const srs_api *api; } srs_hook_ref;
-
-typedef struct srs_bit_map {
-    uint8_t src_bit;
-    uint8_t dst_bit;
-} srs_bit_map;
-
-typedef struct srs_transform {
-    uint32_t struct_size;
-    uint32_t kind; /* SRS_TRANSFORM_* */
-    uint32_t src_len;
-    uint32_t dst_len;
-    uint32_t invert;
-    int32_t offset;
-    const srs_bit_map *pairs;
-    size_t pair_count;
-} srs_transform;
-
-typedef struct srs_mirror_patch {
-    uint8_t src_offset;
-    uint8_t dst_offset;
-    uint8_t len;
-    uint8_t _pad;
-} srs_mirror_patch;
-
-typedef struct srs_wire_framing {
-    uint32_t struct_size;
-    uint8_t mode;           /* SRS_FRAMING_* */
-    uint8_t sync;
-    uint8_t escape;         /* SRS_ESCAPE_* */
-    uint8_t esc;
-    uint8_t esc_arg;
-    uint8_t include_sync;
-    uint8_t len_offset;
-    uint8_t len_bias;
-    uint8_t min_body_len;
-    uint8_t checksum;       /* SRS_CHECKSUM_* */
-    uint8_t checksum_start;
-    uint8_t _pad;
-} srs_wire_framing;
-
-typedef struct srs_mirror_spec {
-    uint32_t struct_size;
-    uint32_t kind;      /* SRS_MIRROR_* */
-    uint32_t code;      /* IOCTL code or SerialStream period (us) */
-    uint32_t exact_len; /* Exact unframed request length, or 0 for prefix match */
-    srs_wire_framing framing;
-    const uint8_t *key_bytes;
-    const uint8_t *key_mask;
-    size_t key_len;
-    const srs_mirror_patch *patches;
-    size_t patch_count;
-} srs_mirror_spec;
 
 /* One command. Framing, escaping and checksums are already handled. */
 typedef struct srs_command srs_command;
@@ -259,62 +181,19 @@ typedef void (*srs_value_fn)(void *user_data, const uint8_t *data, size_t len);
 typedef void (*srs_source_fn)(
         void *user_data, uint32_t plugin_id, const char *plugin_name, uint64_t conn,
         const char *label, uint64_t rev, uint64_t changed_rev, const uint8_t *data, size_t len);
-/* `conn` is the connection that set or released, as in `srs_source_fn` and
-   `srs_connection_enum_fn`: one plugin may hold several with the same label. */
+/* `conn` is the connection that set or released, as in `srs_source_fn` and in the connections
+   of `srs_graph`: one plugin may hold several with the same label. */
 typedef void (*srs_state_update_fn)(
         void *user_data, uint32_t source_id, const char *source_name, uint64_t conn,
         const char *label, const uint8_t *data, size_t data_len, const uint8_t *value,
         size_t value_len, int32_t changed);
-typedef void (*srs_service_enum_fn)(
-        void *user_data, const char *name, uint32_t provider_id, const char *provider_name);
-typedef void (*srs_member_enum_fn)(
-        void *user_data, const char *service, const char *name, uint32_t kind, uint32_t merge_mode,
-        const char *ref_service, const char *ref_member, const srs_transform *transform,
-        const uint8_t *descriptor, size_t descriptor_len);
-typedef void (*srs_connection_enum_fn)(
-        void *user_data, uint64_t id, uint32_t plugin_id, const char *plugin_name,
-        const char *via_service, const char *via_member, const char *label);
-/* A plugin that hears a member: a subscriber of a state, or a handler of a hook. */
-typedef void (*srs_listener_enum_fn)(
-        void *user_data, uint32_t plugin_id, const char *plugin_name, const char *service,
-        const char *member);
 typedef int32_t (*srs_command_fn)(void *user_data, srs_command *cmd);
 typedef int32_t (*srs_hook_fn)(void *user_data, const uint8_t *input, size_t input_len, srs_write_bytes_fn write_out, void *write_data);
 
 /* Cleans up. Returns a failure if parts of the plugin are still running. */
 typedef HRESULT (*srs_stop_fn)(void *user_data);
 
-/* A file in the plugins folder. Only valid during the call. */
-typedef struct srs_file {
-    uint32_t struct_size;
-    const char *path;           /* Absolute, UTF-8 */
-    const char *const *exports; /* Functions it exports, if it is a DLL */
-    size_t export_count;
-} srs_file;
-
 typedef HRESULT (*srs_init_fn)(void *user_data, srs_ctx *ctx);
-
-/* Describes a setting in [<name>]. Only has to be valid during the call. */
-typedef struct srs_setting {
-    uint32_t struct_size;
-    uint32_t kind;       /* SRS_VALUE_* */
-    uint32_t flags;      /* SRS_SETTING_* */
-    const char *key;     /* Relative to the section, e.g. "keyboard.test". "*" stands for any */
-    const uint8_t *default_value; /* Encoded value, or NULL for none */
-    size_t default_len;
-    int64_t min;         /* For numbers */
-    int64_t max;
-} srs_setting;
-
-/* What a setting or a section is called and what it does in a language, as with
-   `srs_reg_text`. Only has to be valid during the call. */
-typedef struct srs_setting_text {
-    uint32_t struct_size;
-    const char *key;  /* Of the setting, or of the section */
-    const char *lang; /* "en", "zh", "ja", ... */
-    const char *name;
-    const char *doc;
-} srs_setting_text;
 
 /* The settings have changed. S_OK if the plugin has applied them, S_FALSE to start it again. */
 typedef HRESULT (*srs_update_fn)(void *user_data);
@@ -324,35 +203,19 @@ typedef void (*srs_topology_fn)(void *user_data, uint64_t seq);
 /* Optional destructor called once when a subscription ends (`srs_state_unsubscribe` or plugin stop). */
 typedef void (*srs_drop_fn)(void *user_data);
 
-/* Registration-phase vtable passed to `srs_plugin_register` and `srs_loader_fn`. */
+/* What `srs_plugin_register` and a `srs_loader_fn` get to register a plugin with, see
+   srs_register. */
 typedef struct srs_registrar {
     uint32_t struct_size;
     uint32_t abi_version;
-    void *opaque; /* For the functions below */
-    void (*set_name)(void *opaque, const char *name);
-    void (*set_version)(void *opaque, const char *version);
-    void (*add_game)(void *opaque, const char *game_id);
-    void (*set_min_srs)(void *opaque, const char *min_srs);
-    void (*provide_service)(void *opaque, const char *name);
-    void (*use_service)(void *opaque, const char *name);
-    void (*add_setting)(void *opaque, const srs_setting *setting);
-    /* What a setting, or a section such as "keyboard" ("" for the plugin's own), is called and what it
-       does in the language `lang` ("en", "zh", "ja", ...). Users see it in the config. */
-    void (*add_text)(void *opaque, const char *key, const char *lang, const char *name, const char *doc);
-    void (*set_resident)(void *opaque);
-    void (*set_init)(void *opaque, srs_init_fn init, void *init_data);
-    /* Where srs looks for new versions of the plugin's DLL: the URL of an update manifest. */
-    void (*set_update_url)(void *opaque, const char *url);
-    /* Text that says what the game of the plugin looks like on disk, for srs to recognize it, see
-       "Games" in docs/plugins.md. */
-    void (*add_game_files)(void *opaque, const char *text);
-    /* What the plugin is for, as a word in the language `lang`: lists of plugins show those of a
-       category together, the categories by their `order`. Once for each language. */
-    void (*add_category)(void *opaque, uint32_t order, const char *lang, const char *name);
+    void *opaque; /* For the function below */
+    HRESULT (*add_plugin)(void *opaque, const char *manifest, srs_init_fn init, void *init_data);
 } srs_registrar;
 
-/* Return S_OK after registering a plugin in `reg`, or S_FALSE if you don't know this file. */
-typedef HRESULT (*srs_loader_fn)(void *user_data, const srs_file *file, srs_registrar *reg);
+/* Return S_OK after registering a plugin in `reg`, or S_FALSE if you don't know this file.
+   `file` is a file in the plugins folder, as lines: its path, absolute and in UTF-8, and then
+   what it exports, if it is a DLL. Only valid during the call. */
+typedef HRESULT (*srs_loader_fn)(void *user_data, const char *file, srs_registrar *reg);
 
 /* Use the functions below instead of this table. */
 struct srs_api {
@@ -390,7 +253,7 @@ struct srs_api {
 
     HRESULT (*add_ref)(
             srs_exported *, const char *name, void *target_service, const char *target_member,
-            const srs_transform *transform, const uint8_t *descriptor, size_t descriptor_len);
+            const char *transform, const uint8_t *descriptor, size_t descriptor_len);
     HRESULT (*set_descriptor)(
             srs_exported *, const char *name, const uint8_t *descriptor, size_t descriptor_len);
 
@@ -408,12 +271,8 @@ struct srs_api {
 
     void (*hook_detach)(srs_hook_ref *);
 
-    /* Serial: param0 = port, param1 = baud. Hid: param0 = report_len, param1 = period_us. */
-    srs_hook *(*add_device)(
-            srs_exported *, const char *id, uint32_t kind, const char *path,
-            uint32_t param0, uint32_t param1);
-    HRESULT (*hook_mirror)(
-            srs_hook_ref *, const char *name, const srs_mirror_spec *spec, srs_state *state);
+    srs_hook *(*add_device)(srs_exported *, const char *id, const char *spec);
+    HRESULT (*hook_mirror)(srs_hook_ref *, const char *name, const char *spec, srs_state *state);
 
     HRESULT (*add_loader)(srs_ctx *, srs_loader_fn, void *user_data);
     HRESULT (*on_stop)(void *handle, srs_stop_fn, void *user_data); /* Any handle */
@@ -427,17 +286,12 @@ struct srs_api {
     HRESULT (*on_update)(srs_ctx *, srs_update_fn, void *user_data);
     int32_t (*wait_for_changes)(srs_ctx *, uint32_t timeout_ms);
 
-    void (*enum_services)(srs_ctx *, srs_service_enum_fn, void *user_data);
-    void (*enum_members)(srs_ctx *, const char *service, srs_member_enum_fn, void *user_data);
-    void (*enum_connections)(srs_ctx *, srs_connection_enum_fn, void *user_data);
+    void (*graph)(srs_ctx *, const char *what, srs_write_bytes_fn write_out, void *write_data);
     HRESULT (*on_topology)(srs_ctx *, srs_topology_fn, void *user_data);
 
-    HRESULT (*describe_settings)(srs_ctx *, const srs_setting *settings, size_t count,
-                                 const srs_setting_text *texts, size_t text_count);
+    HRESULT (*describe_settings)(srs_ctx *, const char *about);
     HRESULT (*unused_settings)(srs_ctx *, const char *const *aside, size_t aside_count,
                                const char *const *dropped, size_t dropped_count);
-
-    void (*enum_listeners)(srs_ctx *, srs_listener_enum_fn, void *user_data);
 };
 
 /* ---- Basics ---- */
@@ -609,14 +463,18 @@ static inline srs_state *srs_add_state(
     return exported->api->add_state(exported, name, merge_mode);
 }
 
-/* Exports a reference onto `target_service.target_member` with an optional declarative transform
-   (`NULL` for identity) and control descriptor (`NULL` for none). */
+/* Exports a reference onto `target_service.target_member`: a state whose storage and subscribers
+   are those of the target. `transform` says how srs turns its values into those of the target, and
+   back, in a line: NULL or "identity" for as they are; "bits <src_len> <dst_len> <src>:<dst> ..."
+   to move single bits between masks of so many bytes; "int <offset>", with " invert" after it,
+   for a signed 16-bit number turned into an unsigned one. `descriptor` is a control descriptor,
+   NULL for none. */
 static inline HRESULT srs_add_ref(
         srs_exported *exported,
         const char *name,
         void *target_service,
         const char *target_member,
-        const srs_transform *transform,
+        const char *transform,
         const void *descriptor,
         size_t descriptor_len)
 {
@@ -632,44 +490,40 @@ static inline HRESULT srs_set_descriptor(
             exported, name, (const uint8_t *) descriptor, descriptor_len);
 }
 
-/* Enumerates services, members (`service == NULL` for all), and connections; watches topology. */
-static inline void srs_enum_services(srs_ctx *ctx, srs_service_enum_fn callback, void *user_data)
-{
-    ctx->api->enum_services(ctx, callback, user_data);
-}
+/* Writes who has to do with whom on the bus, as lines of fields that tabs separate. `what` says
+   which lines:
 
-static inline void srs_enum_members(
-        srs_ctx *ctx, const char *service, srs_member_enum_fn callback, void *user_data)
-{
-    ctx->api->enum_members(ctx, service, callback, user_data);
-}
+       "services"       name, ID of the provider, its name
+       "members"        service, name, "state" or "hook", merge mode of a state (SRS_MERGE_*), then
+                        for a reference the service and the member that it is of and its transform
+                        as srs_add_ref takes it, then the descriptor in hex.
+                        "members <service>" for those of one service
+       "connections"    ID, ID of the plugin, its name, the service and the member through which it
+                        is connected, its label
+       "listeners"      ID of the plugin, its name, service, member: the subscribers of states and
+                        the handlers of hooks
 
-static inline void srs_enum_connections(
-        srs_ctx *ctx, srs_connection_enum_fn callback, void *user_data)
+   In a field "\\", "\t" and "\n" stand for a backslash, a tab and a line break. Later versions
+   may add fields at the end of a line. `write_out` is called once, with all of it. */
+static inline void srs_graph(
+        srs_ctx *ctx, const char *what, srs_write_bytes_fn write_out, void *write_data)
 {
-    ctx->api->enum_connections(ctx, callback, user_data);
-}
-
-/* Who hears what: the subscribers of states and the handlers of hooks. Those that set states are
-   in `srs_enum_connections`. */
-static inline void srs_enum_listeners(srs_ctx *ctx, srs_listener_enum_fn callback, void *user_data)
-{
-    ctx->api->enum_listeners(ctx, callback, user_data);
+    ctx->api->graph(ctx, what, write_out, write_data);
 }
 
 /* Describes settings that the plugin only knows of while it runs, such as one for each thing that
-   it finds. Users read of them in the config as of those of `srs_reg_setting`, with their
-   defaults. They take the place of those described this way before, and are forgotten when the
-   plugin stops. What is checked and what the plugin gets as its settings stay as registered, so register
-   "*" to go with them and fill in their defaults yourself. */
-static inline HRESULT srs_describe_settings(srs_ctx *ctx, const srs_setting *settings, size_t count,
-                                            const srs_setting_text *texts, size_t text_count)
+   it finds: `about` has them as the manifest has settings, in tables `[about.<key>]`. Users read
+   of them in the config as of those of the manifest, with their defaults. They take the place of
+   those described this way before, and are forgotten when the plugin stops. What is checked and
+   what the plugin gets as its settings stay as the manifest says, so have "*" there to go with
+   them and fill in their defaults yourself. */
+static inline HRESULT srs_describe_settings(srs_ctx *ctx, const char *about)
 {
-    return ctx->api->describe_settings(ctx, settings, count, texts, text_count);
+    return ctx->api->describe_settings(ctx, about);
 }
 
 /* Says which settings of the plugin's section, of those that are set, are nothing to it: with "*"
-   registered, srs takes every key there as one that the plugin uses, so the plugin sees to what
+   in the manifest, srs takes every key there as one that the plugin uses, so the plugin sees to what
    they are itself. Those of `aside` are turned off in the config, where they stay until the plugin
    describes them by name (srs_describe_settings); those of `dropped` are removed from it. Both
    take the place of those said before, and are forgotten when the plugin stops. */
@@ -679,9 +533,8 @@ static inline HRESULT srs_unused_settings(srs_ctx *ctx, const char *const *aside
     return ctx->api->unused_settings(ctx, aside, aside_count, dropped, dropped_count);
 }
 
-/* Runs `callback` whenever what srs_enum_services, srs_enum_members, srs_enum_connections and
-   srs_enum_listeners give has changed, with a sequence number that grows. Several changes at once
-   may be told as one. */
+/* Runs `callback` whenever what srs_graph gives has changed, with a sequence number that grows.
+   Several changes at once may be told as one. */
 static inline HRESULT srs_on_topology(srs_ctx *ctx, srs_topology_fn callback, void *user_data)
 {
     return ctx->api->on_topology(ctx, callback, user_data);
@@ -699,15 +552,17 @@ static inline HRESULT srs_add_loader(srs_ctx *ctx, srs_loader_fn callback, void 
 /* A device of the cabinet is a hook that only one plugin can have, in the service `raw.<kind>` of
    its kind: `nfc` of `raw.nfc`, the light boards `led_1p` and `led_2p` of `raw.led15070`. The
    state `devices` of that service lists them, one per line as in `declare` of the service
-   `devices`. NULL if the service has no such device. Declare `raw.<kind>` with srs_reg_use, or
-   wait for it with srs_when. */
+   `devices`. NULL if the service has no such device. Have `raw.<kind>` in `uses` of the manifest,
+   or wait for it with srs_when. */
 static inline srs_hook_ref *srs_device(srs_interface *raw, const char *id)
 {
     return raw->api->get_hook(raw, id);
 }
 
 /* Makes `id` a device of the service `svc`, which only whoever says what the cabinet has does:
-   the built-in `devices` for what plugins declare in its state `declare`. srs runs the hook with
+   the built-in `devices` for what plugins declare in its state `declare`. `spec` says how the game
+   reaches it, as TOML: `kind = "virtual"`; `kind = "serial"` with `port` and `baud`; `kind = "hid"`
+   with `path`, `report_len` and `period_us`; `kind = "ioctl"` with `path`. srs runs the hook with
    each message of the game and gives the game what the handler writes back. The first byte of a
    message says what it is:
 
@@ -722,11 +577,9 @@ static inline srs_hook_ref *srs_device(srs_interface *raw, const char *id)
    A handler that writes nothing back has nothing to say: the game gets S_OK and no bytes, and
    the usual handling for an IOCTL. srs_claim_device attaches a handler that turns the messages
    into the calls of a srs_raw_device. */
-static inline srs_hook *srs_add_device(
-        srs_exported *svc, const char *id, uint32_t kind, const char *path,
-        uint32_t param0, uint32_t param1)
+static inline srs_hook *srs_add_device(srs_exported *svc, const char *id, const char *spec)
 {
-    return svc->api->add_device(svc, id, kind, path, param0, param1);
+    return svc->api->add_device(svc, id, spec);
 }
 
 /* ---- Commands ----
@@ -937,73 +790,63 @@ static inline void srs_reply(srs_command *cmd, const void *data, size_t len)
 
 /* ---- Registration & Global Services ---- */
 
-static inline void srs_reg_name(srs_registrar *reg, const char *name)
+/* Registers the plugin, in `srs_plugin_register`: `manifest` says what it is, and `init` runs once
+   all the services that it uses are there, and again if the plugin is started again after it was
+   stopped. The manifest is TOML. All of it may be left out:
+
+       min_srs = "0.5.0"          # the first version of srs that it runs with
+       games = ["SDEZ"]           # the games that it is for, any without it
+       provides = ["example"]     # services that it opens with srs_open_service
+       uses = ["nfc"]             # services that it resolves with srs_resolve_service
+       resident = true            # it cannot be stopped before srs ends, as it cannot start
+                                  # over; it cannot use services except in srs_when
+       game_files = ["..."]       # for the plugin of a game: what the game looks like on disk,
+                                  # see "Games" in docs/plugins.md
+
+       [category]                 # what it is for, in a word: lists of plugins show those of a
+       order = 300                # category together, the categories by their order. Those of srs:
+       en = "Lights"              # 100 Input, 200 Card readers, 300 Lights, 400 Network,
+       zh = "灯光"                # 500 Cabinet, 600 Game, 700 srs
+
+       [about]                    # what the plugin is called and what it does, by language
+       en = ["Example", "What it does."]
+
+       [about.port]               # a setting `port` in the plugin's section of srs.toml. The user
+       default = 5                # is told about any others there
+       min = 1                    # for numbers
+       max = 16
+       level = "advanced"         # written with a warning not to change it without knowing why;
+                                  # "hidden" for one that is not written to the config
+       secret = true              # a token, a password or the like: nobody is told what it is
+       en = ["Port", "The COM port of the reader."]
+
+       [about.token]              # a setting without a default says what it is: "bool", "int",
+       type = "string"            # "string", "list", or "any"
+
+   A key may have dots, for a section in the plugin's own, such as "keyboard.test", whose table
+   `[about.keyboard]` has the texts of that section; "*" stands for any key, and "urls.*" for any
+   of the section "urls": srs gives those to the plugin as they are, which sees to what they are
+   itself. Say in the texts what the user has, wants and gets to see, rather than how it works.
+   Text in single quotes is as it is, so there is nothing to escape in C; in double quotes, `\n`
+   is a line break, for a description of several lines. srs says in its log what it does not know
+   of a manifest and leaves it out: a plugin that needs srs to know it says so with `min_srs`.
+
+   The name of the plugin, its version and the URL of its update manifest (see "Updates" in
+   docs/plugins.md) are SRS_PLUGIN_NAME, SRS_PLUGIN_VERSION and SRS_PLUGIN_UPDATE_URL, defined
+   before this header is included, and not in the manifest. A loader (srs_add_loader) registers
+   the plugins that it makes of other files the same way, with `name`, `version` and `update_url`
+   in the manifest. */
+static inline HRESULT srs_register(
+        srs_registrar *reg, const char *manifest, srs_init_fn init, void *init_data)
 {
-    reg->set_name(reg->opaque, name);
+    if (reg == NULL || reg->abi_version != SRS_ABI_VERSION) {
+        return E_NOTIMPL;
+    }
+
+    return reg->add_plugin(reg->opaque, manifest, init, init_data);
 }
 
-static inline void srs_reg_version(srs_registrar *reg, const char *version)
-{
-    reg->set_version(reg->opaque, version);
-}
-
-static inline void srs_reg_game(srs_registrar *reg, const char *game_id)
-{
-    reg->add_game(reg->opaque, game_id);
-}
-
-static inline void srs_reg_min_srs(srs_registrar *reg, const char *min_srs)
-{
-    reg->set_min_srs(reg->opaque, min_srs);
-}
-
-static inline void srs_reg_provide_service(srs_registrar *reg, const char *name)
-{
-    reg->provide_service(reg->opaque, name);
-}
-
-static inline void srs_reg_use_service(srs_registrar *reg, const char *name)
-{
-    reg->use_service(reg->opaque, name);
-}
-
-/* For plugins that cannot be stopped before srs ends, as they cannot start over. They cannot use
-   services except in srs_when. */
-static inline void srs_reg_resident(srs_registrar *reg)
-{
-    reg->set_resident(reg->opaque);
-}
-
-static inline void srs_reg_on_init(srs_registrar *reg, srs_init_fn init, void *init_data)
-{
-    reg->set_init(reg->opaque, init, init_data);
-}
-
-/* The URL of the update manifest of this DLL, see "Updates" in docs/plugins.md. srs downloads new
-   versions from there, checks them, and puts them in place of the DLL for its next start. */
-static inline void srs_reg_update_url(srs_registrar *reg, const char *url)
-{
-    reg->set_update_url(reg->opaque, url);
-}
-
-/* For the plugin of a game: what the game looks like on disk, for srs to recognize it, as text. See
-   "Games" in docs/plugins.md. Its IDs are those of `srs_reg_game`, the most common one first. */
-static inline void srs_reg_game_files(srs_registrar *reg, const char *text)
-{
-    reg->add_game_files(reg->opaque, text);
-}
-
-/* What the plugin is for, in a word such as "Lights", in the language `lang` ("en", "zh", "ja"):
-   lists of plugins show those of a category together, the categories by their `order`. Call it
-   once for each language. Those of srs: 100 Input, 200 Card readers, 300 Lights, 400 Network,
-   500 Cabinet, 600 Game, 700 srs. */
-static inline void srs_reg_category(
-        srs_registrar *reg, uint32_t order, const char *lang, const char *name)
-{
-    reg->add_category(reg->opaque, order, lang, name);
-}
-
-/* Opens a service that the plugin has declared with srs_reg_provide_service. One declared with a
+/* Opens a service that the plugin has in `provides` of its manifest. One declared with a
    name that ends in ".*", such as "raw.*", stands for any service of that beginning: the plugin
    opens those that it has while it runs, at any time. */
 static inline srs_exported *srs_open_service(srs_ctx *ctx, const char *name)
@@ -1179,66 +1022,6 @@ static inline HRESULT srs_on_update(srs_ctx *ctx, srs_update_fn callback, void *
     return ctx->api->on_update(ctx, callback, user_data);
 }
 
-/* These describe settings. The user is told about any others in the plugin's section. `flags` are
-   SRS_SETTING_*, or 0. */
-
-static inline void srs_reg_setting(
-        srs_registrar *reg, const char *key, uint32_t kind, const void *value, size_t len,
-        uint32_t flags)
-{
-    srs_setting setting;
-
-    memset(&setting, 0, sizeof(setting));
-    setting.struct_size = sizeof(setting);
-    setting.kind = kind;
-    setting.flags = flags;
-    setting.key = key;
-    setting.default_value = (const uint8_t *) value;
-    setting.default_len = len;
-    setting.min = INT64_MIN;
-    setting.max = INT64_MAX;
-    reg->add_setting(reg->opaque, &setting);
-}
-
-static inline void srs_reg_setting_bool(
-        srs_registrar *reg, const char *key, int value, uint32_t flags)
-{
-    uint8_t data[2] = { SRS_VALUE_BOOL, 0 };
-
-    data[1] = value != 0;
-    srs_reg_setting(reg, key, SRS_VALUE_BOOL, data, sizeof(data), flags);
-}
-
-static inline void srs_reg_setting_int(
-        srs_registrar *reg, const char *key, int64_t value, uint32_t flags)
-{
-    uint8_t data[9] = { SRS_VALUE_INT };
-
-    memcpy(data + 1, &value, sizeof(value));
-    srs_reg_setting(reg, key, SRS_VALUE_INT, data, sizeof(data), flags);
-}
-
-/* Up to 255 bytes of `value` */
-static inline void srs_reg_setting_string(
-        srs_registrar *reg, const char *key, const char *value, uint32_t flags)
-{
-    uint8_t data[256] = { SRS_VALUE_STR };
-    size_t len = strlen(value);
-
-    len = len < sizeof(data) ? len : sizeof(data) - 1;
-    memcpy(data + 1, value, len);
-    srs_reg_setting(reg, key, SRS_VALUE_STR, data, len + 1, flags);
-}
-
-/* What the setting `key`, or a section such as "keyboard" ("" for the plugin), is called and what it
-   does, in `lang`. Once for each language. Say what the user has, wants and gets to see, rather than
-   how it works. Lines of `doc` are separated by '\n'. */
-static inline void srs_reg_text(
-        srs_registrar *reg, const char *key, const char *lang, const char *name, const char *doc)
-{
-    reg->add_text(reg->opaque, key, lang, name, doc);
-}
-
 static inline uint32_t srs_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -1392,9 +1175,29 @@ static inline void srs_release_device(srs_hook_ref *device)
 
 /* Mirrors (`state != NULL`) or clears (`state == NULL`) a response state on a device: the game
    side answers requests that match `spec` from it by itself, while the plugin is the one that
-   has the device. */
+   has the device. `spec` is TOML:
+
+       kind = "serial_req_reply"   # hid_read, ioctl, serial_req_reply, serial_stream, write_behind
+       code = 0                    # of an IOCTL, or the period of a stream in microseconds
+       exact_len = 0               # how long a request is, 0 for any
+       key = [0x30]                # what a request starts with after its frame
+       mask = [0xff]               # which bits of `key` count, all without it
+       patches = [1, 2, 1]         # bytes copied from the request into the answer: from, to, how many
+
+       [framing]                   # how requests and answers are wrapped, raw without it
+       mode = "delimited"
+       sync = 0xe0
+       escape = "add"              # none, add, sub, xor
+       esc = 0xd0
+       esc_arg = 1
+       include_sync = true
+       len_offset = 0
+       len_bias = 0
+       min_body_len = 0
+       checksum = "sum"            # none, sum, neg_sum, xor
+       checksum_start = 0 */
 static inline HRESULT srs_device_mirror(
-        srs_hook_ref *device, const char *name, const srs_mirror_spec *spec, srs_state *state)
+        srs_hook_ref *device, const char *name, const char *spec, srs_state *state)
 {
     return device->api->hook_mirror(device, name, spec, state);
 }
@@ -1408,31 +1211,21 @@ static inline HRESULT srs_device_mirror(
 #endif
 
 /* What the DLL says of itself to srs, which reads it from the file before it loads the DLL: which
-   interface of srs it was made for. srs has two tables of functions for a plugin, `srs_api` and
-   `srs_registrar`; a plugin only calls the entries that it knew when it was built, so it says how
-   many of each it knows and what they are, as a number made of their names and types, and what
-   the structs and function types that go between the two are. srs takes a DLL that knows no more
-   than it has, where it has it. The numbers are those of this header, and a test of srs keeps them
-   at what its interface is: do not change them.
+   interface of srs it was made for, and what it is. srs has two tables of functions for a plugin,
+   `srs_api` and `srs_registrar`; a plugin only calls the entries that it knew when it was built,
+   so it says how many of each it knows and what they are, as a number made of their names and
+   types, and what the structs and function types that go between the two are. srs takes a DLL
+   that knows no more than it has, where it has it. The numbers are those of this header, and a
+   test of srs keeps them at what its interface is: do not change them.
 
-   Define SRS_PLUGIN_NAME, SRS_PLUGIN_VERSION and SRS_PLUGIN_UPDATE_URL (as for
-   `srs_reg_update_url`) before including this header, and register with the same:
-   `srs_reg_name(reg, SRS_PLUGIN_NAME)`. They are what srs knows of a DLL that it does not load. */
-#define SRS_INTERFACE_API_COUNT 54
-#define SRS_INTERFACE_API 0x11d8b39b1fb9d9dcULL
-#define SRS_INTERFACE_REGISTRAR_COUNT 16
-#define SRS_INTERFACE_REGISTRAR 0x3b3b34e4d73a01edULL
-#define SRS_INTERFACE_REST 0xce776a125747ffedULL
-
-#ifndef SRS_PLUGIN_NAME
-#define SRS_PLUGIN_NAME ""
-#endif
-#ifndef SRS_PLUGIN_VERSION
-#define SRS_PLUGIN_VERSION ""
-#endif
-#ifndef SRS_PLUGIN_UPDATE_URL
-#define SRS_PLUGIN_UPDATE_URL ""
-#endif
+   Define SRS_PLUGIN_NAME, and SRS_PLUGIN_VERSION and SRS_PLUGIN_UPDATE_URL if the plugin has
+   them, before including this header in one file of the plugin: that is where it says its name,
+   which srs also reads of a DLL that it does not load, to update it. */
+#define SRS_INTERFACE_API_COUNT 51
+#define SRS_INTERFACE_API 0x99dbcc862ba65e68ULL
+#define SRS_INTERFACE_REGISTRAR_COUNT 4
+#define SRS_INTERFACE_REGISTRAR 0x65a26f180d755347ULL
+#define SRS_INTERFACE_REST 0xa147d4a2d63d46e6ULL
 
 typedef struct srs_dll_interface {
     char magic[8];
@@ -1448,6 +1241,14 @@ typedef struct srs_dll_interface {
     char update_url[256];
 } srs_dll_interface;
 
+#ifdef SRS_PLUGIN_NAME
+#ifndef SRS_PLUGIN_VERSION
+#define SRS_PLUGIN_VERSION ""
+#endif
+#ifndef SRS_PLUGIN_UPDATE_URL
+#define SRS_PLUGIN_UPDATE_URL ""
+#endif
+
 SRS_EXPORT extern const srs_dll_interface srs_plugin_interface;
 __declspec(selectany) const srs_dll_interface srs_plugin_interface = {
     {'s', 'r', 's', '-', 'p', 'l', 'u', 'g'},
@@ -1462,6 +1263,7 @@ __declspec(selectany) const srs_dll_interface srs_plugin_interface = {
     SRS_PLUGIN_VERSION,
     SRS_PLUGIN_UPDATE_URL,
 };
+#endif
 
 /* Export `srs_plugin_register(srs_registrar *reg)` from your DLL using `SRS_EXPORT`. */
 typedef HRESULT (*srs_register_fn)(srs_registrar *reg);

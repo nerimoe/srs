@@ -5,6 +5,8 @@ They run inside `srs.exe` (separate from the game process), communicate with emu
 
 A plugin DLL says which interface of srs it was made for, in data that it exports as `srs_plugin_interface`; the SDK and the C header export it for you. srs reads it from the file before it loads the DLL, and does not load one that does not fit: it says so in the log and runs without it. The interface is two tables of functions (`Api`, which a running plugin calls, and `CRegistrar`, for registering) and the structs and function types that go between srs and plugins. A plugin only calls the entries that it knew when it was built, so it says how many of each table it knows and what they are, as a number made of their names and types, and srs compares that with as many entries of its own: a plugin goes on working, without being built again, when srs gets entries at the end of a table. When an entry goes, moves or changes, or anything of the rest changes, plugins built before are left out until they are built with the new SDK. Nothing is kept anywhere: the numbers are part of `srs.exe`, of each DLL, and of the C header, where a test of srs keeps them at what the interface is. A DLL of a plugin that srs does not load is offered to loaders (`Ctx::add_loader`), which may know how to run a plugin of another interface.
 
+What goes between srs and a plugin as functions and structs is kept to services, states, hooks and what starts and stops a plugin. Whatever describes something is text, where a thing more to say is a key or a word more, and not a change of the interface: what a plugin is (its [manifest](#the-manifest)), what its settings are, how the game reaches a device and what srs answers for it, how a reference turns values, and who has to do with whom on the bus. srs leaves out what it does not know of such a text and says so; `ABI_VERSION` changes, and with it every number above, when something in one comes to mean another thing.
+
 For the current runtime architecture, see [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md). For design history, see [`docs/HISTORY.md`](./HISTORY.md).
 
 ## Core Concepts
@@ -78,6 +80,41 @@ impl Plugin for MyPlugin {
 - The value returned by `start` is dropped once the plugin has stopped, so put whatever needs cleanup into it.
 
 More examples are in [examples](../examples).
+
+### The manifest
+
+A plugin registers with what it says of itself, as TOML, and with the function that starts it. `Plugin` and `config!` write it for you, and so does a `Registrar`, which loaders use (`Ctx::add_loader`); a plugin in C writes it out (see [C / C++ Plugins](#c--c-plugins)):
+
+```toml
+name = "example"           # these three only for a plugin that is not a DLL of its own,
+version = "1.2.0"          # which says them in what it exports
+update_url = "https://example.com/example.json"
+min_srs = "0.5.0"
+games = ["SDEZ"]
+provides = ["example"]
+uses = ["nfc"]
+resident = true
+game_files = ["..."]
+
+[category]
+order = 300
+en = "Lights"
+
+[about]                    # the section of the plugin itself: its name and what it does
+en = ["Example", "What it does."]
+
+[about.port]               # a setting, by its key in the section
+type = "string"            # bool, int, string, list, any; section for the text of a section.
+default = "COM5"           # Not needed with a default, which says it
+min = 0                    # for numbers
+max = 10
+level = "advanced"         # or hidden
+secret = true
+en = ["Port", "Where the reader is connected."]
+zh = ["端口", "读卡器连接的端口。"]
+```
+
+Settings are in the config in the order of their tables. A plugin DLL says its name, its version and where its updates are in what it exports as `srs_plugin_interface` (`export!` does, from `Plugin::NAME` and the others; in C, `SRS_PLUGIN_NAME` and the others), which srs reads without running anything of it; if its manifest says them too, they have to be the same. srs says in the log which keys of a manifest it does not know, and leaves them out: a plugin that needs srs to know one says from which version on, in `min_srs`.
 
 ## Settings
 
@@ -201,7 +238,7 @@ impl Plugin for MyPlugin {
 }
 ```
 
-In C, define `SRS_PLUGIN_UPDATE_URL` before including the header and call `srs_reg_update_url(reg, SRS_PLUGIN_UPDATE_URL)` in `srs_plugin_register`; with a `Registrar`, `reg.update_url(...)`.
+In C, define `SRS_PLUGIN_UPDATE_URL` before including the header; with `export_fn!`, it is the third argument of `CInterface::of`.
 
 A few seconds after srs starts, the built-in `update` plugin checks `srs.exe` and every such plugin, one after the other, all the same way:
 
@@ -218,11 +255,11 @@ A few seconds after srs starts, the built-in `update` plugin checks `srs.exe` an
    ```
 
    `url` is absolute or relative to the manifest. Every address is `https://`: the manifest's, the DLL's, and `mirror` in front of them. The SHA-256 comes the same way as the DLL it vouches for, so over plain HTTP anyone on the way could hand over a DLL of theirs, with its hash; a redirect from HTTPS to HTTP is refused, too. `target` may be left out; for a plugin it may name any `x86_64-pc-windows-*`, as it is the machine that counts, while `srs.exe` takes only `x86_64-pc-windows-msvc`.
-2. It compares `version` with the version the plugin registers with (`Plugin::VERSION`, by default that of the crate; `srs_reg_version`), both `major.minor.patch` with an optional `v` in front. A higher one is an update. A pre-release of the same version (`1.2.5-dev.abc1234`) is one too, unless the DLL already is that file, by its SHA-256; that is how rolling pre-releases work.
+2. It compares `version` with the version the plugin registers with (`Plugin::VERSION`, by default that of the crate; `SRS_PLUGIN_VERSION`), both `major.minor.patch` with an optional `v` in front. A higher one is an update. A pre-release of the same version (`1.2.5-dev.abc1234`) is one too, unless the DLL already is that file, by its SHA-256; that is how rolling pre-releases work.
 3. It downloads the DLL and checks its SHA-256, that it is an x64 DLL that exports `srs_plugin_register` and is for the interface of this srs, and that it is that plugin: a separate `srs.exe --check-plugin <dll>` process loads it and lets it register, without starting it, and the name has to be the same and the version that of the manifest. No code of the download runs in the srs that runs the game. Keep `DllMain` and `srs_plugin_register` free of side effects.
 4. It puts the new DLL in place of the one in the plugins folder. The download waits in the folder `.srs-update` inside the plugins folder until then; srs takes plugins only from files directly in the plugins folder, so a download left there by an srs that ended half-way is never taken for one. The plugin goes on running from its copy of the old one; the new one starts when srs starts again. `srs.exe` is replaced the same way, from `srs.exe.tmp` next to it.
 
-Only plugins loaded from a DLL of their own can be updated, not those that a loader makes from other files. srs takes the plugin's name from the DLL and its update URL from what it registers; it knows nothing more about it.
+Only plugins loaded from a DLL of their own can be updated, not those that a loader makes from other files. srs takes the plugin's name, its version and its update URL from what the DLL says of itself in its file; it knows nothing more about it.
 
 A plugin DLL that srs does not load, as it is for another interface of srs, is updated the same way: its name, version and update URL are in what it says of itself in its file (`srs_plugin_interface`), which srs reads without running anything of it. So when the interface of srs changes, a plugin that has a version for the new one comes back by itself, at the start after srs has got it. Until there is such a version, the log says `Update: example 1.2.5 is not for this version of srs, and no later version of it is there yet`, and the page of `update` shows it as not used. A DLL made before plugins said this (before srs 0.4.2) has to be replaced by hand.
 
@@ -256,7 +293,7 @@ impl Plugin for MyGame {
 
 srs looks for the exe in the folder that it runs in, and in `bin` and `Package` there; other files are named from where the exe is. What it finds becomes `game_id`, `platform_id` and `game_version` of `srs` and `game` of `launch`, and decides which plugins run. This is data, not code, since the plugin of a game only runs once the game is known. Of several plugins that know an exe, external ones come first, the one loaded last before the others.
 
-In C, `srs_reg_game_files(reg, text)` takes the same as text, one thing per line, with the IDs from `srs_reg_game`:
+In C, `game_files` of the manifest takes the same as text, one thing per line, with the IDs from `games`:
 
 ```text
 exe mine.exe
@@ -325,19 +362,38 @@ If commands belong together, call `cmd.hold()` with the first one. From then on 
 
 ## C / C++ Plugins
 
-Define `SRS_PLUGIN_NAME` and `SRS_PLUGIN_VERSION` (and `SRS_PLUGIN_UPDATE_URL`, if the plugin has one), include `include/srs_plugin.h`, and export `SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)`, which registers with the same (`srs_reg_name(reg, SRS_PLUGIN_NAME)`): the header puts them into what the DLL says of itself, for when srs does not load it.
+Define `SRS_PLUGIN_NAME` and `SRS_PLUGIN_VERSION` (and `SRS_PLUGIN_UPDATE_URL`, if the plugin has one), include `include/srs_plugin.h`, and export `srs_plugin_register`, which registers the plugin with its [manifest](#the-manifest) and its `init`:
+
+```c
+#define SRS_PLUGIN_NAME "example"
+#define SRS_PLUGIN_VERSION "1.0.0"
+#include "srs_plugin.h"
+
+static const char manifest[] =
+    "uses = ['nfc']\n"
+    "[about.port]\n"
+    "default = 5\n"
+    "en = ['Port', 'The COM port of the reader.']\n";
+
+SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)
+{
+    return srs_register(reg, manifest, init, NULL);
+}
+```
+
+Text in single quotes is as it is, so there is nothing to escape in C. The header puts the name and the version into what the DLL says of itself, in the file that defines them.
 
 - `srs_state_*` subscriptions are asynchronous (callbacks run on your plugin's own thread, so slow work is safe); `srs_on_command` and `srs_on_reply` are synchronous on the mux worker thread and are disabled if they stall past 1.5 seconds.
 
-- Registration: `srs_reg_name`, `srs_reg_version`, `srs_reg_game`, `srs_reg_min_srs`, `srs_reg_provide_service`, `srs_reg_use_service`, `srs_reg_resident`, `srs_reg_update_url` (see [Updates](#updates)), `srs_reg_category` (what the plugin is for, in a word by language: lists of plugins show those of a category together. In Rust `Plugin::CATEGORY`, with those for SEGA's cabinets in `srs_sega::category`: `INPUT`, `CARDS`, `LIGHTS`, `NETWORK`, `CABINET`, `GAME`, `SRS`; srs knows the meaning of none), `srs_reg_on_init`
-- Services: `srs_open_service(ctx, "name")`, `srs_resolve_service(ctx, "name")`. A service is there while it is open, so one may be opened later than in `init`. One that is registered with a name ending in `.*` (`srs_reg_provide_service(reg, "raw.*")`) stands for any service of that beginning, to open as the plugin learns that it has it, and `srs_close_service` takes it back
-- Settings: described with `srs_reg_setting_bool`, `srs_reg_setting_int`, `srs_reg_setting_string` (with `SRS_SETTING_ADVANCED` or `SRS_SETTING_HIDDEN` if need be) and `srs_reg_text` for each language, read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`. Texts other than ASCII need `cl /utf-8`.
-- Primitives & Connections: `srs_add_state` (with `SRS_MERGE_{HIGHEST,OR,MAX,LATEST,KEYED}`), `srs_get_state`, `srs_open_state`, `srs_state_set`, `srs_state_release`, `srs_state_close`, `srs_state_value`, `srs_state_sources`, `srs_state_subscribe` (takes an optional `srs_drop_fn` destructor called once when the subscription ends and returns `srs_subscription *`), `srs_state_unsubscribe`, `srs_subscription_feeds`, `srs_state_forward` / `srs_state_unforward` (`srs_forward *`), `srs_state_has_subscribers`, `srs_add_ref` (with `srs_transform` / `SRS_TRANSFORM_*`), `srs_set_descriptor`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty` / `srs_hook_count`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_has_member`
-- Topology & Graph: `srs_enum_services`, `srs_enum_members`, `srs_enum_connections`, `srs_enum_listeners`, `srs_on_topology` (a callback whenever any of these has changed; nothing waits for a change)
+- Registration: `srs_register`, with the manifest. Its `[category]` is what the plugin is for, in a word by language: lists of plugins show those of a category together (in Rust `Plugin::CATEGORY`, with those for SEGA's cabinets in `srs_sega::category`: `INPUT`, `CARDS`, `LIGHTS`, `NETWORK`, `CABINET`, `GAME`, `SRS`; srs knows the meaning of none)
+- Services: `srs_open_service(ctx, "name")`, `srs_resolve_service(ctx, "name")`. A service is there while it is open, so one may be opened later than in `init`. One that is in `provides` with a name ending in `.*` (`provides = ['raw.*']`) stands for any service of that beginning, to open as the plugin learns that it has it, and `srs_close_service` takes it back
+- Settings: described in the manifest, in `[about.<key>]`, and those that the plugin only knows of while it runs with `srs_describe_settings`, which takes such tables; read with `srs_setting_bool`, `srs_setting_int`, `srs_setting_string`; `srs_on_update`. Texts other than ASCII need `cl /utf-8`.
+- Primitives & Connections: `srs_add_state` (with `SRS_MERGE_{HIGHEST,OR,MAX,LATEST,KEYED}`), `srs_get_state`, `srs_open_state`, `srs_state_set`, `srs_state_release`, `srs_state_close`, `srs_state_value`, `srs_state_sources`, `srs_state_subscribe` (takes an optional `srs_drop_fn` destructor called once when the subscription ends and returns `srs_subscription *`), `srs_state_unsubscribe`, `srs_subscription_feeds`, `srs_state_forward` / `srs_state_unforward` (`srs_forward *`), `srs_state_has_subscribers`, `srs_add_ref` (with its transform as a line, such as `bits 1 4 0:10`), `srs_set_descriptor`, `srs_add_hook` / `srs_add_exclusive_hook` (`srs_hook *`), `srs_hook_ref_of` / `srs_get_hook` (`srs_hook_ref *`), `srs_hook_attach` / `srs_hook_is_empty` / `srs_hook_count`, `srs_hook_run` / `srs_hook_run_from` / `srs_hook_detach_stuck`, `srs_has_member`
+- Topology & Graph: `srs_graph` writes the services, the members, the connections or the listeners, as lines of fields that tabs separate; `srs_on_topology` (a callback whenever any of these has changed; nothing waits for a change)
 - Services that come and go: `srs_when`
 - Cleanup: `srs_on_stop`, `srs_is_stopping`
 - Commands: `srs_on_command`, `srs_on_reply`, `srs_claim_commands`, `srs_reply`, `srs_answer`, `srs_set_status`, `srs_hold`, `srs_release`, `srs_keep`, `srs_require_per_read`, `srs_command_is_prebuild`
-- Raw devices & mirrors: a device is a hook of its service `raw.<kind>` that only one plugin can have, and srs runs it with each message of the game (`SRS_DEVICE_*`, see `srs_add_device`). `srs_device`, `srs_claim_device` (turns the messages into the calls of a `srs_raw_device`), `srs_release_device`, `srs_device_mirror` (`CMirrorSpec`, `CMirrorPatch`, `MirrorKind`, `WireFraming`; up to 16 keyed slots per device); `srs_add_device` is for whoever says what the cabinet has, which is the built-in `devices`
+- Raw devices & mirrors: a device is a hook of its service `raw.<kind>` that only one plugin can have, and srs runs it with each message of the game (`SRS_DEVICE_*`, see `srs_add_device`). `srs_device`, `srs_claim_device` (turns the messages into the calls of a `srs_raw_device`), `srs_release_device`, `srs_device_mirror` (what srs answers by itself, as TOML: kind, key, patches and framing; up to 16 keyed slots per device); `srs_add_device` (how the game reaches it, as TOML) is for whoever says what the cabinet has, which is the built-in `devices`
 
 ## Built-in Services
 

@@ -6,8 +6,8 @@
 #include <stdio.h>
 #include <stdint.h>
 
-/* What the plugin is, said once: the header puts it into what the DLL says of itself, and
-   `srs_plugin_register` below registers the same. */
+/* What the plugin is: the header puts it into what the DLL says of itself, which srs reads
+   from the file. */
 #define SRS_PLUGIN_NAME "lights"
 #define SRS_PLUGIN_VERSION "0.1.0"
 
@@ -105,26 +105,29 @@ static HRESULT init(void *user_data, srs_ctx *ctx)
     return S_OK;
 }
 
+/* What the plugin uses and what its settings are, as TOML. Text in single quotes is as it is. */
+static const char manifest[] =
+    "uses = ['nfc', 'mux.nfc']\n"
+    "\n"
+    "[about]\n"
+    "en = ['Reader lights', 'Logs what the card reader shows, and answers the game with a version of its own.']\n"
+    "zh = ['读卡器灯光', '在日志里记下读卡器的灯光，并可向游戏报告指定的读卡器版本。']\n"
+    "ja = ['リーダーのライト', 'カードリーダーのライトをログに記録し、指定したバージョンをゲームに返します。']\n"
+    "\n"
+    "[about.show_light]\n"
+    "default = true\n"
+    "en = ['Log the light', 'Also logs the color of the light.']\n"
+    "zh = ['记录灯光', '同时在日志里记下灯光的颜色。']\n"
+    "ja = ['ライトを記録', 'ライトの色もログに記録します。']\n"
+    "\n"
+    "[about.fw_version]\n"
+    "default = ''\n"
+    "level = 'advanced'\n"
+    "en = ['Reader version', 'The version of the reader that the game gets to see. Empty for that of srs.']\n"
+    "zh = ['读卡器版本', '游戏看到的读卡器版本。留空则使用 srs 的。']\n"
+    "ja = ['リーダーのバージョン', 'ゲームに見せるリーダーのバージョン。空欄なら srs のものを使います。']\n";
+
 SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)
 {
-    srs_reg_name(reg, SRS_PLUGIN_NAME);
-    srs_reg_version(reg, SRS_PLUGIN_VERSION);
-    srs_reg_use_service(reg, "nfc");
-    srs_reg_use_service(reg, "mux.nfc");
-    srs_reg_text(reg, "", "en", "Reader lights", "Logs what the card reader shows, and answers the game with a version of its own.");
-    srs_reg_text(reg, "", "zh", "读卡器灯光", "在日志里记下读卡器的灯光，并可向游戏报告指定的读卡器版本。");
-    srs_reg_text(reg, "", "ja", "リーダーのライト", "カードリーダーのライトをログに記録し、指定したバージョンをゲームに返します。");
-
-    srs_reg_setting_bool(reg, "show_light", 1, 0);
-    srs_reg_text(reg, "show_light", "en", "Log the light", "Also logs the color of the light.");
-    srs_reg_text(reg, "show_light", "zh", "记录灯光", "同时在日志里记下灯光的颜色。");
-    srs_reg_text(reg, "show_light", "ja", "ライトを記録", "ライトの色もログに記録します。");
-
-    srs_reg_setting_string(reg, "fw_version", "", SRS_SETTING_ADVANCED);
-    srs_reg_text(reg, "fw_version", "en", "Reader version", "The version of the reader that the game gets to see. Empty for that of srs.");
-    srs_reg_text(reg, "fw_version", "zh", "读卡器版本", "游戏看到的读卡器版本。留空则使用 srs 的。");
-    srs_reg_text(reg, "fw_version", "ja", "リーダーのバージョン", "ゲームに見せるリーダーのバージョン。空欄なら srs のものを使います。");
-    srs_reg_on_init(reg, init, NULL);
-
-    return S_OK;
+    return srs_register(reg, manifest, init, NULL);
 }

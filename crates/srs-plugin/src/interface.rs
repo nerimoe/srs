@@ -27,13 +27,13 @@ pub const EXPORT: &str = "srs_plugin_interface";
 pub const MAGIC: [u8; 8] = *b"srs-plug";
 
 /// How many entries [`Api`](crate::abi::Api) has, and what they are.
-pub const API_COUNT: u32 = 54;
-pub const API: u64 = 0x11d8b39b1fb9d9dc;
+pub const API_COUNT: u32 = 51;
+pub const API: u64 = 0x99dbcc862ba65e68;
 /// The same for [`CRegistrar`](crate::abi::CRegistrar).
-pub const REGISTRAR_COUNT: u32 = 16;
-pub const REGISTRAR: u64 = 0x3b3b34e4d73a01ed;
+pub const REGISTRAR_COUNT: u32 = 4;
+pub const REGISTRAR: u64 = 0x65a26f180d755347;
 /// What everything else in `abi.rs` is.
-pub const REST: u64 = 0xce776a125747ffed;
+pub const REST: u64 = 0xa147d4a2d63d46e6;
 
 /// What a plugin DLL says of itself to whoever reads the file. Text ends with a zero byte, and
 /// what does not fit is cut off.
@@ -293,7 +293,7 @@ mod tests {
             (own.api.len() - 1, own.registrar.len() - 1),
             (entries("Api"), entries("CRegistrar"))
         );
-        assert!(own.api.len() > 40 && own.registrar.len() > 12, "{own:?}");
+        assert!(own.api.len() > 40 && own.registrar.len() > 3, "{own:?}");
         let mut all = own.api.clone();
         all.sort_unstable();
         all.dedup();
