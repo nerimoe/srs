@@ -23,7 +23,7 @@ exclude = ["third_party/senbei"]
 default-members = ["crates/srs"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 
 [workspace.dependencies]
