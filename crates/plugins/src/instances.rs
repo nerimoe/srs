@@ -351,14 +351,15 @@ impl Instances {
         self.configure(context);
         let unknown = self.unknown.lock().unwrap();
         for file in unknown.iter().filter(|f| f.is_dll() && came.iter().any(|p| p == f.path())) {
-            dprintf!("Plugins: {} is not used: it is not a plugin\n", file.file_name());
+            dprintf!("Plugins: {} is not used: {}\n", file.file_name(), file.why());
         }
     }
 
-    /// Files that still nobody knows.
-    pub fn unknown_files(&self) -> Vec<String> {
+    /// Files that still nobody knows, and why each is not used.
+    pub fn unknown_files(&self) -> Vec<(String, String)> {
         let unknown = self.unknown.lock().unwrap();
-        unknown.iter().filter(|f| f.is_dll()).map(Unknown::file_name).collect()
+        let dlls = unknown.iter().filter(|f| f.is_dll());
+        dlls.map(|f| (f.file_name(), f.why().to_string())).collect()
     }
 
     /// `init` runs whenever all services `spec` uses are there, until `owner` stops. May be called
@@ -2429,7 +2430,8 @@ mod tests {
         ]);
         c.instances.settle(c);
         assert_eq!(c.instances.running(), ["handled", "loader"]);
-        assert_eq!(c.instances.unknown_files(), ["c.dll"]);
+        let unknown = [("c.dll".to_string(), "it is not a plugin".to_string())];
+        assert_eq!(c.instances.unknown_files(), unknown);
         c.instances.stop_all(c);
     }
 
@@ -2461,7 +2463,8 @@ mod tests {
             ],
         );
         assert_eq!(c.instances.running(), ["handled", "late", "loader"]);
-        assert_eq!(c.instances.unknown_files(), ["c.dll"]);
+        let unknown = [("c.dll".to_string(), "it is not a plugin".to_string())];
+        assert_eq!(c.instances.unknown_files(), unknown);
         c.instances.stop_all(c);
     }
 }

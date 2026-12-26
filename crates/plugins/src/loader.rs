@@ -17,6 +17,7 @@ use srs_plugin::abi::{
     CFile, CRegistrar, CSetting, InitFn, RegisterFn, Str, ABI_VERSION, E_NOTIMPL, SETTING_ADVANCED,
     SETTING_HIDDEN, SETTING_SECRET,
 };
+use srs_plugin::interface::{self, CInterface, Shape};
 use srs_plugin::plugin::register;
 use srs_plugin::Registrar;
 use winhook::dprintf;
@@ -24,7 +25,7 @@ use winhook::toml::{TomlDoc, TomlValue};
 
 use crate::config::{Level, Setting, Text, SECTION};
 use crate::core::{self, Core, CoreBridge};
-use crate::exports::{inspect, Dll};
+use crate::exports::{exported, inspect, Dll};
 use crate::host::{Context, Loader, UserData, Version};
 use crate::instances::{self, Spec};
 use crate::{
@@ -142,12 +143,19 @@ pub struct Unknown {
     path: PathBuf,
     exports: Vec<String>,
     order: PluginOrder,
+    /// For a plugin of srs that srs does not load itself, why not.
+    why: Option<String>,
 }
 
 impl Unknown {
     #[cfg(test)]
     pub fn for_test(path: impl Into<PathBuf>, exports: Vec<String>) -> Self {
-        Self { path: path.into(), exports, order: PluginOrder::external(0, 0) }
+        Self { path: path.into(), exports, order: PluginOrder::external(0, 0), why: None }
+    }
+
+    /// Why it is not used, if no loader takes it.
+    pub fn why(&self) -> &str {
+        self.why.as_deref().unwrap_or("it is not a plugin")
     }
 
     /// Others may be anything, so there is no need to mention them.
@@ -400,8 +408,30 @@ pub(crate) fn collect_builtin(
     .expect("built-in plugin registration failed")
 }
 
-/// A `u32` that tells the plugin's ABI version before anything in it is called.
-const ABI_EXPORT: &str = "srs_plugin_abi";
+/// What a DLL exports that is a plugin of srs.
+pub const REGISTER: &str = "srs_plugin_register";
+
+/// Whether the plugin DLL `file` is for the interface that this srs has, which it says in what
+/// it exports ([`srs_plugin::interface`]). `Err` says why it is not, for the user. Read from the
+/// file, so that nothing of a DLL that does not fit runs: its calls would go to other functions
+/// than it means, or to none.
+pub fn fits(file: &[u8]) -> Result<(), String> {
+    let said = exported(file, interface::EXPORT).and_then(CInterface::read);
+    let Some(said) = said else {
+        return Err("it does not say which interface of srs it is for, as plugins made for an \
+                    earlier srs do not: it needs to be updated"
+            .into());
+    };
+    if Shape::own().takes(&said) {
+        return Ok(());
+    }
+    let what = match (said.name(), said.version()) {
+        ("", _) => "it is".to_string(),
+        (name, "") => format!("it is {name}, which is"),
+        (name, version) => format!("it is {name} {version}, which is"),
+    };
+    Err(format!("{what} for another interface of srs than this srs has: update it, and srs"))
+}
 
 /// Loads a DLL that exports `srs_plugin_register`, from a copy. `Err` says why it is not used.
 pub fn load_native(path: &Path, order: PluginOrder) -> Result<Spec, String> {
@@ -413,19 +443,13 @@ pub fn load_native(path: &Path, order: PluginOrder) -> Result<Spec, String> {
 /// What the plugin DLL at `path` registers, from a copy that is loaded but not started. For a
 /// new version of a DLL, before it takes the place of the old one.
 pub fn register_copy(path: &Path) -> Result<Spec, String> {
+    fits(&std::fs::read(path).map_err(|e| e.to_string())?)?;
     register_native(&Library::load_copy(path)?, path, PluginOrder::external(0, 0))
 }
 
+/// Has a plugin DLL that fits ([`fits`]) say what it is.
 fn register_native(lib: &Library, path: &Path, order: PluginOrder) -> Result<Spec, String> {
-    let version = unsafe { lib.symbol::<*const u32>(ABI_EXPORT) }.ok_or("it has no ABI version")?;
-    match unsafe { version.read_unaligned() } {
-        ABI_VERSION => {}
-        other => {
-            return Err(format!("it was made for plugin ABI {other}, this srs has {ABI_VERSION}"))
-        }
-    }
-    let register =
-        unsafe { lib.symbol::<RegisterFn>("srs_plugin_register") }.ok_or("it has no register")?;
+    let register = unsafe { lib.symbol::<RegisterFn>(REGISTER) }.ok_or("it has no register")?;
     collect_registration(order, file_name(path), |c_reg| unsafe { register(c_reg) })
 }
 
@@ -537,18 +561,28 @@ pub fn look(
 ) -> std::result::Result<(Vec<Spec>, Vec<Unknown>), String> {
     let order = PluginOrder::external(0, position);
     let is_dll = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+    let bytes = if is_dll { std::fs::read(&path).unwrap_or_default() } else { Vec::new() };
     let dll = match is_dll {
-        true => std::fs::read(&path).map_or(Dll::Invalid, |bytes| inspect(&bytes)),
+        true => inspect(&bytes),
         false => Dll::Exports { names: Vec::new(), native: true },
     };
     match dll {
-        Dll::Exports { names, native } if names.iter().any(|e| e == ABI_EXPORT) => match native {
-            true => load_native(&path, order).map(|plugin| (vec![plugin], Vec::new())),
-            false => Err("it is not a 64-bit DLL".to_string()),
-        },
+        Dll::Exports { names, native } if names.iter().any(|e| e == REGISTER) => {
+            match (native, fits(&bytes)) {
+                (false, _) => Err("it is not a 64-bit DLL".to_string()),
+                (true, Ok(())) => {
+                    load_native(&path, order).map(|plugin| (vec![plugin], Vec::new()))
+                }
+                // A loader may know how to run a plugin of another interface.
+                (true, Err(why)) => {
+                    let why = Some(why);
+                    Ok((Vec::new(), vec![Unknown { path, exports: names, order, why }]))
+                }
+            }
+        }
         // Loaders may know what to do with it, also with one of another kind.
         Dll::Exports { names, .. } => {
-            Ok((Vec::new(), vec![Unknown { path, exports: names, order }]))
+            Ok((Vec::new(), vec![Unknown { path, exports: names, order, why: None }]))
         }
         Dll::Invalid => Err("it is not a DLL".to_string()),
     }
@@ -728,8 +762,8 @@ impl Host {
         if !self.config.exists() {
             dprintf!("Config: there is no {}, using defaults\n", self.config.display());
         }
-        for file in context.instances.unknown_files() {
-            dprintf!("Plugins: {file} is not used: it is not a plugin\n");
+        for (file, why) in context.instances.unknown_files() {
+            dprintf!("Plugins: {file} is not used: {why}\n");
         }
 
         context.bus.log_handlers();

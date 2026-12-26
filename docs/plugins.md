@@ -1,9 +1,9 @@
 # Writing srs Plugins (ABI 1)
 
-Plugins are 64-bit DLLs, also for x86 games, as they run in `srs.exe` and not in the game. They are placed in `srs_plugins` next to `srs.exe` (or where `[srs] plugins` or `SRS_PLUGINS` say) that export `srs_plugin_register` and `srs_plugin_abi`.
+Plugins are 64-bit DLLs, also for x86 games, as they run in `srs.exe` and not in the game. They are placed in `srs_plugins` next to `srs.exe` (or where `[srs] plugins` or `SRS_PLUGINS` say) that export `srs_plugin_register` and `srs_plugin_interface`.
 They run inside `srs.exe` (separate from the game process), communicate with emulated devices and other plugins over the `bus`, and can be written in Rust (`srs-plugin` crate) or C/C++ (`include/srs_plugin.h`).
 
-`srs_plugin_abi` is the plugin API version, and the SDK and the C header export it for you. srs only loads plugins made for its own version and says so in the log otherwise, so rebuild your plugin when the version changes.
+A plugin DLL says which interface of srs it was made for, in data that it exports as `srs_plugin_interface`; the SDK and the C header export it for you. srs reads it from the file before it loads the DLL, and does not load one that does not fit: it says so in the log and runs without it. The interface is two tables of functions (`Api`, which a running plugin calls, and `CRegistrar`, for registering) and the structs and function types that go between srs and plugins. A plugin only calls the entries that it knew when it was built, so it says how many of each table it knows and what they are, as a number made of their names and types, and srs compares that with as many entries of its own: a plugin goes on working, without being built again, when srs gets entries at the end of a table. When an entry goes, moves or changes, or anything of the rest changes, plugins built before are left out until they are built with the new SDK. Nothing is kept anywhere: the numbers are part of `srs.exe`, of each DLL, and of the C header, where a test of srs keeps them at what the interface is. A DLL of a plugin that srs does not load is offered to loaders (`Ctx::add_loader`), which may know how to run a plugin of another interface.
 
 For the current runtime architecture, see [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md). For design history, see [`docs/HISTORY.md`](./HISTORY.md).
 
@@ -219,7 +219,7 @@ A few seconds after srs starts, the built-in `update` plugin checks `srs.exe` an
 
    `url` is absolute or relative to the manifest. Every address is `https://`: the manifest's, the DLL's, and `mirror` in front of them. The SHA-256 comes the same way as the DLL it vouches for, so over plain HTTP anyone on the way could hand over a DLL of theirs, with its hash; a redirect from HTTPS to HTTP is refused, too. `target` may be left out; for a plugin it may name any `x86_64-pc-windows-*`, as it is the machine that counts, while `srs.exe` takes only `x86_64-pc-windows-msvc`.
 2. It compares `version` with the version the plugin registers with (`Plugin::VERSION`, by default that of the crate; `srs_reg_version`), both `major.minor.patch` with an optional `v` in front. A higher one is an update. A pre-release of the same version (`1.2.5-dev.abc1234`) is one too, unless the DLL already is that file, by its SHA-256; that is how rolling pre-releases work.
-3. It downloads the DLL and checks its SHA-256, that it is an x64 DLL that exports `srs_plugin_abi`, and that it is that plugin: a separate `srs.exe --check-plugin <dll>` process loads it and lets it register, without starting it, and the name has to be the same and the version that of the manifest. No code of the download runs in the srs that runs the game. Keep `DllMain` and `srs_plugin_register` free of side effects.
+3. It downloads the DLL and checks its SHA-256, that it is an x64 DLL that exports `srs_plugin_register` and is for the interface of this srs, and that it is that plugin: a separate `srs.exe --check-plugin <dll>` process loads it and lets it register, without starting it, and the name has to be the same and the version that of the manifest. No code of the download runs in the srs that runs the game. Keep `DllMain` and `srs_plugin_register` free of side effects.
 4. It puts the new DLL in place of the one in the plugins folder. The download waits in the folder `.srs-update` inside the plugins folder until then; srs takes plugins only from files directly in the plugins folder, so a download left there by an srs that ended half-way is never taken for one. The plugin goes on running from its copy of the old one; the new one starts when srs starts again. `srs.exe` is replaced the same way, from `srs.exe.tmp` next to it.
 
 Only plugins loaded from a DLL of their own can be updated, not those that a loader makes from other files. srs takes the plugin's name from the DLL and its update URL from what it registers; it knows nothing more about it.
@@ -323,7 +323,7 @@ If commands belong together, call `cmd.hold()` with the first one. From then on 
 
 ## C / C++ Plugins
 
-Include `include/srs_plugin.h` and export `SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)`:
+Define `SRS_PLUGIN_NAME` and `SRS_PLUGIN_VERSION` (and `SRS_PLUGIN_UPDATE_URL`, if the plugin has one), include `include/srs_plugin.h`, and export `SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)`, which registers with the same (`srs_reg_name(reg, SRS_PLUGIN_NAME)`): the header puts them into what the DLL says of itself, for when srs does not load it.
 
 - `srs_state_*` subscriptions are asynchronous (callbacks run on your plugin's own thread, so slow work is safe); `srs_on_command` and `srs_on_reply` are synchronous on the mux worker thread and are disabled if they stall past 1.5 seconds.
 

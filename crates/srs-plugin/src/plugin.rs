@@ -119,6 +119,16 @@ pub fn register<P: Plugin>(reg: &mut Registrar<'_>) {
 #[macro_export]
 macro_rules! export {
     ($plugin:ty) => {
-        $crate::export_fn!($crate::plugin::register::<$plugin>);
+        $crate::export_fn!(
+            $crate::plugin::register::<$plugin>,
+            $crate::interface::CInterface::of(
+                <$plugin as $crate::Plugin>::NAME,
+                $crate::interface::CInterface::either(
+                    <$plugin as $crate::Plugin>::VERSION,
+                    env!("CARGO_PKG_VERSION"),
+                ),
+                <$plugin as $crate::Plugin>::UPDATE_URL,
+            )
+        );
     };
 }

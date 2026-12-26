@@ -185,7 +185,8 @@ impl Plugin for Legacy {
         ctx.add_loader(move |file, reg| {
             let kinds: Vec<_> =
                 KINDS.iter().filter(|(.., marker)| file.has_export(marker)).collect();
-            if kinds.is_empty() {
+            // A plugin of srs is one, also where srs does not load it and whatever else it exports.
+            if kinds.is_empty() || file.has_export("srs_plugin_register") {
                 return false;
             }
             let markers: Vec<&str> = kinds.iter().map(|(.., marker)| *marker).collect();

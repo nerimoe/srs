@@ -1316,7 +1316,9 @@ fn verify_pe(bytes: &[u8], kind: Kind) -> std::result::Result<(), String> {
         Kind::Exe => Ok(()),
         Kind::Plugin if !dll => Err("downloaded file is not a DLL".to_string()),
         Kind::Plugin => match inspect(bytes) {
-            Dll::Exports { names, .. } if names.iter().any(|n| n == "srs_plugin_abi") => Ok(()),
+            Dll::Exports { names, .. } if names.iter().any(|n| n == crate::loader::REGISTER) => {
+                Ok(())
+            }
             _ => Err("downloaded DLL is not an srs plugin".to_string()),
         },
     }
@@ -1831,7 +1833,7 @@ mod tests {
         assert!(verify_pe(&pe(0x8664, DLL), Kind::Exe).is_err());
         assert!(verify_pe(&pe(0x8664, 0), Kind::Plugin).unwrap_err().contains("not a DLL"));
         assert!(verify_pe(&pe(0x014c, DLL), Kind::Plugin).unwrap_err().contains("architecture"));
-        // A DLL that does not export srs_plugin_abi is not even loaded.
+        // A DLL that does not export srs_plugin_register is not even loaded.
         assert!(verify_pe(&pe(0x8664, DLL), Kind::Plugin)
             .unwrap_err()
             .contains("not an srs plugin"));
@@ -1913,7 +1915,7 @@ mod tests {
     fn describe_plugin_tells_name_and_version_or_why_not() {
         let root = std::env::var("SystemRoot").unwrap();
         let err = describe_plugin(Path::new(&format!(r"{root}\System32\version.dll"))).unwrap_err();
-        assert!(err.contains("ABI"), "{err}");
+        assert!(err.contains("which interface of srs"), "{err}");
     }
 
     #[test]

@@ -60,6 +60,7 @@ pub mod control;
 pub mod device;
 pub mod game_files;
 pub mod graph;
+pub mod interface;
 mod mux;
 pub mod plugin;
 pub mod settings;
@@ -1941,13 +1942,21 @@ pub unsafe fn run_register(
     }
 }
 
-/// Same as [`export!`], for a function that takes a [`Registrar`].
+/// Same as [`export!`], for a function that takes a [`Registrar`]. What srs reads from the file
+/// before it loads the DLL, which interface of srs it was made for ([`interface`]), is exported
+/// along with it; the second argument is that with the name of the plugin, if there is one.
 #[macro_export]
 macro_rules! export_fn {
     ($register:path) => {
+        $crate::export_fn!(
+            $register,
+            $crate::interface::CInterface::of("", env!("CARGO_PKG_VERSION"), "")
+        );
+    };
+    ($register:path, $interface:expr) => {
         #[unsafe(no_mangle)]
         #[allow(non_upper_case_globals)]
-        pub static srs_plugin_abi: u32 = $crate::abi::ABI_VERSION;
+        pub static srs_plugin_interface: $crate::interface::CInterface = $interface;
 
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn srs_plugin_register(

@@ -6,6 +6,11 @@
 #include <stdio.h>
 #include <stdint.h>
 
+/* What the plugin is, said once: the header puts it into what the DLL says of itself, and
+   `srs_plugin_register` below registers the same. */
+#define SRS_PLUGIN_NAME "lights"
+#define SRS_PLUGIN_VERSION "0.1.0"
+
 #include "srs_plugin.h"
 
 static srs_ctx *srs;
@@ -102,8 +107,8 @@ static HRESULT init(void *user_data, srs_ctx *ctx)
 
 SRS_EXPORT HRESULT srs_plugin_register(srs_registrar *reg)
 {
-    srs_reg_name(reg, "lights");
-    srs_reg_version(reg, "0.1.0");
+    srs_reg_name(reg, SRS_PLUGIN_NAME);
+    srs_reg_version(reg, SRS_PLUGIN_VERSION);
     srs_reg_use_service(reg, "nfc");
     srs_reg_use_service(reg, "mux.nfc");
     srs_reg_text(reg, "", "en", "Reader lights", "Logs what the card reader shows, and answers the game with a version of its own.");

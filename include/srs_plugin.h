@@ -1407,9 +1407,61 @@ static inline HRESULT srs_device_mirror(
 #define SRS_EXPORT __declspec(dllexport)
 #endif
 
-/* Tells srs which API version the plugin was made for. */
-SRS_EXPORT extern const uint32_t srs_plugin_abi;
-__declspec(selectany) const uint32_t srs_plugin_abi = SRS_ABI_VERSION;
+/* What the DLL says of itself to srs, which reads it from the file before it loads the DLL: which
+   interface of srs it was made for. srs has two tables of functions for a plugin, `srs_api` and
+   `srs_registrar`; a plugin only calls the entries that it knew when it was built, so it says how
+   many of each it knows and what they are, as a number made of their names and types, and what
+   the structs and function types that go between the two are. srs takes a DLL that knows no more
+   than it has, where it has it. The numbers are those of this header, and a test of srs keeps them
+   at what its interface is: do not change them.
+
+   Define SRS_PLUGIN_NAME, SRS_PLUGIN_VERSION and SRS_PLUGIN_UPDATE_URL (as for
+   `srs_reg_update_url`) before including this header, and register with the same:
+   `srs_reg_name(reg, SRS_PLUGIN_NAME)`. They are what srs knows of a DLL that it does not load. */
+#define SRS_INTERFACE_API_COUNT 54
+#define SRS_INTERFACE_API 0x11d8b39b1fb9d9dcULL
+#define SRS_INTERFACE_REGISTRAR_COUNT 16
+#define SRS_INTERFACE_REGISTRAR 0x3b3b34e4d73a01edULL
+#define SRS_INTERFACE_REST 0xce776a125747ffedULL
+
+#ifndef SRS_PLUGIN_NAME
+#define SRS_PLUGIN_NAME ""
+#endif
+#ifndef SRS_PLUGIN_VERSION
+#define SRS_PLUGIN_VERSION ""
+#endif
+#ifndef SRS_PLUGIN_UPDATE_URL
+#define SRS_PLUGIN_UPDATE_URL ""
+#endif
+
+typedef struct srs_dll_interface {
+    char magic[8];
+    uint32_t struct_size;
+    uint32_t api_count;
+    uint32_t registrar_count;
+    uint32_t reserved;
+    uint64_t api;
+    uint64_t registrar;
+    uint64_t rest;
+    char name[64];
+    char version[32];
+    char update_url[256];
+} srs_dll_interface;
+
+SRS_EXPORT extern const srs_dll_interface srs_plugin_interface;
+__declspec(selectany) const srs_dll_interface srs_plugin_interface = {
+    {'s', 'r', 's', '-', 'p', 'l', 'u', 'g'},
+    sizeof(srs_dll_interface),
+    SRS_INTERFACE_API_COUNT,
+    SRS_INTERFACE_REGISTRAR_COUNT,
+    0,
+    SRS_INTERFACE_API,
+    SRS_INTERFACE_REGISTRAR,
+    SRS_INTERFACE_REST,
+    SRS_PLUGIN_NAME,
+    SRS_PLUGIN_VERSION,
+    SRS_PLUGIN_UPDATE_URL,
+};
 
 /* Export `srs_plugin_register(srs_registrar *reg)` from your DLL using `SRS_EXPORT`. */
 typedef HRESULT (*srs_register_fn)(srs_registrar *reg);

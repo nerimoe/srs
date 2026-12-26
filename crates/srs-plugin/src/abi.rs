@@ -1,7 +1,11 @@
 //! The C interface between srs and plugins. Keep in sync with `include/srs_plugin.h`.
 //!
-//! Plugins export their [`ABI_VERSION`] as `srs_plugin_abi`, and srs only loads those that match its
-//! own. Any change to a `#[repr(C)]` type or to a callback signature in here needs a new version.
+//! What is declared in here is what a plugin DLL says it was made for, and what srs compares with
+//! its own before it loads the DLL: see [`crate::interface`]. A plugin built before goes on
+//! working when [`Api`] or [`CRegistrar`] get entries at their end, and with nothing else: an
+//! entry that goes, moves or changes, and any change to another struct or to a function type,
+//! means that plugins built before are not loaded until they are built again. Comments do not
+//! count. [`ABI_VERSION`] only changes when something means another thing while it looks the same.
 
 use std::ffi::{c_char, c_void};
 
@@ -646,11 +650,10 @@ mod tests {
         }
     }
 
-    /// If this fails, the layout has changed: update the numbers. Until srs is released,
-    /// `ABI_VERSION` stays 1 and plugins are simply rebuilt; after that, increase it (here and in
-    /// the header) as well.
+    /// If this fails, the layout has changed: update the numbers. Which plugins built before
+    /// still fit is for `crate::interface` to say.
     #[test]
-    fn layout_changes_need_a_new_version() {
+    fn the_layout_is_as_known() {
         use std::mem::size_of;
         let sizes = [
             size_of::<super::Api>(),

@@ -1462,6 +1462,35 @@ fn devices_has_a_setting_for_each_device_and_what_is_none_does_not_stay() {
     assert!(after.contains("#~ devices.nfcc = false") && !after.contains("#~ devices.com7"));
 }
 
+/// A plugin DLL says which interface of srs it was made for, where srs reads it before it loads
+/// the DLL. One that is for another, and one that does not say, are not loaded: srs runs
+/// without them, and says so.
+#[test]
+fn a_plugin_for_another_interface_is_left_out_and_srs_runs() {
+    let dir = TestDir::new("other_interface");
+    dir.install_test_plugin();
+    let dll = std::fs::read(example_dll("test_plugin")).unwrap();
+    let says = |at: &usize| dll[at + 8..at + 12] == 400u32.to_le_bytes();
+    let found: Vec<usize> =
+        (0..dll.len() - 12).filter(|at| &dll[*at..at + 8] == b"srs-plug").collect();
+    let at = found.into_iter().find(says).expect("the DLL says its interface");
+    // What it says its entries of the first table are, with one bit another.
+    let mut other = dll.clone();
+    other[at + 24] ^= 1;
+    std::fs::write(dir.0.join("plugins").join("other.dll"), other).unwrap();
+    // As one made before plugins said anything.
+    let mut silent = dll.clone();
+    silent[at] = b'S';
+    std::fs::write(dir.0.join("plugins").join("silent.dll"), silent).unwrap();
+    dir.write_config(BASE_CONFIG);
+    let log = dir.run("fake_game_overwrites");
+    let other = "Plugins: other.dll is not used: it is test_plugin ";
+    assert!(log.contains(other) && log.contains("for another interface of srs"), "{log}");
+    let silent = "Plugins: silent.dll is not used: it does not say which interface of srs";
+    assert!(log.contains(silent), "{log}");
+    assert!(log.contains("Plugins: test_plugin.dll runs as 'test_plugin'"), "{log}");
+}
+
 #[test]
 fn a_file_that_the_game_writes_anew_has_nothing_of_the_old_one() {
     let dir = TestDir::new("overwrites");
