@@ -492,9 +492,18 @@ mod tests {
     #[test]
     fn an_entry_that_somebody_else_has_hooked_is_left_to_them() {
         use windows_sys::Win32::System::LibraryLoader::LoadLibraryA;
-        extern "system" fn theirs_is() {}
-        extern "system" fn first() {}
-        extern "system" fn second() {}
+        // As `CloseHandle` is called: whoever calls it while it is in its place, such as a
+        // thread of the DLL itself, gets its stack back as it expects, in an x86 process too.
+        type Closes = extern "system" fn(*mut c_void) -> i32;
+        extern "system" fn theirs_is(_: *mut c_void) -> i32 {
+            1
+        }
+        extern "system" fn first(_: *mut c_void) -> i32 {
+            1
+        }
+        extern "system" fn second(_: *mut c_void) -> i32 {
+            1
+        }
         unsafe {
             let dlls = [c"version.dll", c"winhttp.dll", c"dbghelp.dll", c"setupapi.dll"];
             let found = dlls.iter().find_map(|dll| {
@@ -503,9 +512,8 @@ mod tests {
             });
             let (module, at) = found.expect("one of them closes handles");
             let real = *at;
-            let hook = |patch: extern "system" fn()| {
-                [HookSymbol::new("CloseHandle", patch as *const c_void, None)]
-            };
+            let hook =
+                |patch: Closes| [HookSymbol::new("CloseHandle", patch as *const c_void, None)];
             let put = |value: usize| pe_patch(at as *mut u8, &value.to_ne_bytes());
 
             // Somebody was there first: it stays theirs, also for every table that comes.
