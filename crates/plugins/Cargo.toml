@@ -12,3 +12,5 @@ srs-plugin.workspace = true
 srs-sega.workspace = true
 serde_json.workspace = true
 miniz_oxide.workspace = true
+# Unpacks a packed program of a game, see `unpack.rs`. A copy in this repository.
+senbei-engine = { path = "../../third_party/senbei/senbei-engine" }

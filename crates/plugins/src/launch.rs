@@ -41,15 +41,16 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, ResetEvent, ResumeThread,
-    SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject, CREATE_NEW_CONSOLE,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateEventW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess,
+    QueryFullProcessImageNameW, ResetEvent, ResumeThread, SetEvent, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 use srs_plugin::srs::Srs;
 use srs_plugin::{config, Ctx, MergeMode, Plugin, Result, State, Update};
 use winhook::dprintf;
-use winhook::inject::{inject_dll, run_to_entry, Arch};
+use winhook::inject::{fill_image, inject_dll, run_to_entry, Arch};
 use winhook::log::OWN_CONSOLE;
 
 config! {
@@ -545,6 +546,28 @@ unsafe fn run_debug_loop(hproc: HANDLE) {
     }
 }
 
+/// What the program of a process unpacks to, if its file is packed: a whole program, as a file
+/// of it would be, see [`crate::unpack`]. None for a program that is not packed.
+fn unpacked(hproc: HANDLE) -> Option<std::result::Result<Vec<u8>, String>> {
+    let mut name = [0u16; 1024];
+    let mut len = name.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(hproc, 0, name.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&name[..len as usize]);
+    let name = path.rsplit('\\').next().unwrap_or_default();
+    let started = std::time::Instant::now();
+    match crate::unpack::program(std::fs::read(&path).ok()?) {
+        Ok((_, false)) => None,
+        Ok((image, true)) => {
+            let took = started.elapsed().as_millis();
+            dprintf!("Launch: {name} is packed, and runs as what it unpacks to ({took} ms)\n");
+            Some(Ok(image))
+        }
+        Err(e) => Some(Err(format!("{name} is packed, and cannot be unpacked: {e}"))),
+    }
+}
+
 struct Child {
     /// The ID of the process, for whoever wants to find it or its windows.
     pid: u32,
@@ -609,6 +632,14 @@ impl Child {
 
             if AssignProcessToJobObject(job, pi.hProcess) == 0 {
                 return cleanup(format!("AssignProcessToJobObject failed: {}", GetLastError()));
+            }
+
+            // A program that is packed runs as what it unpacks to, from its first instruction.
+            if let Some(image) = unpacked(pi.hProcess) {
+                let filled = image.and_then(|image| fill_image(pi.hProcess, pi.hThread, &image));
+                if let Err(e) = filled {
+                    return cleanup(format!("cannot start {cmdline}: {e}"));
+                }
             }
 
             let arch = Arch::of_process(pi.hProcess);

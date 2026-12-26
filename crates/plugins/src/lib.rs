@@ -41,6 +41,7 @@ mod relay;
 mod segatools;
 mod system;
 mod system_info;
+mod unpack;
 mod update;
 mod vfs;
 mod webui;

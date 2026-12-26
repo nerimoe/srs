@@ -24,7 +24,8 @@
 //! is as the file of the game has it: a patch that the file comes with stays, and can be turned
 //! off as well. A patch whose places have neither the one nor the other in the file is of another
 //! build: it is not offered, and the log says where it does not fit. The hook looks at each place
-//! again before it writes.
+//! again before it writes. A program that is packed is looked at as what it unpacks to, which
+//! is what srs runs (`unpack.rs`): its patch file is the same, since the time of its build is.
 //!
 //! - Setting `url`, and `set.<program>_<patch>` for each patch.
 //! - State `items`: what the page shows, one program per line,
@@ -101,9 +102,12 @@ impl Image {
         Some(Self { timestamp, sections, bytes })
     }
 
+    /// The program at `path` as it runs: one that is packed, as what it unpacks to, which is
+    /// what the game has in memory and what patches are for.
     fn read(path: &Path) -> std::result::Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        Self::of(bytes).ok_or_else(|| "it is no program".to_string())
+        let file = std::fs::read(path).map_err(|e| e.to_string())?;
+        let (program, _) = crate::unpack::program(file)?;
+        Self::of(program).ok_or_else(|| "it is no program".to_string())
     }
 
     /// What the file has for `len` bytes at `at` of the program as it is loaded.
