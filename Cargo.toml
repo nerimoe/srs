@@ -17,6 +17,8 @@ members = [
     "examples/serial-bridge",
     "examples/wled-lights",
 ]
+# The unpacker of another project, with a workspace of its own: see its README.md.
+exclude = ["third_party/senbei"]
 # srs.exe contains the hook DLL, so that is all there is to build.
 default-members = ["crates/srs"]
 

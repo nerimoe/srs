@@ -1,0 +1,35 @@
+# The crates of Senbei that srs uses, as a workspace of their own: see README.md here.
+[workspace]
+members = ["senbei-crypto", "senbei-elf", "senbei-engine", "senbei-i18n", "senbei-pe"]
+resolver = "2"
+
+[workspace.package]
+version = "1.4.1"
+edition = "2024"
+rust-version = "1.100.1"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+aes = "0.9"
+goblin = "0.10"
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+
+senbei-crypto = { path = "senbei-crypto" }
+senbei-elf = { path = "senbei-elf" }
+senbei-engine = { path = "senbei-engine" }
+senbei-i18n = { path = "senbei-i18n" }
+senbei-pe = { path = "senbei-pe" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
