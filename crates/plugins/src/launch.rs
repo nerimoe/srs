@@ -251,6 +251,8 @@ impl Plugin for Launch {
             svc.state("launch.process.exited", MergeMode::Latest)?,
         );
         let programs = svc.state("programs", MergeMode::Latest)?;
+        // Nothing, until it knows: it says so from the start, not only once its thread gets to it.
+        programs.set(&[]);
         let command = srs.command()?;
         // Not every game has amdaemon, so `launch` does not wait for it.
         let daemon = svc.hook("daemon")?;
