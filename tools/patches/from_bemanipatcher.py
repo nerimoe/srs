@@ -9,6 +9,12 @@ have, in that program, the bytes that the list says they have without or with th
 one way or the other. The places are written as where they are in memory, which is the same for
 every copy of a build, into `<name of the program>-<time of its build>.json`.
 
+Where in a file something is differs between two copies of a build that were unpacked in two
+ways, and so does what a place of a list is in memory. A place that has the bytes of the patch
+may be the place of a patch that the file has, or another place that happens to have these
+bytes, as zeros do: the two cannot be told apart, and each such patch is named. In a file that
+never had a patch, every place has the bytes without it, so such a file is the one to give.
+
 The page is read as text: nothing of it is run.
 """
 import json
@@ -86,20 +92,21 @@ class Program:
 
 def places(program, patches, reading):
     """The plain patches of a list with their places in memory, or None if a place does not fit."""
-    out, skipped = [], []
+    out, notes = [], []
     for patch in patches:
         if patch.get("type") or "patches" not in patch:
-            skipped.append(f"'{patch.get('name', '?')}' is of the type '{patch.get('type')}', which is not taken")
+            notes.append(f"'{patch.get('name', '?')}' is of the type '{patch.get('type')}', which is not taken")
             continue
-        spots = []
+        spots, there = [], 0
         for place in patch["patches"]:
             offset, at = (place["offset"], program.in_memory(place["offset"])) if reading == "file" \
                 else (program.in_file(place["offset"]), place["offset"])
             if offset is None or at is None:
-                return None, skipped
+                return None, notes
             has = list(program.data[offset:offset + len(place["off"])])
             if has != place["off"] and has != place["on"]:
-                return None, skipped
+                return None, notes
+            there += has == place["on"]
             spots.append({
                 "dllName": program.name,
                 "offset": at,
@@ -113,7 +120,10 @@ def places(program, patches, reading):
             "type": "memory",
             "patches": spots,
         })
-    return out, skipped
+        if there:
+            notes.append(f"'{patch['name']}' has the bytes of the patch in {there} of its {len(spots)} places: "
+                         "the file has the patch, or these are other places")
+    return out, notes
 
 
 def main():
@@ -128,20 +138,20 @@ def main():
             if name.lower() != program.name.lower():
                 continue
             for reading in ("file", "memory"):
-                taken, skipped = places(program, patches, reading)
+                taken, notes = places(program, patches, reading)
                 if taken:
-                    fits = fits or (label, reading, taken, skipped)
+                    fits = fits or (label, reading, taken, notes)
         file = f"{program.name.lower()}-{program.timestamp:08x}.json"
         if not fits:
             print(f"{program.name}: no list of the page fits this file, so there is no {file}")
             continue
-        label, reading, taken, skipped = fits
+        label, reading, taken, notes = fits
         about = {"from": os.path.basename(page_path), "list": label}
         with open(os.path.join(folder, file), "w", encoding="utf-8", newline="\n") as out:
             json.dump([about] + taken, out, ensure_ascii=False, indent=2)
             out.write("\n")
         print(f"{program.name}: {file} with {len(taken)} patches of '{label}', whose places are where in {reading}")
-        for line in skipped:
+        for line in notes:
             print(f"  {line}")
 
 
