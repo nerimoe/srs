@@ -442,7 +442,7 @@ The built-in `http` plugin exposes a read-only local JSON REST API and an RFC 64
 
 **WebSocket Messages (Client → Server JSON text frames):**
 
-- Subscribe (`ids` and/or `prefixes`; high-rate internal logs such as `mux.*.commands` are skipped by `prefixes` and only subscribed when explicitly named in `ids`; `replay: true` delivers current `value` + `sources` of newly subscribed members first):
+- Subscribe (`ids` and/or `prefixes`; high-rate internal logs such as `mux.*.commands` are skipped by `prefixes` and only subscribed when explicitly named in `ids`; `replay: true` first delivers the current `value` + `sources` of the members that this message names, also of those subscribed to before):
   ```json
   {"op":"subscribe","ids":["chusan.ir1"],"prefixes":["mai2."],"replay":true,"req":1}
   ```

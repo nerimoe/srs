@@ -659,6 +659,9 @@ impl Engine {
         drop(dropped_subs);
     }
 
+    /// Adds to what a client is told of. With `replay`, the client is told what each state that
+    /// this asks for has now: whether it was told of that state before does not matter, as others
+    /// (`refresh_subscriptions`, when plugins come and go) may have begun to tell it just now.
     fn ws_subscribe(
         self: &Arc<Self>,
         client_id: u64,
@@ -697,28 +700,24 @@ impl Engine {
 
         self.ensure_bus_subs(&graph, &want);
 
-        let (newly_added, tx) = {
+        let (asked, tx) = {
             let mut ws = self.ws.lock().unwrap();
-            let mut next = BTreeSet::new();
+            let WsState { clients, subs, .. } = &mut *ws;
+            let Some(client) = clients.get_mut(&client_id) else { return };
+            let mut asked = Vec::new();
             for id in &want {
-                if ws.subs.contains_key(id) {
-                    next.insert(id.clone());
+                let Some(sub) = subs.get_mut(id) else { continue };
+                sub.clients.insert(client_id);
+                client.resolved_ids.insert(id.clone());
+                if ids.contains(id) || prefixes.iter().any(|prefix| id.starts_with(prefix)) {
+                    asked.push(id.clone());
                 }
             }
-            let Some(client) = ws.clients.get_mut(&client_id) else { return };
-            let newly_added: Vec<String> = next.difference(&client.resolved_ids).cloned().collect();
-            let tx = client.tx.clone();
-            client.resolved_ids.extend(newly_added.iter().cloned());
-            for id in &newly_added {
-                if let Some(sub) = ws.subs.get_mut(id) {
-                    sub.clients.insert(client_id);
-                }
-            }
-            (newly_added, tx)
+            (asked, client.tx.clone())
         };
 
         if replay {
-            for id in newly_added {
+            for id in asked {
                 let Some(info) = state_members.iter().find(|m| m.id() == id) else { continue };
                 let Some(state) = self.state_handle(&info.service, &info.name) else { continue };
                 let control = info.control();
@@ -2484,6 +2483,15 @@ mod tests {
         let (code, sw_state) = http_request(addr, "GET", "/api/states/io4/switches", None);
         assert_eq!(code, 200);
         assert_eq!(sw_state["value"]["bytes"], json!([4, 0]));
+
+        // Asked again, it is told again what the lever has: whether it was told before is nothing
+        // to go by, as it may have been `refresh_subscriptions` that began to tell it.
+        ws.send_json(
+            &json!({ "op": "subscribe", "ids": ["game.lever"], "replay": true, "req": 60 }),
+        );
+        let again = ws.read_until(|v| v["type"] == "state" && v["id"] == "game.lever");
+        assert_eq!(again["value"]["control_value"], -1000);
+        ws.read_until(|v| v["type"] == "result" && v["req"] == 60);
 
         // Explicit release removes `my-pad` while `game.lever` remains held.
         ws.send_json(&json!({ "op": "release", "id": "game.btn", "label": "my-pad", "req": 7 }));
