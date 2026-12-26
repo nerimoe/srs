@@ -151,7 +151,7 @@ impl Srs {
     }
 
     /// Changes what a game is told as it starts: `registry`, `paths`, `names`, `addresses`,
-    /// `network`, `pc` and `functions`, as all plugins together have them. Runs whenever a process with the hook asks.
+    /// `network`, `pc`, `functions` and `patches`, as all plugins together have them. Runs whenever a process with the hook asks.
     /// This is for what applies to whatever others say, such as to lead every server elsewhere;
     /// a plugin that has something to say of its own sets it ([`Self::set_names`] and the like),
     /// where others may know better.
@@ -320,6 +320,19 @@ impl Srs {
         let lines: Vec<String> =
             functions.iter().map(|(dll, name, answer)| answer.line(dll, name)).collect();
         self.interface.state("functions")?.set(lines.join("\n").as_bytes());
+        Ok(())
+    }
+
+    /// Has the code of the game be another at `places`, in memory: its files stay as they are.
+    /// The hook makes the changes when a process of the game starts, before the game runs, in the
+    /// modules that the process has then. The places of a [`Patch::patch`] are changed together or
+    /// not at all: a place that has neither what the patch brings nor what it may find is of
+    /// another build of the game, and then the log says so and the patch is left out. They
+    /// replace what this plugin has set before, and are gone when it stops; of several plugins,
+    /// the one loaded last counts for a place.
+    pub fn set_patches(&self, places: &[Patch]) -> Result<()> {
+        let lines: Vec<String> = places.iter().map(Patch::line).collect();
+        self.interface.state("patches")?.set(lines.join("\n").as_bytes());
         Ok(())
     }
 
@@ -531,6 +544,31 @@ impl RegValue {
             Self::Void => format!("{path} void"),
             Self::Tree => format!("{path} tree"),
         }
+    }
+}
+
+/// A place in the code of a game where bytes are to be others, see [`Srs::set_patches`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Patch {
+    /// The file name of the EXE or DLL, such as `chusanApp.exe`.
+    pub module: String,
+    /// Where in the module as it is loaded, from its start: not where in its file.
+    pub at: u32,
+    /// The patch that the place belongs to, a name without spaces.
+    pub patch: String,
+    /// What is to be there.
+    pub bytes: Vec<u8>,
+    /// What may be there before, each as long as `bytes`. The place is left as it is if it has
+    /// `bytes` already.
+    pub before: Vec<Vec<u8>>,
+}
+
+impl Patch {
+    fn line(&self) -> String {
+        let hex = |bytes: &Vec<u8>| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let module = self.module.replace('%', "%25").replace(' ', "%20");
+        let before: Vec<String> = self.before.iter().map(hex).collect();
+        format!("{module}+{:x} {} {} {}", self.at, self.patch, hex(&self.bytes), before.join(","))
     }
 }
 

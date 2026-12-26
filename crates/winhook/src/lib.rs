@@ -17,6 +17,7 @@ pub mod inject;
 pub mod iobuf;
 pub mod iohook;
 pub mod log;
+pub mod patch;
 pub mod path;
 pub mod pe;
 pub mod procaddr;

@@ -30,6 +30,9 @@
 //!   what they may do to it, see `Srs::set_pc`. The same goes for it
 //! - `State`: `functions` (`MergeMode::Keyed`), what functions of DLLs answer games, see
 //!   `Srs::set_functions`. The same goes for them
+//! - `State`: `patches` (`MergeMode::Keyed`), places in the code of the game where bytes are to be
+//!   others, see `Srs::set_patches`. The hook changes them in memory when a game starts, and its
+//!   files stay as they are
 //! - `State`: `srs.settings.declared`, what running plugins say about their settings: a TOML array
 //!   of `[key, default, comment]` for settings and `[table, comment]` for sections (`MergeMode::Latest`)
 //! - `Hook`: `tables`, which changes the seven above as all plugins together have them, before a game
@@ -116,8 +119,18 @@ pub(crate) fn set_hooks(hooks: &[String]) {
 }
 
 /// What plugins tell games of the cabinet: a state of `srs` each, which a game gets as it starts.
-const TABLES: [&str; 9] =
-    ["registry", "paths", "names", "addresses", "network", "pc", "functions", "watched", "d3d9"];
+const TABLES: [&str; 10] = [
+    "registry",
+    "paths",
+    "names",
+    "addresses",
+    "network",
+    "pc",
+    "functions",
+    "watched",
+    "d3d9",
+    "patches",
+];
 
 struct SrsHandles {
     hook_ready: State,

@@ -138,6 +138,11 @@ extern "system" fn pre_startup() -> u32 {
     for wrong in winhook::functions::functions_hook_push_lines(self_mod, functions) {
         dprintf!("Functions: {wrong}\n");
     }
+    // And of the code of the game itself, where the user wants it to be another.
+    let patches = doc.get_string_list("patches");
+    for said in winhook::patch::patch_apply_lines(patches.iter().map(String::as_str)) {
+        dprintf!("Patches: {said}\n");
+    }
     // 1. What only the process itself can do
     // And of the windows of a game with Direct3D 9.
     let d3d9 = doc.get_string_list("d3d9");
