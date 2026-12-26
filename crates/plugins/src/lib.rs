@@ -34,6 +34,7 @@ mod manage;
 mod mux;
 mod netenv;
 mod panels;
+mod patch;
 mod pcbid;
 mod real;
 mod relay;

@@ -492,12 +492,12 @@ struct CancelState {
     requests: Vec<usize>,
 }
 
-struct Cancel {
+pub(crate) struct Cancel {
     state: Mutex<CancelState>,
 }
 
 impl Cancel {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { state: Mutex::new(CancelState { aborted: false, requests: Vec::new() }) }
     }
 
@@ -521,7 +521,7 @@ impl Cancel {
         at.map(|at| state.requests.swap_remove(at)).is_some()
     }
 
-    fn abort(&self) {
+    pub(crate) fn abort(&self) {
         let handles = {
             let mut state = self.state.lock().unwrap();
             state.aborted = true;
@@ -918,7 +918,7 @@ impl<'a> Download<'a> {
 const SLOW_BYTES: usize = 32 * 1024;
 const SLOW_FOR: Duration = Duration::from_secs(30);
 
-fn http_get(
+pub(crate) fn http_get(
     url: &str,
     max_bytes: usize,
     cancel: &Cancel,
